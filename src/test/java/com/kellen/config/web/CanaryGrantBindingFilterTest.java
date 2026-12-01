@@ -92,6 +92,36 @@ class CanaryGrantBindingFilterTest {
         }
     }
 
+    /**
+     * 核验没通过、随后会被 ReqInterceptor 拒绝的请求在请求上留标记，资源服务器据此不让它经过业务上下文缓存。
+     */
+    @Test
+    void rejectedGrantIsMarkedOnTheRequest() throws Exception {
+        MockHttpServletRequest missing = new MockHttpServletRequest();
+        MockHttpServletRequest forged = request("v1.report.gray.forged");
+        MockHttpServletRequest valid = request(grant("report", "gray"));
+        for (MockHttpServletRequest request : List.of(missing, forged, valid)) {
+            filter.doFilter(request, new MockHttpServletResponse(), chain);
+        }
+
+        assertThat(missing.getAttribute(CanaryGrantBindingFilter.GRANT_REJECTED_ATTRIBUTE)).isEqualTo(Boolean.TRUE);
+        assertThat(forged.getAttribute(CanaryGrantBindingFilter.GRANT_REJECTED_ATTRIBUTE)).isEqualTo(Boolean.TRUE);
+        assertThat(valid.getAttribute(CanaryGrantBindingFilter.GRANT_REJECTED_ATTRIBUTE)).isNull();
+    }
+
+    /**
+     * 不要求授权的实例（稳定实例）上，不带授权的请求照常放行，不留标记。
+     */
+    @Test
+    void missingGrantWhereNoneIsRequiredIsNotMarked() throws Exception {
+        properties.getCanary().setRequireGrant(false);
+        MockHttpServletRequest request = new MockHttpServletRequest();
+
+        filter.doFilter(request, new MockHttpServletResponse(), chain);
+
+        assertThat(request.getAttribute(CanaryGrantBindingFilter.GRANT_REJECTED_ATTRIBUTE)).isNull();
+    }
+
     @Test
     void previousContextsAreRestored() throws Exception {
         CanaryContext.Snapshot oldCanary = new CanaryContext.Snapshot(

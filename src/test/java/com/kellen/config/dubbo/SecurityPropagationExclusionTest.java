@@ -107,7 +107,7 @@ class SecurityPropagationExclusionTest {
      */
     @Test
     void lazyReferenceGetsTheExclusions() {
-        ReferenceConfig<RetryProbeService> reference = directReference();
+        ReferenceConfig<RetryProbeService> reference = localReference();
         reference.setInit(false);
         try {
             reference.get();
@@ -124,7 +124,7 @@ class SecurityPropagationExclusionTest {
      */
     @Test
     void consumerLevelFilterIsKeptAlongsideExclusions() {
-        ReferenceConfig<RetryProbeService> reference = directReference();
+        ReferenceConfig<RetryProbeService> reference = localReference();
         ConsumerConfig consumer = new ConsumerConfig(module);
         consumer.setFilter("-kellenConsumerRetry");
         reference.setConsumer(consumer);
@@ -169,9 +169,10 @@ class SecurityPropagationExclusionTest {
     }
 
     /**
-     * @return 指向不存在地址的直连懒引用（不检查提供方、不建连接）
+     * @return 本进程（injvm）引用，不检查提供方。用例只看初始化时拼出的引用参数，与协议无关；远程直连的引用在
+     * {@code get()} 时总会尝试建连（Dubbo 3.3.7 的 {@code lazy} 只是容忍失败），这里不开任何连接
      */
-    private ReferenceConfig<RetryProbeService> directReference() {
+    private ReferenceConfig<RetryProbeService> localReference() {
         ApplicationModel application = module.getApplicationModel();
         if (application.getApplicationConfigManager().getApplication().isEmpty()) {
             ApplicationConfig config = new ApplicationConfig("security-propagation-unit");
@@ -180,10 +181,8 @@ class SecurityPropagationExclusionTest {
         }
         ReferenceConfig<RetryProbeService> reference = new ReferenceConfig<>(module);
         reference.setInterface(RetryProbeService.class);
-        reference.setUrl("tri://provider.test:31001/" + RetryProbeService.class.getName());
-        reference.setScope("remote");
+        reference.setScope("local");
         reference.setCheck(false);
-        reference.setLazy(true);
         return reference;
     }
 

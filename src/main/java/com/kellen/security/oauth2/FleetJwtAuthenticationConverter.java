@@ -1,5 +1,6 @@
 package com.kellen.security.oauth2;
 
+import com.kellen.config.web.CanaryGrantBindingFilter;
 import com.kellen.traffic.CanaryContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -18,6 +19,7 @@ import org.springframework.web.context.request.ServletRequestAttributes;
 
 import java.util.Collection;
 import java.util.List;
+import java.util.function.Supplier;
 
 /**
  * 把已校验的访问令牌转成认证结果（Spring Security 资源服务器的 {@code jwtAuthenticationConverter} 扩展点）。
@@ -108,21 +110,33 @@ public class FleetJwtAuthenticationConverter implements Converter<Jwt, AbstractA
     /**
      * 取业务上下文：缓存的路由与随后 Dubbo 调用的路由取自同一份 {@link CanaryContext}（灰度授权在认证之前已写入），
      * 灰度请求查到的结果只存在灰度一路。
+     *
+     * <p>灰度核验没通过的请求（{@link CanaryGrantBindingFilter#GRANT_REJECTED_ATTRIBUTE}）随后会被拒绝，不读也不写缓存：
+     * 它没有灰度上下文，结果却可能由灰度代码算出（user 的灰度实例上提供方就是本实例），记进 {@code stable} 一路会被稳定实例拿去用。</p>
      */
     private SecurityContextResult load(String userId, String tenantId) {
         SecurityContextRpcService service = contextService.getIfAvailable();
         if (service == null) {
             throw new FleetSecurityContextUnavailableException("没有业务上下文提供方 SecurityContextRpcService", null);
         }
-        CanaryContext.Snapshot canary = CanaryContext.get();
-        String route = SecurityUserCache.route(canary == null ? null : canary.grant().tag());
-        return cache.get(userId, tenantId, route, () -> {
+        Supplier<SecurityContextResult> loader = () -> {
             try {
                 return service.resolve(userId, tenantId);
             } catch (RuntimeException ex) {
                 throw new FleetSecurityContextUnavailableException("加载用户安全上下文失败：" + ex.getMessage(), ex);
             }
-        });
+        };
+        if (rejectedByCanaryRules()) {
+            return loader.get();
+        }
+        CanaryContext.Snapshot canary = CanaryContext.get();
+        return cache.get(userId, tenantId, SecurityUserCache.route(canary == null ? null : canary.grant().tag()), loader);
+    }
+
+    private static boolean rejectedByCanaryRules() {
+        RequestAttributes attributes = RequestContextHolder.getRequestAttributes();
+        return attributes != null && Boolean.TRUE.equals(
+                attributes.getAttribute(CanaryGrantBindingFilter.GRANT_REJECTED_ATTRIBUTE, RequestAttributes.SCOPE_REQUEST));
     }
 
     private static String requestedTenant() {

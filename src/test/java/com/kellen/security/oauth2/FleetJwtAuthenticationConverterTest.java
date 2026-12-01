@@ -1,5 +1,6 @@
 package com.kellen.security.oauth2;
 
+import com.kellen.config.web.CanaryGrantBindingFilter;
 import com.kellen.security.SecurityUser;
 import com.kellen.traffic.CanaryContext;
 import com.kellen.traffic.CanaryGrant;
@@ -7,7 +8,10 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.support.DefaultListableBeanFactory;
+import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -75,6 +79,32 @@ class FleetJwtAuthenticationConverterTest {
         assertThat(cachedUnder(stableCache, SecurityUserCache.route(stableService.tagsSeen.get(0)))).isTrue();
         assertThat(cachedUnder(stableCache, "stable")).isTrue();
         assertThat(cachedUnder(stableCache, "canary-gray")).isFalse();
+    }
+
+    /**
+     * 灰度核验没通过、随后会被拒绝的请求不读也不写缓存：在场的 stable 副本不读，自己算出的结果也不记下。
+     */
+    @Test
+    void requestRejectedByCanaryRulesBypassesTheCache() {
+        SecurityUserCache seeded = new SecurityUserCache(null, Duration.ofSeconds(30));
+        seeded.get("u1", null, "stable", () -> SecurityContextResult.ok(SecurityUser.builder().userId("u1").username("stable-copy")
+                .tenantId("t1").authorities(List.of("perm:read")).enabled(true).tenantIds(List.of("t1")).idpSubject("kc-1").build()));
+        RecordingContextService seededService = new RecordingContextService();
+        SecurityUserCache fresh = new SecurityUserCache(null, Duration.ofSeconds(30));
+        RecordingContextService freshService = new RecordingContextService();
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        request.setAttribute(CanaryGrantBindingFilter.GRANT_REJECTED_ATTRIBUTE, Boolean.TRUE);
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(request));
+        try {
+            converter(seeded, seededService).convert(jwt());
+            converter(fresh, freshService).convert(jwt());
+        } finally {
+            RequestContextHolder.resetRequestAttributes();
+        }
+
+        assertThat(seededService.tagsSeen).as("不读 stable 副本").hasSize(1);
+        assertThat(freshService.tagsSeen).hasSize(1);
+        assertThat(cachedUnder(fresh, "stable")).as("不写进 stable 一路").isFalse();
     }
 
     private static FleetJwtAuthenticationConverter converter(SecurityUserCache cache, SecurityContextRpcService service) {

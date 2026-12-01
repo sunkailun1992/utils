@@ -48,11 +48,6 @@ public class ReqConfig implements WebMvcConfigurer {
     }
 
     /**
-     * 注册 Web MVC 请求拦截器。
-     *
-     * @param registry 拦截器注册器
-     */
-    /**
      * 认证之前写入灰度授权与流量治理上下文的过滤器：排在 Spring Security 过滤器链之前，只处理 REQUEST 派发。
      * 过滤器实例在这里创建、本身不声明为 Bean，避免 Spring Boot 把它再注册一次。
      *
@@ -68,6 +63,11 @@ public class ReqConfig implements WebMvcConfigurer {
         return registration;
     }
 
+    /**
+     * 注册 Web MVC 请求拦截器。
+     *
+     * @param registry 拦截器注册器
+     */
     @Override
     public void addInterceptors(InterceptorRegistry registry) {
         registry.addInterceptor(new ReqInterceptor(tenantProperties, trafficGovernanceProperties)).addPathPatterns("/**");

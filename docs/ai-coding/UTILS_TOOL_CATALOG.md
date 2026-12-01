@@ -87,7 +87,7 @@ utils 当前没有切面。原有的请求日志切面与防重复提交从未�
 - `com.kellen.config.dubbo.UnprocessedRequestFilter`：Dubbo 调用端协议层过滤器（2.1.1 起），同步调用在连接不可用时不发请求、标记“未发出”，并记下本次提供方对该方法的幂等声明。
 - `com.kellen.config.dubbo.ConsumerRetryClusterFilter`：Dubbo 调用端集群层过滤器（2.1.1 起），全部同步调用的统一重试：未发出的透明重试到超时，声明了幂等的方法在请求发出后的连接类失败按次数、退避与令牌桶预算重试；带重试指标与日志。见 `RPC_API_CODING_SPEC.md`「调用端统一重试」。
 - `com.kellen.config.dubbo.SecurityPropagationExclusion`：Dubbo `ConfigPostProcessor` 扩展（2.1.2 起），给所有引用与服务排除 Dubbo 自带的 Spring Security 认证传递过滤器（`authenticationPrepare`、`contextHolderParametersSelectedTransfer`、`authenticationResolver`、`authenticationExceptionTranslator`），认证对象与访问令牌不随 Dubbo 调用传递。见 `RPC_API_CODING_SPEC.md`「Dubbo 调用不带认证对象」。
-- `com.kellen.config.web.CanaryGrantBindingFilter`：认证之前写入灰度授权与流量治理上下文的 Servlet 过滤器（2.1.2 起），由 `ReqConfig` 注册，顺序 `HIGHEST_PRECEDENCE + 14`、只处理 REQUEST 派发；只写入有效授权、不拒绝，拒绝仍由 `ReqInterceptor` 在认证之后做。见 `AUTH_SPEC.md`。
+- `com.kellen.config.web.CanaryGrantBindingFilter`：认证之前写入灰度授权与流量治理上下文的 Servlet 过滤器（2.1.2 起），由 `ReqConfig` 注册，顺序 `HIGHEST_PRECEDENCE + 14`、只处理 REQUEST 派发；只写入有效授权、不拒绝，拒绝仍由 `ReqInterceptor` 在认证之后做；核验没通过时给请求留标记（`GRANT_REJECTED_ATTRIBUTE`），资源服务器据此不让业务上下文经过缓存。见 `AUTH_SPEC.md`。
 - `com.kellen.config.web.CanaryRequestContext`（包内）：灰度授权核验与流量治理上下文的共用规则，`ReqInterceptor` 与 `CanaryGrantBindingFilter` 共用，避免两份实现各自演变。
 - `com.kellen.config.redis.RedisCacheConfig`：Redis 缓存配置，值序列化器为 Spring Data Redis 4 的 Jackson 3 `GenericJacksonJsonRedisSerializer`，多态类型只放行 `com.kellen.` 与 `java.` 包。
 - `com.kellen.config.redis.RedisLockAutoConfiguration`：自动配置，有 `RedissonClient` 时装配 `RedissonLocker` 并设入 `LockUtil`。

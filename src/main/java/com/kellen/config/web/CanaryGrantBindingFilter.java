@@ -21,7 +21,8 @@ import java.io.IOException;
  * 灰度用户的认证查询会落到稳定版 user。本过滤器排在安全链之前（Spring Boot 默认 -100），与 Spring Boot 观测过滤器
  * （{@code HIGHEST_PRECEDENCE + 1}）让请求级上下文覆盖认证阶段是同一做法。</p>
  *
- * <p>只写入、不拒绝：授权有效才写入，没带或无效时什么都不写、照常放行。拒绝仍由 {@link ReqInterceptor} 在认证之后做，
+ * <p>只写入、不拒绝：授权有效才写入，没带或无效时什么都不写、照常放行，只在请求上留 {@link #GRANT_REJECTED_ATTRIBUTE} 标记，
+ * 资源服务器据此不让这个请求的业务上下文经过缓存。拒绝仍由 {@link ReqInterceptor} 在认证之后做，
  * 不带令牌直连仍先回 401，状态码与以前相同。顺序取 {@code HIGHEST_PRECEDENCE + 14}，排在 ai-agent 的
  * {@code AgentCanaryFilter}（+15）之前，后者对 {@code /api/agents/**} 仍有最终决定权。只处理 REQUEST 派发，返回时恢复
  * 进入前的上下文；只经 {@link ReqConfig} 的 {@code FilterRegistrationBean} 注册一次，本身不声明为 Bean。</p>
@@ -34,6 +35,13 @@ public class CanaryGrantBindingFilter extends OncePerRequestFilter {
      * 注册顺序：在 Spring Boot 观测过滤器之后、Spring Security 过滤器链与 ai-agent 的 AgentCanaryFilter 之前。
      */
     public static final int ORDER = Ordered.HIGHEST_PRECEDENCE + 14;
+
+    /**
+     * 请求属性：值为 {@link Boolean#TRUE} 表示灰度核验没通过（没带授权而本实例要求授权，或授权无效），这个请求随后会被
+     * {@link ReqInterceptor} 拒绝。资源服务器见到它就不让业务上下文经过缓存：灰度实例上没有灰度上下文，结果却由本实例的
+     * 灰度代码算出（本服务就是提供方时），照常缓存会记进 {@code stable} 一路。
+     */
+    public static final String GRANT_REJECTED_ATTRIBUTE = CanaryGrantBindingFilter.class.getName() + ".GRANT_REJECTED";
 
     /**
      * 流量治理配置。
@@ -57,7 +65,11 @@ public class CanaryGrantBindingFilter extends OncePerRequestFilter {
         CanaryContext.clear();
         TrafficGovernanceContext.clear();
         try {
-            CanaryContext.set(CanaryRequestContext.check(request, properties.getCanary()).snapshot());
+            CanaryRequestContext.Check check = CanaryRequestContext.check(request, properties.getCanary());
+            if (!check.accepted()) {
+                request.setAttribute(GRANT_REJECTED_ATTRIBUTE, Boolean.TRUE);
+            }
+            CanaryContext.set(check.snapshot());
             TrafficGovernanceContext.set(CanaryRequestContext.trafficSnapshot(request, properties));
             chain.doFilter(request, response);
         } finally {
