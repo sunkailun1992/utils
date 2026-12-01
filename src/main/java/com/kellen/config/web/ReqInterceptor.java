@@ -8,20 +8,14 @@ import com.kellen.security.UserContextHolder;
 import com.kellen.traffic.TrafficGovernanceContext;
 import com.kellen.traffic.TrafficGovernanceProperties;
 import com.kellen.traffic.CanaryContext;
-import com.kellen.traffic.CanaryGrant;
 import com.kellen.utils.context.TenantContextHolder;
 import org.apache.commons.lang3.StringUtils;
 import com.kellen.observability.TraceContextSnapshot;
 import org.springframework.web.servlet.AsyncHandlerInterceptor;
 import org.springframework.web.servlet.ModelAndView;
 
-import java.time.Instant;
-import java.util.Collections;
-
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
-import java.util.regex.Pattern;
-import java.util.regex.PatternSyntaxException;
 
 /**
  * HTTP 请求上下文拦截器。
@@ -29,6 +23,9 @@ import java.util.regex.PatternSyntaxException;
  * <p>租户只取认证上下文：资源服务器按访问令牌与 {@code X-Tenant-Id}（经 user 服务校验归属）给出活动租户，
  * 任何 HTTP 头都不能覆盖或补足租户；没有认证用户的请求（公开入口、机器调用）不带租户上下文。
  * Dubbo/MQ 的上下文协议不由此 MVC 拦截器修改。请求结束后清理上下文。</p>
+ *
+ * <p>灰度授权：认证之前已由 {@link CanaryGrantBindingFilter} 写入（只写入、不拒绝），让认证阶段的 Dubbo 调用按灰度路由；
+ * 这里在认证之后用同一套规则（{@link CanaryRequestContext}）再核验一次，负责拒绝没带或无效的授权，并写入同样的结果。</p>
  *
  * @author 孙凯伦
  */
@@ -126,19 +123,11 @@ public class ReqInterceptor implements AsyncHandlerInterceptor {
     }
 
     private boolean bindCanaryGrant(HttpServletRequest request) {
-        var config = trafficGovernanceProperties.getCanary();
-        var tokens = Collections.list(request.getHeaders(CanaryGrant.HEADER));
-        if (tokens.isEmpty()) {
-            return !config.isRequireGrant();
+        CanaryRequestContext.Check check = CanaryRequestContext.check(request, trafficGovernanceProperties.getCanary());
+        if (check.snapshot() != null) {
+            CanaryContext.set(check.snapshot());
         }
-        var grant = config.isEnabled() && tokens.size() == 1
-                ? CanaryGrant.verify(tokens.get(0), config.getSigningKey(), Instant.now()) : null;
-        if (grant == null || !grant.service().equals(config.getService())
-                || !grant.tag().equals(config.getHttpTag())) {
-            return false;
-        }
-        CanaryContext.set(new CanaryContext.Snapshot(grant, tokens.get(0)));
-        return true;
+        return check.accepted();
     }
 
     /**
@@ -169,63 +158,9 @@ public class ReqInterceptor implements AsyncHandlerInterceptor {
      * @param request 当前HTTP请求
      */
     private void initTrafficGovernanceContext(HttpServletRequest request) {
-        if (trafficGovernanceProperties == null || !trafficGovernanceProperties.isEnabled()) {
-            return; // 未开启流量治理时不读取治理请求头。
+        TrafficGovernanceContext.Snapshot snapshot = CanaryRequestContext.trafficSnapshot(request, trafficGovernanceProperties);
+        if (snapshot != null) {
+            TrafficGovernanceContext.set(snapshot);
         }
-        TrafficGovernanceProperties.Request config = trafficGovernanceProperties.getRequest();
-        String releaseVersion = sanitize(firstNotBlank(request.getHeader(config.getReleaseVersionHeader()), config.getDefaultReleaseVersion()), config);
-        String lane = sanitize(firstNotBlank(request.getHeader(config.getLaneHeader()), config.getDefaultLane()), config);
-        var canary = CanaryContext.get();
-        String canaryTag = canary == null ? null : canary.grant().tag();
-        Integer canaryWeight = null;
-        if (config.isAllowClientWeightHeader()) {
-            canaryWeight = parseWeight(request.getHeader(config.getCanaryWeightHeader()));
-        }
-        TrafficGovernanceContext.set(new TrafficGovernanceContext.Snapshot(releaseVersion, lane, canaryTag, canaryWeight));
-    }
-
-    /**
-     * 过滤治理字段，避免异常值进入后续 RPC。
-     *
-     * @param value  原始值
-     * @param config 请求侧治理配置
-     * @return 合法值，非法时返回 null
-     */
-    private String sanitize(String value, TrafficGovernanceProperties.Request config) {
-        String normalized = StringUtils.trimToNull(value);
-        if (normalized == null) {
-            return null;
-        }
-        try {
-            return Pattern.matches(config.getAllowedValuePattern(), normalized) ? normalized : null;
-        } catch (PatternSyntaxException ex) {
-            return null; // 配置错误时保守丢弃治理字段，不把未校验值透传到 RPC。
-        }
-    }
-
-    /**
-     * 解析受控权重。
-     *
-     * @param raw 原始权重
-     * @return 0 到 100 之间的权重，非法时返回 null
-     */
-    private Integer parseWeight(String raw) {
-        String normalized = StringUtils.trimToNull(raw);
-        if (normalized == null || !StringUtils.isNumeric(normalized)) {
-            return null;
-        }
-        int weight = Integer.parseInt(normalized);
-        return weight >= 0 && weight <= 100 ? weight : null;
-    }
-
-    /**
-     * 返回第一个非空字符串。
-     *
-     * @param first  第一个候选值
-     * @param second 第二个候选值
-     * @return 第一个非空字符串
-     */
-    private String firstNotBlank(String first, String second) {
-        return StringUtils.isNotBlank(first) ? first : second;
     }
 }

@@ -2,7 +2,10 @@ package com.kellen.config.web;
 
 import com.kellen.security.config.TenantProperties;
 import com.kellen.traffic.TrafficGovernanceProperties;
+import jakarta.servlet.DispatcherType;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.boot.web.servlet.FilterRegistrationBean;
+import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.web.servlet.config.annotation.InterceptorRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
@@ -12,6 +15,9 @@ import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
  *
  * <p>这里注册的拦截器只作用于业务 Controller 的 HandlerMapping，Actuator 端点由 Boot 独立的
  * HandlerMapping 处理、不会经过这些拦截器；Actuator 访问保护见 {@code ActuatorSecurityConfig}。</p>
+ *
+ * <p>另外注册认证之前的灰度授权过滤器 {@link CanaryGrantBindingFilter}：它是 Servlet 过滤器，所有路径（含 Actuator）
+ * 都会经过，但只写入有效授权、不拒绝，不带授权头的请求（如 Prometheus 抓取）不受影响。</p>
  *
  * @author 孙凯伦
  */
@@ -46,6 +52,22 @@ public class ReqConfig implements WebMvcConfigurer {
      *
      * @param registry 拦截器注册器
      */
+    /**
+     * 认证之前写入灰度授权与流量治理上下文的过滤器：排在 Spring Security 过滤器链之前，只处理 REQUEST 派发。
+     * 过滤器实例在这里创建、本身不声明为 Bean，避免 Spring Boot 把它再注册一次。
+     *
+     * @return 过滤器注册
+     */
+    @Bean
+    public FilterRegistrationBean<CanaryGrantBindingFilter> canaryGrantBindingFilter() {
+        FilterRegistrationBean<CanaryGrantBindingFilter> registration =
+                new FilterRegistrationBean<>(new CanaryGrantBindingFilter(trafficGovernanceProperties));
+        registration.setOrder(CanaryGrantBindingFilter.ORDER);
+        registration.setDispatcherTypes(DispatcherType.REQUEST);
+        registration.addUrlPatterns("/*");
+        return registration;
+    }
+
     @Override
     public void addInterceptors(InterceptorRegistry registry) {
         registry.addInterceptor(new ReqInterceptor(tenantProperties, trafficGovernanceProperties)).addPathPatterns("/**");
