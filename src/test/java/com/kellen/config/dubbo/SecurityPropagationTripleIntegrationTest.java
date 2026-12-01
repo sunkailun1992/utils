@@ -3,6 +3,7 @@ package com.kellen.config.dubbo;
 import com.kellen.security.SecurityUser;
 import com.kellen.security.oauth2.FleetAuthenticationToken;
 import com.kellen.security.oauth2.SecurityContextResult;
+import org.apache.dubbo.common.constants.CommonConstants;
 import org.apache.dubbo.common.utils.NetUtils;
 import org.apache.dubbo.config.ApplicationConfig;
 import org.apache.dubbo.config.ProtocolConfig;
@@ -21,6 +22,7 @@ import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.oauth2.jwt.Jwt;
 
 import java.net.InetAddress;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
@@ -110,6 +112,18 @@ class SecurityPropagationTripleIntegrationTest {
 
         assertThat(provider.calls("write")).isEqualTo(1);
         assertThat(seen.get()).as("提供方收到的认证附件").isNull();
+    }
+
+    /**
+     * 真实导出的提供方 URL 带上两项排除：服务端过滤器链按它激活，Spring Security 的认证解析与异常转换不会装上。
+     */
+    @Test
+    void exportedProviderUrlExcludesSpringSecurityFilters() {
+        String filter = service.getExportedUrls().get(0).getParameter(CommonConstants.SERVICE_FILTER_KEY);
+
+        assertThat(filter).isNotNull();
+        assertThat(Arrays.stream(filter.split(",")).map(String::trim))
+                .contains("-authenticationResolver", "-authenticationExceptionTranslator");
     }
 
     /**

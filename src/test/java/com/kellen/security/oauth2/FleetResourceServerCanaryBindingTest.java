@@ -207,9 +207,27 @@ class FleetResourceServerCanaryBindingTest {
                         .header(CanaryGrant.HEADER, grant()))
                 .andExpect(request().asyncStarted())
                 .andReturn();
+        // 第一次派发返回时异步已开始：拦截器此时只清灰度上下文，流量治理上下文只靠过滤器返回时恢复。
+        assertThat(CanaryContext.get()).as("异步开始后").isNull();
+        assertThat(TrafficGovernanceContext.get()).as("异步开始后").isNull();
         mockMvc.perform(asyncDispatch(started)).andExpect(status().isOk());
 
         assertThat(provider.canaries).hasSize(1);
+        assertThat(CanaryContext.get()).isNull();
+        assertThat(TrafficGovernanceContext.get()).isNull();
+    }
+
+    /**
+     * 带有效授权、不带令牌的请求在安全链就以 401 结束，到不了 ReqInterceptor：线程上的灰度与流量治理上下文只能靠过滤器返回时恢复。
+     */
+    @Test
+    void grantWithoutTokenLeavesNoContextAfter401() throws Exception {
+        mockMvc.perform(get("/api/probe")
+                        .header(CanaryGrant.HEADER, grant())
+                        .header(TrafficGovernanceHeaders.TRAFFIC_LANE, "blue"))
+                .andExpect(status().isUnauthorized());
+
+        assertThat(provider.canaries).isEmpty();
         assertThat(CanaryContext.get()).isNull();
         assertThat(TrafficGovernanceContext.get()).isNull();
     }
@@ -235,7 +253,9 @@ class FleetResourceServerCanaryBindingTest {
                     request.setAttribute(RequestDispatcher.ERROR_STATUS_CODE, 500);
                     request.setAttribute(RequestDispatcher.ERROR_REQUEST_URI, "/api/boom");
                     return request;
-                }));
+                }))
+                // /error 在放行路径里：这次派发不再认证，以匿名身份过安全链进到 MVC；测试上下文没有错误页控制器，按找不到资源回 404。
+                .andExpect(status().isNotFound());
 
         assertThat(provider.canaries).as("只有第一次请求取过业务上下文").hasSize(1);
         assertThat(CanaryContext.get()).isNull();
