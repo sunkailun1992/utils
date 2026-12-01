@@ -1,5 +1,6 @@
 package com.kellen.security.oauth2;
 
+import com.kellen.traffic.CanaryContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
@@ -22,7 +23,7 @@ import java.util.List;
  * 把已校验的访问令牌转成认证结果（Spring Security 资源服务器的 {@code jwtAuthenticationConverter} 扩展点）。
  *
  * <ul>
- *     <li>带 {@code user_id}：经 {@link SecurityUserCache} 取业务上下文（未命中时 Dubbo 调 user 服务），
+ *     <li>带 {@code user_id}：经 {@link SecurityUserCache} 按当前灰度路由取业务上下文（未命中时 Dubbo 调 user 服务），
  *     活动租户取请求头 {@code X-Tenant-Id}。用户不存在（账号未开通）、停用、租户被拒，以及 {@code user_id} 不属于令牌的 {@code sub}
  *     （user 服务登记的 Keycloak 用户对不上）都生成无权限的结果，授权阶段返回 403：令牌本身有效，按 RFC 6750 §3.1 不回 401，
  *     网关 BFF 也就不会把它当成会话失效反复重新登录。user 服务不可用（含请求时取不到提供方）抛
@@ -104,12 +105,18 @@ public class FleetJwtAuthenticationConverter implements Converter<Jwt, AbstractA
         return false;
     }
 
+    /**
+     * 取业务上下文：缓存的路由与随后 Dubbo 调用的路由取自同一份 {@link CanaryContext}（灰度授权在认证之前已写入），
+     * 灰度请求查到的结果只存在灰度一路。
+     */
     private SecurityContextResult load(String userId, String tenantId) {
         SecurityContextRpcService service = contextService.getIfAvailable();
         if (service == null) {
             throw new FleetSecurityContextUnavailableException("没有业务上下文提供方 SecurityContextRpcService", null);
         }
-        return cache.get(userId, tenantId, () -> {
+        CanaryContext.Snapshot canary = CanaryContext.get();
+        String route = SecurityUserCache.route(canary == null ? null : canary.grant().tag());
+        return cache.get(userId, tenantId, route, () -> {
             try {
                 return service.resolve(userId, tenantId);
             } catch (RuntimeException ex) {
