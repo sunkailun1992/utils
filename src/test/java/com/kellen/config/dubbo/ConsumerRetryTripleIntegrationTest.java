@@ -1,5 +1,8 @@
 package com.kellen.config.dubbo;
 
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Metrics;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.apache.dubbo.common.utils.NetUtils;
 import org.apache.dubbo.config.ApplicationConfig;
 import org.apache.dubbo.config.MethodConfig;
@@ -9,6 +12,8 @@ import org.apache.dubbo.config.RegistryConfig;
 import org.apache.dubbo.config.ServiceConfig;
 import org.apache.dubbo.rpc.Invoker;
 import org.apache.dubbo.rpc.RpcException;
+import org.apache.dubbo.rpc.StatusRpcException;
+import org.apache.dubbo.rpc.TriRpcStatus;
 import org.apache.dubbo.rpc.cluster.ClusterInvoker;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.FrameworkModel;
@@ -133,15 +138,28 @@ class ConsumerRetryTripleIntegrationTest {
         assertThat(provider.calls("write")).as("预热 1 次加这次 1 次").isEqualTo(2);
     }
 
+    /**
+     * 超时不重试。超时在调用方有两种表现（见 {@link #deadlineExceeded(RpcException)}），都算超时；放弃重试的计数为零，
+     * 说明这次失败被判为不可重试，而不是判成可重试、因截止时间用完才停。
+     */
     @Test
     void timeoutIsNotRetried() {
-        RetryProbeService shortTimeout = reference(application.newModule(), 500).get();
-        long start = System.nanoTime();
+        SimpleMeterRegistry meters = new SimpleMeterRegistry();
+        Metrics.addRegistry(meters);
+        try {
+            RetryProbeService shortTimeout = reference(application.newModule(), 500).get();
+            long start = System.nanoTime();
 
-        assertThatThrownBy(() -> shortTimeout.read("slow"))
-                .isInstanceOfSatisfying(RpcException.class, failure -> assertThat(failure.isTimeout()).isTrue());
-        assertThat(elapsedMillis(start)).isLessThan(1000);
-        assertThat(provider.calls("read")).isEqualTo(1);
+            assertThatThrownBy(() -> shortTimeout.read("slow")).isInstanceOfSatisfying(RpcException.class,
+                    failure -> assertThat(deadlineExceeded(failure)).as("应为超时，实际：%s", failure).isTrue());
+            assertThat(elapsedMillis(start)).isLessThan(1000);
+            assertThat(provider.calls("read")).isEqualTo(1);
+            assertThat(readCount(meters, ConsumerRetryClusterFilter.GIVE_UPS_METRIC)).as("不经过放弃重试").isZero();
+            assertThat(readCount(meters, ConsumerRetryClusterFilter.RETRIES_METRIC)).isZero();
+        } finally {
+            Metrics.removeRegistry(meters);
+            meters.close();
+        }
     }
 
     @Test
@@ -174,6 +192,32 @@ class ConsumerRetryTripleIntegrationTest {
 
         assertThatThrownBy(() -> shortTimeout.write("a")).isInstanceOf(RpcException.class);
         assertThat(elapsedMillis(start)).isBetween(500L, 1600L);
+    }
+
+    /**
+     * Dubbo 3.3.7 的同步 Triple 调用超时，调用方看到哪种异常取决于两个几乎等长的计时器谁先到期：
+     * 同步等待（{@code AbstractInvoker#waitForResultIfSync}）先到期，抛 {@link RpcException#isTimeout() 超时}；
+     * 截止时间计时器（{@code DeadlineFuture#notifyTimeout}）先到期，带 {@code DEADLINE_EXCEEDED} 的结果正常完成，
+     * 代理层取值时（{@code AsyncRpcResult#getAppResponse}）包成错误码 0 的 {@link RpcException}，原因链上是
+     * {@link StatusRpcException}。懒连接的第一次调用要先建连，同步等待开始得晚，后一种更容易出现。
+     *
+     * @param failure 调用方拿到的异常
+     * @return 是否为这两种超时之一
+     */
+    private static boolean deadlineExceeded(RpcException failure) {
+        if (failure.isTimeout()) {
+            return true;
+        }
+        for (Throwable current = failure; current != null; current = current.getCause() == current ? null : current.getCause()) {
+            if (current instanceof StatusRpcException status && status.getStatus().code == TriRpcStatus.Code.DEADLINE_EXCEEDED) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static double readCount(SimpleMeterRegistry meters, String metric) {
+        return meters.find(metric).tag("method", "read").counters().stream().mapToDouble(Counter::count).sum();
     }
 
     private ReferenceConfig<RetryProbeService> reference(ModuleModel module, int timeoutMillis) {
