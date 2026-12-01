@@ -23,6 +23,14 @@
 - 登录用户、租户、数据源、Seata XID、请求 ID、版本号、流量泳道等横切上下文可以由 `utils` 统一透传。
 - 业务方法参数、业务 DTO 字段和领域语义必须归属 `rpc-api` 或对应业务服务。
 
+## Dubbo 调用不带认证对象（2.1.2 起）
+
+- 调用方的 Spring Security 认证对象（含访问令牌原文）不随 Dubbo 调用传递。dubbo-3.3.7.jar 自带的 Spring Security 集成（包 `org.apache.dubbo.spring.security`）只要类路径上有 Spring Security 与 Jackson 2 就自动生效、没有开关；utils 的 Dubbo `ConfigPostProcessor` 扩展 `SecurityPropagationExclusion` 在每个引用的 `filter` 末尾追加 `-authenticationPrepare,-contextHolderParametersSelectedTransfer`，在每个服务的 `filter` 末尾追加 `-authenticationResolver,-authenticationExceptionTranslator`，引用、服务和 `dubbo.consumer.filter` 里原有的过滤器配置照常保留。
+- 依据：RFC 9700 §2.3（访问令牌限定受众与最小权限）与 §4.9.3（不得明文转发访问令牌）；Envoy `jwt_authn` 的 `forward`、Istio `RequestAuthentication` 的 `forwardOriginalToken` 默认都是 false，验过的令牌默认不往后传。
+- 提供方要知道是哪个用户：接口参数显式带 `userId`，用 `SecurityContextRpcService.resolve(userId, tenantId)` 取业务上下文（资源服务器认证用的就是这条路径）；要以用户身份调别的服务的 HTTP 接口，走 RFC 8693 令牌交换（见 `AUTH_SPEC.md`「服务间调用」）。不要把令牌放进接口参数或附件绕过这条规则。
+- 不提供按服务重新打开的开关。以后提供方要做方法级鉴权，另行设计。utils 透传的横切上下文见上节，不含认证对象。
+- 提供方如何核验调用方的服务身份与用户上下文，另起设计。
+
 ## 调用端统一重试（2.1.1 起）
 
 - utils 对全部同步 Dubbo 调用做两层重试，经 Dubbo SPI 自动生效，不用逐个改引用：

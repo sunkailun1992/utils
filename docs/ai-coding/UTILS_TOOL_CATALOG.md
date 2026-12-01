@@ -29,7 +29,7 @@
 
 - `com.kellen.security.oauth2.FleetResourceServerAutoConfiguration`：OAuth2 资源服务器自动配置（配了 issuer-uri 的服务自动接入），配置前缀 `fleet.security.oauth2`（`FleetOAuth2Properties`），详见 [认证规范](AUTH_SPEC.md)。
 - `com.kellen.security.oauth2.SecurityContextRpcService` / `SecurityContextResult`：按 `user_id` 加载业务上下文的 Dubbo 契约，由 user 服务提供。
-- `com.kellen.security.oauth2.SecurityUserCache`：业务上下文两级缓存（Caffeine → Redis 版本分键），user 服务改动用户后调用 `bumpVersion`。
+- `com.kellen.security.oauth2.SecurityUserCache`：业务上下文两级缓存（Caffeine → Redis），按灰度或稳定路由（2.1.2 起）与用户版本分键，user 服务改动用户后调用 `bumpVersion`。
 - `com.kellen.security.oauth2.FleetAuthenticationToken` / `MachineAuthenticationToken`：用户令牌与机器令牌的认证结果。
 - `com.kellen.security.oauth2.client.FleetOAuth2Clients`：出站令牌（客户端凭证、RFC 8693 令牌交换）的 `RestClient` 拦截器与 `WebClient` 过滤器。
 - `com.kellen.security.config.ActuatorSecurityConfig`：独立 Actuator 安全链，health 公开，其余端点使用外置 `security.actuator.token` 与 `actuatorReq` 校验，缺失时失败关闭。
@@ -86,6 +86,9 @@ utils 当前没有切面。原有的请求日志切面与防重复提交从未�
 - `com.kellen.config.dubbo.DubboExtensionPropertiesAliasConfig`：给租户、流量治理配置 Bean 补上 Dubbo 扩展按 setter 名查找用的别名，让透传过滤器拿到 Spring 绑定的配置。
 - `com.kellen.config.dubbo.UnprocessedRequestFilter`：Dubbo 调用端协议层过滤器（2.1.1 起），同步调用在连接不可用时不发请求、标记“未发出”，并记下本次提供方对该方法的幂等声明。
 - `com.kellen.config.dubbo.ConsumerRetryClusterFilter`：Dubbo 调用端集群层过滤器（2.1.1 起），全部同步调用的统一重试：未发出的透明重试到超时，声明了幂等的方法在请求发出后的连接类失败按次数、退避与令牌桶预算重试；带重试指标与日志。见 `RPC_API_CODING_SPEC.md`「调用端统一重试」。
+- `com.kellen.config.dubbo.SecurityPropagationExclusion`：Dubbo `ConfigPostProcessor` 扩展（2.1.2 起），给所有引用与服务排除 Dubbo 自带的 Spring Security 认证传递过滤器（`authenticationPrepare`、`contextHolderParametersSelectedTransfer`、`authenticationResolver`、`authenticationExceptionTranslator`），认证对象与访问令牌不随 Dubbo 调用传递。见 `RPC_API_CODING_SPEC.md`「Dubbo 调用不带认证对象」。
+- `com.kellen.config.web.CanaryGrantBindingFilter`：认证之前写入灰度授权与流量治理上下文的 Servlet 过滤器（2.1.2 起），由 `ReqConfig` 注册，顺序 `HIGHEST_PRECEDENCE + 14`、只处理 REQUEST 派发；只写入有效授权、不拒绝，拒绝仍由 `ReqInterceptor` 在认证之后做。见 `AUTH_SPEC.md`。
+- `com.kellen.config.web.CanaryRequestContext`（包内）：灰度授权核验与流量治理上下文的共用规则，`ReqInterceptor` 与 `CanaryGrantBindingFilter` 共用，避免两份实现各自演变。
 - `com.kellen.config.redis.RedisCacheConfig`：Redis 缓存配置，值序列化器为 Spring Data Redis 4 的 Jackson 3 `GenericJacksonJsonRedisSerializer`，多态类型只放行 `com.kellen.` 与 `java.` 包。
 - `com.kellen.config.redis.RedisLockAutoConfiguration`：自动配置，有 `RedissonClient` 时装配 `RedissonLocker` 并设入 `LockUtil`。
 - `com.kellen.config.json.JsonUtilAutoConfiguration`：自动配置，容器启动后让 `JsonUtil` 改用 Spring Boot 配好的 `JsonMapper`。

@@ -17,7 +17,7 @@ import java.util.function.Supplier;
  *
  * <p>按路由分开存：稳定流量一份，每个灰度标签各一份（{@link #route(String)}）。未命中时加载器经 Dubbo 调 user 的
  * {@code resolve}，按同一份灰度授权路由到灰度或稳定的 user；共用一份副本时，灰度算出的权限与活动租户会被稳定实例拿去用，
- * 反过来也一样。做法同 Google SRE Workbook 第 16 章“Dependencies and Isolation”（灰度组与对照组不共用状态），
+ * 反过来也一样。依据 Google SRE Workbook 第 16 章“Dependencies and Isolation”（灰度组与对照组共用的后端或数据存储，会让有问题的灰度影响对照组），
  * 以及 Cloudflare Workers 的缓存键默认带 Worker 版本。</p>
  *
  * <p>本地缓存的键是 {@code <userId>:<租户或_>:<路由>}，过期前不访问 Redis。Redis 的键带路由与用户版本号

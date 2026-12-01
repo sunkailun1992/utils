@@ -13,7 +13,7 @@ import java.util.stream.Collectors;
 /**
  * 关掉 Dubbo 3.3.7 自带的 Spring Security 认证传递：给每个引用、每个服务的 filter 追加排除项。
  *
- * <p>dubbo.jar 自带这套集成，只要类路径上有 Spring Security 与 Jackson 2 就自动生效，没有开关：
+ * <p>dubbo.jar 自带这套集成，只要类路径上有 Spring Security 与 Jackson 2 就自动生效，没有开关：</p>
  * <ul>
  *     <li>调用端 {@code authenticationPrepare} 把 {@code SecurityContextHolder} 里的认证对象（含访问令牌原文、全部声明与
  *     业务上下文）序列化进附件 {@code security_authentication_context}；</li>
@@ -21,7 +21,7 @@ import java.util.stream.Collectors;
  *     <li>提供方 {@code authenticationResolver} 把附件反序列化进提供方线程的安全上下文，不校验令牌签名；</li>
  *     <li>提供方 {@code authenticationExceptionTranslator} 把提供方方法抛出的 Spring Security 异常改成 {@code RpcException}。</li>
  * </ul>
- * 服务群里没有提供方用它，而 Triple 是明文：令牌会被转给不是它受众的服务。这违背 RFC 9700 §4.9.3（资源服务器不得明文
+ * <p>服务群里没有提供方用它，而 Triple 是明文：令牌会被转给不是它受众的服务。这违背 RFC 9700 §4.9.3（资源服务器不得明文
  * 传输访问令牌），也违背 OWASP Identity Propagation Patterns Cheat Sheet（不为转发扩大受众，只发送接收方需要的属性）。
  * 四个都排，整套才算关掉。</p>
  *

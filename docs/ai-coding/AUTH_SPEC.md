@@ -40,12 +40,13 @@ fleet:
 - 启动检查（2.0.8 起）：配了 `issuer-uri` 却既没有本地 `SecurityContextRpcService` 也没有 Dubbo 引用时启动失败，Spring Boot 的启动失败分析给出原因与做法（`FleetSecurityContextProviderFailureAnalyzer`）；以前会照常启动，之后每个用户令牌都被当成用户不存在。只按 Bean 定义查类型，不提前初始化 Dubbo 引用。
 - 认证结果：用户令牌为 `FleetAuthenticationToken`（名称是 `user_id`，权限是 user 服务给的权限码与 `ROLE_` 角色，`getUser()` 取 `SecurityUser`）；机器令牌为 `MachineAuthenticationToken`（名称是客户端 ID，权限是 `SCOPE_` 作用域，不写用户与租户上下文）。`@PreAuthorize` 等方法级权限照常可用。
 - 上下文：`FleetSecurityContextFilter` 把 `SecurityUser` 写入 `UserContextHolder`（数据权限插件也从这里读）与 `TenantContextHolder`，请求结束清理。
+- 灰度授权（2.1.2 起）：`CanaryGrantBindingFilter` 排在 Spring Security 过滤器链之前（`HIGHEST_PRECEDENCE + 14`，只处理 REQUEST 派发），请求带有效的 `X-Traffic-Canary-Grant` 时在认证之前写入 `CanaryContext` 与流量治理上下文，认证阶段取业务上下文的 Dubbo 调用就按灰度路由。以前要等 `ReqInterceptor`（Spring MVC 拦截器，晚于整条安全过滤器链），认证阶段的调用总按稳定流量路由：本机只有灰度实例时返回 503，有稳定实例时灰度用户的认证查询落到稳定版 user。只写入、不拒绝：没带或无效的授权什么都不写，仍由 `ReqInterceptor` 在认证之后拒绝（403），不带令牌直连仍先回 401；返回时恢复进入前的上下文。ai-agent 的 `AgentCanaryFilter`（`+15`）排在它之后，对 `/api/agents/**` 仍有最终决定权。
 
 ## 租户与业务上下文
 
 - 活动租户只能由请求头 `X-Tenant-Id` 在用户所属租户里选择，缺省为用户的默认租户；是否属于该租户由 user 服务判断（`TENANT_DENIED` 返回 403）。`tenantId`、`tenant-id` 等其它 HTTP 头一律不认，匿名请求不带租户上下文。权限码、角色与数据权限都按活动租户计算。
 - 接口参数或请求体里点名的 `tenantId` 不能覆盖活动租户（2.0.7 起）：服务把它写进 `TenantContextHolder` 之前先调 `TenantBoundary.require(tenantId)`，只放行自己的活动租户；平台超级管理员（`ROLE_PLATFORM_SUPER_ADMIN`，管理员分类与租户无关）可以点名任一租户；不满足时 403（A0301），且在任何业务查询之前拒绝。跨租户只给平台超级管理员，租户管理员要管理别的租户，先在 `X-Tenant-Id` 换到该租户（在那里按那个租户的权限计算）。做法同芋道 `TenantSecurityWebFilter`，依据 OWASP API Security Top 10 2023 的 API1。
-- 缓存：本地 Caffeine（`context-cache-ttl`，上限 10000）→ Redis（键 `fleet:security:ctx:<userId>:<版本>:<租户或_>`，5 分钟，与 github-dev 域的访问令牌寿命相同；2.0.7 及以前为 30 分钟）→ Dubbo 调 user 服务。只缓存加载成功的结果。
+- 缓存：本地 Caffeine（`context-cache-ttl`，上限 10000）→ Redis（5 分钟，与 github-dev 域的访问令牌寿命相同；2.0.7 及以前为 30 分钟）→ Dubbo 调 user 服务。只缓存加载成功的结果。按路由分开存（2.1.2 起）：Redis 键 `fleet:security:ctx:<路由>:<userId>:<版本>:<租户或_>`，本地键 `<userId>:<租户或_>:<路由>`；路由是 `stable`（没有灰度授权）或 `canary-<标签>`（取认证时 `CanaryContext` 里的授权标签），与随后 `resolve` 的 Dubbo 路由同源，灰度 user 算出的结果不会被稳定实例使用，反过来也一样（Google SRE Workbook 第 16 章“Dependencies and Isolation”：灰度组与对照组共用的后端或数据存储，会让有问题的灰度影响对照组）。`canary-` 前缀让路由段不会与版本键 `fleet:security:ctx:v:<userId>` 同名；版本键两路共用，user 改动用户后 `bumpVersion` 让两路一起失效。2.1.1 及以前的键 `fleet:security:ctx:<userId>:<版本>:<租户或_>` 与新格式互不读取、互不改写，滚动升级期间互不影响，升级完成后 5 分钟内自然过期。
 - user 服务改动用户（停用、改权限、改部门或租户）后必须调用 `SecurityUserCache.bumpVersion(userId)`：本实例立刻失效，其他实例最多 `context-cache-ttl` 后失效。Redis 自增失败时版本没变，各实例（含本实例）会继续读到同版本号下的旧副本，最多 Redis 时长加 `context-cache-ttl` 后读到改动，日志写出这个上限。
 - 连接类失败重试（2.1.1 起）：缓存未命中、经 Dubbo 向 user 取业务上下文时，由 utils 的 Dubbo 调用端统一重试处理（`UnprocessedRequestFilter` 与 `ConsumerRetryClusterFilter`，对全部同步 Dubbo 调用生效，见 `RPC_API_CODING_SPEC.md`「调用端统一重试」）：请求没发出（Triple 连接断开待重连、提供方暂被移出可用列表等复查）就在这次调用的 3 秒超时内按指数退避加抖动重试（剩余时间不够一次退避就停）；user 在提供方把 `resolve` 声明为幂等，请求发出后的连接类失败（对端复位、服务端暂不可用）也最多再试 2 次，并受重试预算约束。超时、业务异常、限流、序列化、鉴权等不重试；仍失败按 503（C0110）返回。转换器本身不再重试（2.1.0 的 `SecurityContextLookupRetry` 已去掉），Dubbo 引用保留 `retries = 0`，与统一重试在每次尝试里的设定一致。
 - 提供方：加载成功的结果必须带 `idpSubject`（访问令牌的 `sub`）；还没关联 Keycloak 用户的账号按 `USER_NOT_FOUND` 返回。user 服务实现 `SecurityContextRpcService` 并标 `@Primary`（它只用 `@DubboService` 时由 Dubbo 扫描注册，自动配置看不到，会同时生成一个自引用）。其它服务在 Dubbo 已启用时自动得到 Dubbo 引用，参数与各服务既有引用相同：启动时不初始化（`init = false`，2.0.5 起；Dubbo 默认启动时初始化全部引用，没配注册中心的上下文会起不来），首次调用才初始化并连接，不在启动时检查、Dubbo 自身不重试（重试由调用端统一重试负责）、3 秒超时、跟随灰度路由；初始化失败与调用失败一样返回 503（`FleetSecurityContextReferenceWithoutRegistryTest`、`FleetSecurityContextReferenceFirstCallTest` 约束）。引用由独立的 `FleetSecurityContextDubboAutoConfiguration` 创建（排在 Dubbo 自动配置之后，2.0.4 起）；utils 的自动配置不写成嵌套配置——消费服务默认扫描整个 `com.kellen`，嵌套配置会被提前扫描处理，`@ConditionalOnBean` 提前判定（`AutoConfigurationScanBoundaryTest` 约束）。
@@ -58,6 +59,9 @@ fleet:
 | ai → ai-agent | RFC 8693 令牌交换 | 用户令牌换成受众 `github-ai-agent`、`azp=github-ai`、同一 `user_id` 的令牌；ai-agent 用 `required-azp` 只收它 |
 | rag → RAG 引擎 | 客户端凭证 | `github-rag`，受众 `github-rag-engine` |
 | Prometheus → RAG 引擎 `/metrics` | 客户端凭证 | `github-prometheus`，只用于抓指标 |
+
+- Dubbo 调用不带认证对象（2.1.2 起）：Dubbo 3.3.7 自带的 Spring Security 集成会把调用方的认证对象（含访问令牌原文）序列化进附件 `security_authentication_context` 转给提供方；utils 的 `SecurityPropagationExclusion` 给所有引用与服务排除这套过滤器，令牌不离开收到它的服务（RFC 9700 §2.3、§4.9.3）。提供方要知道是哪个用户，按接口参数里的 `userId` 用 `resolve(userId)` 取业务上下文；要以用户身份调别的服务的 HTTP 接口，走上表的令牌交换。见 `RPC_API_CODING_SPEC.md`「Dubbo 调用不带认证对象」。
+- Dubbo 调用的服务身份（是哪个服务在调）与用户上下文校验另起设计，本规范暂不规定。
 
 服务配了 `spring.security.oauth2.client.registration.*` 就自动接入出站（`FleetOAuth2ClientAutoConfiguration`）：
 
