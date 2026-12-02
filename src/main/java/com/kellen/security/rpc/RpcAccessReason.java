@@ -1,0 +1,34 @@
+package com.kellen.security.rpc;
+
+/**
+ * 身份判定的结果与原因，用于拒绝日志和指标 {@code fleet.rpc.identity.decisions} 的 {@code reason} 标签（取小写）。
+ */
+public enum RpcAccessReason {
+
+    /** 放行。 */
+    ALLOWED,
+
+    /** 对端没有经 TLS 握手验过的身份（明文连接，或 TLS 下没出示客户端证书）。 */
+    NO_IDENTITY,
+
+    /** 对端身份不在本信任域。 */
+    FOREIGN_TRUST_DOMAIN,
+
+    /** 接口不在策略表里。 */
+    INTERFACE_NOT_IN_POLICY,
+
+    /** 调用方不在该接口的白名单里。 */
+    CALLER_NOT_ALLOWED,
+
+    /** 消费方要走 TLS，连接却是明文。 */
+    NO_TLS,
+
+    /** TLS 握手失败或超时。 */
+    HANDSHAKE_FAILED,
+
+    /** 服务端身份与期望不符。 */
+    SERVER_MISMATCH,
+
+    /** 建流时取不到本次调用的期望身份。 */
+    NO_EXPECTATION
+}
