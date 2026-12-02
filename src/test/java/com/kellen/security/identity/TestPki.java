@@ -22,6 +22,7 @@ import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.security.GeneralSecurityException;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
@@ -45,6 +46,11 @@ public final class TestPki {
 
     private static final SecureRandom RANDOM = new SecureRandom();
 
+    /** 测试 CA 的有效期固定，测试结果不随真实时间变化。 */
+    private static final Instant CA_NOT_BEFORE = Instant.parse("2000-01-01T00:00:00Z");
+
+    private static final Instant CA_NOT_AFTER = Instant.parse("2099-12-31T23:59:59Z");
+
     private final String trustDomain;
 
     private final KeyPair rootKeys;
@@ -57,14 +63,12 @@ public final class TestPki {
 
     private TestPki(String trustDomain) {
         this.trustDomain = trustDomain;
-        Instant now = Instant.now();
         this.rootKeys = newKeyPair();
         this.root = sign(new X500Name("CN=" + trustDomain + " test root"), rootKeys, null, null,
-                now.minus(Duration.ofHours(1)), now.plus(Duration.ofDays(3650)), Usage.ROOT, null);
+                CA_NOT_BEFORE, CA_NOT_AFTER, Usage.ROOT, null);
         this.intermediateKeys = newKeyPair();
         this.intermediate = sign(new X500Name("CN=" + trustDomain + " test intermediate"), intermediateKeys,
-                root, rootKeys.getPrivate(), now.minus(Duration.ofHours(1)), now.plus(Duration.ofDays(1825)),
-                Usage.INTERMEDIATE, null);
+                root, rootKeys.getPrivate(), CA_NOT_BEFORE, CA_NOT_AFTER, Usage.INTERMEDIATE, null);
     }
 
     /**
@@ -265,12 +269,22 @@ public final class TestPki {
         return "-----BEGIN " + type + "-----\n" + body + "\n-----END " + type + "-----\n";
     }
 
+    /** 照登记工具的做法：目录 0700、文件 0600（设计第一期第 2 节）。 */
     private static void write(Path file, String content) {
         try {
-            Files.createDirectories(file.getParent());
+            createPrivateDirectories(file.getParent());
             Files.writeString(file, content, StandardCharsets.US_ASCII);
+            Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rw-------"));
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
+    }
+
+    private static void createPrivateDirectories(Path directory) throws IOException {
+        if (Files.isDirectory(directory)) {
+            return;
+        }
+        createPrivateDirectories(directory.getParent());
+        Files.createDirectory(directory, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
     }
 }
