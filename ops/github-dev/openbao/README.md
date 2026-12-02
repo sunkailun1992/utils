@@ -92,6 +92,40 @@ NAS 上的免密 sudo 只放行 docker，文件操作用临时容器做。从 Ma
 - 脚本：`bao_terraform.py` 的管理登录（同上）；Terraform 用 `terraform` AppRole。
 - root token 已吊销。紧急时用恢复密钥（1Password 与外盘加密映像）在容器里 `bao operator generate-root` 临时生成一个，用完立即吊销。
 
+## 服务登记与作废
+
+私有工具 `~/.config/kellen-github/tools/bao_enroll.py`，管理登录同上（浏览器只在后台打开 Chrome 的 Keycloak 登录页，不抢前台）：
+
+- `python3 -I bao_enroll.py <服务名>...`（或 `--all`）：
+  - 给服务生成新的 `secret_id`（dev 不过期、不限次数），连同 `role_id` 写进私有目录 `~/.config/kellen-github/pki/github-dev/<服务名>/approle.json`（0600，目录 0700）。
+  - 用新凭据登录核对一次，再作废该服务其余的 `secret_id`，每个服务只留一份有效凭据。
+  - 同时把离线根写成 `github-dev/bundle.pem`，输出根证书 DER 的 SHA-256，也就是各服务的 `FLEET_SECURITY_IDENTITY_BUNDLE_SHA256`。
+  - 私有目录可以用 `FLEET_SECURITY_IDENTITY_DIRECTORY` 覆盖，各服务读的也是它。
+- `--revoke <服务名>...`：作废该服务的全部 `secret_id`，删掉本机的 `approle.json`。已签出的证书仍有效到期（24 小时）；要退役一个身份，还得在 Terraform 里去掉它的签发角色、证书认证角色和 AppRole。
+- 只输出“已写入”、登录核对拿到的策略和信任包指纹，不输出凭据。
+
+## 备份
+
+- 私有工具 `bao_backup.py`：
+  - 在 orb-postgres 容器里以 postgres 本地身份 `pg_dump -Fc` 导出 `github_dev_openbao`，经 ssh 流式写到外置盘 `/Volumes/KellenSSD/个人/资料/私有配置与凭据/GitHub服务身份PKI/OpenBao库备份/`（0700，也能从“文件归档/个人资料”进去）。
+  - 文件按新加坡时间命名，旁边写同名 `.sha256`，保留最近 30 份。
+  - 外置盘没挂载就报错退出，不改存到别处。
+- LaunchAgent `com.kellen.github.openbao-backup` 每天 03:20 跑一次，Mac 睡着错过的会在唤醒后补跑。日志在 `~/Library/Logs/com.kellen.github.openbao-backup.log`；手动跑一次：`launchctl kickstart gui/$(id -u)/com.kellen.github.openbao-backup`。
+- 备份里是 OpenBao 加密后的数据，没有封印密钥（在 1Password 和外盘加密映像里）就恢复不了。
+
+## 恢复
+
+12-02 演练过一次，用 1Password 里的封印密钥加外置盘的最新备份，结论记在实施台账里。步骤：
+
+1. 取最新的备份，用同名 `.sha256` 核对。
+2. 起 PostgreSQL（用与 orb-postgres 相同的镜像），建库后 `pg_restore --no-owner --no-privileges --exit-on-error` 导入。
+3. 从 1Password 取封印密钥：`op read --out-file`，秘密引用要用库、条目、附件的 ID（`op` 的秘密引用不认中文库名）。核对 SHA-256 后放到 OpenBao 的 `seal/<编号>.key`（0600，uid 100）。
+4. 起 OpenBao，配置同 `openbao.hcl`（静态封印的编号不变）。`/openbao/audit` 必须可写：审计设备也存在库里，打不开审计文件的话，OpenBao 会在解封后重新封印（日志报 `failed to setup audit table`）。
+5. `bao status` 应为已解封。用 `terraform` AppRole 登录读 `pki/roles/<服务名>`，结果应与 Terraform 配置一致（`bao_terraform.py plan` 为 0）。
+6. 正式恢复后，再按下一节核对 18200 的证书和 Agent。
+
+演练时要隔离：用 `docker network create --internal` 建的网络，不映射端口，不挂生产目录，审计目录用 tmpfs。演练完删掉临时容器、卷、网络和密钥副本。
+
 ## 证书续签与恢复
 
 - **18200**：Agent 用 `pkiCert` 以 `tls/agent-cache.pem` 为缓存，在证书寿命的后段自动重签。它写好 `server.pem`（叶子在前、中间 CA 在后）与 `server.key` 后，给 PID 1 发 SIGHUP（PID 1 是 OpenBao 容器的 dumb-init，会转给 `bao server`），OpenBao 不重启。
