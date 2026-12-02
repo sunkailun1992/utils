@@ -203,6 +203,12 @@ dependencies {
     api 'org.springframework.boot:spring-boot-starter-security-oauth2-resource-server'
     // OAuth2 客户端：出站服务间调用按客户端凭证或 RFC 8693 令牌交换取 Keycloak 令牌，版本由 Spring Boot BOM 管理。
     api 'org.springframework.boot:spring-boot-starter-security-oauth2-client'
+    // BouncyCastle PKIX：服务身份在进程内生成 PKCS#10 证书请求（JDK 没有公开接口），版本由导入的 BOM 管理（1.85；1.85.2 只发了 bcprov）。
+    api 'org.bouncycastle:bcpkix-jdk18on'
+    // Spring Vault：服务身份经它向 OpenBao 登录（证书认证、AppRole）并签发证书，版本由 Spring Cloud BOM 管理。
+    implementation 'org.springframework.vault:spring-vault-core'
+    // Apache HttpClient 5：连 OpenBao 的 HTTP 客户端，可按客户端关掉主机名校验、改核 SPIFFE 身份，版本由 Spring Boot BOM 管理。
+    implementation 'org.apache.httpcomponents.client5:httpclient5'
     // Caffeine：业务安全上下文的本地缓存（30 秒），版本由 Spring Boot BOM 管理。
     api 'com.github.ben-manes.caffeine:caffeine'
     // Redis：提供 RedisTemplate、缓存配置和 Redis 连接能力。
@@ -268,6 +274,8 @@ dependencies {
     testImplementation "com.github.dasniko:testcontainers-keycloak:${testcontainersKeycloakVersion}"
     // Testcontainers JUnit 5 扩展（@Testcontainers、@Container），版本由 Spring Boot BOM 管理。
     testImplementation 'org.testcontainers:testcontainers-junit-jupiter'
+    // Testcontainers 核心：起真实 OpenBao 做服务身份签发的集成测试（GenericContainer），本机没有 Docker 时跳过。
+    testImplementation 'org.testcontainers:testcontainers'
     // MockWebServer：为 OkHttpUtils 起本地 HTTP/HTTPS 测试服务。
     testImplementation "com.squareup.okhttp3:mockwebserver3:${okhttpVersion}"
     // OkHttp TLS：在测试里签发自签名证书，验证默认证书校验会拒绝它。
@@ -279,11 +287,25 @@ dependencies {
 // 配置测试任务。
 tasks.named('test') {
     dependsOn ':fleet-observability:test'
-    // 使用 JUnit Platform，兼容 JUnit 5 测试。
-    useJUnitPlatform()
+    // 使用 JUnit Platform，兼容 JUnit 5 测试；打了 tls 标签的测试只在 tlsTest 里跑。
+    useJUnitPlatform { excludeTags 'tls' }
 }
 
-tasks.named('check') { dependsOn ':fleet-observability:check' }
+// TLS 集成测试单独一个 JVM：关掉 Netty 默认主机名校验的系统属性对整个 JVM 生效，混进普通测试会让结果依赖执行顺序。
+def tlsTest = tasks.register('tlsTest', Test) {
+    description = '运行打了 tls 标签的服务身份与 Dubbo mTLS 集成测试。'
+    group = 'verification'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    useJUnitPlatform { includeTags 'tls' }
+    systemProperty 'io.netty.handler.ssl.defaultEndpointVerificationAlgorithm', 'NONE'
+    maxParallelForks = 1
+}
+
+tasks.named('check') {
+    dependsOn ':fleet-observability:check'
+    dependsOn tlsTest
+}
 tasks.named('publishToMavenLocal') { dependsOn ':fleet-observability:publishToMavenLocal' }
 
 // 配置 Maven 发布。
