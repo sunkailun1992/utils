@@ -1,2 +1,3 @@
 kellenContextPropagation=com.kellen.config.dubbo.DubboContextPropagationFilter
 kellenUnprocessedRequest=com.kellen.config.dubbo.UnprocessedRequestFilter
+kellenServiceIdentity=com.kellen.config.dubbo.tls.ServiceIdentityFilter

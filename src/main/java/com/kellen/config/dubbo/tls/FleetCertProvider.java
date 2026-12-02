@@ -21,6 +21,12 @@ import java.util.Optional;
 @Activate(order = -1000)
 public class FleetCertProvider implements CertProvider {
 
+    /**
+     * Dubbo 按 SPI 创建。
+     */
+    public FleetCertProvider() {
+    }
+
     @Override
     public boolean isSupport(URL address) {
         return installed(address).isPresent();

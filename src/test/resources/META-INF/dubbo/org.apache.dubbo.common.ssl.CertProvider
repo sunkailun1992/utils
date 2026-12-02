@@ -1,0 +1,1 @@
+kellenTrustOnly=com.kellen.config.dubbo.tls.TrustOnlyCertProvider

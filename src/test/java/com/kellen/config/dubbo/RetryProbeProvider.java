@@ -10,7 +10,7 @@ import java.util.concurrent.atomic.AtomicReference;
  * Triple 集成测试的提供方：按方法记执行次数；{@link #onNextCall(Runnable)} 的回调在下一次方法执行时先跑
  * （此时请求已到提供方、响应还没写出）；key 为 {@code "boom"} 抛业务异常，为 {@code "slow"} 睡 1500 毫秒。
  */
-final class RetryProbeProvider implements RetryProbeService {
+public final class RetryProbeProvider implements RetryProbeService {
 
     private final Map<String, AtomicInteger> calls = new ConcurrentHashMap<>();
 
@@ -19,7 +19,7 @@ final class RetryProbeProvider implements RetryProbeService {
     /**
      * @param hook 下一次方法执行时先跑的回调
      */
-    void onNextCall(Runnable hook) {
+    public void onNextCall(Runnable hook) {
         nextCall.set(hook);
     }
 
@@ -27,7 +27,7 @@ final class RetryProbeProvider implements RetryProbeService {
      * @param method 方法名
      * @return 该方法执行过的次数
      */
-    int calls(String method) {
+    public int calls(String method) {
         AtomicInteger count = calls.get(method);
         return count == null ? 0 : count.get();
     }
