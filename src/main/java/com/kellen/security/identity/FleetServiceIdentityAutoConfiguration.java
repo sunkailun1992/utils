@@ -37,8 +37,8 @@ import java.util.random.RandomGenerator;
  * <ul>
  *     <li>服务间调用的安全策略由 {@link FleetRpcSecurityPolicyAutoConfiguration} 注册（总是注册）；本类整体只在启动模式不是 off 时生效。</li>
  *     <li>启动模式（启动时的 {@code fleet.security.rpc.mode}）不是 off 时：核对信任包指纹与私有目录权限，起续期的身份来源
- *     （证书缺失或过期时用 AppRole 取证，取不到就启动失败），把身份来源、策略与启动模式装进 Dubbo 身份桥；证书一换就刷新
- *     消费端连接（过渡补丁 3）。都在 Dubbo 导出服务、建连接之前完成。</li>
+ *     （证书缺失或过期时用 AppRole 取证，取不到就启动失败），把身份来源、策略与启动模式装进 Dubbo 身份桥；证书一换就重建
+ *     消费端连接客户端的 SslContext（过渡补丁 3），之后新建的连接出示新证书，已建立的连接不动。都在 Dubbo 导出服务、建连接之前完成。</li>
  *     <li>off 时不建身份来源、不装身份桥，Dubbo 照旧明文。</li>
  * </ul>
  */
