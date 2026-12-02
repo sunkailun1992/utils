@@ -3,6 +3,7 @@ package com.kellen.config.dubbo.tls;
 import com.kellen.security.identity.SpiffeId;
 import com.kellen.security.rpc.RpcAccessReason;
 import com.kellen.security.rpc.RpcSecurityMode;
+import com.kellen.security.rpc.ServerExpectation;
 import io.netty.channel.Channel;
 import io.netty.handler.ssl.SslHandler;
 import io.netty.util.concurrent.Future;
@@ -28,7 +29,9 @@ import java.util.concurrent.Executor;
  * 排在内置建流工厂之前（order {@code -200}）。
  *
  * <p>取 {@link ServerExpectationFilter} 放在调用线程上的期望，等这条连接的 TLS 握手完成（最多 3 秒），读服务端证书的
- * SPIFFE ID；没有期望、连接不是 TLS、握手失败或身份与期望不符，都抛禁止访问，此时还没建流、没发请求帧，两种模式都拒绝。
+ * SPIFFE ID；连接不是 TLS、握手失败或身份与期望不符，都抛禁止访问，此时还没建流、没发请求帧，两种模式都拒绝。调用线程上没有
+ * 期望的，是不经过过滤器链的调用（Dubbo 取提供方元数据的 MetadataService 引用就是这样建的），按这次调用自带的接口名
+ * （{@link TripleRequestedService}）用与过滤器相同的规则求期望；接口名也读不到才按“没有期望”拒绝。
  * 相符就在核对过的这条连接上建流（与内置 {@code Http2ClientStreamFactory} 相同的一行），不返回 {@code null} 交给内置工厂：
  * 内置工厂会再取一次连接，重连恰好在两次取连接之间完成时会拿到没核对过的新连接。未安装或启动模式是 {@code off} 时返回
  * {@code null}，由内置工厂照常建流。</p>
@@ -56,10 +59,19 @@ public class ServerIdentityClientStreamFactory implements ClientStreamFactory {
             }
             return null;
         }
-        if (pending.isEmpty()) {
-            throw reject(UNKNOWN_SERVICE, RpcAccessReason.NO_EXPECTATION, Optional.empty());
+        String service;
+        ServerExpectation expectation;
+        if (pending.isPresent()) {
+            service = pending.get().interfaceName();
+            expectation = pending.get().expectation();
+        } else {
+            Optional<String> requested = TripleRequestedService.of(clientCall);
+            if (requested.isEmpty()) {
+                throw reject(UNKNOWN_SERVICE, RpcAccessReason.NO_EXPECTATION, Optional.empty());
+            }
+            service = requested.get();
+            expectation = ServerExpectationFilter.expectationFor(installed.get(), service);
         }
-        String service = pending.get().interfaceName();
         if (!(client.getChannel(true) instanceof Channel channel)) {
             throw reject(service, RpcAccessReason.HANDSHAKE_FAILED, Optional.empty());
         }
@@ -72,7 +84,7 @@ public class ServerIdentityClientStreamFactory implements ClientStreamFactory {
             throw reject(service, RpcAccessReason.HANDSHAKE_FAILED, Optional.empty());
         }
         Optional<SpiffeId> peer = peerIdentity(ssl);
-        RpcAccessReason reason = installed.get().policy().checkServer(pending.get().expectation(), peer);
+        RpcAccessReason reason = installed.get().policy().checkServer(expectation, peer);
         if (reason != RpcAccessReason.ALLOWED) {
             throw reject(service, reason, peer);
         }

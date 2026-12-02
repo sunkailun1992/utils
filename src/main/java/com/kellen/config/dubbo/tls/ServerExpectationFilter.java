@@ -38,18 +38,33 @@ public class ServerExpectationFilter implements Filter {
             }
             return invoker.invoke(invocation);
         }
-        ServerExpectation expectation = installed.get().policy().expectedServer(service);
-        if (expectation instanceof ServerExpectation.NotInPolicy) {
-            if (installed.get().effectiveMode() == RpcSecurityMode.STRICT) {
-                RpcIdentityDecisions.record("consumer", service, "rejected", RpcAccessReason.INTERFACE_NOT_IN_POLICY);
-                throw new RpcException(RpcException.FORBIDDEN_EXCEPTION,
-                        "Server identity rejected: " + service + " " + RpcAccessReason.INTERFACE_NOT_IN_POLICY);
-            }
-            RpcIdentityDecisions.record("consumer", service, "would_reject", RpcAccessReason.INTERFACE_NOT_IN_POLICY);
-            expectation = installed.get().policy().anyInTrustDomain();
-        }
+        ServerExpectation expectation = expectationFor(installed.get(), service);
         try (ServerExpectationHolder.Scope ignored = ServerExpectationHolder.enter(service, expectation)) {
             return invoker.invoke(invocation);
         }
+    }
+
+    /**
+     * 按策略表求一次调用期望的服务端身份；本过滤器与建流工厂（调用不经过过滤器链时）共用这一套规则。
+     *
+     * <p>策略表里没有的接口：严格模式记拒绝并抛禁止访问；宽松模式记“本该拒绝”，改为接受信任域内任意已认证身份。</p>
+     *
+     * @param installed 本应用已装好的身份
+     * @param service 接口全名
+     * @return 期望的服务端身份
+     * @throws RpcException 严格模式下接口不在策略表里
+     */
+    static ServerExpectation expectationFor(DubboIdentityBridge.Installed installed, String service) {
+        ServerExpectation expectation = installed.policy().expectedServer(service);
+        if (!(expectation instanceof ServerExpectation.NotInPolicy)) {
+            return expectation;
+        }
+        if (installed.effectiveMode() == RpcSecurityMode.STRICT) {
+            RpcIdentityDecisions.record("consumer", service, "rejected", RpcAccessReason.INTERFACE_NOT_IN_POLICY);
+            throw new RpcException(RpcException.FORBIDDEN_EXCEPTION,
+                    "Server identity rejected: " + service + " " + RpcAccessReason.INTERFACE_NOT_IN_POLICY);
+        }
+        RpcIdentityDecisions.record("consumer", service, "would_reject", RpcAccessReason.INTERFACE_NOT_IN_POLICY);
+        return installed.policy().anyInTrustDomain();
     }
 }
