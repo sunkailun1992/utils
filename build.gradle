@@ -304,6 +304,13 @@ def tlsTest = tasks.register('tlsTest', Test) {
     maxParallelForks = 1
 }
 
+// 测试 JVM 只对 Netty 的 IntObjectHashMap 关断言，其余照常开：Dubbo 3.3.7 回收 HTTP/2 流控额度时在业务线程上查流表
+// （IntObjectHashMap，非线程安全），开着断言时并发删表项会抛 AssertionError，Triple 调用卡到超时；生产不开断言，表现为偶尔跳过回收。
+// 上游 3.3 分支提交 d1d1bde70 已改为在事件循环里查表，升到含该提交的 Dubbo 后去掉这里（DubboFlowControlOffEventLoopGuardTest 会失败提醒）。
+tasks.withType(Test).configureEach {
+    jvmArgs '-da:io.netty.util.collection.IntObjectHashMap'
+}
+
 tasks.named('check') {
     dependsOn ':fleet-observability:check'
     dependsOn tlsTest

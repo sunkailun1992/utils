@@ -34,6 +34,7 @@
 - 连接池、事件循环、静态单例、系统属性等进程级共享状态，不能成为测试之间的隐含依赖；用到时写明隔离方式，不依赖测试类或测试方法的执行顺序。
 - 新增或修改涉及网络、并发、超时、流式的测试，合并前本机连续三轮运行该测试类全部通过：`./gradlew test --rerun --tests '<测试类全名>'`。
 - 偶发失败按缺陷处理：先查明原因再修，不用自动重试、放宽断言、`@Disabled` 或删除测试换取通过。确需临时禁用时，在注解里写明原因与恢复条件，并在交付说明中列出。
+- 测试任务只对 Netty 的 `io.netty.util.collection.IntObjectHashMap` 关 JVM 断言（`build.gradle` 给全部测试任务加 `-da:io.netty.util.collection.IntObjectHashMap`），其余类照常开，`TestJvmAssertionScopeTest` 核对范围。原因（2026-12-02 查明）：Dubbo 3.3.7 回收 HTTP/2 流控额度时，在业务线程上查连接的流表（这个哈希表不是线程安全的）；开着断言时事件循环同时删表项会抛 `AssertionError`，同批排队的回包任务无人执行，Triple 调用卡到超时（开断言时单线程连续调用 2.5 秒，约三成会出现一次）。生产不开断言，表现为偶尔跳过一次回收。上游 3.3 分支提交 d1d1bde70 已把查表与回收一起放进事件循环；升到含该提交的 Dubbo 后 `DubboFlowControlOffEventLoopGuardTest` 会失败，届时删掉这个参数和这两个测试。
 - 本机 macOS 通过不代表 CI 的 Linux 通过；只在一个平台验证过的结论要写明平台。
 
 ## 必跑命令
