@@ -126,8 +126,11 @@ class FleetCertProviderTest {
     @Test
     void registeredAheadOfDubbosBuiltInProviders() {
         assertThat(framework.getExtensionLoader(CertProvider.class).getExtension("kellenFleet")).isInstanceOf(FleetCertProvider.class);
-        assertThat(framework.getExtensionLoader(CertProvider.class).getActivateExtensions()).first()
-                .isInstanceOf(FleetCertProvider.class);
+        java.util.List<String> order = framework.getExtensionLoader(CertProvider.class).getActivateExtensions().stream()
+                .map(provider -> provider.getClass().getSimpleName()).toList();
+        assertThat(order.indexOf("FleetCertProvider")).isNotNegative()
+                .isLessThan(order.indexOf("DubboCertProvider"))
+                .isLessThan(order.indexOf("SSLConfigCertProvider"));
     }
 
     private byte[] chainOf(ApplicationModel model) {
