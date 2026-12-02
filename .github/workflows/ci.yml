@@ -37,6 +37,10 @@ jobs:
       - name: Test
         run: ./gradlew test
 
+      # 打了 tls 标签的测试（真实 TLS 握手、证书更换、身份核对）不在 test 里，单独跑。
+      - name: TLS integration tests
+        run: ./gradlew tlsTest
+
       # 容器集成测试（*IT）在 CI 里必须实际运行：打印计数，缺报告或被跳过（如 Docker 不可用）就判失败。
       - name: Container test summary
         run: |
@@ -61,6 +65,8 @@ jobs:
           path: |
             build/test-results/test/
             build/reports/tests/test/
+            build/test-results/tlsTest/
+            build/reports/tests/tlsTest/
           retention-days: 7
 
       - name: Migration route contract tests
