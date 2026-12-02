@@ -276,6 +276,8 @@ dependencies {
     testImplementation 'org.testcontainers:testcontainers-junit-jupiter'
     // Testcontainers 核心：起真实 OpenBao 做服务身份签发的集成测试（GenericContainer），本机没有 Docker 时跳过。
     testImplementation 'org.testcontainers:testcontainers'
+    // reactor-netty HTTP 客户端：守护测试确认关掉 Netty 默认主机名校验后，它仍校验主机名，版本由 Spring Boot BOM 管理。
+    testImplementation 'io.projectreactor.netty:reactor-netty-http'
     // MockWebServer：为 OkHttpUtils 起本地 HTTP/HTTPS 测试服务。
     testImplementation "com.squareup.okhttp3:mockwebserver3:${okhttpVersion}"
     // OkHttp TLS：在测试里签发自签名证书，验证默认证书校验会拒绝它。

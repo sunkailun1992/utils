@@ -1,3 +1,7 @@
 # 启动失败分析：资源服务器没有业务上下文提供方时给出原因与做法。
 org.springframework.boot.diagnostics.FailureAnalyzer=\
 com.kellen.security.oauth2.FleetSecurityContextProviderFailureAnalyzer
+
+# 启动早期：服务间调用的安全模式不是 off 时关掉 Netty 默认主机名校验（过渡补丁 1），并把 dubbo.ssl.* 指向身份文件。
+org.springframework.boot.EnvironmentPostProcessor=\
+com.kellen.config.dubbo.tls.FleetRpcSecurityEnvironmentPostProcessor
