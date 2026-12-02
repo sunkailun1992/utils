@@ -2,8 +2,17 @@ package com.kellen.config.dubbo.tls;
 
 import com.kellen.config.dubbo.RetryProbeService;
 import com.kellen.security.rpc.RpcSecurityMode;
+import org.apache.dubbo.common.URL;
+import org.apache.dubbo.config.ApplicationConfig;
+import org.apache.dubbo.config.ProtocolConfig;
 import org.apache.dubbo.config.ReferenceConfig;
 import org.apache.dubbo.config.ServiceConfig;
+import org.apache.dubbo.config.bootstrap.builders.InternalServiceConfigBuilder;
+import org.apache.dubbo.config.metadata.ConfigurableMetadataServiceExporter;
+import org.apache.dubbo.metadata.MetadataService;
+import org.apache.dubbo.metadata.MetadataServiceV2;
+import org.apache.dubbo.registry.client.metadata.MetadataServiceDelegation;
+import org.apache.dubbo.registry.client.metadata.MetadataServiceDelegationV2;
 import org.apache.dubbo.rpc.RpcException;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.junit.jupiter.api.AfterEach;
@@ -12,6 +21,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
+import java.net.InetAddress;
 import java.util.Map;
 
 import static com.kellen.config.dubbo.tls.TlsDubboHarness.rules;
@@ -89,6 +99,64 @@ class IdentityFilterGuardTlsIntegrationTest {
         assertThat(service.isExported()).isTrue();
     }
 
+    /**
+     * 2.1.5 上线复验发现：Dubbo 自己导出元数据服务时用 InternalServiceConfigBuilder 在内部模块建服务，固定 filter=-default
+     * （框架接口不经过滤器链）。守卫把它当成“配置去掉了身份过滤器”拒绝导出，提供方就没有 MetadataService 与 MetadataServiceV2，
+     * 消费方本地元数据缓存未命中时取不到提供方元数据、找不到服务。这里走 Dubbo 自己的导出器，建法与 ExporterDeployListener 相同。
+     */
+    @ParameterizedTest
+    @EnumSource(value = RpcSecurityMode.class, names = {"PERMISSIVE", "STRICT"})
+    void dubboExportsItsOwnMetadataServicesWhileTheGuardIsEnforced(RpcSecurityMode mode) {
+        harness = new TlsDubboHarness(mode, rules("user", "ai"));
+        ApplicationModel user = harness.withIdentity("user", harness.identity("user"));
+        ApplicationConfig application = user.getApplicationConfigManager().getApplicationOrElseThrow();
+        application.setMetadataServiceProtocol("tri");
+        application.setMetadataServicePort(TlsDubboHarness.freePort());
+        user.getApplicationConfigManager().addProtocol(loopbackTriple());
+        ConfigurableMetadataServiceExporter exporter = new ConfigurableMetadataServiceExporter(user,
+                user.getBeanFactory().getOrRegisterBean(MetadataServiceDelegation.class),
+                user.getBeanFactory().getOrRegisterBean(MetadataServiceDelegationV2.class));
+        try {
+            exporter.export();
+
+            assertThat(exporter.getExportedUrls()).extracting(URL::getServiceInterface)
+                    .containsExactlyInAnyOrder(MetadataService.class.getName(), MetadataServiceV2.class.getName());
+        } finally {
+            exporter.unexport();
+        }
+    }
+
+    /** 只放过 Dubbo 内部模块里的这两个接口：业务模块里导出同名接口并去掉身份过滤器，照样拒绝。 */
+    @Test
+    void metadataInterfaceExportedFromABusinessModuleIsStillChecked() {
+        harness = new TlsDubboHarness(RpcSecurityMode.STRICT, rules("user", "ai"));
+        ApplicationModel user = harness.withIdentity("user", harness.identity("user"));
+        MetadataServiceDelegation delegation = user.getBeanFactory().getOrRegisterBean(MetadataServiceDelegation.class);
+
+        assertThatThrownBy(() -> harness.export(user, MetadataService.class, delegation, null, "-default"))
+                .hasStackTraceContaining("kellenServiceIdentity");
+    }
+
+    /**
+     * Dubbo 的其他内部服务（指标服务、MCP 等，同样由 InternalServiceConfigBuilder 建、filter=-default）不放过：打开它们之前要先定
+     * 身份怎么核对，启动失败比悄悄放出一个不核对身份的服务好。
+     */
+    @Test
+    void otherDubboInternalServicesWithoutTheIdentityFilterStillFail() {
+        harness = new TlsDubboHarness(RpcSecurityMode.STRICT, rules("user", "ai"));
+        ApplicationModel user = harness.withIdentity("user", harness.identity("user"));
+        user.getApplicationConfigManager().addProtocol(loopbackTriple());
+        ServiceConfig<RetryProbeService> internal = InternalServiceConfigBuilder.<RetryProbeService>newBuilder(user)
+                .interfaceClass(RetryProbeService.class)
+                .protocol("tri")
+                .port(TlsDubboHarness.freePort())
+                .registryId("internal-probe-registry")
+                .ref(new IdentityRecordingProvider())
+                .build();
+
+        assertThatThrownBy(internal::export).hasStackTraceContaining("kellenServiceIdentity");
+    }
+
     @Test
     void referenceWithTheExpectationFilterRemovedFails() {
         harness = new TlsDubboHarness(RpcSecurityMode.STRICT, rules("user", "ai"));
@@ -110,5 +178,12 @@ class IdentityFilterGuardTlsIntegrationTest {
         ai.modelEnvironment().updateAppExternalConfigMap(Map.of("dubbo.consumer.filter", "-default"));
 
         assertThatThrownBy(() -> harness.refer(ai, service)).hasStackTraceContaining("kellenServerExpectation");
+    }
+
+    /** 应用级的 Triple 协议配置，只监听回环地址（内部服务的协议配置会并入它的主机）。 */
+    private static ProtocolConfig loopbackTriple() {
+        ProtocolConfig triple = new ProtocolConfig("tri");
+        triple.setHost(InetAddress.getLoopbackAddress().getHostAddress());
+        return triple;
     }
 }

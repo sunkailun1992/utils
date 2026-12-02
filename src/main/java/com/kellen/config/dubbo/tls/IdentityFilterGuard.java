@@ -27,6 +27,9 @@ import java.util.Map;
  * 算出最终的 filter，过滤器不在就拒绝导出或引用，不放出一个不核对身份的提供方或消费方。显式列回（例如
  * {@code -default,kellenServiceIdentity}）的照常放行。</p>
  *
+ * <p>唯一放过的是 Dubbo 自己的元数据服务（见 {@link #dubboOwnMetadataService}）：Dubbo 在应用的内部模块里导出它们，固定
+ * {@code filter=-default}，拦下它提供方就不导出元数据服务，消费方本地元数据缓存未命中时找不到服务（2.1.5 的回归，2.1.6 修）。</p>
+ *
  * <p>Dubbo 在属性绑定（含外部配置）之后、拼 URL 与导出之前调用本类；它把全部后处理器放进 HashSet 再调用，顺序不固定，另一个后处理器
  * {@code SecurityPropagationExclusion} 只追加 Spring Security 那四个过滤器的排除项，不影响这里的判断。</p>
  */
@@ -40,7 +43,7 @@ public class IdentityFilterGuard implements ConfigPostProcessor {
     @Override
     @SuppressWarnings("rawtypes")
     public void postProcessServiceConfig(ServiceConfig serviceConfig) {
-        if (!enforced(serviceConfig.getScopeModel())) {
+        if (!enforced(serviceConfig.getScopeModel()) || dubboOwnMetadataService(serviceConfig)) {
             return;
         }
         Map<String, String> parameters = new HashMap<>();
@@ -63,6 +66,21 @@ public class IdentityFilterGuard implements ConfigPostProcessor {
         }
         AbstractConfig.appendParameters(parameters, referenceConfig);
         require(parameters.get(CommonConstants.REFERENCE_FILTER_KEY), CONSUMER_FILTER, "引用", referenceConfig.getInterface());
+    }
+
+    /**
+     * Dubbo 自己的元数据服务：{@code InternalServiceConfigBuilder} 在应用的内部模块里建（{@code ScopeModel#isInternal()}），固定
+     * {@code filter=-default}（框架接口不经过滤器链），接口只认 {@code MetadataService}、{@code MetadataServiceV2}，与消费端不经过滤器链
+     * 时只认的两个接口相同（{@link ServerIdentityClientStreamFactory#DUBBO_METADATA_SERVICES}）。调用方仍要过 mTLS 握手（信任域内的
+     * 证书），即设计里“框架接口接受信任域内任意身份”。业务模块里同名的接口、内部模块里别的服务（指标服务、MCP 等）照常核对。
+     *
+     * @param serviceConfig 服务配置
+     * @return 是否 Dubbo 自己导出的元数据服务
+     */
+    static boolean dubboOwnMetadataService(ServiceConfig<?> serviceConfig) {
+        ScopeModel scope = serviceConfig.getScopeModel();
+        return scope != null && scope.isInternal()
+                && ServerIdentityClientStreamFactory.DUBBO_METADATA_SERVICES.contains(serviceConfig.getInterface());
     }
 
     /**

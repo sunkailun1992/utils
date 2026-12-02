@@ -191,7 +191,7 @@ final class TlsDubboHarness implements AutoCloseable {
         return NetUtils.getLocalHost();
     }
 
-    private static int freePort() {
+    static int freePort() {
         try (ServerSocket socket = new ServerSocket(0)) {
             return socket.getLocalPort();
         } catch (IOException e) {
