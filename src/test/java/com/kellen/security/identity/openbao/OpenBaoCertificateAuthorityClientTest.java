@@ -1,0 +1,321 @@
+package com.kellen.security.identity.openbao;
+
+import com.kellen.security.identity.CertificateAuthorityException;
+import com.kellen.security.identity.CertificateSigningRequests;
+import com.kellen.security.identity.IdentityFileStore;
+import com.kellen.security.identity.SpiffeId;
+import com.kellen.security.identity.TestPki;
+import com.kellen.security.identity.WorkloadIdentity;
+import mockwebserver3.Dispatcher;
+import mockwebserver3.MockResponse;
+import mockwebserver3.MockWebServer;
+import mockwebserver3.RecordedRequest;
+import org.bouncycastle.asn1.pkcs.PKCSObjectIdentifiers;
+import org.bouncycastle.asn1.x509.Extension;
+import org.bouncycastle.asn1.x509.Extensions;
+import org.bouncycastle.asn1.x509.GeneralName;
+import org.bouncycastle.asn1.x509.GeneralNames;
+import org.bouncycastle.openssl.PEMParser;
+import org.bouncycastle.pkcs.PKCS10CertificationRequest;
+import org.bouncycastle.pkcs.jcajce.JcaPKCS10CertificationRequest;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
+
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManagerFactory;
+import java.io.StringReader;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.security.KeyPair;
+import java.security.KeyStore;
+import java.security.PublicKey;
+import java.security.cert.Certificate;
+import java.security.cert.CertificateEncodingException;
+import java.security.cert.X509Certificate;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.Collections;
+import java.util.List;
+
+import static com.kellen.security.identity.CertificateAuthorityException.Reason.LOGIN_DENIED;
+import static com.kellen.security.identity.CertificateAuthorityException.Reason.NO_BOOTSTRAP_CREDENTIAL;
+import static com.kellen.security.identity.CertificateAuthorityException.Reason.SIGN_DENIED;
+import static com.kellen.security.identity.CertificateAuthorityException.Reason.UNREACHABLE;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowableOfType;
+
+/**
+ * OpenBao 客户端对着一个模拟 OpenBao 的 HTTPS 服务端：服务器证书是 {@code spiffe://github-dev/openbao}，会要客户端证书。
+ * 证书认证续期要出示当前证书；AppRole 取证不出示证书；签发请求带身份与 {@code exclude_cn_from_sans}；用完吊销令牌。
+ */
+class OpenBaoCertificateAuthorityClientTest {
+
+    private static final SpiffeId USER = SpiffeId.forService("github-dev", "user");
+
+    private static final JsonMapper JSON = JsonMapper.builder().build();
+
+    private final TestPki pki = TestPki.create("github-dev");
+
+    private final MockWebServer server = new MockWebServer();
+
+    private final FakeOpenBao openBao = new FakeOpenBao();
+
+    @TempDir
+    Path root;
+
+    private IdentityFileStore store;
+
+    @BeforeEach
+    void start() throws Exception {
+        store = new IdentityFileStore(root, "github-dev", "user");
+        pki.writeBundle(store.bundleFile());
+        server.useHttps(serverContext().getSocketFactory());
+        server.requestClientAuth();
+        server.setDispatcher(openBao);
+        server.start(InetAddress.getLoopbackAddress(), 0);
+    }
+
+    @AfterEach
+    void stop() {
+        server.close();
+    }
+
+    @Test
+    void renewLogsInWithTheCurrentCertificateAndSignsTheNewKey() throws Exception {
+        WorkloadIdentity current = identity(pki.issue("user", Duration.ofHours(24)));
+        KeyPair next = CertificateSigningRequests.newKeyPair();
+
+        WorkloadIdentity renewed = client().renew(current, next);
+
+        assertThat(openBao.paths()).containsExactly("/v1/auth/cert/login", "/v1/pki/sign/user", "/v1/auth/token/revoke-self");
+        RecordedRequest login = openBao.request("/v1/auth/cert/login");
+        assertThat(login.getHandshake().peerCertificates()).first().isEqualTo(current.leaf());
+        assertThat(json(login).path("name").asString()).isEqualTo("user");
+
+        RecordedRequest sign = openBao.request("/v1/pki/sign/user");
+        assertThat(sign.getHeaders().get("X-Vault-Token")).isEqualTo("t-cert");
+        JsonNode body = json(sign);
+        assertThat(body.path("common_name").asString()).isEqualTo("user");
+        assertThat(body.path("alt_names").asString()).isEqualTo("user.github-dev.internal");
+        assertThat(body.path("uri_sans").asString()).isEqualTo("spiffe://github-dev/user");
+        assertThat(body.path("format").asString()).isEqualTo("pem");
+        assertThat(body.path("exclude_cn_from_sans").asBoolean()).isTrue();
+        assertThat(body.path("ttl").asString()).matches("86400s?");
+        PKCS10CertificationRequest csr = csr(body.path("csr").asString());
+        assertThat(names(csr, GeneralName.uniformResourceIdentifier)).containsExactly("spiffe://github-dev/user");
+        assertThat(names(csr, GeneralName.dNSName)).containsExactly("user.github-dev.internal");
+        assertThat(new JcaPKCS10CertificationRequest(csr).getPublicKey()).isEqualTo(next.getPublic());
+        assertThat(openBao.request("/v1/auth/token/revoke-self").getHeaders().get("X-Vault-Token")).isEqualTo("t-cert");
+
+        assertThat(renewed.id()).isEqualTo(USER);
+        assertThat(renewed.privateKey()).isEqualTo(next.getPrivate());
+        assertThat(renewed.leaf().getPublicKey()).isEqualTo(next.getPublic());
+        assertThat(renewed.chain()).hasSize(2).last().isEqualTo(pki.intermediate());
+        assertThat(renewed.trustBundle()).containsExactly(pki.root());
+    }
+
+    @Test
+    void bootstrapLogsInWithAppRoleWithoutAClientCertificate() throws Exception {
+        writeAppRole("r-1", "s-1");
+
+        WorkloadIdentity issued = client().bootstrap(CertificateSigningRequests.newKeyPair());
+
+        RecordedRequest login = openBao.request("/v1/auth/approle/login");
+        assertThat(login.getHandshake().peerCertificates()).isEmpty();
+        assertThat(json(login).path("role_id").asString()).isEqualTo("r-1");
+        assertThat(json(login).path("secret_id").asString()).isEqualTo("s-1");
+        assertThat(openBao.request("/v1/pki/sign/user").getHeaders().get("X-Vault-Token")).isEqualTo("t-approle");
+        assertThat(openBao.paths()).endsWith("/v1/auth/token/revoke-self");
+        assertThat(issued.trustBundle()).containsExactly(pki.root());
+    }
+
+    @Test
+    void bootstrapWithoutCredentialFailsWithReason() {
+        assertThatThrownBy(() -> client().bootstrap(CertificateSigningRequests.newKeyPair()))
+                .isInstanceOf(CertificateAuthorityException.class).extracting("reason").isEqualTo(NO_BOOTSTRAP_CREDENTIAL);
+        assertThat(server.getRequestCount()).isZero();
+    }
+
+    @Test
+    void deniedLoginIsLoginDeniedAndDoesNotLeakSecrets() throws Exception {
+        writeAppRole("r-1", "s-secret-1");
+        openBao.denyLogin = true;
+
+        CertificateAuthorityException error = catchThrowableOfType(CertificateAuthorityException.class,
+                () -> client().bootstrap(CertificateSigningRequests.newKeyPair()));
+
+        assertThat(error.reason()).isEqualTo(LOGIN_DENIED);
+        for (Throwable t = error; t != null; t = t.getCause()) {
+            assertThat(String.valueOf(t.getMessage())).doesNotContain("s-secret-1");
+        }
+    }
+
+    @Test
+    void deniedSigningIsSignDeniedAndTheTokenIsStillRevoked() {
+        openBao.denySign = true;
+
+        assertThatThrownBy(() -> client().renew(identity(pki.issue("user", Duration.ofHours(24))),
+                CertificateSigningRequests.newKeyPair()))
+                .isInstanceOf(CertificateAuthorityException.class).extracting("reason").isEqualTo(SIGN_DENIED);
+        assertThat(openBao.paths()).endsWith("/v1/auth/token/revoke-self");
+    }
+
+    @Test
+    void serverWithTheWrongIdentityIsRefused() {
+        assertThatThrownBy(() -> client(SpiffeId.parse("spiffe://github-dev/other"))
+                .renew(identity(pki.issue("user", Duration.ofHours(24))), CertificateSigningRequests.newKeyPair()))
+                .isInstanceOf(CertificateAuthorityException.class).extracting("reason").isEqualTo(UNREACHABLE);
+        assertThat(server.getRequestCount()).isZero();
+    }
+
+    @Test
+    void unreachableServerIsUnreachable() throws Exception {
+        int closedPort;
+        try (ServerSocket socket = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            closedPort = socket.getLocalPort();
+        }
+        OpenBaoSettings settings = new OpenBaoSettings(URI.create("https://127.0.0.1:" + closedPort), "pki", "cert",
+                "approle", SpiffeId.parse("spiffe://github-dev/openbao"), Duration.ofSeconds(2), Duration.ofSeconds(2));
+        assertThatThrownBy(() -> new OpenBaoCertificateAuthorityClient(settings, store, USER, "user.github-dev.internal", "user")
+                .renew(identity(pki.issue("user", Duration.ofHours(24))), CertificateSigningRequests.newKeyPair()))
+                .isInstanceOf(CertificateAuthorityException.class).extracting("reason").isEqualTo(UNREACHABLE);
+    }
+
+    private OpenBaoCertificateAuthorityClient client() {
+        return client(SpiffeId.parse("spiffe://github-dev/openbao"));
+    }
+
+    private OpenBaoCertificateAuthorityClient client(SpiffeId serverIdentity) {
+        OpenBaoSettings settings = new OpenBaoSettings(URI.create("https://127.0.0.1:" + server.getPort()), "pki", "cert",
+                "approle", serverIdentity, Duration.ofSeconds(5), Duration.ofSeconds(10));
+        return new OpenBaoCertificateAuthorityClient(settings, store, USER, "user.github-dev.internal", "user");
+    }
+
+    private WorkloadIdentity identity(TestPki.IssuedIdentity issued) {
+        return new WorkloadIdentity(USER, issued.chain(), issued.privateKey(), List.of(pki.root()));
+    }
+
+    private void writeAppRole(String roleId, String secretId) throws Exception {
+        Files.createDirectories(store.appRoleFile().getParent());
+        Files.writeString(store.appRoleFile(), "{\"role_id\":\"" + roleId + "\",\"secret_id\":\"" + secretId + "\"}");
+        Files.setPosixFilePermissions(store.appRoleFile(), PosixFilePermissions.fromString("rw-------"));
+    }
+
+    private SSLContext serverContext() throws Exception {
+        TestPki.IssuedIdentity openbao = pki.issue("openbao", Duration.ofHours(24));
+        char[] password = "test".toCharArray();
+        KeyStore keys = KeyStore.getInstance("PKCS12");
+        keys.load(null, null);
+        keys.setKeyEntry("openbao", openbao.privateKey(), password, openbao.chain().toArray(Certificate[]::new));
+        KeyManagerFactory keyManagers = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+        keyManagers.init(keys, password);
+        KeyStore trust = KeyStore.getInstance("PKCS12");
+        trust.load(null, null);
+        trust.setCertificateEntry("root", pki.root());
+        TrustManagerFactory trustManagers = TrustManagerFactory.getInstance("PKIX");
+        trustManagers.init(trust);
+        SSLContext context = SSLContext.getInstance("TLS");
+        context.init(keyManagers.getKeyManagers(), trustManagers.getTrustManagers(), null);
+        return context;
+    }
+
+    private static JsonNode json(RecordedRequest request) {
+        return JSON.readTree(request.getBody() == null ? "{}" : request.getBody().utf8());
+    }
+
+    private static PKCS10CertificationRequest csr(String pem) throws Exception {
+        try (PEMParser parser = new PEMParser(new StringReader(pem))) {
+            return (PKCS10CertificationRequest) parser.readObject();
+        }
+    }
+
+    private static List<String> names(PKCS10CertificationRequest csr, int type) {
+        Extensions extensions = Extensions.getInstance(
+                csr.getAttributes(PKCSObjectIdentifiers.pkcs_9_at_extensionRequest)[0].getAttrValues().getObjectAt(0));
+        GeneralNames names = GeneralNames.fromExtensions(extensions, Extension.subjectAlternativeName);
+        return Arrays.stream(names.getNames()).filter(n -> n.getTagNo() == type).map(n -> n.getName().toString()).toList();
+    }
+
+    private static String pem(X509Certificate certificate) {
+        try {
+            return "-----BEGIN CERTIFICATE-----\n" + Base64.getMimeEncoder(64, "\n".getBytes(StandardCharsets.US_ASCII))
+                    .encodeToString(certificate.getEncoded()) + "\n-----END CERTIFICATE-----\n";
+        } catch (CertificateEncodingException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** 模拟 OpenBao 的登录、签发与吊销接口；签发按证书请求里的公钥出证，ca_chain 里带上根，客户端要去掉它。 */
+    private final class FakeOpenBao extends Dispatcher {
+
+        private final List<RecordedRequest> requests = Collections.synchronizedList(new ArrayList<>());
+
+        private volatile boolean denyLogin;
+
+        private volatile boolean denySign;
+
+        @Override
+        public MockResponse dispatch(RecordedRequest request) {
+            requests.add(request);
+            String path = request.getUrl().encodedPath();
+            return switch (path) {
+                case "/v1/auth/cert/login" -> denyLogin ? error(400, "invalid certificate") : login("t-cert");
+                case "/v1/auth/approle/login" -> denyLogin ? error(400, "invalid role or secret ID") : login("t-approle");
+                case "/v1/pki/sign/user" -> denySign ? error(403, "permission denied") : sign(request);
+                case "/v1/auth/token/revoke-self" -> new MockResponse.Builder().code(204).build();
+                default -> error(404, "no handler for " + path);
+            };
+        }
+
+        List<String> paths() {
+            return requests.stream().map(r -> r.getUrl().encodedPath()).toList();
+        }
+
+        RecordedRequest request(String path) {
+            return requests.stream().filter(r -> r.getUrl().encodedPath().equals(path)).findFirst().orElseThrow();
+        }
+
+        private MockResponse login(String token) {
+            return jsonResponse(200, "{\"auth\":{\"client_token\":\"" + token
+                    + "\",\"accessor\":\"a\",\"policies\":[\"user-sign\"],\"lease_duration\":300,\"renewable\":false}}");
+        }
+
+        private MockResponse sign(RecordedRequest request) {
+            try {
+                PublicKey publicKey = new JcaPKCS10CertificationRequest(csr(json(request).path("csr").asString())).getPublicKey();
+                List<X509Certificate> chain = pki.certify("user", publicKey, Instant.now().minusSeconds(60),
+                        Instant.now().plus(Duration.ofHours(24)));
+                String body = JSON.writeValueAsString(java.util.Map.of("data", java.util.Map.of(
+                        "certificate", pem(chain.get(0)),
+                        "issuing_ca", pem(chain.get(1)),
+                        "ca_chain", List.of(pem(chain.get(1)), pem(pki.root())),
+                        "serial_number", chain.get(0).getSerialNumber().toString(16))));
+                return jsonResponse(200, body);
+            } catch (Exception e) {
+                return error(500, e.getMessage());
+            }
+        }
+
+        private MockResponse error(int code, String message) {
+            return jsonResponse(code, "{\"errors\":[\"" + message + "\"]}");
+        }
+
+        private MockResponse jsonResponse(int code, String body) {
+            return new MockResponse.Builder().code(code).addHeader("Content-Type", "application/json").body(body).build();
+        }
+    }
+}

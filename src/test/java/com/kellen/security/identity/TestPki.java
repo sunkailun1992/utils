@@ -167,6 +167,34 @@ public final class TestPki {
                 List.of(serviceName + "." + trustDomain + ".internal"), notBefore, notAfter, keyPair);
     }
 
+    /**
+     * 只按公钥签证书（模拟签发方按证书请求出证）：CN 为服务名，标准的 URI SAN 与 DNS SAN。
+     *
+     * @param serviceName 服务名
+     * @param publicKey   证书请求里的公钥
+     * @param notBefore   生效时间
+     * @param notAfter    到期时间
+     * @return 证书链，叶子在前
+     */
+    public List<X509Certificate> certify(String serviceName, java.security.PublicKey publicKey, Instant notBefore,
+                                         Instant notAfter) {
+        GeneralNames names = new GeneralNames(new GeneralName[]{
+                new GeneralName(GeneralName.uniformResourceIdentifier, "spiffe://" + trustDomain + "/" + serviceName),
+                new GeneralName(GeneralName.dNSName, serviceName + "." + trustDomain + ".internal")});
+        X509Certificate leaf = sign(new X500Name("CN=" + serviceName), new KeyPair(publicKey, null), intermediate,
+                intermediateKeys.getPrivate(), notBefore, notAfter, Usage.LEAF, names);
+        return List.of(leaf, intermediate);
+    }
+
+    /**
+     * 中间 CA 证书。
+     *
+     * @return 中间 CA 证书
+     */
+    public X509Certificate intermediate() {
+        return intermediate;
+    }
+
     private IssuedIdentity issueWithNames(String commonName, List<String> uris, List<String> dnsNames,
                                           Instant notBefore, Instant notAfter, KeyPair keys) {
         List<GeneralName> names = new ArrayList<>();

@@ -12,6 +12,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.security.cert.X509Certificate;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -108,6 +109,16 @@ public class IdentityFileStore {
         } finally {
             lock.readLock().unlock();
         }
+    }
+
+    /**
+     * 只读信任包（AppRole 取证时还没有当前证书）。
+     *
+     * @return 信任包
+     * @throws InvalidWorkloadIdentityException 文件缺失时原因为 {@code MISSING}
+     */
+    public List<X509Certificate> loadBundle() {
+        return Pem.certificates(read(bundleFile()));
     }
 
     /**

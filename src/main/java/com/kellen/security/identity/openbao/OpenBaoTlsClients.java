@@ -1,0 +1,79 @@
+package com.kellen.security.identity.openbao;
+
+import com.kellen.security.identity.DynamicX509KeyManager;
+import com.kellen.security.identity.WorkloadIdentity;
+import org.apache.hc.client5.http.config.ConnectionConfig;
+import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
+import org.apache.hc.client5.http.impl.classic.HttpClients;
+import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManager;
+import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManagerBuilder;
+import org.apache.hc.client5.http.ssl.ClientTlsStrategyBuilder;
+import org.apache.hc.client5.http.ssl.HostnameVerificationPolicy;
+import org.apache.hc.client5.http.ssl.NoopHostnameVerifier;
+import org.apache.hc.core5.util.Timeout;
+import org.springframework.http.client.HttpComponentsClientHttpRequestFactory;
+
+import javax.net.ssl.KeyManager;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManager;
+import java.security.GeneralSecurityException;
+import java.security.cert.X509Certificate;
+import java.util.List;
+
+/**
+ * 连 OpenBao 的 HTTP 客户端（Apache HttpClient 5）：关掉主机名校验，改由 {@link SpiffeServerTrustManager} 核对服务器身份。
+ * 每次续期按当时的证书新建，用完由调用方关闭。
+ */
+public final class OpenBaoTlsClients {
+
+    private OpenBaoTlsClients() {
+    }
+
+    /**
+     * 证书认证登录用：TLS 握手时出示当前证书。
+     *
+     * @param settings 连接参数
+     * @param current  当前身份
+     * @return 请求工厂，用完调 {@code destroy()}
+     */
+    public static HttpComponentsClientHttpRequestFactory forCertificateLogin(OpenBaoSettings settings, WorkloadIdentity current) {
+        return create(settings, current.trustBundle(), new KeyManager[]{new DynamicX509KeyManager(() -> current)});
+    }
+
+    /**
+     * AppRole 登录用：不出示客户端证书。
+     *
+     * @param settings    连接参数
+     * @param trustBundle 信任包
+     * @return 请求工厂，用完调 {@code destroy()}
+     */
+    public static HttpComponentsClientHttpRequestFactory anonymous(OpenBaoSettings settings, List<X509Certificate> trustBundle) {
+        return create(settings, trustBundle, null);
+    }
+
+    private static HttpComponentsClientHttpRequestFactory create(OpenBaoSettings settings, List<X509Certificate> trustBundle,
+                                                                 KeyManager[] keyManagers) {
+        try {
+            SSLContext ssl = SSLContext.getInstance("TLS");
+            ssl.init(keyManagers, new TrustManager[]{new SpiffeServerTrustManager(trustBundle, settings.serverIdentity())}, null);
+            PoolingHttpClientConnectionManager connections = PoolingHttpClientConnectionManagerBuilder.create()
+                    .setTlsSocketStrategy(ClientTlsStrategyBuilder.create()
+                            .setSslContext(ssl)
+                            .setHostVerificationPolicy(HostnameVerificationPolicy.CLIENT)
+                            .setHostnameVerifier(NoopHostnameVerifier.INSTANCE)
+                            .buildClassic())
+                    .setDefaultConnectionConfig(ConnectionConfig.custom()
+                            .setConnectTimeout(Timeout.of(settings.connectTimeout()))
+                            .setSocketTimeout(Timeout.of(settings.readTimeout()))
+                            .build())
+                    .build();
+            CloseableHttpClient client = HttpClients.custom()
+                    .setConnectionManager(connections)
+                    .disableAutomaticRetries()
+                    .build();
+            return new HttpComponentsClientHttpRequestFactory(client);
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException("无法建立连 OpenBao 的 TLS 上下文", e);
+        }
+    }
+}
