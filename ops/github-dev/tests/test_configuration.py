@@ -412,7 +412,7 @@ class NacosOrganizationTests(unittest.TestCase):
         rpc = yaml_json(text)["fleet"]["security"]["rpc"]
         # 模板里的 mode 就是当前发布阶段（off → permissive → strict，Task 15 逐步切换），改阶段时模板与这里一起改；
         # 写成带引号的字符串，否则 off 在 YAML 1.1 里读成布尔值、绑不到枚举
-        self.assertEqual(rpc["mode"], "permissive")
+        self.assertEqual(rpc["mode"], "strict")
         self.assertEqual(rpc["trust-domain"], "github-dev")
         self.assertEqual(rpc["services"], {
             "[com.kellen.security.oauth2.SecurityContextRpcService]": {
