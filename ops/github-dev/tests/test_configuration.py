@@ -386,6 +386,39 @@ class NacosOrganizationTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "参数缺少说明"):
             check_parameter_comments("service:\n  hosts:\n    # 列表项说明不能代替完整列表语义。\n    - a\n")
 
+    def test_fleet_security_is_the_only_cross_group_exception(self):
+        self.assertEqual(configuration.import_target("optional:nacos:a.yaml?refreshEnabled=true"), ("DEFAULT_GROUP", "a.yaml"))
+        self.assertEqual(configuration.import_target(
+            "nacos:fleet-security-policy.yaml?group=FLEET_SECURITY&refreshEnabled=true"),
+            ("FLEET_SECURITY", "fleet-security-policy.yaml"))
+        with self.assertRaisesRegex(AssertionError, "分组"):
+            configuration.import_target("nacos:a.yaml?group=OTHER_GROUP&refreshEnabled=true")
+        header = ("# 配置分类：安全与可观测性\n# dataId：policy.yaml | group：FLEET_SECURITY | namespace：github-dev\n"
+                  "# 用途：示例策略。\n# 导入服务：service。\n")
+        catalog = {"namespace": "github-dev", "group": "DEFAULT_GROUP", "entries": [
+            {"dataId": "policy.yaml", "group": "FLEET_SECURITY", "description": "示例策略；个人配置",
+             "category": "安全与可观测性", "consumers": ["service"]}]}
+        retired = {"namespace": "github-dev", "group": "DEFAULT_GROUP", "retired": []}
+        check_catalog({"policy.yaml": header}, catalog, retired, {"policy.yaml": {"service"}}, {"policy.yaml": "FLEET_SECURITY"})
+        with self.assertRaisesRegex(AssertionError, "分组"):
+            check_catalog({"policy.yaml": header}, catalog, retired, {"policy.yaml": {"service"}}, {"policy.yaml": "DEFAULT_GROUP"})
+        catalog["entries"][0]["group"] = "OTHER_GROUP"
+        with self.assertRaisesRegex(AssertionError, "分组"):
+            check_catalog({"policy.yaml": header}, catalog, retired, {"policy.yaml": {"service"}}, {"policy.yaml": "OTHER_GROUP"})
+
+    def test_fleet_security_policy_template_matches_the_design(self):
+        text = (configuration.NACOS / "FLEET_SECURITY" / "fleet-security-policy.yaml").read_text()
+        check_parameter_comments(text)
+        rpc = yaml_json(text)["fleet"]["security"]["rpc"]
+        self.assertEqual(rpc["mode"], "off", "off 要加引号，否则 YAML 1.1 读成布尔值、绑不到枚举")
+        self.assertEqual(rpc["trust-domain"], "github-dev")
+        self.assertEqual(rpc["services"], {
+            "[com.kellen.security.oauth2.SecurityContextRpcService]": {
+                "provider": "user", "callers": ["ai", "ai-agent", "ai-memory", "mcp", "message", "rag", "report"]},
+            "[com.kellen.rpc.user.UserRpcService]": {"provider": "user", "callers": ["message"]},
+            "[com.kellen.rpc.rag.RagRetrievalRpcService]": {"provider": "rag", "callers": ["ai"]},
+            "[com.kellen.rpc.memory.MemoryRetrievalRpcService]": {"provider": "ai-memory", "callers": ["ai-agent"]}})
+
     def test_catalog_rejects_missing_consumers_and_reintroduced_retired_files(self):
         templates = {"service.yaml": "# 配置分类：服务配置\n# dataId：service.yaml | group：DEFAULT_GROUP | namespace：github-dev\n# 用途：示例用途。\n# 导入服务：service。\n"}
         catalog = {"namespace": "github-dev", "group": "DEFAULT_GROUP", "entries": [

@@ -1,0 +1,44 @@
+# 配置分类：安全与可观测性
+# dataId：fleet-security-policy.yaml | group：FLEET_SECURITY | namespace：github-dev
+# 用途：服务间调用的安全模式、信任域与接口白名单。
+# 导入服务：ai、ai-agent、ai-memory、mcp、message、rag、report、user。
+# 维护：唯一的跨分组特例，服务账号只读、只由维护者账号发布，受它约束的服务改不了它；不放凭据。
+
+# 服务群公共配置。
+fleet:
+  # 安全相关。
+  security:
+    # 服务间调用（Dubbo Triple 加双向 TLS），说明见 utils 的 docs/ai-coding/AUTH_SPEC.md「服务身份」。
+    rpc:
+      # 安全模式：off（明文，不建身份来源）、permissive（走双向 TLS，只记“本该拒绝”）、strict（拒绝）。
+      # 从 off 打开要重启服务；运行中 permissive 与 strict 可互换，改成 off 只降到 permissive。off 必须加引号，否则 YAML 读成布尔值。
+      mode: "off"
+      # 信任域：证书 SPIFFE ID 的主机部分（spiffe://<信任域>/<服务名>），与 OpenBao 的签发角色一致。
+      trust-domain: github-dev
+      # 接口白名单：键用方括号写接口全名；表里没有的接口，提供方拒绝所有调用方，消费方拒绝发起调用。
+      # 新增或改名 Dubbo 接口要同时登记到这里（utils docs/ai-coding/RPC_API_CODING_SPEC.md「服务身份与接口登记」）。
+      services:
+        # 业务上下文查询：各资源服务器认证时调用 user。
+        "[com.kellen.security.oauth2.SecurityContextRpcService]":
+          # 提供方服务名：消费方要求服务端证书的身份是它。
+          provider: user
+          # 允许的调用方服务名。
+          callers: [ai, ai-agent, ai-memory, mcp, message, rag, report]
+        # 用户查询：message 的用户接口调试页调用。
+        "[com.kellen.rpc.user.UserRpcService]":
+          # 提供方服务名。
+          provider: user
+          # 允许的调用方服务名。
+          callers: [message]
+        # 检索：ai 调 rag。
+        "[com.kellen.rpc.rag.RagRetrievalRpcService]":
+          # 提供方服务名。
+          provider: rag
+          # 允许的调用方服务名。
+          callers: [ai]
+        # 记忆检索：ai-agent 调 ai-memory。
+        "[com.kellen.rpc.memory.MemoryRetrievalRpcService]":
+          # 提供方服务名。
+          provider: ai-memory
+          # 允许的调用方服务名。
+          callers: [ai-agent]

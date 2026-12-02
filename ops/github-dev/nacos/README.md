@@ -1,6 +1,6 @@
 # 个人 Nacos 配置目录
 
-本目录维护 `github-dev / DEFAULT_GROUP` 的 21 个活跃模板，默认渲染只遍历 `DEFAULT_GROUP/`。按职责分类，共享配置独立维护；服务自身和框架参数统一放在 `{service}-spring.yaml`。group、namespace 及保留项的 import 顺序不变。Yudao 与美联实际配置不在本目录维护范围。
+本目录维护 `github-dev` 的 21 个活跃模板：20 个在 `DEFAULT_GROUP/`，1 个在 `FLEET_SECURITY/`。`FLEET_SECURITY` 是唯一的跨分组特例，只放服务间调用的安全策略，服务账号只读、只由维护者账号发布，受它约束的服务改不了它；其余分组一律拒绝。渲染与发布都按分组进行（`--group`，缺省 `DEFAULT_GROUP`），渲染结果放 `nacos-rendered/<分组>/`，发布时按目录名决定分组。按职责分类，共享配置独立维护；服务自身和框架参数统一放在 `{service}-spring.yaml`。group、namespace 及保留项的 import 顺序不变。Yudao 与美联实际配置不在本目录维护范围。
 
 每个文件开头写明 dataId、分类、用途与导入服务，此后每一行配置（含分组键和列表项）都紧贴一行注释或带行尾注释，由 `tests/test_nacos_comments.py` 检查。`GITHUB_*` 由私有环境渲染，Spring `${custom.*}` 等引用留给应用解析。[目录清单](catalog.json) 记录 dataId 说明、分类和消费者，供 Nacos 配置描述同步与一致性校验。Dubbo 自动生成的 metadata/mapping 不属于人工配置模板，不因数量多而删除。
 
@@ -29,6 +29,7 @@
 | [security-auth.yaml](DEFAULT_GROUP/security-auth.yaml) | 数据权限与租户隔离 | ai-memory、mcp、message、rag、report、user |
 | [swagger.yaml](DEFAULT_GROUP/swagger.yaml) | OpenAPI 文档和 Swagger UI 暴露开关 | ai、ai-agent、ai-memory、gateway、mcp、message、rag、report、user |
 | [traffic-governance.yaml](DEFAULT_GROUP/traffic-governance.yaml) | 灰度治理开关与服务发现泳道元数据 | ai、ai-agent、ai-memory、gateway、mcp、message、rag、report、user |
+| [fleet-security-policy.yaml](FLEET_SECURITY/fleet-security-policy.yaml)（分组 `FLEET_SECURITY`） | 服务间调用的安全模式、信任域与接口白名单；导入写 `nacos:fleet-security-policy.yaml?group=FLEET_SECURITY&refreshEnabled=true`，必须存在 | ai、ai-agent、ai-memory、mcp、message、rag、report、user |
 
 ## 服务配置
 
@@ -69,6 +70,8 @@
 4. **CAS 发布并读回**：`python3 scripts/sync_nacos.py --directory <候选目录> --publish --previous <远端原文目录>`。远端在盘点后被改过会拒绝发布。
 5. **同步描述并退役旧项**：`scripts/maintain_nacos_catalog.py --directory <候选目录> --backup-directory <Git 外目录> --apply` 先核对远端内容等于候选，再把配置描述同步为 catalog 的说明；退役项加 `--retire --previous <远端原文目录>`，只要求仍在远端的旧项有快照，删除前逐项核对未漂移，删除后读回不存在。
 6. **验证运行态**：重启受影响服务，健康为 UP，启动日志无缺少配置的报错。
+
+`FLEET_SECURITY` 分组照同样步骤单独做一遍：`render_nacos.py --group FLEET_SECURITY`、`sync_nacos.py --group FLEET_SECURITY`（目录缺省 `nacos-rendered/FLEET_SECURITY`，目录名必须与分组一致）。服务账号对这个分组只有读权限，发布用维护者的管理员账号。
 
 ## 退役项
 

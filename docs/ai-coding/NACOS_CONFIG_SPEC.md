@@ -28,7 +28,7 @@
 | 安全与可观测性 | `security-auth.yaml`、`actuator.yaml`、`logging.yml`、`traffic-governance.yaml`、`local-canary.yaml`、`swagger.yaml` | 数据权限/租户、管理端点、日志、流量治理和本地灰度授权 |
 | 服务配置 | `{service}-spring.yaml` | 同一服务的数据源地址与账号（`spring.datasource.dynamic.datasource.master/gray` 的 `url`、`username`、`password`、`driver-class-name`；连接池与 Seata 参数在服务 `application.yml`）、模型选择、路由及服务专属参数；Google 凭据、模型与可选原生代理入口由 `ai-agent-spring.yaml` 显式维护 |
 
-分类是维护索引，不是新的目录或 group。当前保留 21 个活跃 dataId 和 `DEFAULT_GROUP`；经单独授权并验证后，5 个服务专属文件合并到相邻的 `{service}-spring.yaml`，3 个空服务文件移除。没有导入或读取方的 dataId 与键按用户要求删除，清单与原因见分类索引的「退役项」和 `retired-dataids.json`。不得在纯注释任务中擅自再次调整结构。
+分类是维护索引，不是新的目录或 group。当前保留 21 个活跃 dataId：20 个在 `DEFAULT_GROUP`，`fleet-security-policy.yaml` 在 `FLEET_SECURITY`。`FLEET_SECURITY` 是唯一的跨分组特例（服务间调用的安全策略，服务账号只读，受它约束的服务改不了它），其余配置一律 `DEFAULT_GROUP`，渲染、发布和校验脚本拒绝第三个分组；经单独授权并验证后，5 个服务专属文件合并到相邻的 `{service}-spring.yaml`，3 个空服务文件移除。没有导入或读取方的 dataId 与键按用户要求删除，清单与原因见分类索引的「退役项」和 `retired-dataids.json`。不得在纯注释任务中擅自再次调整结构。
 
 ## 3. 配置归属与隔离
 

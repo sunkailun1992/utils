@@ -9,6 +9,22 @@ from render_nacos import overlay_document, render, render_directory, render_docu
 
 
 class NacosRenderTests(unittest.TestCase):
+    def test_each_group_renders_and_syncs_from_its_own_directory(self):
+        import nacos_groups
+        import sync_nacos
+        from render_nacos import default_output, group_source
+        self.assertEqual(nacos_groups.GROUPS, ("DEFAULT_GROUP", "FLEET_SECURITY"))
+        self.assertEqual(group_source("FLEET_SECURITY").parts[-2:], ("nacos", "FLEET_SECURITY"))
+        self.assertEqual(default_output("FLEET_SECURITY").parts[-2:], ("nacos-rendered", "FLEET_SECURITY"))
+        with self.assertRaises(ValueError):
+            group_source("OTHER_GROUP")
+        self.assertEqual(sync_nacos.checked_directory(Path("/private/nacos-rendered/FLEET_SECURITY"), "FLEET_SECURITY"),
+                         Path("/private/nacos-rendered/FLEET_SECURITY"))
+        with self.assertRaises(ValueError):
+            sync_nacos.checked_directory(Path("/private/nacos-rendered/DEFAULT_GROUP"), "FLEET_SECURITY")
+        with self.assertRaises(ValueError):
+            sync_nacos.checked_directory(Path("/private/nacos-rendered/OTHER_GROUP"), "OTHER_GROUP")
+
     def test_comments_groups_and_spring_placeholders_survive_render(self):
         source = ('# 私有值来自 ${GITHUB_SECRET}，注释不替换\n'
                   'service:\n'

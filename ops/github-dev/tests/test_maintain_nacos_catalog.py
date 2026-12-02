@@ -357,6 +357,21 @@ class CatalogMaintenanceTests(unittest.TestCase):
             self.run_maintenance(apply=True)
         self.assertEqual(self.writes(), [])
 
+    def test_entries_may_live_in_the_fleet_security_group_only(self):
+        catalog = {"namespace": "github-dev", "group": "DEFAULT_GROUP", "entries": [
+            {"dataId": "active.yaml", "description": "说明"},
+            {"dataId": "policy.yaml", "group": "FLEET_SECURITY", "description": "策略"}]}
+        retired = {"namespace": "github-dev", "group": "DEFAULT_GROUP", "retired": []}
+        maintenance.validate_manifests(catalog, retired)
+        self.assertEqual(maintenance.entry_groups(catalog), {"active.yaml": "DEFAULT_GROUP", "policy.yaml": "FLEET_SECURITY"})
+        client = maintenance.NacosClient(self.environment)
+        client.groups = maintenance.entry_groups(catalog)
+        self.assertEqual(client.scope("policy.yaml")["groupName"], "FLEET_SECURITY")
+        self.assertEqual(client.scope("active.yaml")["groupName"], "DEFAULT_GROUP")
+        catalog["entries"][1]["group"] = "OTHER_GROUP"
+        with self.assertRaises(maintenance.MaintenanceError):
+            maintenance.validate_manifests(catalog, retired)
+
     def test_manifests_reject_path_traversal_and_unknown_replacements(self):
         catalog = {"namespace": "github-dev", "group": "DEFAULT_GROUP",
                    "entries": [{"dataId": "active.yaml", "description": "说明"}]}

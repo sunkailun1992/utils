@@ -20,6 +20,8 @@ from start_service import private_environment
 
 NAMESPACE = "github-dev"
 GROUP = "DEFAULT_GROUP"
+# 条目可写 "group": "FLEET_SECURITY"（唯一的跨分组特例，见 nacos_groups.py），缺省 DEFAULT_GROUP。
+GROUPS = ("DEFAULT_GROUP", "FLEET_SECURITY")
 CATALOG_ROOT = Path(__file__).resolve().parents[1] / "nacos"
 MAX_BYTES = 16 * 1024 * 1024
 DATA_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\.(?:yaml|yml)")
@@ -77,6 +79,7 @@ def validate_manifests(catalog, retirement):
     for entry in entries:
         require(isinstance(entry, dict), "配置清单条目不合法")
         name = valid_dataid(entry.get("dataId"))
+        require(entry.get("group", GROUP) in GROUPS, "仅允许 DEFAULT_GROUP 与 FLEET_SECURITY 分组")
         description = entry.get("description")
         require(name not in descriptions and isinstance(description, str) and description.strip()
                 and len(description) <= 4096 and not re.search(r"[\x00-\x1f\x7f]", description),
@@ -90,6 +93,11 @@ def validate_manifests(catalog, retirement):
         require(replacement is None or replacement in descriptions, "清理项缺少有效替代配置")
         replacements[name] = replacement
     return descriptions, replacements
+
+
+def entry_groups(catalog):
+    """当前配置各自所在的分组。"""
+    return {entry["dataId"]: entry.get("group", GROUP) for entry in catalog["entries"]}
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -114,6 +122,8 @@ class NacosClient:
                 "Nacos 地址必须是单个 HTTP(S) SDK 地址，不含凭据或额外路径")
         self.base = f"{parsed.scheme}://{parsed.netloc}/nacos"
         self.timeout = timeout
+        # dataId → 分组；没登记的按 DEFAULT_GROUP（main 里按 catalog 设好）。
+        self.groups = {}
         self.token = None
         # 开发网直接连接，不向环境代理发送私有配置或登录凭据。
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
@@ -157,9 +167,8 @@ class NacosClient:
             # 包括截断响应等 HTTP 库异常，禁止异常 repr 带出 URL 或已读取的私有字节。
             raise MaintenanceError("Nacos 连接或响应解析失败；连接信息和响应原文不输出") from None
 
-    @staticmethod
-    def scope(name):
-        return {"namespaceId": NAMESPACE, "groupName": GROUP, "dataId": valid_dataid(name)}
+    def scope(self, name):
+        return {"namespaceId": NAMESPACE, "groupName": self.groups.get(name, GROUP), "dataId": valid_dataid(name)}
 
     @staticmethod
     def data(response):
@@ -175,7 +184,7 @@ class NacosClient:
         if value is None:
             return None
         require(isinstance(value, dict) and value.get("namespaceId") == NAMESPACE
-                and value.get("groupName") == GROUP and value.get("dataId") == name,
+                and value.get("groupName") == self.groups.get(name, GROUP) and value.get("dataId") == name,
                 name + ": 远端配置身份不匹配")
         require(isinstance(value.get("content"), str) and isinstance(value.get("md5"), str)
                 and re.fullmatch(r"[a-fA-F0-9]{32}", value["md5"]), name + ": 远端内容或 MD5 无效")
@@ -316,6 +325,7 @@ def main(argv=None):
             private_directory(args.previous)
         require(not args.retire or args.previous is not None, "--retire 必须提供 --previous")
         client = NacosClient(environment, args.timeout)
+        client.groups = entry_groups(catalog)
         summary = maintain(client, descriptions, replacements, args.directory, args.backup_directory,
                            args.previous, args.apply, args.retire)
         print(json.dumps(summary, ensure_ascii=False))

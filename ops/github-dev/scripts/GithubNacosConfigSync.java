@@ -15,6 +15,11 @@ public class GithubNacosConfigSync {
         boolean publish = options.contains("--publish");
         Path previous = options.contains("--previous")
                 ? Path.of(args[options.indexOf("--previous") + 1]) : null;
+        // 分组取渲染目录名：DEFAULT_GROUP，或唯一的跨分组特例 FLEET_SECURITY（见 nacos_groups.py）。
+        String group = Path.of(args[0]).toAbsolutePath().normalize().getFileName().toString();
+        if (!List.of("DEFAULT_GROUP", "FLEET_SECURITY").contains(group)) {
+            throw new IllegalArgumentException("渲染目录名必须是 DEFAULT_GROUP 或 FLEET_SECURITY");
+        }
         String server = System.getenv("GITHUB_NACOS_SERVER_ADDR");
         if (server == null || server.isBlank()) throw new IllegalArgumentException("缺少 Nacos server 配置");
         Properties properties = new Properties();
@@ -32,29 +37,29 @@ public class GithubNacosConfigSync {
                 String id = file.getFileName().toString();
                 if (!id.endsWith(".yaml") && !id.endsWith(".yml")) continue;
                 String expected = Files.readString(file);
-                String before = client.getConfig(id, "DEFAULT_GROUP", 5000);
+                String before = client.getConfig(id, group, 5000);
                 if (!expected.equals(before)) {
                     if (!publish) throw new IllegalStateException("远端配置不一致：" + id);
                     boolean accepted;
                     if (before == null) {
-                        accepted = client.publishConfig(id, "DEFAULT_GROUP", expected, "yaml");
+                        accepted = client.publishConfig(id, group, expected, "yaml");
                     } else {
                         if (previous == null || !before.equals(Files.readString(previous.resolve(id))))
                             throw new IllegalStateException("远端配置已变化或缺少已复核旧快照：" + id);
                         String md5 = HexFormat.of().formatHex(MessageDigest.getInstance("MD5")
                                 .digest(before.getBytes(StandardCharsets.UTF_8)));
-                        accepted = client.publishConfigCas(id, "DEFAULT_GROUP", expected, md5, "yaml");
+                        accepted = client.publishConfigCas(id, group, expected, md5, "yaml");
                     }
                     if (!accepted) throw new IllegalStateException("CAS 发布被拒绝：" + id);
                 }
                 String actual = null;
                 for (int attempt = 0; attempt < 10; attempt++) {
-                    actual = client.getConfig(id, "DEFAULT_GROUP", 5000);
+                    actual = client.getConfig(id, group, 5000);
                     if (expected.equals(actual)) break;
                     Thread.sleep(200);
                 }
                 if (!expected.equals(actual)) throw new IllegalStateException("读回不一致：" + id);
-                System.out.println("verified github-dev/DEFAULT_GROUP/" + id);
+                System.out.println("verified github-dev/" + group + "/" + id);
             }
         } finally {
             client.shutDown();

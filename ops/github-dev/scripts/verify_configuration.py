@@ -5,13 +5,16 @@ import argparse
 import json
 import subprocess
 import sys
+import urllib.parse
 from pathlib import Path
 from migration_inventory import SERVICES as DATABASE_SERVICES, migration_inventory
 from render_nacos import yaml_documents, yaml_json
+from nacos_groups import DEFAULT_GROUP, GROUPS
 
 ROOT = Path(__file__).resolve().parents[4]
 SERVICES = ("gateway", "user", "message", "report", "ai", "ai-agent", "ai-memory", "rag", "mcp")
-CONFIG = Path(__file__).resolve().parents[1] / "nacos/DEFAULT_GROUP"
+NACOS = Path(__file__).resolve().parents[1] / "nacos"
+CONFIG = NACOS / DEFAULT_GROUP
 LOCAL_CANARY_DATA_ID = "local-canary.yaml"
 LOCAL_CANARY_IMPORT = f"nacos:{LOCAL_CANARY_DATA_ID}?refreshEnabled=false"
 LOCAL_CANARY_RPC_SOURCES = {
@@ -32,10 +35,17 @@ APPROVED_STRUCTURED_INCLUDE = ",".join((
     "@timestamp", "log", "log.level", "service", "service.name", "service.version", "service.environment", *LOG_FIELDS))
 
 
-def import_dataid(item):
-    match = re.fullmatch(r"(?:optional:)?nacos:([^?]+)(?:\?.*)?", item)
+def import_target(item):
+    """导入项的（分组，dataId）。不写 group 的是 DEFAULT_GROUP；只认 DEFAULT_GROUP 与唯一的跨分组特例 FLEET_SECURITY。"""
+    match = re.fullmatch(r"(?:optional:)?nacos:([^?]+)(?:\?(.*))?", item)
     assert match, "只接受显式 Nacos dataId 导入"
-    return match[1]
+    group = urllib.parse.parse_qs(match[2] or "").get("group", [DEFAULT_GROUP])[-1]
+    assert group in GROUPS, "只允许 DEFAULT_GROUP 与 FLEET_SECURITY 分组：" + group
+    return group, match[1]
+
+
+def import_dataid(item):
+    return import_target(item)[1]
 
 
 def check_local_canary_profile(service, environment, documents):
@@ -152,7 +162,9 @@ def check_retired_keys(config):
     assert not found, f"模板仍含第5阶段退役的键：{', '.join(found)}"
 
 
-def check_catalog(config, catalog, retired, consumers):
+def check_catalog(config, catalog, retired, consumers, groups=None):
+    """groups 是 dataId → 模板所在分组目录；没给的按 DEFAULT_GROUP。条目不写 group 的按清单顶层的 DEFAULT_GROUP。"""
+    groups = groups or {}
     assert catalog["namespace"] == retired["namespace"] == "github-dev"
     assert catalog["group"] == retired["group"] == "DEFAULT_GROUP"
     entries = {entry["dataId"]: entry for entry in catalog["entries"]}
@@ -164,9 +176,11 @@ def check_catalog(config, catalog, retired, consumers):
         assert item["replacement"] is None or item["replacement"] in entries, "旧项替代配置缺失"
     for name, entry in entries.items():
         text = config[name]
+        group = entry.get("group", catalog["group"])
+        assert group in GROUPS and groups.get(name, DEFAULT_GROUP) == group, name + " 的分组不允许或与模板目录不一致"
         assert set(entry["consumers"]) == consumers[name], name + " 消费者说明未同步"
         assert entry["description"].strip() and entry["category"].strip(), name + " 缺少分类或说明"
-        assert f"# dataId：{name} | group：DEFAULT_GROUP | namespace：github-dev" in text, name
+        assert f"# dataId：{name} | group：{group} | namespace：github-dev" in text, name
         assert f"# 配置分类：{entry['category']}" in text, name
         purpose = re.search(r"^# 用途：(.+)$", text, re.M)
         assert purpose and entry["description"].startswith(purpose[1].rstrip("。")), name + " 说明与注释未同步"
@@ -655,6 +669,12 @@ def check_entity_tables(root, inventory):
 def check():
     imported = set()
     consumers = {}
+    templates, template_groups = {}, {}
+    for group in GROUPS:
+        for file in sorted((NACOS / group).iterdir()):
+            assert file.name not in templates, file.name + " 在多个分组里重复"
+            templates[file.name] = file.read_text()
+            template_groups[file.name] = group
     for service in SERVICES:
         resources = ROOT / service / "src/main/resources"
         main = yaml_json((resources / "application.yml").read_text())
@@ -675,31 +695,34 @@ def check():
                 assert nacos[kind]["namespace"] == "${custom.namespace}", file
                 assert nacos[kind]["server-addr"] == "${custom.nacos-ip}", file
             imports = value["spring"]["config"]["import"]
-            ids = [import_dataid(item) for item in imports]
+            targets = [import_target(item) for item in imports]
+            for group, name in targets:
+                assert template_groups.get(name, group) == group, f"{file}: {name} 的导入分组与模板目录不一致"
+            ids = [name for _, name in targets]
             assert len(ids) == len(set(ids)), file
             imported.update(ids)
             for name in ids:
                 consumers.setdefault(name, set()).add(service)
-    assert imported == {file.name for file in CONFIG.iterdir()}, imported
-    for file in CONFIG.iterdir():
-        yaml_json(file.read_text())
-        check_parameter_comments(file.read_text())
-        assert not re.search(r"cfbf4c42-|meilianshuke\.com|hz2y\.com", file.read_text()), file
+    assert imported == set(templates), imported
+    for name, text in templates.items():
+        yaml_json(text)
+        check_parameter_comments(text)
+        assert not re.search(r"cfbf4c42-|meilianshuke\.com|hz2y\.com", text), name
     check_local_canary_template((CONFIG / LOCAL_CANARY_DATA_ID).read_text())
-    check_catalog({file.name: file.read_text() for file in CONFIG.iterdir()},
+    check_catalog(templates,
                   json.loads((CONFIG.parent / "catalog.json").read_text()),
-                  json.loads((CONFIG.parent / "retired-dataids.json").read_text()), consumers)
-    check_model_credential_scope({file.name: file.read_text() for file in CONFIG.iterdir()},
+                  json.loads((CONFIG.parent / "retired-dataids.json").read_text()), consumers, template_groups)
+    check_model_credential_scope(templates,
                                  json.loads((CONFIG.parent / "catalog.json").read_text()),
                                  json.loads((CONFIG.parent / "retired-dataids.json").read_text()))
     gateway = yaml_json((CONFIG / "gateway-spring.yaml").read_text())
     routes = gateway["spring"]["cloud"]["gateway"]["server"]["webflux"]["routes"]
     frontend_paths = check_frontend_routes(ROOT, routes)
-    check_storage_credential_scope({file.name: file.read_text() for file in CONFIG.iterdir()},
+    check_storage_credential_scope(templates,
                                    json.loads((CONFIG.parent / "catalog.json").read_text()),
                                    json.loads((CONFIG.parent / "retired-dataids.json").read_text()))
-    check_retired_keys({file.name: file.read_text() for file in CONFIG.iterdir()})
-    check_resource_server_audiences({file.name: file.read_text() for file in CONFIG.iterdir()})
+    check_retired_keys(templates)
+    check_resource_server_audiences(templates)
     auth = yaml_json((CONFIG / "security-auth.yaml").read_text())
     assert auth["tenant"]["ignore-without-tenant"] is False
     inventory = migration_inventory(ROOT)

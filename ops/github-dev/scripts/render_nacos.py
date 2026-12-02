@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 from start_service import private_environment
+from nacos_groups import DEFAULT_GROUP, GROUPS, RENDERED
 
 
 def yaml_json(text):
@@ -235,6 +236,22 @@ def render_directory(source, output, environment, remote=None, keep_remote=(), d
     return names
 
 
+NACOS = Path(__file__).resolve().parents[1] / "nacos"
+
+
+def group_source(group):
+    """模板目录 nacos/<分组>；只认 DEFAULT_GROUP 与 FLEET_SECURITY。"""
+    if group not in GROUPS:
+        raise ValueError("只允许分组：" + "、".join(GROUPS))
+    return NACOS / group
+
+
+def default_output(group):
+    """缺省渲染目录 nacos-rendered/<分组>，sync_nacos.py 按目录名决定发布到哪个分组。"""
+    group_source(group)
+    return RENDERED / group
+
+
 def outside_git(path):
     resolved = path.resolve()
     if any((parent / ".git").exists() for parent in [resolved, *resolved.parents]):
@@ -245,19 +262,21 @@ def outside_git(path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--env-file", type=Path, default=Path.home() / ".config/kellen-github/dev.env")
-    parser.add_argument("--output", type=Path, default=Path.home() / ".config/kellen-github/nacos-rendered/DEFAULT_GROUP")
+    parser.add_argument("--group", choices=GROUPS, default=DEFAULT_GROUP, help="要渲染的分组，模板取 nacos/<分组>")
+    parser.add_argument("--output", type=Path, help="渲染目录，缺省 nacos-rendered/<分组>")
     parser.add_argument("--remote", type=Path, help="Git 外的远端原文目录，文件名即 dataId；可与 sync_nacos.py 的 --previous 共用")
     parser.add_argument("--keep-remote", action="append", default=[], metavar="DATAID",
                         help="该 dataId 的值以远端为准，模板只提供注释、键序与结构；可重复")
     parser.add_argument("--drop", action="append", default=[], metavar="DATAID:键路径",
                         help="保值渲染时允许删除的远端键，例如 rag-spring.yaml:rag.engine.graph-enabled；可重复")
     args = parser.parse_args()
+    args.output = args.output or default_output(args.group)
     outside_git(args.output)
     if args.remote:
         outside_git(args.remote)
-    source = Path(__file__).resolve().parents[1] / "nacos/DEFAULT_GROUP"
+    source = group_source(args.group)
     names = render_directory(source, args.output, private_environment(args.env_file), args.remote,
                              args.keep_remote, args.drop)
-    print(f"已渲染 {len(names)} 个 dataId 到私有目录，其中 {len(set(args.keep_remote))} 个按远端值保值渲染；配置值不输出")
+    print(f"已渲染 {args.group} 的 {len(names)} 个 dataId 到私有目录，其中 {len(set(args.keep_remote))} 个按远端值保值渲染；配置值不输出")
     for item in sorted(args.drop):
         print("已删除远端键 " + item)
