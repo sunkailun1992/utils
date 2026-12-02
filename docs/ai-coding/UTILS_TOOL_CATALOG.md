@@ -38,6 +38,10 @@
 
 使用原则：
 
+- `com.kellen.security.identity`：服务身份（SPIFFE X.509 证书，2.1.3 起）。`FleetServiceIdentityAutoConfiguration`（启动检查、续期、装 Dubbo 身份桥）、`IdentityProperties`（配置前缀 `fleet.security.identity`）、`RenewingWorkloadIdentitySource`、`IdentityFileStore`、`WorkloadIdentityValidator`、`openbao.OpenBaoCertificateAuthorityClient`。
+- `com.kellen.security.rpc`：服务间调用的安全策略。`RpcSecurityProperties`（配置前缀 `fleet.security.rpc`：模式、信任域、策略表）、`RpcAccessPolicy`、`RpcCallerContext`（提供方读调用方身份）。
+- `com.kellen.config.dubbo.tls`：Dubbo mTLS 接入。`FleetCertProvider`（证书 SPI）、`ServiceIdentityFilter`（提供方放行调用方）、`ServerExpectationFilter` 与 `ServerIdentityClientStreamFactory`（消费方核对服务端），`patch` 子包是三处过渡补丁（各有删除条件与守护测试）。
+
 - 业务代码通过 `UserContextHolder.get()` 读取当前用户。
 - 请求结束必须清理用户上下文。
 - 身份只来自 Keycloak 访问令牌；自签 JWT（jjwt、`JwtUtils`）与旧 Redis token 用户模式已在第5阶段删除。

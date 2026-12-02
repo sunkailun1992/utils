@@ -30,7 +30,14 @@
 - 依据：RFC 9700 §2.3（访问令牌限定受众与最小权限）与 §4.9.3（不得明文转发访问令牌）；Envoy `jwt_authn` 的 `forward`、Istio `RequestAuthentication` 的 `forwardOriginalToken` 默认都是 false，验过的令牌默认不往后传。
 - 提供方要知道是哪个用户：接口参数显式带 `userId`，用 `SecurityContextRpcService.resolve(userId, tenantId)` 取业务上下文（资源服务器认证用的就是这条路径）；要以用户身份调别的服务的 HTTP 接口，走 RFC 8693 令牌交换（见 `AUTH_SPEC.md`「服务间调用」）。不要把令牌放进接口参数或附件绕过这条规则。
 - 不提供按服务重新打开的开关。以后提供方要做方法级鉴权，另行设计。utils 透传的横切上下文见上节，不含认证对象。
-- 提供方如何核验调用方的服务身份与用户上下文，另起设计。
+- 提供方如何核验调用方的服务身份见下节；用户上下文的核验另起设计。
+
+## 服务身份与接口登记（2.1.3 起）
+
+- 新增或改名 Dubbo 接口，必须同时在 Nacos 的策略表登记提供方与调用方，否则严格模式下两边都拒绝（宽松模式记“本该拒绝”）。键用方括号写接口全名：`fleet.security.rpc.services.[com.kellen.rpc.user.UserRpcService].provider=user`，`callers` 列调用方服务名。
+- `provider`、`callers` 写服务名（`spring.application.name`），与证书里的 SPIFFE ID `spiffe://<信任域>/<服务名>` 对应；消费方期望的服务端身份只取这张表，不取注册中心里对方自己登记的应用名。
+- 提供方要知道调用方是哪个服务，读 `RpcCallerContext.current()`，只在本次调用里有效；用户是谁仍按上节显式传参。
+- 接入步骤、判定规则与回滚见 `docs/ai-coding/AUTH_SPEC.md`「服务身份」。
 
 ## 调用端统一重试（2.1.1 起）
 

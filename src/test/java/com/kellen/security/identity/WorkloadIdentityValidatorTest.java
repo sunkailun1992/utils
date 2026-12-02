@@ -17,6 +17,7 @@ import static com.kellen.security.identity.InvalidWorkloadIdentityException.Reas
 import static com.kellen.security.identity.InvalidWorkloadIdentityException.Reason.IDENTITY_MISMATCH;
 import static com.kellen.security.identity.InvalidWorkloadIdentityException.Reason.INSECURE_PERMISSIONS;
 import static com.kellen.security.identity.InvalidWorkloadIdentityException.Reason.KEY_MISMATCH;
+import static com.kellen.security.identity.InvalidWorkloadIdentityException.Reason.MISSING;
 import static com.kellen.security.identity.InvalidWorkloadIdentityException.Reason.NOT_YET_VALID;
 import static com.kellen.security.identity.InvalidWorkloadIdentityException.Reason.UNTRUSTED_CHAIN;
 import static com.kellen.security.identity.InvalidWorkloadIdentityException.Reason.URI_SAN_COUNT;
@@ -70,6 +71,15 @@ class WorkloadIdentityValidatorTest {
         assertReason(() -> validator.validate(identity(two), id("user"), NOW), URI_SAN_COUNT);
         WorkloadIdentity user = identity(pki.issue("user", NOW.minusSeconds(60), NOW.plusSeconds(3600)));
         assertReason(() -> validator.validate(user, id("rag"), NOW), IDENTITY_MISMATCH);
+    }
+
+    /** 本服务的目录还没建（没登记过）：报“缺失”而不是读权限时的 IO 异常，启动失败分析才能给出做法。 */
+    @Test
+    void missingServiceDirectoryIsMissing(@TempDir Path root) {
+        IdentityFileStore store = new IdentityFileStore(root, "github-dev", "user");
+        pki.writeBundle(store.bundleFile());
+
+        assertReason(() -> validator.validatePermissions(store), MISSING);
     }
 
     @Test

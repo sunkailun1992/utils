@@ -94,6 +94,17 @@ fleet:
 - 没取到令牌（Keycloak 拒绝、不可达或超时，没有当前用户）一律报错，绝不在不带令牌的情况下调用下游。令牌端点缺省连接 5 秒、读取 10 秒超时（`token-endpoint.*`）：HTTP 客户端库缺省不限读取时间，不设就会在 Keycloak 卡住时一直挂着。
 - `WebClient` 的令牌交换从订阅时的安全上下文取当前用户：要在 servlet 请求线程里订阅，或用 `ServletOAuth2AuthorizedClientExchangeFilterFunction.authentication(...)` 显式传入。
 
+## 服务身份（2.1.3 起）
+
+服务之间在传输层互相证明“我是哪个服务”，与用户令牌互补：用户令牌说明“替谁办事”，服务身份说明“谁在调用”。做法按 SPIFFE：每个服务一张 X.509 证书，URI SAN 是 `spiffe://<信任域>/<服务名>`，由 OpenBao 的 PKI 签发，寿命 24 小时，进程内自动续期；Dubbo Triple 连接两端都出示证书（mTLS）。
+
+- 接入：维护者为服务登记（私有目录里写入本环境的信任包 `bundle.pem` 与本服务的 `approle.json`，目录 0700、文件 0600）；服务环境变量给出私有目录、信任包指纹与 OpenBao 地址（`FLEET_SECURITY_IDENTITY_DIRECTORY`、`FLEET_SECURITY_IDENTITY_BUNDLE_SHA256`、`FLEET_SECURITY_IDENTITY_OPENBAO_URI`）；Nacos 配 `fleet.security.rpc.trust-domain` 与策略表 `fleet.security.rpc.services`；`fleet.security.rpc.mode` 先 `permissive`，看 `fleet.rpc.identity.decisions{result=would_reject}` 一段时间为 0，再改 `strict`。
+- 启动：证书缺失或过期时用 AppRole 取新证书；私钥与证书配对、链到信任包、信任包指纹与配置一致、恰好一个 SPIFFE ID 且等于本服务、目录与文件权限，任一不满足就启动失败，失败分析给出原因与做法。
+- 判定：提供方从握手验过的对端证书得知调用方，按接口的 `callers` 放行，调用方身份在本次调用里由 `RpcCallerContext.current()` 读取；消费方建流前核对服务端身份等于接口的 `provider`。表里没有的接口两边都拒绝；`org.apache.dubbo.` 开头的框架接口在信任域内互通。宽松模式只记“本该拒绝”，严格模式拒绝；服务端身份不符两种模式都拒绝。
+- 换证书：提供方每条新连接取当前证书；消费端证书一换，各连接重建 TLS 上下文并换一条连接（进行中的请求照常完成），这一两秒里同步调用由统一重试等待，超时短于约 2 秒的同步调用与异步调用可能失败。
+- 已知边界：过渡补丁 1 关掉了整个 JVM 的 Netty 默认主机名校验，靠服务身份核对顶上，以后同一 JVM 里新增直接用 Netty 的 TLS 客户端必须显式打开主机名校验；握手失败在调用方表现为“没有可用提供方”；模式收紧只对新连接生效，已有连接要等断开或重启。
+- 回滚：模式改回 `off` 并重启，Dubbo 回到明文。
+
 ## Keycloak 侧约定
 
 - 客户端与受众命名 `github-<服务>`；网关客户端 `github-gateway` 是机密客户端，只开授权码，PKCE S256 必填。

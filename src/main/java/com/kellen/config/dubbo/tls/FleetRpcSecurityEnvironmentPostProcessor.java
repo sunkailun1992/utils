@@ -9,6 +9,7 @@ import org.springframework.boot.context.config.ConfigDataEnvironmentPostProcesso
 import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.core.Ordered;
 import org.springframework.core.env.ConfigurableEnvironment;
+import org.springframework.core.env.Environment;
 import org.springframework.core.env.MapPropertySource;
 
 import java.nio.file.Path;
@@ -52,8 +53,7 @@ public class FleetRpcSecurityEnvironmentPostProcessor implements EnvironmentPost
 
     @Override
     public void postProcessEnvironment(ConfigurableEnvironment environment, SpringApplication application) {
-        RpcSecurityMode mode = Binder.get(environment).bind("fleet.security.rpc.mode", RpcSecurityMode.class)
-                .orElse(RpcSecurityMode.OFF);
+        RpcSecurityMode mode = startupMode(environment);
         if (mode == RpcSecurityMode.OFF) {
             return;
         }
@@ -69,6 +69,16 @@ public class FleetRpcSecurityEnvironmentPostProcessor implements EnvironmentPost
         ssl.put("dubbo.ssl.client-private-key-path", store.privateKeyFile().toString());
         ssl.put("dubbo.ssl.client-trust-cert-collection-path", store.bundleFile().toString());
         environment.getPropertySources().addLast(new MapPropertySource(PROPERTY_SOURCE, ssl));
+    }
+
+    /**
+     * 启动模式：启动时的 {@code fleet.security.rpc.mode}，没配就是 off。自动配置与本处用同一个口径。
+     *
+     * @param environment 环境
+     * @return 启动模式
+     */
+    public static RpcSecurityMode startupMode(Environment environment) {
+        return Binder.get(environment).bind("fleet.security.rpc.mode", RpcSecurityMode.class).orElse(RpcSecurityMode.OFF);
     }
 
     private static String required(ConfigurableEnvironment environment, String key) {

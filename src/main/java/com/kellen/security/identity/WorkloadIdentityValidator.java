@@ -6,6 +6,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
@@ -112,6 +113,8 @@ public class WorkloadIdentityValidator {
                         path + " 的权限是 " + PosixFilePermissions.toString(actual) + "，应为 "
                                 + PosixFilePermissions.toString(expected));
             }
+        } catch (NoSuchFileException e) {
+            throw new InvalidWorkloadIdentityException(Reason.MISSING, path + " 不存在（本服务还没登记？）", e);
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }

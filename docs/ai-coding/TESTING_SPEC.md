@@ -23,7 +23,8 @@
 
 - 不默认连接真实 Nacos、数据库、Redis、RocketMQ 或 OSS。
 - 真库测试只在设置了对应环境变量时运行（`@EnabledIfEnvironmentVariable`），变量放本机私有 env，CI 里没有、整类跳过：PostgreSQL 用 `FLEET_PG_TEST_URL`、`FLEET_PG_TEST_USERNAME`、`FLEET_PG_TEST_PASSWORD`；RocketMQ 用 `FLEET_MQ_TEST_NAMESRV`、`FLEET_MQ_TEST_ACCESS_KEY`、`FLEET_MQ_TEST_SECRET_KEY`（写法见 [消息队列规范](MQ_SPEC.md) 的「测试」）。
-- 涉及外部组件时优先 fake、stub、Testcontainers 或专用测试 profile。
+- 涉及外部组件时优先 fake、stub、Testcontainers 或专用测试 profile。OpenBao 用 Testcontainers 起真实实例（`OpenBaoContainerIT`），本机没有 Docker 时跳过，CI 里跑。
+- 真实 Triple 加 TLS 的用例与过渡补丁的守护测试标 `@Tag("tls")`，不进 `test`，由 `tlsTest` 单独串行跑：它设 `-Dio.netty.handler.ssl.defaultEndpointVerificationAlgorithm=NONE`（等同过渡补丁 1 在启动早期的设置，这个属性只在 Netty 首次加载时读一次）。`check` 依赖 `tlsTest`，`./gradlew clean build` 会跑；改了 TLS 或 Dubbo 接入相关代码，提交前跑 `./gradlew tlsTest`。
 - 不把测试依赖的真实账号、密钥或生产配置写入仓库。
 
 ## 测试稳定性
