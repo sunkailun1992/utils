@@ -101,7 +101,7 @@ fleet:
 - 接入：维护者为服务登记（私有目录里写入本环境的信任包 `bundle.pem` 与本服务的 `approle.json`，目录 0700、文件 0600）；服务环境变量给出私有目录、信任包指纹与 OpenBao 地址（`FLEET_SECURITY_IDENTITY_DIRECTORY`、`FLEET_SECURITY_IDENTITY_BUNDLE_SHA256`、`FLEET_SECURITY_IDENTITY_OPENBAO_URI`）；Nacos 配 `fleet.security.rpc.trust-domain` 与策略表 `fleet.security.rpc.services`；`fleet.security.rpc.mode` 先 `permissive`，看 `fleet.rpc.identity.decisions{result=would_reject}` 一段时间为 0，再改 `strict`。
 - 启动：证书缺失或过期时用 AppRole 取新证书；私钥与证书配对、链到信任包、信任包指纹与配置一致、恰好一个 SPIFFE ID 且等于本服务、目录与文件权限，任一不满足就启动失败，失败分析给出原因与做法。
 - 判定：提供方从握手验过的对端证书得知调用方，按接口的 `callers` 放行，调用方身份在本次调用里由 `RpcCallerContext.current()` 读取；消费方建流前核对服务端身份等于接口的 `provider`。表里没有的接口两边都拒绝；`org.apache.dubbo.` 开头的框架接口在信任域内互通。宽松模式只记“本该拒绝”，严格模式拒绝；服务端身份不符两种模式都拒绝。
-- 换证书只对新连接生效：提供方每条新连接取当前证书；消费端证书一换，各连接客户端重建 TLS 上下文，之后新建的连接（含断线重连）出示新证书。已建立的连接保留握手时的 TLS 会话，进行中的请求与其余调用都不受影响。证书有效期只在握手时核对，逐次调用只核对对端身份，所以旧证书过期后已建立的连接照常可用，直到断开或重启。与上游 Dubbo 3.3 分支（PR 16640，预计 3.3.8）、gRPC、Envoy/Istio 的做法一致；升级到包含它的 Dubbo 后删除过渡补丁 3。
+- 换证书只对新连接生效：提供方每条新连接取当前证书；消费端证书一换，各连接客户端重建 TLS 上下文，之后新建的连接（含断线重连）出示新证书。已建立的连接保留握手时的 TLS 会话，进行中的请求与其余调用都不受影响。证书有效期只在握手时核对，逐次调用只核对对端身份，所以旧证书过期后已建立的连接照常可用，直到断开或重启。与上游 Dubbo 3.3 分支的做法一致（PR 16640，预计 3.3.8）；升级到包含它的 Dubbo 后删除过渡补丁 3。
 - 已知边界：过渡补丁 1 关掉了整个 JVM 的 Netty 默认主机名校验，靠服务身份核对顶上，以后同一 JVM 里新增直接用 Netty 的 TLS 客户端必须显式打开主机名校验；握手失败在调用方表现为“没有可用提供方”，排查看消费端日志里 `SslClientTlsHandler` 的 ERROR “TLS negotiation failed when connecting to remote server.”（附握手失败原因，例如证书过期、不链到信任包、身份不对）和随后 `NettyConnectionHandler` 的 “Channel error”，提供方一侧看 `SslServerTlsHandler` 的 “TLS negotiation failed when trying to accept new connection.”；模式收紧只对新连接生效，已有连接要等断开或重启。
 - 回滚：模式改回 `off` 并重启，Dubbo 回到明文。
 

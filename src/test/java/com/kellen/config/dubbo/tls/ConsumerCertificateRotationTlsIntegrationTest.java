@@ -42,7 +42,7 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * 换证书不重启（只在 tlsTest 里跑），只对新连接生效（与上游 Dubbo 3.3 分支 PR 16640、gRPC、Envoy/Istio 一致）：消费端换证书后
+ * 换证书不重启（只在 tlsTest 里跑），只对新连接生效（与上游 Dubbo 3.3 分支 PR 16640 一致）：消费端换证书后
  * 经补丁 3 重建 SslContext，之后新建的连接出示新证书；已建立的连接不动，进行中的慢请求照常完成，其余调用不受影响；提供方换证书后
  * 新连接拿到新证书；刷新覆盖进程里的每个框架。
  */
