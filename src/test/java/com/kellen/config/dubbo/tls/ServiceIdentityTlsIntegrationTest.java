@@ -6,6 +6,7 @@ import ch.qos.logback.core.read.ListAppender;
 import com.kellen.config.dubbo.RetryProbeService;
 import com.kellen.security.identity.FakeIdentitySource;
 import com.kellen.security.identity.SpiffeId;
+import com.kellen.security.rpc.RpcSecurityProperties;
 import io.micrometer.core.instrument.Metrics;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.apache.dubbo.config.ServiceConfig;
@@ -146,13 +147,21 @@ class ServiceIdentityTlsIntegrationTest {
         assertThat(provider.invocations.get()).isZero();
     }
 
+    /**
+     * 提供方的表里已经没有这个接口，消费方的表还列着（策略推送有先后）：消费方照常发起，由提供方拒绝。两边的表一致时消费方就
+     * 不发起了（见 ServerIdentityTlsIntegrationTest）。
+     */
     @Test
     void interfaceNotInThePolicyIsRejected() {
         harness = new TlsDubboHarness(STRICT, Map.of());
         IdentityRecordingProvider provider = new IdentityRecordingProvider();
         ServiceConfig<RetryProbeService> service = harness.export(harness.withIdentity("user", harness.identity("user")), provider);
+        RpcSecurityProperties consumerView = new RpcSecurityProperties();
+        consumerView.setMode(STRICT);
+        consumerView.setTrustDomain("github-dev");
+        consumerView.setServices(rules("user", "ai"));
 
-        assertThatThrownBy(() -> harness.refer(harness.withIdentity("ai", harness.identity("ai")), service).read("k"))
+        assertThatThrownBy(() -> harness.refer(harness.withIdentity("ai", harness.identity("ai"), consumerView), service).read("k"))
                 .isInstanceOf(RpcException.class);
 
         assertThat(provider.invocations.get()).isZero();

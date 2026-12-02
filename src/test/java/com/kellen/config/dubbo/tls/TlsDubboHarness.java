@@ -16,7 +16,10 @@ import org.apache.dubbo.config.ServiceConfig;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.FrameworkModel;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -24,8 +27,11 @@ import java.util.Map;
 
 /**
  * 不经 Spring 起 Triple 加 TLS 的测试支架（做法同 ConsumerRetryTripleIntegrationTest 与实测代码）：每个“服务”一个
- * FrameworkModel，各自按应用模型安装身份；提供方只绑回环地址，消费方直连。TripleProtocol#destroy 会关掉本进程所有框架的
- * 服务端，所以只在用例结束时统一销毁。
+ * FrameworkModel，各自按应用模型安装身份，消费方直连。TripleProtocol#destroy 会关掉本进程所有框架的服务端，所以只在用例
+ * 结束时统一销毁。
+ *
+ * <p>每次导出取一个空闲端口：端口填 -1 时 Dubbo 按协议名在整个进程里只取一次随机端口（ServiceConfig 的静态表），服务端
+ * 又按地址全进程共用（PortUnificationExchanger），同一用例里第二个应用的提供方会挤进第一个应用的服务端。</p>
  */
 final class TlsDubboHarness implements AutoCloseable {
 
@@ -48,19 +54,28 @@ final class TlsDubboHarness implements AutoCloseable {
     }
 
     static Map<String, RpcSecurityProperties.ServiceRule> rules(String provider, String... callers) {
+        Map<String, RpcSecurityProperties.ServiceRule> rules = new LinkedHashMap<>();
+        rules.put(SERVICE, rule(provider, callers));
+        return rules;
+    }
+
+    static RpcSecurityProperties.ServiceRule rule(String provider, String... callers) {
         RpcSecurityProperties.ServiceRule rule = new RpcSecurityProperties.ServiceRule();
         rule.setProvider(provider);
         rule.setCallers(List.of(callers));
-        Map<String, RpcSecurityProperties.ServiceRule> rules = new LinkedHashMap<>();
-        rules.put(SERVICE, rule);
-        return rules;
+        return rule;
     }
 
     /** 带身份的应用：按策略的启动模式安装身份来源。 */
     ApplicationModel withIdentity(String name, FakeIdentitySource identity) {
+        return withIdentity(name, identity, policy);
+    }
+
+    /** 带身份、用自己那份策略表的应用（两边的表不一致，比如策略推送有先后）。 */
+    ApplicationModel withIdentity(String name, FakeIdentitySource identity, RpcSecurityProperties ownPolicy) {
         ApplicationModel application = application(name);
         DubboIdentityBridge.install(application, new DubboIdentityBridge.Installed(identity,
-                new RpcAccessPolicy(() -> policy), policy.getMode()));
+                new RpcAccessPolicy(() -> ownPolicy), ownPolicy.getMode()));
         return application;
     }
 
@@ -81,11 +96,23 @@ final class TlsDubboHarness implements AutoCloseable {
     }
 
     ServiceConfig<RetryProbeService> export(ApplicationModel application, RetryProbeService implementation) {
-        ServiceConfig<RetryProbeService> service = new ServiceConfig<>(application.newModule());
-        service.setInterface(RetryProbeService.class);
+        return export(application, RetryProbeService.class, implementation, null);
+    }
+
+    /**
+     * 导出一个接口。
+     *
+     * @param tag 灰度标签（{@code dubbo.tag}），没有就传 {@code null}
+     */
+    <T> ServiceConfig<T> export(ApplicationModel application, Class<T> type, T implementation, String tag) {
+        ServiceConfig<T> service = new ServiceConfig<>(application.newModule());
+        service.setInterface(type);
         service.setRef(implementation);
         service.setRegistry(new RegistryConfig(RegistryConfig.NO_AVAILABLE));
-        ProtocolConfig protocol = new ProtocolConfig("tri", -1);
+        if (tag != null) {
+            service.setTag(tag);
+        }
+        ProtocolConfig protocol = new ProtocolConfig("tri", freePort());
         protocol.setHost(InetAddress.getLoopbackAddress().getHostAddress());
         service.setProtocol(protocol);
         service.export();
@@ -94,20 +121,36 @@ final class TlsDubboHarness implements AutoCloseable {
     }
 
     RetryProbeService refer(ApplicationModel application, ServiceConfig<RetryProbeService> provider) {
-        ReferenceConfig<RetryProbeService> reference = new ReferenceConfig<>(application.newModule());
-        reference.setInterface(RetryProbeService.class);
-        reference.setUrl("tri://" + InetAddress.getLoopbackAddress().getHostAddress() + ":"
-                + provider.getExportedUrls().get(0).getPort() + "/" + SERVICE);
+        return reference(application, RetryProbeService.class, address(provider)).get();
+    }
+
+    /**
+     * 建引用但不取代理，调用方还可以改超时、加参数。{@link RetryProbeService} 的 {@code read} 声明幂等。
+     *
+     * @param url 直连地址，多个用分号隔开
+     */
+    <T> ReferenceConfig<T> reference(ApplicationModel application, Class<T> type, String url) {
+        ReferenceConfig<T> reference = new ReferenceConfig<>(application.newModule());
+        reference.setInterface(type);
+        reference.setUrl(url);
         reference.setScope("remote");
         reference.setCheck(false);
         reference.setLazy(true);
         reference.setTimeout(3000);
-        MethodConfig read = new MethodConfig();
-        read.setName("read");
-        read.setParameters(Map.of("idempotent", "true"));
-        reference.setMethods(List.of(read));
+        if (type == RetryProbeService.class) {
+            MethodConfig read = new MethodConfig();
+            read.setName("read");
+            read.setParameters(Map.of("idempotent", "true"));
+            reference.setMethods(List.of(read));
+        }
         references.add(reference);
-        return reference.get();
+        return reference;
+    }
+
+    /** 提供方的直连地址（回环地址加导出的端口）。 */
+    static String address(ServiceConfig<?> provider) {
+        return "tri://" + InetAddress.getLoopbackAddress().getHostAddress() + ":"
+                + provider.getExportedUrls().get(0).getPort() + "/" + provider.getInterface();
     }
 
     @Override
@@ -133,5 +176,13 @@ final class TlsDubboHarness implements AutoCloseable {
 
     static String localHost() {
         return NetUtils.getLocalHost();
+    }
+
+    private static int freePort() {
+        try (ServerSocket socket = new ServerSocket(0)) {
+            return socket.getLocalPort();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 }

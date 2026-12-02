@@ -76,6 +76,11 @@ class RpcAccessPolicyTest {
     }
 
     @Test
+    void anyInTrustDomainUsesTheConfiguredTrustDomain() {
+        assertThat(policy.anyInTrustDomain()).isEqualTo(new AnyInTrustDomain("github-dev"));
+    }
+
+    @Test
     void effectiveModeFollowsTheRestartRule() {
         assertThat(RpcSecurityMode.effective(OFF, STRICT)).isEqualTo(OFF);
         assertThat(RpcSecurityMode.effective(OFF, PERMISSIVE)).isEqualTo(OFF);

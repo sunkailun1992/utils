@@ -80,6 +80,15 @@ public class RpcAccessPolicy {
     }
 
     /**
+     * 信任域内任意已认证身份：宽松模式下，策略表里没有的接口用它作期望。
+     *
+     * @return 当前信任域的 {@link AnyInTrustDomain}
+     */
+    public ServerExpectation anyInTrustDomain() {
+        return new AnyInTrustDomain(trustDomain(properties.get()));
+    }
+
+    /**
      * 消费方核对服务端身份。
      *
      * @param expectation 期望
