@@ -10,10 +10,8 @@ import com.kellen.security.identity.WorkloadIdentity;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.client.HttpComponentsClientHttpRequestFactory;
-import org.springframework.vault.authentication.AppRoleAuthentication;
-import org.springframework.vault.authentication.AppRoleAuthenticationOptions;
-import org.springframework.vault.authentication.AppRoleAuthenticationOptions.RoleId;
-import org.springframework.vault.authentication.AppRoleAuthenticationOptions.SecretId;
+import org.springframework.web.client.HttpStatusCodeException;
+import org.springframework.web.client.RestOperations;
 import org.springframework.vault.authentication.ClientCertificateAuthentication;
 import org.springframework.vault.authentication.ClientCertificateAuthenticationOptions;
 import org.springframework.vault.client.VaultClients;
@@ -21,6 +19,7 @@ import org.springframework.vault.client.VaultEndpoint;
 import org.springframework.vault.core.VaultTemplate;
 import org.springframework.vault.support.Certificate;
 import org.springframework.vault.support.VaultCertificateRequest;
+import org.springframework.vault.support.VaultResponse;
 import org.springframework.vault.support.VaultSignCertificateRequestResponse;
 import org.springframework.vault.support.VaultToken;
 
@@ -33,6 +32,7 @@ import java.security.KeyPair;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.function.Supplier;
 
@@ -105,11 +105,7 @@ public class OpenBaoCertificateAuthorityClient implements CertificateAuthorityCl
         List<X509Certificate> bundle = store.loadBundle();
         HttpComponentsClientHttpRequestFactory factory = OpenBaoTlsClients.anonymous(settings, bundle);
         try {
-            VaultToken token = login(() -> new AppRoleAuthentication(AppRoleAuthenticationOptions.builder()
-                    .path(settings.appRoleMount())
-                    .roleId(RoleId.provided(credential.roleId()))
-                    .secretId(SecretId.provided(credential.secretId()))
-                    .build(), VaultClients.createRestTemplate(endpoint(), factory)).login());
+            VaultToken token = login(() -> appRoleLogin(VaultClients.createRestTemplate(endpoint(), factory), credential));
             return sign(factory, token, next, bundle);
         } finally {
             close(factory);
@@ -156,9 +152,25 @@ public class OpenBaoCertificateAuthorityClient implements CertificateAuthorityCl
         }
     }
 
+    /**
+     * AppRole 登录（POST auth/&lt;挂载点&gt;/login）。不用 Spring Vault 的 AppRoleAuthentication：Spring 的 HTTP 客户端在 DEBUG 下会把
+     * 请求体写进日志，登录体里有 secret_id。这里的请求体打印出来只有打码后的内容，序列化成 JSON 时仍是原值。
+     */
+    private VaultToken appRoleLogin(RestOperations rest, AppRoleCredential credential) {
+        VaultResponse response = rest.postForObject("auth/{mount}/login", new MaskedLoginBody(credential), VaultResponse.class,
+                settings.appRoleMount());
+        Object token = response == null || response.getAuth() == null ? null : response.getAuth().get("client_token");
+        if (!(token instanceof String value) || value.isBlank()) {
+            throw new CertificateAuthorityException(BAD_RESPONSE, "AppRole 登录没有返回令牌");
+        }
+        return VaultToken.of(value);
+    }
+
     private VaultToken login(Supplier<VaultToken> login) {
         try {
             return login.get();
+        } catch (CertificateAuthorityException e) {
+            throw e;
         } catch (RuntimeException e) {
             throw mapped(e, LOGIN_DENIED, "OpenBao 拒绝登录");
         }
@@ -192,6 +204,10 @@ public class OpenBaoCertificateAuthorityClient implements CertificateAuthorityCl
     private static CertificateAuthorityException mapped(RuntimeException e, CertificateAuthorityException.Reason denied,
                                                         String what) {
         for (Throwable cause = e; cause != null; cause = cause.getCause()) {
+            if (cause instanceof HttpStatusCodeException http && http.getStatusCode().is5xxServerError()) {
+                return new CertificateAuthorityException(UNREACHABLE,
+                        "OpenBao 返回 " + http.getStatusCode().value() + "（可能还没解封或暂不可用）", e);
+            }
             if (cause instanceof ConnectException || cause instanceof SocketTimeoutException
                     || cause instanceof UnknownHostException || cause instanceof SSLException
                     || cause instanceof org.apache.hc.client5.http.ConnectTimeoutException
@@ -200,6 +216,20 @@ public class OpenBaoCertificateAuthorityClient implements CertificateAuthorityCl
             }
         }
         return new CertificateAuthorityException(denied, what + "：" + e.getMessage(), e);
+    }
+
+    /** AppRole 登录体：打印出来是打码的（日志不带凭据），Jackson 序列化时用的是原值。 */
+    private static final class MaskedLoginBody extends LinkedHashMap<String, String> {
+
+        private MaskedLoginBody(AppRoleCredential credential) {
+            put("role_id", credential.roleId());
+            put("secret_id", credential.secretId());
+        }
+
+        @Override
+        public String toString() {
+            return "{role_id=<redacted>, secret_id=<redacted>}";
+        }
     }
 
     private static void close(HttpComponentsClientHttpRequestFactory factory) {

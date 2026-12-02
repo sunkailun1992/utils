@@ -164,6 +164,42 @@ class OpenBaoCertificateAuthorityClientTest {
         }
     }
 
+    /** OpenBao 封存或暂不可用时回 5xx：归为“连不上”，失败分析才会提示查 OpenBao，而不是去重新登记凭据。 */
+    @Test
+    void serverErrorFromASealedOpenBaoIsUnreachable() throws Exception {
+        writeAppRole("r-1", "s-1");
+        openBao.sealed = true;
+
+        assertThatThrownBy(() -> client().bootstrap(CertificateSigningRequests.newKeyPair()))
+                .isInstanceOf(CertificateAuthorityException.class).extracting("reason").isEqualTo(UNREACHABLE);
+        assertThatThrownBy(() -> client().renew(identity(pki.issue("user", Duration.ofHours(24))),
+                CertificateSigningRequests.newKeyPair()))
+                .isInstanceOf(CertificateAuthorityException.class).extracting("reason").isEqualTo(UNREACHABLE);
+    }
+
+    /** Spring 的 HTTP 客户端在 DEBUG 下会把请求体写进日志：AppRole 登录体里的 secret_id 不能因此出现在日志里。 */
+    @Test
+    void appRoleSecretNeverReachesDebugLogs() throws Exception {
+        writeAppRole("r-1", "s-secret-debug");
+        ch.qos.logback.classic.Logger spring = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger("org.springframework");
+        ch.qos.logback.classic.Level previous = spring.getLevel();
+        ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent> appender =
+                new ch.qos.logback.core.read.ListAppender<>();
+        appender.start();
+        spring.setLevel(ch.qos.logback.classic.Level.DEBUG);
+        spring.addAppender(appender);
+        try {
+            client().bootstrap(CertificateSigningRequests.newKeyPair());
+        } finally {
+            spring.detachAppender(appender);
+            spring.setLevel(previous);
+        }
+
+        assertThat(appender.list).extracting(ch.qos.logback.classic.spi.ILoggingEvent::getFormattedMessage)
+                .anyMatch(line -> line.contains("Writing"))
+                .noneMatch(line -> line.contains("s-secret-debug"));
+    }
+
     @Test
     void deniedSigningIsSignDeniedAndTheTokenIsStillRevoked() {
         openBao.denySign = true;
@@ -268,10 +304,15 @@ class OpenBaoCertificateAuthorityClientTest {
 
         private volatile boolean denySign;
 
+        private volatile boolean sealed;
+
         @Override
         public MockResponse dispatch(RecordedRequest request) {
             requests.add(request);
             String path = request.getUrl().encodedPath();
+            if (sealed) {
+                return error(503, "Vault is sealed");
+            }
             return switch (path) {
                 case "/v1/auth/cert/login" -> denyLogin ? error(400, "invalid certificate") : login("t-cert");
                 case "/v1/auth/approle/login" -> denyLogin ? error(400, "invalid role or secret ID") : login("t-approle");

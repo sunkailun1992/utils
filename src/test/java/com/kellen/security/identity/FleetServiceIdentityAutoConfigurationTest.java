@@ -1,6 +1,7 @@
 package com.kellen.security.identity;
 
 import com.kellen.config.dubbo.tls.DubboIdentityBridge;
+import com.kellen.security.rpc.FleetRpcSecurityPolicyAutoConfiguration;
 import com.kellen.security.rpc.RpcAccessPolicy;
 import com.kellen.security.rpc.RpcSecurityMode;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -44,7 +45,8 @@ class FleetServiceIdentityAutoConfigurationTest {
     private final TestPki pki = TestPki.create("github-dev");
 
     private final ApplicationContextRunner runner = new ApplicationContextRunner()
-            .withConfiguration(AutoConfigurations.of(FleetServiceIdentityAutoConfiguration.class))
+            .withConfiguration(AutoConfigurations.of(FleetRpcSecurityPolicyAutoConfiguration.class,
+                    FleetServiceIdentityAutoConfiguration.class))
             .withBean(MeterRegistry.class, SimpleMeterRegistry::new)
             .withPropertyValues("spring.application.name=user", "fleet.security.rpc.trust-domain=github-dev");
 

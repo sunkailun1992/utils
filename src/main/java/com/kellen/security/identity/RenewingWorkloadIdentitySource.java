@@ -172,10 +172,14 @@ public class RenewingWorkloadIdentitySource implements WorkloadIdentitySource, A
             log.info("服务身份 {} 已续期（{}），新证书到期 {}", expected, expired ? "证书已过期，用 AppRole" : "证书认证",
                     renewed.notAfter());
             notifyListeners(renewed);
-        } catch (RuntimeException e) {
+        } catch (Throwable e) {
+            // 周期任务只要抛出任何 Throwable 就不再执行，所以除虚拟机错误外都在这里接住，照常排下一次。
+            rethrowIfFatal(e);
             nextAttempt = clock.instant().plus(RenewalSchedule.RETRY_INTERVAL);
             Duration remaining = Duration.between(clock.instant(), old.notAfter());
-            if (remaining.compareTo(old.lifetime().dividedBy(3)) < 0) {
+            if (e instanceof LinkageError) {
+                log.error("服务身份 {} 续期失败（依赖或接口版本不兼容），1 分钟后重试：{}", expected, e.toString());
+            } else if (remaining.compareTo(old.lifetime().dividedBy(3)) < 0) {
                 log.error("服务身份 {} 续期失败，证书剩余 {}，不足寿命的 1/3：{}", expected, remaining, e.getMessage());
             } else {
                 log.warn("服务身份 {} 续期失败，1 分钟后重试：{}", expected, e.getMessage());
@@ -194,7 +198,8 @@ public class RenewingWorkloadIdentitySource implements WorkloadIdentitySource, A
             accept(issued);
             metrics.renewal(method, true);
             return issued;
-        } catch (RuntimeException e) {
+        } catch (Throwable e) {
+            rethrowIfFatal(e);
             metrics.renewal(method, false);
             throw e;
         }
@@ -206,12 +211,23 @@ public class RenewingWorkloadIdentitySource implements WorkloadIdentitySource, A
         nextAttempt = RenewalSchedule.nextRenewal(identity.notBefore(), identity.notAfter(), random);
     }
 
+    private static void rethrowIfFatal(Throwable e) {
+        if (e instanceof VirtualMachineError fatal) {
+            throw fatal;
+        }
+    }
+
     private void notifyListeners(WorkloadIdentity identity) {
         for (Consumer<WorkloadIdentity> listener : listeners) {
             try {
                 listener.accept(identity);
-            } catch (RuntimeException e) {
-                log.warn("证书更换的订阅方处理失败：{}", e.getMessage(), e);
+            } catch (Throwable e) {
+                rethrowIfFatal(e);
+                if (e instanceof LinkageError) {
+                    log.error("证书更换的订阅方处理失败（依赖或接口版本不兼容）：{}", e.toString(), e);
+                } else {
+                    log.warn("证书更换的订阅方处理失败：{}", e.getMessage(), e);
+                }
             }
         }
     }

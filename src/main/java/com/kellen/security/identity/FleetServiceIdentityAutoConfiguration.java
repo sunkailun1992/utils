@@ -5,6 +5,7 @@ import com.kellen.config.dubbo.tls.FleetRpcSecurityEnvironmentPostProcessor;
 import com.kellen.config.dubbo.tls.patch.ConsumerSslContextRefreshPatch;
 import com.kellen.security.identity.openbao.OpenBaoCertificateAuthorityClient;
 import com.kellen.security.identity.openbao.OpenBaoSettings;
+import com.kellen.security.rpc.FleetRpcSecurityPolicyAutoConfiguration;
 import com.kellen.security.rpc.RpcAccessPolicy;
 import com.kellen.security.rpc.RpcSecurityMode;
 import com.kellen.security.rpc.RpcSecurityProperties;
@@ -16,13 +17,11 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionOutcome;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.SpringBootCondition;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.ConditionContext;
 import org.springframework.context.annotation.Conditional;
-import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.core.env.Environment;
 import org.springframework.core.type.AnnotatedTypeMetadata;
@@ -36,50 +35,30 @@ import java.util.random.RandomGenerator;
  * 服务身份与 Dubbo mTLS 的自动配置（设计第一期）。
  *
  * <ul>
- *     <li>总是注册服务间调用的安全策略（{@link RpcSecurityProperties}、{@link RpcAccessPolicy}），白名单随配置刷新即时生效。</li>
+ *     <li>服务间调用的安全策略由 {@link FleetRpcSecurityPolicyAutoConfiguration} 注册（总是注册）；本类整体只在启动模式不是 off 时生效。</li>
  *     <li>启动模式（启动时的 {@code fleet.security.rpc.mode}）不是 off 时：核对信任包指纹与私有目录权限，起续期的身份来源
  *     （证书缺失或过期时用 AppRole 取证，取不到就启动失败），把身份来源、策略与启动模式装进 Dubbo 身份桥；证书一换就刷新
  *     消费端连接（过渡补丁 3）。都在 Dubbo 导出服务、建连接之前完成。</li>
  *     <li>off 时不建身份来源、不装身份桥，Dubbo 照旧明文。</li>
  * </ul>
  */
-@AutoConfiguration
-@EnableConfigurationProperties(RpcSecurityProperties.class)
+@AutoConfiguration(after = FleetRpcSecurityPolicyAutoConfiguration.class)
+@Conditional(FleetServiceIdentityAutoConfiguration.OnStartupModeNotOff.class)
+@EnableConfigurationProperties({RpcSecurityProperties.class, IdentityProperties.class})
 public class FleetServiceIdentityAutoConfiguration {
 
-    /**
-     * 服务间调用的安全策略：每次判断都读当前配置。
-     *
-     * @param properties 安全配置
-     * @return 策略
-     */
-    @Bean
-    @ConditionalOnMissingBean
-    public RpcAccessPolicy rpcAccessPolicy(RpcSecurityProperties properties) {
-        return new RpcAccessPolicy(() -> properties);
+    @Bean(destroyMethod = "close")
+    @Lazy(false)
+    ServiceIdentityRuntime fleetServiceIdentityRuntime(IdentityProperties identity, RpcSecurityProperties rpc,
+                                                       RpcAccessPolicy policy, Environment environment,
+                                                       ObjectProvider<MeterRegistry> meterRegistry) {
+        return ServiceIdentityRuntime.start(identity, rpc, policy, environment,
+                meterRegistry.getIfAvailable(() -> Metrics.globalRegistry));
     }
 
-    /**
-     * 启动模式不是 off 时的身份来源与身份桥。
-     */
-    @Configuration(proxyBeanMethods = false)
-    @Conditional(OnStartupModeNotOff.class)
-    @EnableConfigurationProperties(IdentityProperties.class)
-    static class IdentityConfiguration {
-
-        @Bean(destroyMethod = "close")
-        @Lazy(false)
-        ServiceIdentityRuntime fleetServiceIdentityRuntime(IdentityProperties identity, RpcSecurityProperties rpc,
-                                                           RpcAccessPolicy policy, Environment environment,
-                                                           ObjectProvider<MeterRegistry> meterRegistry) {
-            return ServiceIdentityRuntime.start(identity, rpc, policy, environment,
-                    meterRegistry.getIfAvailable(() -> Metrics.globalRegistry));
-        }
-
-        @Bean
-        WorkloadIdentitySource workloadIdentitySource(ServiceIdentityRuntime runtime) {
-            return runtime.source();
-        }
+    @Bean
+    WorkloadIdentitySource workloadIdentitySource(ServiceIdentityRuntime runtime) {
+        return runtime.source();
     }
 
     /**

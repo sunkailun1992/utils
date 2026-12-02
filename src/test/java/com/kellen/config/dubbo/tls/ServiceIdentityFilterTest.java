@@ -93,6 +93,21 @@ class ServiceIdentityFilterTest {
     }
 
     @Test
+    void missingBridgeInAJvmStartedOnRejects() {
+        FleetRpcSecurityEnvironmentPostProcessor.recordJvmStartupModeForTests(STRICT);
+        try {
+            RecordingInvoker invoker = new RecordingInvoker(SERVICE);
+
+            assertThatThrownBy(() -> filter().invoke(invoker, invocation())).isInstanceOfSatisfying(RpcException.class,
+                    failure -> assertThat(failure.getCode()).isEqualTo(RpcException.FORBIDDEN_EXCEPTION));
+            assertThat(invoker.calls).isZero();
+            assertThat(decisions("rejected", "identity_not_ready")).isEqualTo(1.0);
+        } finally {
+            FleetRpcSecurityEnvironmentPostProcessor.resetJvmStartupModeForTests();
+        }
+    }
+
+    @Test
     void strictRejectsAnUnlistedCallerWithForbidden() {
         install(STRICT, List.of("ai"));
         peerChain = Optional.of(pki.issue("mcp", java.time.Duration.ofHours(1)).chain());

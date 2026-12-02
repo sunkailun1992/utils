@@ -30,5 +30,8 @@ public enum RpcAccessReason {
     SERVER_MISMATCH,
 
     /** 建流时取不到本次调用的期望身份。 */
-    NO_EXPECTATION
+    NO_EXPECTATION,
+
+    /** 本 JVM 启动模式不是 off，本服务的身份却还没装好（身份桥缺失）。 */
+    IDENTITY_NOT_READY
 }

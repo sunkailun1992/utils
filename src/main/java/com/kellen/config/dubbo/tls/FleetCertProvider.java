@@ -29,7 +29,8 @@ public class FleetCertProvider implements CertProvider {
 
     @Override
     public boolean isSupport(URL address) {
-        return installed(address).isPresent();
+        // 本 JVM 启动模式不是 off 却没装身份桥时也认领，随后拒绝，不让内置实现接管（证书文件缺失时会退回明文）。
+        return installed(address).isPresent() || DubboIdentityBridge.missingWhileEnabled(address.getOrDefaultApplicationModel());
     }
 
     @Override
@@ -62,7 +63,8 @@ public class FleetCertProvider implements CertProvider {
     }
 
     private static DubboIdentityBridge.Installed require(URL url) {
-        return installed(url).orElseThrow(() -> new IllegalStateException("服务身份没有安装，或启动模式是 off：" + url.getAddress()));
+        return installed(url).orElseThrow(() -> new IllegalStateException(
+                "服务身份还没装好（或启动模式是 off），拒绝建 TLS 连接、也不退回明文：" + url.getAddress()));
     }
 
     private static WorkloadIdentity identity(DubboIdentityBridge.Installed installed) {

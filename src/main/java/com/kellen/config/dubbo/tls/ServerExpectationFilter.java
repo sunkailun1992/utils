@@ -29,10 +29,15 @@ public class ServerExpectationFilter implements Filter {
         URL url = invoker.getUrl();
         Optional<DubboIdentityBridge.Installed> installed = DubboIdentityBridge.forModel(url.getOrDefaultApplicationModel())
                 .filter(candidate -> candidate.startupMode() != RpcSecurityMode.OFF);
+        String service = url.getServiceInterface();
         if (installed.isEmpty()) {
+            if (DubboIdentityBridge.missingWhileEnabled(url.getOrDefaultApplicationModel())) {
+                RpcIdentityDecisions.record("consumer", service, "rejected", RpcAccessReason.IDENTITY_NOT_READY);
+                throw new RpcException(RpcException.FORBIDDEN_EXCEPTION,
+                        "Server identity rejected: " + service + " " + RpcAccessReason.IDENTITY_NOT_READY);
+            }
             return invoker.invoke(invocation);
         }
-        String service = url.getServiceInterface();
         ServerExpectation expectation = installed.get().policy().expectedServer(service);
         if (expectation instanceof ServerExpectation.NotInPolicy) {
             if (installed.get().effectiveMode() == RpcSecurityMode.STRICT) {

@@ -133,6 +133,20 @@ class FleetCertProviderTest {
                 .isLessThan(order.indexOf("SSLConfigCertProvider"));
     }
 
+    /** 本 JVM 启动模式不是 off、身份桥却没装（排除了自动配置，或身份桥装好之前就触发了引用）：认领连接再拒绝，不让内置实现接管退回明文。 */
+    @Test
+    void missingBridgeInAJvmStartedOnRefusesInsteadOfLettingBuiltInProvidersTakeOver() {
+        FleetRpcSecurityEnvironmentPostProcessor.recordJvmStartupModeForTests(PERMISSIVE);
+        try {
+            assertThat(provider.isSupport(url(first))).isTrue();
+            assertThatThrownBy(() -> provider.getConsumerConnectionConfig(url(first))).isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(() -> provider.getProviderConnectionConfig(url(first), remote)).isInstanceOf(IllegalStateException.class);
+        } finally {
+            FleetRpcSecurityEnvironmentPostProcessor.resetJvmStartupModeForTests();
+        }
+        assertThat(provider.isSupport(url(first))).as("JVM 启动时是 off 或没跑过后处理器：照旧不认领").isFalse();
+    }
+
     private byte[] chainOf(ApplicationModel model) {
         return provider.getConsumerConnectionConfig(url(model)).getKeyCertChain();
     }

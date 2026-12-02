@@ -32,6 +32,7 @@ import java.util.Optional;
 import static com.kellen.security.rpc.RpcSecurityMode.OFF;
 import static com.kellen.security.rpc.RpcSecurityMode.STRICT;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * 消费方期望过滤器：期望按引用地址里的接口名求（泛化调用也一样），只在本次调用期间放在线程上，嵌套调用结束后还原外层的期望。
@@ -74,6 +75,21 @@ class ServerExpectationFilterTest {
         filter.invoke(invoker, invocation());
 
         assertThat(invoker.seen).containsExactly(Optional.empty(), Optional.empty());
+    }
+
+    @Test
+    void missingBridgeInAJvmStartedOnRejectsBeforeCalling() {
+        FleetRpcSecurityEnvironmentPostProcessor.recordJvmStartupModeForTests(STRICT);
+        try {
+            RecordingInvoker<RetryProbeService> invoker = new RecordingInvoker<>(RetryProbeService.class, SERVICE, () -> { });
+
+            assertThatThrownBy(() -> filter.invoke(invoker, invocation())).isInstanceOfSatisfying(
+                    org.apache.dubbo.rpc.RpcException.class,
+                    failure -> assertThat(failure.getCode()).isEqualTo(org.apache.dubbo.rpc.RpcException.FORBIDDEN_EXCEPTION));
+            assertThat(invoker.seen).isEmpty();
+        } finally {
+            FleetRpcSecurityEnvironmentPostProcessor.resetJvmStartupModeForTests();
+        }
     }
 
     @Test

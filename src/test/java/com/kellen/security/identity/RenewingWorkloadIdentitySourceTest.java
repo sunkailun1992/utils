@@ -19,6 +19,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static com.kellen.security.identity.CertificateAuthorityException.Reason.NO_BOOTSTRAP_CREDENTIAL;
@@ -107,6 +108,40 @@ class RenewingWorkloadIdentitySourceTest {
         assertThat(events(Level.ERROR)).isEmpty();
         assertThat(counter("cert", "failure")).isEqualTo(2);
         assertThat(counter("cert", "success")).isEqualTo(1);
+    }
+
+    /** 依赖版本偏差常在第一次续期时才暴露（NoSuchMethodError 等）：记 ERROR、计一次失败、1 分钟后重试，续期线程不能停。 */
+    @Test
+    void linkageErrorDuringRenewalIsRetriedInsteadOfStoppingRenewal() {
+        storeValid(T0);
+        RenewingWorkloadIdentitySource source = source(RenewalScheduleTest.fixed(0.5));
+        source.start();
+        authority.linkageErrorsLeft = 1;
+
+        runUntil(T0.plus(Duration.ofHours(16)));
+
+        Instant planned = T0.plus(Duration.ofHours(16)).minus(Duration.ofMinutes(36));
+        assertThat(authority.callTimes).containsExactly(planned, planned.plus(Duration.ofMinutes(1)));
+        assertThat(counter("cert", "failure")).isEqualTo(1);
+        assertThat(counter("cert", "success")).isEqualTo(1);
+        assertThat(events(Level.ERROR)).hasSize(1);
+    }
+
+    @Test
+    void subscriberLinkageErrorDoesNotStopTheOthers() {
+        storeValid(T0);
+        RenewingWorkloadIdentitySource source = source();
+        source.start();
+        source.subscribe(identity -> {
+            throw new NoClassDefFoundError("probe");
+        });
+        AtomicInteger notified = new AtomicInteger();
+        source.subscribe(identity -> notified.incrementAndGet());
+
+        runUntil(T0.plus(Duration.ofHours(16)));
+
+        assertThat(notified).hasValue(1);
+        assertThat(events(Level.ERROR)).hasSize(1);
     }
 
     @Test
@@ -266,6 +301,8 @@ class RenewingWorkloadIdentitySourceTest {
 
         private int failuresLeft;
 
+        private int linkageErrorsLeft;
+
         private boolean noCredential;
 
         private String issueFor = "user";
@@ -287,6 +324,10 @@ class RenewingWorkloadIdentitySourceTest {
         private WorkloadIdentity issue(String kind, KeyPair next) {
             calls.add(kind);
             callTimes.add(clock.instant());
+            if (linkageErrorsLeft > 0) {
+                linkageErrorsLeft--;
+                throw new NoSuchMethodError("依赖版本偏差");
+            }
             if (failuresLeft > 0) {
                 failuresLeft--;
                 throw new CertificateAuthorityException(UNREACHABLE, "OpenBao 不可达");

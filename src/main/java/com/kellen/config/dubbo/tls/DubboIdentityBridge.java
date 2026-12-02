@@ -73,6 +73,19 @@ public final class DubboIdentityBridge {
     }
 
     /**
+     * 本 JVM 启动模式不是 off（环境后处理器第一次运行时记下），这个应用模型却没有可用的安装：比如排除了自动配置，或某个 Bean
+     * 在身份桥装好之前就触发了 Dubbo 引用。这时主机名校验已按启动模式关掉、{@code dubbo.ssl.*} 已写好，调用方必须拒绝，
+     * 不能当作 off 放行。
+     *
+     * @param model 应用模型，可以为空
+     * @return 是否该拒绝
+     */
+    public static boolean missingWhileEnabled(ApplicationModel model) {
+        return forModel(model).isEmpty() && FleetRpcSecurityEnvironmentPostProcessor.jvmStartupMode()
+                .filter(mode -> mode != RpcSecurityMode.OFF).isPresent();
+    }
+
+    /**
      * 清空，测试用。
      */
     public static void clear() {

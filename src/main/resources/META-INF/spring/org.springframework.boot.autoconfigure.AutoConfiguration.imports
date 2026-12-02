@@ -5,4 +5,5 @@ com.kellen.config.mq.MqAutoConfiguration
 com.kellen.security.oauth2.FleetResourceServerAutoConfiguration
 com.kellen.security.oauth2.FleetSecurityContextDubboAutoConfiguration
 com.kellen.security.oauth2.client.FleetOAuth2ClientAutoConfiguration
+com.kellen.security.rpc.FleetRpcSecurityPolicyAutoConfiguration
 com.kellen.security.identity.FleetServiceIdentityAutoConfiguration

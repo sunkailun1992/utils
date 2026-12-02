@@ -49,10 +49,15 @@ public class ServiceIdentityFilter implements Filter {
         URL url = invoker.getUrl();
         Optional<DubboIdentityBridge.Installed> installed = DubboIdentityBridge.forModel(url.getOrDefaultApplicationModel())
                 .filter(candidate -> candidate.startupMode() != RpcSecurityMode.OFF);
+        String service = url.getServiceInterface();
         if (installed.isEmpty()) {
+            if (DubboIdentityBridge.missingWhileEnabled(url.getOrDefaultApplicationModel())) {
+                RpcIdentityDecisions.record("provider", service, "rejected", RpcAccessReason.IDENTITY_NOT_READY);
+                throw new RpcException(RpcException.FORBIDDEN_EXCEPTION,
+                        "Service identity rejected: " + service + " " + RpcAccessReason.IDENTITY_NOT_READY);
+            }
             return invoker.invoke(invocation);
         }
-        String service = url.getServiceInterface();
         Optional<SpiffeId> peer = peerChains.apply(url.getAddress(), RpcContext.getServiceContext().getRemoteAddress())
                 .flatMap(chain -> SpiffeId.fromCertificate(chain.get(0)));
         CallerDecision decision = installed.get().policy().checkCaller(service, peer);

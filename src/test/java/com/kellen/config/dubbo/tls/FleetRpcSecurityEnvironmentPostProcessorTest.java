@@ -1,11 +1,19 @@
 package com.kellen.config.dubbo.tls;
 
 import com.kellen.config.dubbo.tls.patch.NettyEndpointVerificationPatch;
+import com.kellen.security.rpc.RpcSecurityMode;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.boot.EnvironmentPostProcessor;
 import org.springframework.boot.SpringApplication;
+import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.context.config.ConfigDataEnvironmentPostProcessor;
+import org.springframework.cloud.autoconfigure.RefreshAutoConfiguration;
+import org.springframework.cloud.context.config.ContextRefreshedWithApplicationEvent;
+import org.springframework.cloud.context.refresh.ConfigDataContextRefresher;
+import org.springframework.cloud.context.scope.refresh.RefreshScope;
+import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.MapPropertySource;
 import org.springframework.core.env.PropertySource;
 import org.springframework.core.env.StandardEnvironment;
@@ -16,6 +24,9 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -119,6 +130,75 @@ class FleetRpcSecurityEnvironmentPostProcessorTest {
                     .stream().map(String::trim).anyMatch(FleetRpcSecurityEnvironmentPostProcessor.class.getName()::equals);
         }
         assertThat(registered).isTrue();
+    }
+
+    /** Spring Cloud 每次刷新配置都会重跑环境后处理器：启动时 off，刷新时模式改成 permissive，也不能关主机名校验、不并入 dubbo.ssl。 */
+    @Test
+    void refreshNeverTurnsOnSecurityInAJvmThatStartedOff() {
+        AtomicReference<RpcSecurityMode> jvm = new AtomicReference<>();
+        new FleetRpcSecurityEnvironmentPostProcessor(system, () -> null, jvm)
+                .postProcessEnvironment(environment(Map.of("fleet.security.rpc.mode", "off")), new SpringApplication());
+        StandardEnvironment refreshed = environment(identity("permissive"));
+
+        new FleetRpcSecurityEnvironmentPostProcessor(system, () -> null, jvm).postProcessEnvironment(refreshed, new SpringApplication());
+
+        assertThat(system).doesNotContainKey(KEY);
+        assertThat(refreshed.getPropertySources().contains("fleetDubboSsl")).isFalse();
+    }
+
+    /** 启动时不是 off：刷新时补丁不再动系统属性、不再自检，dubbo.ssl 照旧并入（与启动时一致）。 */
+    @Test
+    void refreshInAJvmThatStartedOnKeepsDubboSslWithoutReapplyingThePatch() {
+        AtomicReference<RpcSecurityMode> jvm = new AtomicReference<>();
+        AtomicInteger probes = new AtomicInteger();
+        Supplier<String> probe = () -> {
+            probes.incrementAndGet();
+            return null;
+        };
+        new FleetRpcSecurityEnvironmentPostProcessor(system, probe, jvm)
+                .postProcessEnvironment(environment(identity("permissive")), new SpringApplication());
+        system.remove(KEY);
+        StandardEnvironment refreshed = environment(identity("off"));
+
+        new FleetRpcSecurityEnvironmentPostProcessor(system, probe, jvm).postProcessEnvironment(refreshed, new SpringApplication());
+
+        assertThat(probes).hasValue(1);
+        assertThat(system).doesNotContainKey(KEY);
+        assertThat(refreshed.getPropertySources().contains("fleetDubboSsl")).isTrue();
+    }
+
+    /** 经 Spring Cloud 真正的刷新（ConfigDataContextRefresher 会实例化并重跑全部环境后处理器）：启动时 off 的 JVM 保持不变。 */
+    @Test
+    void contextRefreshReRunsThePostProcessorButAJvmStartedOffStaysOff() {
+        FleetRpcSecurityEnvironmentPostProcessor.resetJvmStartupModeForTests();
+        String before = System.getProperty(KEY);
+        SpringApplication application = new SpringApplication(EmptyConfiguration.class);
+        application.setWebApplicationType(WebApplicationType.NONE);
+        application.setDefaultProperties(Map.of("spring.application.name", "user", "fleet.security.rpc.mode", "off",
+                "fleet.security.rpc.trust-domain", "github-dev", "fleet.security.identity.directory", root.toString()));
+        try (ConfigurableApplicationContext context = application.run()) {
+            System.setProperty("fleet.security.rpc.mode", "permissive");
+            ConfigDataContextRefresher refresher = new ConfigDataContextRefresher(context, new RefreshScope(),
+                    new RefreshAutoConfiguration.RefreshProperties());
+            // 生产里由 Spring Cloud 在上下文刷新后发这个事件，刷新器借它拿到 SpringApplication。
+            refresher.onApplicationEvent(new ContextRefreshedWithApplicationEvent(application, new String[0], context));
+            refresher.refreshEnvironment();
+
+            assertThat(System.getProperty(KEY)).isEqualTo(before);
+            assertThat(context.getEnvironment().getPropertySources().contains("fleetDubboSsl")).isFalse();
+        } finally {
+            System.clearProperty("fleet.security.rpc.mode");
+            if (before == null) {
+                System.clearProperty(KEY);
+            } else {
+                System.setProperty(KEY, before);
+            }
+            FleetRpcSecurityEnvironmentPostProcessor.resetJvmStartupModeForTests();
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class EmptyConfiguration {
     }
 
     private FleetRpcSecurityEnvironmentPostProcessor processor() {

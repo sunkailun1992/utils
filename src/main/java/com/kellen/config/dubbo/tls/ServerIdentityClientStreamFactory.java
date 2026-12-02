@@ -48,10 +48,14 @@ public class ServerIdentityClientStreamFactory implements ClientStreamFactory {
         Optional<DubboIdentityBridge.Installed> installed =
                 DubboIdentityBridge.forModel(client.getUrl().getOrDefaultApplicationModel())
                         .filter(candidate -> candidate.startupMode() != RpcSecurityMode.OFF);
+        Optional<ServerExpectationHolder.Pending> pending = ServerExpectationHolder.current();
         if (installed.isEmpty()) {
+            if (DubboIdentityBridge.missingWhileEnabled(client.getUrl().getOrDefaultApplicationModel())) {
+                throw reject(pending.map(ServerExpectationHolder.Pending::interfaceName).orElse(UNKNOWN_SERVICE),
+                        RpcAccessReason.IDENTITY_NOT_READY, Optional.empty());
+            }
             return null;
         }
-        Optional<ServerExpectationHolder.Pending> pending = ServerExpectationHolder.current();
         if (pending.isEmpty()) {
             throw reject(UNKNOWN_SERVICE, RpcAccessReason.NO_EXPECTATION, Optional.empty());
         }

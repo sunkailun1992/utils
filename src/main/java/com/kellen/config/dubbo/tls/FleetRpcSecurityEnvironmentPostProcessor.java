@@ -15,7 +15,9 @@ import org.springframework.core.env.MapPropertySource;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Properties;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 /**
@@ -30,20 +32,53 @@ public class FleetRpcSecurityEnvironmentPostProcessor implements EnvironmentPost
      */
     public static final String PROPERTY_SOURCE = "fleetDubboSsl";
 
+    /**
+     * 本 JVM 第一次运行时的启动模式。Spring Cloud 每次刷新配置都会实例化并重跑全部环境后处理器，那时读到的是刷新后的模式；
+     * 补丁 1 改的是整个 JVM 的系统属性，只能按启动模式做一次（设计：启动时 off 就一直是 off）。
+     */
+    private static final AtomicReference<RpcSecurityMode> JVM_STARTUP_MODE = new AtomicReference<>();
+
     private final Properties system;
 
     private final Supplier<String> probe;
 
+    private final AtomicReference<RpcSecurityMode> startupMode;
+
     /**
-     * 生产用：作用于本 JVM 的系统属性。
+     * 生产用：作用于本 JVM 的系统属性，启动模式记在本 JVM 一份。
      */
     public FleetRpcSecurityEnvironmentPostProcessor() {
-        this(System.getProperties(), NettyEndpointVerificationPatch::probeNetty);
+        this(System.getProperties(), NettyEndpointVerificationPatch::probeNetty, JVM_STARTUP_MODE);
     }
 
     FleetRpcSecurityEnvironmentPostProcessor(Properties system, Supplier<String> probe) {
+        this(system, probe, new AtomicReference<>());
+    }
+
+    FleetRpcSecurityEnvironmentPostProcessor(Properties system, Supplier<String> probe,
+                                             AtomicReference<RpcSecurityMode> startupMode) {
         this.system = system;
         this.probe = probe;
+        this.startupMode = startupMode;
+    }
+
+    /**
+     * 本 JVM 的启动模式（第一次运行时记下）；还没运行过为空（不经 Spring Boot 启动的进程，例如单元测试）。
+     *
+     * @return 启动模式
+     */
+    public static Optional<RpcSecurityMode> jvmStartupMode() {
+        return Optional.ofNullable(JVM_STARTUP_MODE.get());
+    }
+
+    /** 测试用：记下本 JVM 的启动模式。 */
+    static void recordJvmStartupModeForTests(RpcSecurityMode mode) {
+        JVM_STARTUP_MODE.set(mode);
+    }
+
+    /** 测试用：清掉记下的启动模式。 */
+    static void resetJvmStartupModeForTests() {
+        JVM_STARTUP_MODE.set(null);
     }
 
     @Override
@@ -53,12 +88,17 @@ public class FleetRpcSecurityEnvironmentPostProcessor implements EnvironmentPost
 
     @Override
     public void postProcessEnvironment(ConfigurableEnvironment environment, SpringApplication application) {
-        RpcSecurityMode mode = startupMode(environment);
+        RpcSecurityMode configured = startupMode(environment);
+        RpcSecurityMode recorded = startupMode.compareAndExchange(null, configured);
+        boolean first = recorded == null;
+        RpcSecurityMode mode = first ? configured : recorded;
         if (mode == RpcSecurityMode.OFF) {
             return;
         }
-        NettyEndpointVerificationPatch.apply(system);
-        NettyEndpointVerificationPatch.selfCheck(probe);
+        if (first) {
+            NettyEndpointVerificationPatch.apply(system);
+            NettyEndpointVerificationPatch.selfCheck(probe);
+        }
         IdentityFileStore store = new IdentityFileStore(Path.of(required(environment, "fleet.security.identity.directory")),
                 required(environment, "fleet.security.rpc.trust-domain"), required(environment, "spring.application.name"));
         Map<String, Object> ssl = new LinkedHashMap<>();
