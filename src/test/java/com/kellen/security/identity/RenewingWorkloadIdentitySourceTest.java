@@ -1,0 +1,298 @@
+package com.kellen.security.identity;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.slf4j.LoggerFactory;
+
+import java.math.BigInteger;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyPair;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static com.kellen.security.identity.CertificateAuthorityException.Reason.NO_BOOTSTRAP_CREDENTIAL;
+import static com.kellen.security.identity.CertificateAuthorityException.Reason.UNREACHABLE;
+import static com.kellen.security.identity.InvalidWorkloadIdentityException.Reason.EXPIRED;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * 身份来源的续期（设计第一期第 2 节）：寿命过 2/3 加抖动时凭当前证书续期、每次换新密钥；失败每分钟重试并告警；
+ * 证书缺失或已过期时用 AppRole 取证；每分钟按墙上时钟检查一次，Mac 休眠醒来也能及时续上。
+ */
+class RenewingWorkloadIdentitySourceTest {
+
+    private static final Instant T0 = Instant.parse("2026-12-02T00:00:00Z");
+
+    private static final Duration DAY = Duration.ofHours(24);
+
+    private final TestPki pki = TestPki.create("github-dev");
+
+    private final MutableClock clock = new MutableClock(T0);
+
+    private final ManualScheduler scheduler = new ManualScheduler();
+
+    private final SimpleMeterRegistry registry = new SimpleMeterRegistry();
+
+    private final ListAppender<ILoggingEvent> logs = new ListAppender<>();
+
+    private final Logger logger = (Logger) LoggerFactory.getLogger(RenewingWorkloadIdentitySource.class);
+
+    private final FakeAuthority authority = new FakeAuthority();
+
+    @TempDir
+    Path root;
+
+    private IdentityFileStore store;
+
+    @BeforeEach
+    void setUp() {
+        store = new IdentityFileStore(root, "github-dev", "user");
+        pki.writeBundle(store.bundleFile());
+        logs.start();
+        logger.addAppender(logs);
+    }
+
+    @AfterEach
+    void tearDown() {
+        logger.detachAppender(logs);
+    }
+
+    @Test
+    void renewsAtTheScheduledTimeWithANewKeyAndTheSameSans() throws Exception {
+        storeValid(T0);
+        RenewingWorkloadIdentitySource source = source();
+        source.start();
+        WorkloadIdentity old = source.current();
+
+        runUntil(T0.plus(Duration.ofHours(16)).minus(Duration.ofMinutes(1)));
+        assertThat(authority.calls).isEmpty();
+        runUntil(T0.plus(Duration.ofHours(16)));
+
+        assertThat(authority.calls).containsExactly("renew");
+        assertThat(source.current().privateKey()).isNotEqualTo(old.privateKey());
+        assertThat(source.current().id()).isEqualTo(old.id());
+        assertThat(List.copyOf(source.current().leaf().getSubjectAlternativeNames()))
+                .containsExactlyInAnyOrderElementsOf(old.leaf().getSubjectAlternativeNames());
+        assertThat(store.load(id("user")).leaf().getSerialNumber()).isEqualTo(source.current().leaf().getSerialNumber());
+        assertThat(scheduler.periodsMillis()).containsExactly(60_000L);
+        assertThat(counter("cert", "success")).isEqualTo(1);
+    }
+
+    @Test
+    void failedRenewalRetriesEveryMinuteAndWarnsEachTime() {
+        storeValid(T0);
+        // 抖动取一半（36 分钟），重试时剩余寿命仍多于 1/3，记的是 WARN
+        RenewingWorkloadIdentitySource source = source(RenewalScheduleTest.fixed(0.5));
+        source.start();
+        authority.failuresLeft = 2;
+
+        runUntil(T0.plus(Duration.ofHours(16)));
+
+        Instant planned = T0.plus(Duration.ofHours(16)).minus(Duration.ofMinutes(36));
+        assertThat(authority.callTimes).containsExactly(planned, planned.plus(Duration.ofMinutes(1)),
+                planned.plus(Duration.ofMinutes(2)));
+        assertThat(events(Level.WARN)).hasSize(2);
+        assertThat(events(Level.ERROR)).isEmpty();
+        assertThat(counter("cert", "failure")).isEqualTo(2);
+        assertThat(counter("cert", "success")).isEqualTo(1);
+    }
+
+    @Test
+    void errorWhenLessThanAThirdRemainsAndStillFailing() {
+        storeValid(T0);
+        source().start();
+        authority.failuresLeft = Integer.MAX_VALUE;
+
+        runUntil(T0.plus(Duration.ofHours(16)).plus(Duration.ofMinutes(1)));
+
+        assertThat(events(Level.WARN)).hasSize(1);
+        assertThat(events(Level.ERROR)).hasSize(1);
+    }
+
+    @Test
+    void subscribersAreNotifiedAfterTheFilesAreReplaced() {
+        storeValid(T0);
+        RenewingWorkloadIdentitySource source = source();
+        source.start();
+        AtomicReference<BigInteger> seenOnDisk = new AtomicReference<>();
+        source.subscribe(identity -> seenOnDisk.set(store.load(id("user")).leaf().getSerialNumber()));
+
+        runUntil(T0.plus(Duration.ofHours(16)));
+
+        assertThat(seenOnDisk.get()).isEqualTo(source.current().leaf().getSerialNumber());
+    }
+
+    @Test
+    void missingAtStartBootstrapsWithAppRole() {
+        RenewingWorkloadIdentitySource source = source();
+        source.start();
+
+        assertThat(authority.calls).containsExactly("bootstrap");
+        assertThat(Files.exists(store.certificateFile())).isTrue();
+        assertThat(store.load(id("user")).leaf().getSerialNumber()).isEqualTo(source.current().leaf().getSerialNumber());
+        assertThat(counter("approle", "success")).isEqualTo(1);
+    }
+
+    @Test
+    void expiredAtStartBootstrapsWithAppRole() {
+        storeValid(T0.minus(Duration.ofHours(25)));
+        RenewingWorkloadIdentitySource source = source();
+        source.start();
+
+        assertThat(authority.calls).containsExactly("bootstrap");
+        assertThat(source.current().notAfter()).isAfter(T0);
+    }
+
+    @Test
+    void expiredAtStartWithoutBootstrapCredentialFailsWithReason() {
+        storeValid(T0.minus(Duration.ofHours(25)));
+        authority.noCredential = true;
+
+        assertThatThrownBy(() -> source().start()).isInstanceOf(InvalidWorkloadIdentityException.class)
+                .satisfies(e -> {
+                    assertThat(((InvalidWorkloadIdentityException) e).reason()).isEqualTo(EXPIRED);
+                    assertThat(e.getCause()).isInstanceOf(CertificateAuthorityException.class);
+                    assertThat(((CertificateAuthorityException) e.getCause()).reason()).isEqualTo(NO_BOOTSTRAP_CREDENTIAL);
+                });
+    }
+
+    @Test
+    void expiredWhileAsleepFallsBackToAppRole() {
+        storeValid(T0);
+        source().start();
+
+        clock.set(T0.plus(Duration.ofHours(25)));
+        scheduler.tick();
+
+        assertThat(authority.calls).containsExactly("bootstrap");
+        assertThat(counter("approle", "success")).isEqualTo(1);
+    }
+
+    @Test
+    void certificateWithTheWrongIdentityIsDiscarded() {
+        storeValid(T0);
+        RenewingWorkloadIdentitySource source = source();
+        source.start();
+        BigInteger before = source.current().leaf().getSerialNumber();
+        authority.issueFor = "rag";
+
+        runUntil(T0.plus(Duration.ofHours(16)));
+
+        assertThat(source.current().leaf().getSerialNumber()).isEqualTo(before);
+        assertThat(events(Level.WARN)).hasSize(1);
+        authority.issueFor = "user";
+        runUntil(T0.plus(Duration.ofHours(16)).plus(Duration.ofMinutes(1)));
+        assertThat(authority.calls).containsExactly("renew", "renew");
+        assertThat(source.current().leaf().getSerialNumber()).isNotEqualTo(before);
+    }
+
+    @Test
+    void remainingLifetimeIsComputedFromTheClockAtScrape() {
+        storeValid(T0);
+        source().start();
+        assertThat(registry.get("fleet.identity.certificate.remaining").gauge().value()).isEqualTo(DAY.toSeconds());
+
+        clock.advance(Duration.ofHours(1));
+
+        assertThat(registry.get("fleet.identity.certificate.remaining").gauge().value())
+                .isEqualTo(DAY.minus(Duration.ofHours(1)).toSeconds());
+    }
+
+    @Test
+    void closeStopsRenewal() {
+        storeValid(T0);
+        RenewingWorkloadIdentitySource source = source();
+        source.start();
+        source.close();
+
+        runUntil(T0.plus(Duration.ofHours(17)));
+
+        assertThat(authority.calls).isEmpty();
+    }
+
+    private RenewingWorkloadIdentitySource source() {
+        return source(RenewalScheduleTest.fixed(0.0));
+    }
+
+    private RenewingWorkloadIdentitySource source(java.util.random.RandomGenerator random) {
+        return new RenewingWorkloadIdentitySource(store, id("user"), authority, new WorkloadIdentityValidator(), clock,
+                scheduler, random, new IdentityMetrics(registry, clock));
+    }
+
+    private void storeValid(Instant notBefore) {
+        TestPki.IssuedIdentity issued = pki.issue("user", notBefore, notBefore.plus(DAY));
+        store.store(new WorkloadIdentity(id("user"), issued.chain(), issued.privateKey(), List.of(pki.root())));
+    }
+
+    /** 每分钟一拍，直到 {@code target}。 */
+    private void runUntil(Instant target) {
+        while (clock.instant().isBefore(target)) {
+            clock.advance(Duration.ofMinutes(1));
+            scheduler.tick();
+        }
+    }
+
+    private List<ILoggingEvent> events(Level level) {
+        return logs.list.stream().filter(event -> event.getLevel() == level).toList();
+    }
+
+    private double counter(String method, String result) {
+        var counter = registry.find("fleet.identity.renewals").tags("method", method, "result", result).counter();
+        return counter == null ? 0 : counter.count();
+    }
+
+    private static SpiffeId id(String service) {
+        return SpiffeId.forService("github-dev", service);
+    }
+
+    /** 假签发方：用 TestPki 按身份来源给的新密钥出证，可设失败次数、签错身份、没有 AppRole 凭据。 */
+    private final class FakeAuthority implements CertificateAuthorityClient {
+
+        private final List<String> calls = new ArrayList<>();
+
+        private final List<Instant> callTimes = new ArrayList<>();
+
+        private int failuresLeft;
+
+        private boolean noCredential;
+
+        private String issueFor = "user";
+
+        @Override
+        public WorkloadIdentity renew(WorkloadIdentity current, KeyPair next) {
+            return issue("renew", next);
+        }
+
+        @Override
+        public WorkloadIdentity bootstrap(KeyPair next) {
+            if (noCredential) {
+                calls.add("bootstrap");
+                throw new CertificateAuthorityException(NO_BOOTSTRAP_CREDENTIAL, "私有目录里没有 AppRole 凭据");
+            }
+            return issue("bootstrap", next);
+        }
+
+        private WorkloadIdentity issue(String kind, KeyPair next) {
+            calls.add(kind);
+            callTimes.add(clock.instant());
+            if (failuresLeft > 0) {
+                failuresLeft--;
+                throw new CertificateAuthorityException(UNREACHABLE, "OpenBao 不可达");
+            }
+            TestPki.IssuedIdentity issued = pki.issue(issueFor, next, clock.instant(), clock.instant().plus(DAY));
+            return new WorkloadIdentity(id("user"), issued.chain(), next.getPrivate(), List.of(pki.root()));
+        }
+    }
+}

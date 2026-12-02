@@ -150,10 +150,28 @@ public final class TestPki {
      */
     public IssuedIdentity issueWithNames(String commonName, List<String> uris, List<String> dnsNames,
                                          Instant notBefore, Instant notAfter) {
+        return issueWithNames(commonName, uris, dnsNames, notBefore, notAfter, newKeyPair());
+    }
+
+    /**
+     * 用调用方给的密钥对签发服务证书，供假签发方按身份来源生成的新密钥出证。
+     *
+     * @param serviceName 服务名
+     * @param keyPair     密钥对
+     * @param notBefore   生效时间
+     * @param notAfter    到期时间
+     * @return 证书链与私钥
+     */
+    public IssuedIdentity issue(String serviceName, KeyPair keyPair, Instant notBefore, Instant notAfter) {
+        return issueWithNames(serviceName, List.of("spiffe://" + trustDomain + "/" + serviceName),
+                List.of(serviceName + "." + trustDomain + ".internal"), notBefore, notAfter, keyPair);
+    }
+
+    private IssuedIdentity issueWithNames(String commonName, List<String> uris, List<String> dnsNames,
+                                          Instant notBefore, Instant notAfter, KeyPair keys) {
         List<GeneralName> names = new ArrayList<>();
         uris.forEach(uri -> names.add(new GeneralName(GeneralName.uniformResourceIdentifier, uri)));
         dnsNames.forEach(dns -> names.add(new GeneralName(GeneralName.dNSName, dns)));
-        KeyPair keys = newKeyPair();
         X509Certificate leaf = sign(new X500Name("CN=" + commonName), keys, intermediate,
                 intermediateKeys.getPrivate(), notBefore, notAfter, Usage.LEAF,
                 names.isEmpty() ? null : new GeneralNames(names.toArray(GeneralName[]::new)));
