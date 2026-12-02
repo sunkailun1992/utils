@@ -180,9 +180,11 @@ class OpenBaoContainerIT {
         WorkloadIdentity identity = new WorkloadIdentity(SpiffeId.forService("github-dev", "user"), expired.chain(),
                 expired.privateKey(), List.of(PKI.root()));
 
-        // 监听器只请求、不校验客户端证书（生产模板同样如此，AppRole 首登不带客户端证书），过期证书由证书认证拒绝，归“拒绝登录”
+        // 监听器只请求、不校验客户端证书（生产模板同样如此，AppRole 首登不带客户端证书），过期证书由证书认证拒绝；OpenBao 把证书
+        // 校验失败当服务端错误回 500，客户端按 5xx 归为 UNREACHABLE，说明里带 OpenBao 的原话。签不出证书
         assertThatThrownBy(() -> client(store("user", false), "user", settings).renew(identity, CertificateSigningRequests.newKeyPair()))
-                .isInstanceOf(CertificateAuthorityException.class).extracting("reason").isEqualTo(LOGIN_DENIED);
+                .isInstanceOf(CertificateAuthorityException.class).hasMessageContaining("certificate has expired")
+                .extracting("reason").isEqualTo(UNREACHABLE);
     }
 
     @Test

@@ -174,7 +174,24 @@ class OpenBaoCertificateAuthorityClientTest {
                 .isInstanceOf(CertificateAuthorityException.class).extracting("reason").isEqualTo(UNREACHABLE);
         assertThatThrownBy(() -> client().renew(identity(pki.issue("user", Duration.ofHours(24))),
                 CertificateSigningRequests.newKeyPair()))
-                .isInstanceOf(CertificateAuthorityException.class).extracting("reason").isEqualTo(UNREACHABLE);
+                .isInstanceOf(CertificateAuthorityException.class).hasMessageContaining("Vault is sealed")
+                .extracting("reason").isEqualTo(UNREACHABLE);
+    }
+
+    /**
+     * OpenBao 的证书认证把证书校验失败（过期、不链到信任的根）当服务端错误回 500：按 5xx 归类，但说明里要带上 OpenBao 的原话，
+     * 不能只剩“可能还没解封”。
+     */
+    @Test
+    void serverErrorKeepsOpenBaosOwnMessage() throws Exception {
+        openBao.certificateRejectedAsServerError = true;
+
+        assertThatThrownBy(() -> client().renew(identity(pki.issue("user", Duration.ofHours(24))),
+                CertificateSigningRequests.newKeyPair()))
+                .isInstanceOf(CertificateAuthorityException.class)
+                .hasMessageContaining("OpenBao 返回 500")
+                .hasMessageContaining("failed to verify client's certificate: x509: certificate has expired")
+                .extracting("reason").isEqualTo(UNREACHABLE);
     }
 
     /** Spring 的 HTTP 客户端在 DEBUG 下会把请求体写进日志：AppRole 登录体里的 secret_id 不能因此出现在日志里。 */
@@ -306,6 +323,9 @@ class OpenBaoCertificateAuthorityClientTest {
 
         private volatile boolean sealed;
 
+        /** 照 OpenBao 的实际行为：证书认证遇到过期证书回 500，原话是 x509 的校验错误。 */
+        private volatile boolean certificateRejectedAsServerError;
+
         @Override
         public MockResponse dispatch(RecordedRequest request) {
             requests.add(request);
@@ -314,7 +334,9 @@ class OpenBaoCertificateAuthorityClientTest {
                 return error(503, "Vault is sealed");
             }
             return switch (path) {
-                case "/v1/auth/cert/login" -> denyLogin ? error(400, "invalid certificate") : login("t-cert");
+                case "/v1/auth/cert/login" -> certificateRejectedAsServerError
+                        ? error(500, "failed to verify client's certificate: x509: certificate has expired or is not yet valid")
+                        : denyLogin ? error(400, "invalid certificate") : login("t-cert");
                 case "/v1/auth/approle/login" -> denyLogin ? error(400, "invalid role or secret ID") : login("t-approle");
                 case "/v1/pki/sign/user" -> denySign ? error(403, "permission denied") : sign(request);
                 case "/v1/auth/token/revoke-self" -> new MockResponse.Builder().code(204).build();

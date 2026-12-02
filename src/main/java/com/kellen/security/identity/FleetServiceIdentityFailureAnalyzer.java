@@ -39,8 +39,8 @@ class FleetServiceIdentityFailureAnalyzer extends AbstractFailureAnalyzer<Invali
     private static String action(CertificateAuthorityException authority) {
         return switch (authority.reason()) {
             case NO_BOOTSTRAP_CREDENTIAL -> "按交付文档登记：把本服务的 AppRole 凭据写到私有目录的 approle.json（0600），再启动。";
-            case UNREACHABLE -> "查 OpenBao 是否可达：fleet.security.identity.openbao.uri 是否正确、网络与端口是否通、OpenBao 是否已解封；"
-                    + "再确认 AppRole 凭据仍然有效。";
+            case UNREACHABLE -> "先看上面 OpenBao 返回的原话；再查 OpenBao 是否可达：fleet.security.identity.openbao.uri 是否正确、"
+                    + "网络与端口是否通、OpenBao 是否已解封；最后确认 AppRole 凭据仍然有效。";
             case LOGIN_DENIED -> "登录 OpenBao 被拒：AppRole 凭据无效或已吊销，按交付文档重新登记本服务的 secret_id。";
             case SIGN_DENIED -> "OpenBao 拒绝签发：检查本服务的 PKI 角色与签发策略是否已按交付文档配置。";
             case BAD_RESPONSE -> "OpenBao 返回的结果不符合要求：检查挂载点（pki、cert、approle）与本服务 PKI 角色的配置。";

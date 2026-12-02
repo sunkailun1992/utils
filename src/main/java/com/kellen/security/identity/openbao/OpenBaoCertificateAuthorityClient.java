@@ -10,6 +10,7 @@ import com.kellen.security.identity.WorkloadIdentity;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.client.HttpComponentsClientHttpRequestFactory;
+import org.springframework.vault.client.VaultResponses;
 import org.springframework.web.client.HttpStatusCodeException;
 import org.springframework.web.client.RestOperations;
 import org.springframework.vault.authentication.ClientCertificateAuthentication;
@@ -205,8 +206,9 @@ public class OpenBaoCertificateAuthorityClient implements CertificateAuthorityCl
                                                         String what) {
         for (Throwable cause = e; cause != null; cause = cause.getCause()) {
             if (cause instanceof HttpStatusCodeException http && http.getStatusCode().is5xxServerError()) {
-                return new CertificateAuthorityException(UNREACHABLE,
-                        "OpenBao 返回 " + http.getStatusCode().value() + "（可能还没解封或暂不可用）", e);
+                // 503 多是未解封或备用节点；证书认证遇到过期等无效证书时 OpenBao 也回 500，所以把它的原话带上
+                return new CertificateAuthorityException(UNREACHABLE, "OpenBao 返回 " + http.getStatusCode().value() + "："
+                        + VaultResponses.getError(http.getResponseBodyAsString()), e);
             }
             if (cause instanceof ConnectException || cause instanceof SocketTimeoutException
                     || cause instanceof UnknownHostException || cause instanceof SSLException
