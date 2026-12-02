@@ -31,6 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 
@@ -166,6 +167,48 @@ final class RetryFixtures {
         @Override
         public boolean isAvailable() {
             return false;
+        }
+    }
+
+    /**
+     * 复查与失败赛跑的目录：开始时提供方正被移出可用列表、等待复查；第一次列提供方时复查恰好完成（提供方放回），这次却已经
+     * 拿到空列表，之后再列就有提供方。等同目录复查任务恰在“没有可用提供方”抛出与重试判类之间放回提供方。
+     */
+    static final class RecheckRaceDirectory extends AbstractDirectory<Service> {
+
+        private final Invoker<Service> provider;
+
+        private final AtomicBoolean awaitingRecheck = new AtomicBoolean(true);
+
+        RecheckRaceDirectory(URL consumer, Invoker<Service> provider) {
+            super(consumer);
+            this.provider = provider;
+        }
+
+        @Override
+        protected List<Invoker<Service>> doList(
+                SingleRouterChain<Service> routerChain, BitList<Invoker<Service>> invokers, Invocation invocation) {
+            return awaitingRecheck.getAndSet(false) ? List.of() : List.of(provider);
+        }
+
+        @Override
+        public List<Invoker<Service>> getInvokersToReconnect() {
+            return awaitingRecheck.get() ? List.of(provider) : List.of();
+        }
+
+        @Override
+        public List<Invoker<Service>> getAllInvokers() {
+            return List.of(provider);
+        }
+
+        @Override
+        public Class<Service> getInterface() {
+            return Service.class;
+        }
+
+        @Override
+        public boolean isAvailable() {
+            return true;
         }
     }
 

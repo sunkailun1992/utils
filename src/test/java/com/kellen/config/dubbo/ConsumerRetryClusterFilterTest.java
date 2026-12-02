@@ -17,6 +17,7 @@ import org.apache.dubbo.rpc.RpcInvocation;
 import org.apache.dubbo.rpc.StatusRpcException;
 import org.apache.dubbo.rpc.TriRpcStatus;
 import org.apache.dubbo.rpc.cluster.filter.ClusterFilter;
+import org.apache.dubbo.rpc.cluster.filter.DefaultFilterChainBuilder;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.FrameworkModel;
 import org.apache.dubbo.rpc.model.ModuleModel;
@@ -86,6 +87,24 @@ class ConsumerRetryClusterFilterTest {
                 .isInstanceOfSatisfying(RpcException.class,
                         failure -> assertThat(failure.getCode()).isEqualTo(RpcException.NO_INVOKER_AVAILABLE_AFTER_FILTER));
         assertThat(elapsedMillis(start)).isLessThan(500);
+    }
+
+    /**
+     * 目录复查恰在“没有可用提供方”抛出与判类之间把提供方放回：这次尝试开始时就在等复查，仍按未发出重试，而不是当作无提供方
+     * 立即失败（换证书重连的实测里出现过）。
+     */
+    @Test
+    void noProviderWhileARecheckWasPendingIsRetriedEvenIfTheRecheckFinishedMeanwhile() {
+        FakeProvider provider = new FakeProvider(provider(31001));
+        Invoker<Service> chain = new DefaultFilterChainBuilder()
+                .buildInvokerChain(provider, CommonConstants.REFERENCE_FILTER_KEY, CommonConstants.CONSUMER);
+        Invoker<Service> cluster = RetryFixtures.join(
+                new RetryFixtures.RecheckRaceDirectory(consumer().setScopeModel(module), chain));
+
+        Result result = cluster.invoke(RetryFixtures.invocation("write"));
+
+        assertThat(result.getValue()).isEqualTo("ok:write");
+        assertThat(provider.calls()).isEqualTo(1);
     }
 
     @Test

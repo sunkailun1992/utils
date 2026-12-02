@@ -120,6 +120,8 @@ public class ConsumerRetryClusterFilter implements ClusterFilter {
             attachments.setObjectAttachment(CommonConstants.RETRIES_KEY, 0);
             attachments.setObjectAttachment(CommonConstants.TIME_COUNTDOWN_KEY, deadline);
             call.attempts++;
+            // 尝试前先看一次：目录复查可能恰在“没有可用提供方”抛出与下面判类之间把提供方放回，只看事后会误判为无提供方。
+            boolean recheckPendingBefore = awaitingRecheck(invoker);
             RpcException failure;
             Result failedResult = null;
             try {
@@ -141,7 +143,8 @@ public class ConsumerRetryClusterFilter implements ClusterFilter {
             }
             noteDeclaration(call, invocation);
             DubboFailureCategory category = DubboFailureClassifier.classify(failure,
-                    Boolean.TRUE.equals(invocation.get(UnprocessedRequestFilter.NOT_SENT)), awaitingRecheck(invoker));
+                    Boolean.TRUE.equals(invocation.get(UnprocessedRequestFilter.NOT_SENT)),
+                    recheckPendingBefore || awaitingRecheck(invoker));
             call.noteFailure(category, failure);
             String giveUpReason = null;
             if (category == DubboFailureCategory.SENT_TRANSIENT) {
