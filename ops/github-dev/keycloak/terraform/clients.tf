@@ -148,6 +148,51 @@ resource "keycloak_openid_client_service_account_role" "user_admin_view_users" {
   role                    = "view-users"
 }
 
+# OpenBao 管理界面：维护者用浏览器或 bao login -method=oidc 经本域登录，openbao-admin 组的成员拿 admin 策略。
+# 机密客户端、只开授权码；OpenBao 2.7.3 授权码登录总带 S256 PKCE（path_oidc.go），按 RFC 9700 强制要求。
+# 回调：NAS 上的 OpenBao 界面与命令行本机回调（OpenBao 文档的 localhost:8250 约定）。
+resource "keycloak_openid_client" "openbao" {
+  realm_id                     = keycloak_realm.github_dev.id
+  client_id                    = "github-openbao"
+  name                         = "OpenBao 管理界面（维护者登录）"
+  access_type                  = "CONFIDENTIAL"
+  standard_flow_enabled        = true
+  implicit_flow_enabled        = false
+  direct_access_grants_enabled = false
+  service_accounts_enabled     = false
+  pkce_code_challenge_method   = "S256"
+  valid_redirect_uris          = ["${var.openbao_url}/ui/vault/auth/oidc/oidc/callback", "http://localhost:8250/oidc/callback"]
+  web_origins                  = []
+  frontchannel_logout_enabled  = false
+  full_scope_allowed           = false
+}
+
+# OpenBao 的登录角色按 preferred_username 认人（profile），不需要邮箱、角色与跨域。
+resource "keycloak_client_scope_assignments" "openbao" {
+  realm_id        = keycloak_realm.github_dev.id
+  client_id       = keycloak_openid_client.openbao.id
+  default_scopes  = ["basic", "acr", "profile"]
+  optional_scopes = []
+}
+
+# 组成员写进 ID 令牌的 groups（不带路径），OpenBao 按它把 openbao-admin 映射到外部组；访问令牌不带。
+resource "keycloak_openid_group_membership_protocol_mapper" "openbao_groups" {
+  realm_id            = keycloak_realm.github_dev.id
+  client_id           = keycloak_openid_client.openbao.id
+  name                = "groups"
+  claim_name          = "groups"
+  full_path           = false
+  add_to_id_token     = true
+  add_to_access_token = false
+  add_to_userinfo     = true
+}
+
+# OpenBao 管理员组。成员由维护者在 Keycloak 管理台加入，不归 Terraform 管（账号由 user 服务建）。
+resource "keycloak_group" "openbao_admin" {
+  realm_id = keycloak_realm.github_dev.id
+  name     = "openbao-admin"
+}
+
 # 只作受众的资源方：不开任何登录流程。
 resource "keycloak_openid_client" "ai_agent" {
   realm_id    = keycloak_realm.github_dev.id

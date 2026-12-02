@@ -6,7 +6,7 @@
 |---|---|
 | `realm.tf` | `github-dev` 域：令牌与会话时长、不轮换刷新令牌、zh-CN、暴力破解防护、密码策略 |
 | `scopes.tf` | `github-api` 作用域：受众 `github-api` 与 `github-ai`，用户属性 `user_id` 映射为令牌声明 |
-| `clients.tf` | 网关 BFF、ai（令牌交换）、rag 与 prometheus（客户端凭证）、user-admin（账号管理），以及只作受众的 ai-agent、rag-engine、mcp |
+| `clients.tf` | 网关 BFF、ai（令牌交换）、rag 与 prometheus（客户端凭证）、user-admin（账号管理）、openbao（维护者登录 OpenBao，带 openbao-admin 组与 groups 声明），以及只作受众的 ai-agent、rag-engine、mcp |
 | `user_profile.tf` | 用户档案：保留 Keycloak 缺省的四个属性（都选填；`username` 与 `firstName` 以 user 服务为准，只许管理员修改），声明 `user_id`（只许管理员查看与修改；Keycloak 24 起未声明的属性会被丢弃） |
 | `master.tf` | master 域的 `terraform-admin` 服务账号与人工管理员 `kellen-admin` |
 | `outputs.tf` | 签发方地址；客户端密钥（sensitive，只写入本机私有 env） |

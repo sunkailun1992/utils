@@ -1,0 +1,35 @@
+# OpenBao 服务端配置（个人 GitHub 服务身份第一期，设计第一期第 2 节）。部署时渲染到 NAS 编排目录的 openbao/config/openbao.hcl，
+# 与同目录的一个监听文件（首次启动 listener-bootstrap.hcl，第 4 步起 listener-tls.hcl）一起由 -config=/openbao/config 读取。
+# 本文件不含任何私有值；占位 __SEAL_KEY_ID__ 渲染为封印密钥编号（例如 20261202-1）。
+
+# 存储：NAS 上已有的 PostgreSQL（库与同名属主角色 github_dev_openbao，缺表时 OpenBao 自动建表）。
+# 连接串含口令，只由环境变量 BAO_PG_CONNECTION_URL 给出（NAS 上 0600 的 openbao.env），这里不写 connection_url。单节点，不开 HA。
+storage "postgresql" {
+  ha_enabled = "false"
+}
+
+# 封印：static，重启后无人值守自动解封（与主流的差距见设计“已知边界”）。32 字节 AES-256-GCM 密钥以 file:// 给出，
+# 只在 NAS 的封印目录（0600，属主为容器用户）与两份离线副本里。换钥：旧钥移到 previous_key_id 与 previous_key，新钥写进 current_*。
+seal "static" {
+  current_key_id = "__SEAL_KEY_ID__"
+  current_key    = "file:///openbao/seal/__SEAL_KEY_ID__.key"
+}
+
+# 审计：声明式文件审计（OpenBao 2.x 默认不许用 API 建审计设备）。敏感字段按 HMAC 记录；文件 0600；
+# 轮转日志后给 bao 进程发 SIGHUP 重开文件。
+audit "file" "file" {
+  description = "File audit log; sensitive values are HMAC-hashed."
+  options {
+    file_path = "/openbao/audit/audit.log"
+    mode      = "0600"
+  }
+}
+
+# 管理界面：维护者经 Keycloak（OIDC）登录。
+ui = true
+
+# 插件目录：只读挂载，不放第三方插件。
+plugin_directory = "/openbao/plugins"
+
+# 对外地址：管理端与各服务按 TLS 服务器名 openbao.github-dev.internal 访问 NAS 的 18200 端口。
+api_addr = "https://openbao.github-dev.internal:18200"

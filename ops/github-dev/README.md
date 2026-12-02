@@ -108,3 +108,7 @@ python3 ops/github-dev/scripts/start_service.py user
 ## Keycloak（第5阶段）
 
 NAS 上的 `orb-keycloak`（26.8.2，HTTPS 18443，mkcert 证书）负责统一登录；域配置在 `keycloak/terraform/`（官方 Terraform Provider），运行方法与注意事项见该目录 README。镜像在 NAS 连不上镜像仓库时，由 Mac 上的 crane 按摘要下载后 `docker load` 导入。
+
+## OpenBao（服务身份第一期）
+
+NAS 上的 `orb-openbao`（2.7.3）给 8 个 Dubbo 服务签发 SPIFFE 证书，18200 给各服务与工具用（证书由 `orb-openbao-agent` 自动续签），18210 是维护者浏览器用的网页界面（mkcert 证书）；部署、Terraform、管理登录、证书续签与恢复见 `openbao/README.md`。Keycloak 的 `github-openbao` 客户端与 `openbao-admin` 组在 `keycloak/terraform/clients.tf`。

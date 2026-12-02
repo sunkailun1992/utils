@@ -13,5 +13,6 @@ output "client_secrets" {
     prometheus      = keycloak_openid_client.prometheus.client_secret
     user_admin      = keycloak_openid_client.user_admin.client_secret
     terraform_admin = keycloak_openid_client.terraform_admin.client_secret
+    openbao         = keycloak_openid_client.openbao.client_secret
   }
 }

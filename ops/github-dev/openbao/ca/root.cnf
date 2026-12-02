@@ -1,0 +1,15 @@
+# 离线根 CA（个人 GitHub 服务身份第一期）：维护者在自己的终端里用 openssl@3 生成根私钥（EC P-256，口令加密）与根证书（10 年）。
+# 根只给中间 CA 签名；私钥不进 Git、不上 NAS，存 1Password 与外盘的 AES-256 加密映像，口令只存 1Password。用法见 ../README.md。
+[ req ]
+distinguished_name = dn
+prompt             = no
+x509_extensions    = v3_root
+
+[ dn ]
+CN = github-dev Root CA
+
+[ v3_root ]
+basicConstraints       = critical, CA:TRUE
+keyUsage               = critical, keyCertSign, cRLSign
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid:always

@@ -1,0 +1,9 @@
+# 离线根给 OpenBao 中间 CA 签名用的扩展（openssl x509 -req -extfile 本文件 -extensions v3_intermediate）。
+# pathlen:0：中间 CA 只签终端证书；名字约束把它签出的名字限在信任域：DNS 名在 github-dev.internal 之下，
+# URI（SPIFFE ID）的主机必须是 github-dev（JDK PKIX 会执行单标签 URI 约束，见第一期 Task 1）。
+[ v3_intermediate ]
+basicConstraints       = critical, CA:TRUE, pathlen:0
+keyUsage               = critical, keyCertSign, cRLSign
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid:always
+nameConstraints        = critical, permitted;DNS:github-dev.internal, permitted;URI:github-dev

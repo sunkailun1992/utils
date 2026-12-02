@@ -3,6 +3,11 @@ variable "keycloak_url" {
   type        = string
 }
 
+variable "openbao_url" {
+  description = "OpenBao 对外地址（https://<NAS主机>:18200），来自本机私有 env；用于 OpenBao 登录回调"
+  type        = string
+}
+
 variable "root_ca_file" {
   description = "mkcert 根证书路径（mkcert -CAROOT 下的 rootCA.pem）"
   type        = string

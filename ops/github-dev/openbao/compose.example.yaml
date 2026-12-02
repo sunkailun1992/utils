@@ -1,0 +1,78 @@
+# OpenBao 与证书代理（个人 GitHub 服务身份第一期）。NAS 上的完整编排是私有的，这里是其中 services 下这两段的原样；
+# 部署、恢复与证书重签见 README。目录都在编排目录的 openbao/ 下：config（服务端配置）、seal（封印密钥）、tls（18200 的证书，
+# 只有 Agent 写）、tls-ui（18210 的 mkcert 证书）、audit（审计日志）、plugins、agent/config 与 agent/auth（Agent 的配置与 AppRole 凭据）；
+# 数据库连接串只在 openbao/openbao.env（0600）。
+services:
+  # OpenBao 2.7.3：服务身份签发方。镜像清单摘要 sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9，
+  # linux/amd64 镜像 ID sha256:2c755623159d92d5…；NAS 拉不到 Docker Hub，在 Mac 上用 crane 按摘要下载、docker load 后核对 ID 并打标签，所以 pull_policy: never。
+  # 18200：各服务与工具用，服务器证书带 spiffe://github-dev/openbao 与 openbao.github-dev.internal（30 天，orb-openbao-agent 续签后 SIGHUP 重读）。
+  # 18210：维护者浏览器用的网页界面，mkcert 证书（Chrome 不认 18200 那张带 URI SAN 的证书）。
+  orb-openbao:
+    image: openbao/openbao:2.7.3
+    pull_policy: never
+    container_name: orb-openbao
+    restart: unless-stopped
+    mem_limit: 512m
+    depends_on:
+      orb-postgres:
+        condition: service_healthy
+    command: ["server"]
+    ports:
+      - "18200:8200"
+      - "18210:8210"
+    env_file:
+      - ./openbao/openbao.env
+    environment:
+      SKIP_CHOWN: "true"
+      BAO_ADDR: "https://127.0.0.1:8200"
+      BAO_CACERT: /openbao/tls/ca.pem
+      BAO_TLS_SERVER_NAME: openbao.github-dev.internal
+      TZ: Asia/Singapore
+    volumes:
+      - ./openbao/config:/openbao/config:ro
+      - ./openbao/seal:/openbao/seal:ro
+      - ./openbao/tls:/openbao/tls:ro
+      - ./openbao/tls-ui:/openbao/tls-ui:ro
+      - ./openbao/audit:/openbao/audit
+      - ./openbao/plugins:/openbao/plugins:ro
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "bao", "status"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # orb-openbao-agent：AppRole 角色 openbao 登录，按 openbao/agent/config/agent.hcl 续签 18200 的服务器证书；
+  # 与 OpenBao 共用进程命名空间，续好后给 PID 1（OpenBao 容器的 dumb-init，转给 bao server）发 SIGHUP。只有它能写 tls 目录。
+  orb-openbao-agent:
+    image: openbao/openbao:2.7.3
+    pull_policy: never
+    container_name: orb-openbao-agent
+    restart: unless-stopped
+    mem_limit: 128m
+    pid: "service:orb-openbao"
+    depends_on:
+      orb-openbao:
+        condition: service_healthy
+    command: ["agent", "-config=/openbao/agent/config/agent.hcl"]
+    environment:
+      SKIP_CHOWN: "true"
+      TZ: Asia/Singapore
+    volumes:
+      - ./openbao/agent/config:/openbao/agent/config:ro
+      - ./openbao/agent/auth:/openbao/agent/auth:ro
+      - ./openbao/tls:/openbao/tls
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

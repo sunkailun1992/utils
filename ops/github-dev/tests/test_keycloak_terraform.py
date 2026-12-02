@@ -50,9 +50,36 @@ class KeycloakTerraformTests(unittest.TestCase):
         ids = {attr(b, 'client_id').strip('"') for b in blocks('keycloak_openid_client').values()
                if 'keycloak_realm.github_dev.id' in b}
         self.assertEqual(ids, {'github-gateway', 'github-ai', 'github-rag', 'github-prometheus', 'github-user-admin',
-                               'github-ai-agent', 'github-rag-engine', 'github-mcp'})
+                               'github-ai-agent', 'github-rag-engine', 'github-mcp', 'github-openbao'})
         names = {attr(b, 'name').strip('"') for b in blocks('keycloak_openid_client_scope').values()}
         self.assertIn('github-api', names)
+
+    def test_openbao_admin_login_client(self):
+        """服务身份第一期：维护者用浏览器经 Keycloak 登录 OpenBao，组 openbao-admin 的成员拿 admin 策略。"""
+        client = blocks('keycloak_openid_client')['openbao']
+        self.assertEqual(attr(client, 'client_id'), '"github-openbao"')
+        self.assertEqual(attr(client, 'access_type'), '"CONFIDENTIAL"')
+        self.assertEqual(attr(client, 'standard_flow_enabled'), 'true')
+        self.assertEqual(attr(client, 'direct_access_grants_enabled'), 'false')
+        self.assertEqual(attr(client, 'implicit_flow_enabled'), 'false')
+        self.assertEqual(attr(client, 'service_accounts_enabled'), 'false')
+        # OpenBao 2.7.3 的授权码登录总带 S256 PKCE（path_oidc.go createOIDCRequest），按 RFC 9700 强制要求
+        self.assertEqual(attr(client, 'pkce_code_challenge_method'), '"S256"')
+        self.assertEqual(attr(client, 'full_scope_allowed'), 'false')
+        self.assertEqual(attr(client, 'valid_redirect_uris'),
+                         '["${var.openbao_url}/ui/vault/auth/oidc/oidc/callback", "http://localhost:8250/oidc/callback"]')
+        mapper = blocks('keycloak_openid_group_membership_protocol_mapper')['openbao_groups']
+        self.assertEqual(attr(mapper, 'claim_name'), '"groups"')
+        self.assertEqual(attr(mapper, 'full_path'), 'false')
+        self.assertEqual(attr(mapper, 'add_to_id_token'), 'true')
+        self.assertEqual(attr(mapper, 'add_to_access_token'), 'false')
+        group = blocks('keycloak_group')['openbao_admin']
+        self.assertEqual(attr(group, 'name'), '"openbao-admin"')
+        scopes = blocks('keycloak_client_scope_assignments')['openbao']
+        self.assertEqual(attr(scopes, 'default_scopes'), '["basic", "acr", "profile"]')
+        self.assertEqual(attr(scopes, 'optional_scopes'), '[]')
+        self.assertRegex((TF / 'outputs.tf').read_text(encoding='utf-8'),
+                         r'(?m)^\s*openbao\s*=\s*keycloak_openid_client\.openbao\.client_secret$')
 
     def test_realm_settings(self):
         realm = blocks('keycloak_realm')['github_dev']

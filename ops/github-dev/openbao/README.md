@@ -1,0 +1,105 @@
+# OpenBao（服务身份签发方）
+
+个人 GitHub 服务身份第一期（2026-12-02 部署）：NAS 上的 OpenBao 2.7.3（`orb-openbao`）给 8 个 Dubbo 服务签发 SPIFFE X.509 证书（`spiffe://github-dev/<服务名>`，24 小时），各服务凭当前证书续期，证书缺失或过期时用 AppRole 取证（utils 2.1.3 起的服务身份模块）。设计见 kellen-workspace `docs/superpowers/specs/2026-12-01-dubbo-service-identity-and-user-context-design.md` 第一期，实施见同仓库计划 `2026-12-01-phase1-service-identity-dubbo-mtls.md` 的 Task 13。
+
+| 宿主端口 | 给谁用 | 证书 |
+|---|---|---|
+| 18200 | 各服务、Terraform、私有工具 | 中间 CA 签，身份 `spiffe://github-dev/openbao`、DNS `openbao.github-dev.internal`，30 天，由 `orb-openbao-agent` 自动续签；按身份或服务器名、用离线根校验 |
+| 18210 | 维护者的浏览器（网页界面 `/ui`） | 维护者本机 mkcert 签（NAS 地址与 `openbao.github-dev.internal`），约 2 年 3 个月手工重签一次 |
+
+18200 的证书带 URI SAN，而中间 CA 的名字约束里有 URI。Chrome 的证书校验器（BoringSSL `pki/name_constraints.cc`）不支持 URI 名字约束，遇到这种叶子证书会整张拒绝，所以浏览器另走 18210。Java、Go、OpenSSL 都支持 URI 名字约束，不受影响。
+
+## 文件
+
+| 路径 | 内容 |
+|---|---|
+| `config/openbao.hcl.template` | 服务端配置：PostgreSQL 存储（连接串走环境变量 `BAO_PG_CONNECTION_URL`）、静态封印（密钥文件）、声明式文件审计、网页界面；把 `__SEAL_KEY_ID__` 换成封印密钥编号后，放到 NAS 的 `openbao/config/openbao.hcl` |
+| `config/listener-bootstrap.hcl` | 首次启动（初始化、生成中间 CA 请求）用，只在容器回环地址开明文；有了 18200 的证书后删掉 |
+| `config/listener-tls.hcl` | 18200（容器 8200）：读 Agent 写的 `tls/server.pem` 与 `server.key`；请求客户端证书但不在 TLS 层校验，交给证书认证 |
+| `config/listener-ui.hcl` | 18210（容器 8210）：读 `tls-ui/` 的 mkcert 证书，不请求客户端证书 |
+| `ca/root.cnf`、`ca/intermediate-ext.cnf` | 离线根证书，以及根给中间 CA 签名用的扩展（`pathlen:0`；名字约束 DNS `github-dev.internal`、URI `github-dev`） |
+| `agent/agent.hcl` | `orb-openbao-agent`：AppRole 角色 `openbao` 登录，用 `pkiCert` 续签 18200 的证书，续好后给 OpenBao 发 SIGHUP |
+| `compose.example.yaml` | NAS 私有编排里 `orb-openbao` 与 `orb-openbao-agent` 两段的原样 |
+| `terraform/` | PKI 挂载与自动清理、9 个签发角色（8 个服务与 `openbao`）、证书认证与 AppRole 的角色、维护者 OIDC 登录、策略 |
+
+私有值都不进 Git：NAS 地址、数据库连接串（`openbao/openbao.env`，0600）、封印密钥、恢复密钥、AppRole 凭据、根私钥与口令。
+
+## NAS 上的目录（编排目录下的 `openbao/`）
+
+| 目录 | 属主与权限 | 内容 |
+|---|---|---|
+| `config` | 0:1000 0750，文件 0640 | `openbao.hcl`、`listener-tls.hcl`、`listener-ui.hcl` |
+| `seal` | 100:1000 0700 | 封印密钥 `<编号>.key`（32 字节，0600） |
+| `tls` | 100:1000 0750 | `ca.pem`（离线根）；`server.pem`、`server.key`、`agent-cache.pem` 由 Agent 写 |
+| `tls-ui` | 100:1000 0750 | `ui.pem`、`ui.key`（0600） |
+| `audit` | 100:1000 0700 | 审计日志 |
+| `agent/config` | 0:1000 0750 | `agent.hcl`（0640） |
+| `agent/auth` | 100:1000 0700 | `role_id`、`secret_id`（0600） |
+| `plugins` | 0:0 0755 | 空 |
+
+NAS 上的免密 sudo 只放行 docker，文件操作用临时容器做。从 Mac 打包要设 `COPYFILE_DISABLE=1`，否则 `._*` 文件会进配置目录，OpenBao 起不来。
+
+## 新环境部署
+
+按顺序做。要口令的步骤由维护者在自己的终端里做，执行者不经手口令。
+
+1. **镜像**：NAS 拉不到 Docker Hub 时，在 Mac 上用 crane 按清单摘要下载 linux/amd64 镜像，NAS 上 `docker load`，核对镜像 ID 后打标签 `openbao/openbao:2.7.3`（编排里 `pull_policy: never`）。
+2. **数据库与封印密钥**：建库 `github_dev_openbao` 与同名属主角色（OpenBao 首次启动自动建表），连接串写进 `openbao/openbao.env`（一行 `BAO_PG_CONNECTION_URL=…`，0600）。封印密钥是 32 字节随机数，写进 `seal/<编号>.key`；模板里的 `__SEAL_KEY_ID__` 换成同一个编号。
+3. **首次启动与初始化**：配置目录放 `openbao.hcl` 与 `listener-bootstrap.hcl`，编排先不映射端口。在容器里 `bao operator init`（恢复密钥 5 份、门限 3），输出只写进 NAS 卷里的 0600 文件。静态封印会自动解封，恢复密钥只在 `generate-root`、`rekey` 时用。
+4. **离线根与中间 CA**：容器里先 `bao secrets enable -max-lease-ttl=43800h pki`，再用 `pki/intermediate/generate/internal`（EC P-256，私钥不出库）取 CSR。然后维护者在自己的终端里用 openssl@3：
+
+   ```bash
+   openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -aes-256-cbc -out root-ca.key
+   openssl req -new -x509 -config root.cnf -key root-ca.key -sha256 -days 3652 -out root-ca.pem
+   openssl x509 -req -in intermediate.csr -CA root-ca.pem -CAkey root-ca.key -CAcreateserial \
+     -extfile intermediate-ext.cnf -extensions v3_intermediate -sha256 -days 1826 -out intermediate.pem
+   openssl verify -CAfile root-ca.pem intermediate.pem
+   ```
+
+   签好后用 `pki/intermediate/set-signed` 导入“中间 CA + 根”，把中间 CA 设为缺省签发者，并设 `leaf_not_after_behavior=err`。根私钥、初始化输出、封印密钥各存一份到 1Password 和外盘的 AES-256 加密映像（核对 SHA-256），然后删掉本机副本。
+5. **18200 的证书**：建 `openbao` 角色，用 `pki/issue/openbao` 签首张服务器证书写进 `tls/`。配置目录换上 `listener-tls.hcl`、删掉 `listener-bootstrap.hcl`，编排映射 18200 后重建容器。
+6. **Terraform 与管理登录**（见下一节）：
+   - Keycloak 先用 `kc_terraform.py` 建 `github-openbao` 客户端与 `openbao-admin` 组，再 `export-secrets`。
+   - OpenBao 首次用 root token apply：接管 pki 挂载与 `openbao` 角色，建其余配置。
+   - `bao_terraform.py store-terraform-secret` 存 Terraform 专用 AppRole 的凭据。
+   - 维护者加进 `openbao-admin` 组后，用 `check-oidc-admin` 核对管理登录。
+   - `revoke-root` 吊销 root token，再删掉 NAS 上的初始化输出。
+7. **Agent 与浏览器端口**：
+   - `agent/agent.hcl` 放进 `agent/config/`。Agent 的 `role_id`、`secret_id` 用管理令牌在 NAS 的临时容器（`orb_env_default` 网络、uid 100）里生成，直接写进 `agent/auth/`，不经过本机。
+   - 在 Mac 上用 mkcert 签浏览器端口的证书，放进 `tls-ui/` 后删掉本机副本：
+
+     ```bash
+     mkcert -ecdsa -cert-file ui.pem -key-file ui.key <NAS 地址> openbao.github-dev.internal
+     ```
+
+   - `listener-ui.hcl` 放进配置目录。
+   - 编排换成 `compose.example.yaml` 的两段，先 `up -d --no-deps orb-openbao`，等它 healthy 后再 `up -d --no-deps orb-openbao-agent`。
+
+## Terraform
+
+不在本目录直接跑 `terraform`，用本机私有工具 `~/.config/kellen-github/tools/bao_terraform.py`。它从私有 env 组装 `VAULT_ADDR`（`https://<NAS>:18200`）、`VAULT_CACERT`（离线根）、`VAULT_TLS_SERVER_NAME=openbao.github-dev.internal` 与 `TF_VAR_*`，只对本进程把 `NO_PROXY` 设为 NAS 主机，状态放在 `~/.config/kellen-github/phase1/openbao-terraform/`（0700）。
+
+- `python3 -I bao_terraform.py init`、`plan -detailed-exitcode`（0 为无差异）、`apply`：用 Terraform 专用的 AppRole `terraform` 登录（令牌 30 分钟，只能管配置，不能生成 AppRole 的 `secret_id`）。
+- `check-terraform`：只读核对这个 AppRole。
+- `check-oidc-admin`：维护者经 Keycloak 登录（与 `bao login -method=oidc` 相同的本机回调 `http://localhost:8250/oidc/callback`，浏览器只打开 Keycloak 登录页），核对拿到 `admin` 后吊销令牌。登记工具与 Agent 的凭据也用这条管理登录。
+- PKI 角色的写入是整份覆盖。改角色只改 Terraform，不要用 `bao write` 改单个参数。
+- `pki` 挂载设了 `prevent_destroy`：中间 CA 私钥只在这个挂载里，重建就得重做离线仪式。
+- 审计设备写在 `openbao.hcl` 里。OpenBao 2.x 用接口建审计设备要开 `unsafe_allow_api_audit_creation`，这里不开。
+
+## 管理入口
+
+- 网页界面：浏览器打开 `https://<NAS>:18210/ui`，登录方式选 OIDC、角色留空（缺省 `admin`），在弹出的 Keycloak 窗口里登录。Keycloak `github-dev` 域 `openbao-admin` 组的成员拿 `admin` 策略。
+- 脚本：`bao_terraform.py` 的管理登录（同上）；Terraform 用 `terraform` AppRole。
+- root token 已吊销。紧急时用恢复密钥（1Password 与外盘加密映像）在容器里 `bao operator generate-root` 临时生成一个，用完立即吊销。
+
+## 证书续签与恢复
+
+- **18200**：Agent 用 `pkiCert` 以 `tls/agent-cache.pem` 为缓存，在证书寿命的后段自动重签。它写好 `server.pem`（叶子在前、中间 CA 在后）与 `server.key` 后，给 PID 1 发 SIGHUP（PID 1 是 OpenBao 容器的 dumb-init，会转给 `bao server`），OpenBao 不重启。
+  - 看续签：`docker logs orb-openbao-agent`。
+  - 看序列号与到期：`openssl s_client -connect <NAS>:18200 -servername openbao.github-dev.internal -CAfile <离线根>`。
+- **18210**：mkcert 证书到期前，在 Mac 上用上面的命令重签，放进 `tls-ui/` 后执行 `docker kill --signal=HUP orb-openbao`。
+- **重建 orb-openbao 后**：Agent 和它共用进程命名空间，指向的还是旧容器，会停下且起不来（日志报 `failed to join PID namespace: No such container`）。接着执行 `up -d --no-deps orb-openbao-agent`，compose 发现引用的容器变了，会自己重建 Agent（12-02 实测）。Agent 从缓存取回证书，不会重签。
+- **18200 的证书丢了或过期了**：Agent 是按 18200 的证书校验 OpenBao 的，这时续不上。恢复步骤：
+  1. 维护者从 18210 的网页界面登录，用 `pki` 的 `openbao` 角色签一张证书（身份与 DNS 名同上）。
+  2. 把证书和私钥写进 `tls/server.pem`（叶子在前）与 `server.key`，然后 SIGHUP。
+  3. 删掉 `tls/agent-cache.pem`，重启 Agent。
