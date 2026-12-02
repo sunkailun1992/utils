@@ -61,8 +61,7 @@ NAS 上的免密 sudo 只放行 docker，文件操作用临时容器做。从 Ma
 6. **Terraform 与管理登录**（见下一节）：
    - Keycloak 先用 `kc_terraform.py` 建 `github-openbao` 客户端与 `openbao-admin` 组，再 `export-secrets`。
    - OpenBao 首次用 root token apply：接管 pki 挂载与 `openbao` 角色，建其余配置。
-   - `bao_terraform.py store-terraform-secret` 存 Terraform 专用 AppRole 的凭据。
-   - 维护者加进 `openbao-admin` 组后，用 `check-oidc-admin` 核对管理登录。
+   - 维护者加进 `openbao-admin` 组后，用 `check-oidc-admin` 核对管理登录。此后 Terraform 一律用这条管理登录运行，不留专用的长期凭据。
    - `revoke-root` 吊销 root token，再删掉 NAS 上的初始化输出。
 7. **Agent 与浏览器端口**：
    - `agent/agent.hcl` 放进 `agent/config/`。Agent 的 `role_id`、`secret_id` 用管理令牌在 NAS 的临时容器（`orb_env_default` 网络、uid 100）里生成，直接写进 `agent/auth/`，不经过本机。
@@ -79,17 +78,18 @@ NAS 上的免密 sudo 只放行 docker，文件操作用临时容器做。从 Ma
 
 不在本目录直接跑 `terraform`，用本机私有工具 `~/.config/kellen-github/tools/bao_terraform.py`。它从私有 env 组装 `VAULT_ADDR`（`https://<NAS>:18200`）、`VAULT_CACERT`（离线根）、`VAULT_TLS_SERVER_NAME=openbao.github-dev.internal` 与 `TF_VAR_*`，只对本进程把 `NO_PROXY` 设为 NAS 主机，状态放在 `~/.config/kellen-github/phase1/openbao-terraform/`（0700）。
 
-- `python3 -I bao_terraform.py init`、`plan -detailed-exitcode`（0 为无差异）、`apply`：用 Terraform 专用的 AppRole `terraform` 登录（令牌 30 分钟，只能管配置，不能生成 AppRole 的 `secret_id`）。
-- `check-terraform`：只读核对这个 AppRole。
-- `check-oidc-admin`：维护者经 Keycloak 登录（与 `bao login -method=oidc` 相同的本机回调 `http://localhost:8250/oidc/callback`，浏览器只打开 Keycloak 登录页），核对拿到 `admin` 后吊销令牌。登记工具与 Agent 的凭据也用这条管理登录。
+- `python3 -I bao_terraform.py init`、`plan -detailed-exitcode`（0 为无差异）、`apply`：每次运行先经 Keycloak 管理登录（同下一条），令牌只在工具进程内存里，跑完吊销。
+  - 管理登录拿的是 `admin` 策略：能改策略与认证方式，就等同管理员。所以不留 Terraform 专用的长期凭据。
+  - 2026-12-02 补审后删掉了原来的 AppRole `terraform`：它能写策略、认证方式与整个 `pki/*`（可签任意服务身份），`secret_id` 又永不过期，实际是一份长期有效的管理员凭据。
+- `check-oidc-admin`：维护者经 Keycloak 登录（与 `bao login -method=oidc` 相同的本机回调 `http://localhost:8250/oidc/callback`，浏览器只在后台打开 Keycloak 登录页），核对拿到 `admin` 后吊销令牌。登记工具与 Agent 的凭据也用这条管理登录。
 - PKI 角色的写入是整份覆盖。改角色只改 Terraform，不要用 `bao write` 改单个参数。
 - `pki` 挂载设了 `prevent_destroy`：中间 CA 私钥只在这个挂载里，重建就得重做离线仪式。
 - 审计设备写在 `openbao.hcl` 里。OpenBao 2.x 用接口建审计设备要开 `unsafe_allow_api_audit_creation`，这里不开。
 
 ## 管理入口
 
-- 网页界面：浏览器打开 `https://<NAS>:18210/ui`，登录方式选 OIDC、角色留空（缺省 `admin`），在弹出的 Keycloak 窗口里登录。Keycloak `github-dev` 域 `openbao-admin` 组的成员拿 `admin` 策略。
-- 脚本：`bao_terraform.py` 的管理登录（同上）；Terraform 用 `terraform` AppRole。
+- 网页界面：浏览器打开 `https://<NAS>:18210/ui`，登录方式选 OIDC、角色留空（缺省 `admin`），在弹出的 Keycloak 窗口里登录。只有 Keycloak `github-dev` 域 `openbao-admin` 组的成员能登录（`bound_claims`），拿 `admin` 策略；域里其余账号（含业务用户）登录即被拒。
+- 脚本：`bao_terraform.py`、`bao_enroll.py` 都用管理登录（同上）。
 - root token 已吊销。紧急时用恢复密钥（1Password 与外盘加密映像）在容器里 `bao operator generate-root` 临时生成一个，用完立即吊销。
 
 ## 服务登记与作废
@@ -101,7 +101,10 @@ NAS 上的免密 sudo 只放行 docker，文件操作用临时容器做。从 Ma
   - 用新凭据登录核对一次，再作废该服务其余的 `secret_id`，每个服务只留一份有效凭据。
   - 同时把离线根写成 `github-dev/bundle.pem`，输出根证书 DER 的 SHA-256，也就是各服务的 `FLEET_SECURITY_IDENTITY_BUNDLE_SHA256`。
   - 私有目录可以用 `FLEET_SECURITY_IDENTITY_DIRECTORY` 覆盖，各服务读的也是它。
-- `--revoke <服务名>...`：作废该服务的全部 `secret_id`，删掉本机的 `approle.json`。已签出的证书仍有效到期（24 小时）；要退役一个身份，还得在 Terraform 里去掉它的签发角色、证书认证角色和 AppRole。
+- `--revoke <服务名>...`：作废该服务的全部 `secret_id`，删掉本机的 `approle.json`。
+  - 已签出的证书仍有效到期（最长 24 小时）。
+  - 证书过期也切不断已建立的连接：TLS 只在握手时核对证书，各服务的连接建好后会一直用下去（消费端换证书只对新连接生效）。怀疑私钥泄露时，作废凭据后还要重启与该服务相连的服务（不清楚就全部重启），才能立刻切断。
+  - 要退役一个身份，还得在 Terraform 里去掉它的签发角色、证书认证角色和 AppRole。
 - 只输出“已写入”、登录核对拿到的策略和信任包指纹，不输出凭据。
 
 ## 备份
@@ -121,7 +124,7 @@ NAS 上的免密 sudo 只放行 docker，文件操作用临时容器做。从 Ma
 2. 起 PostgreSQL（用与 orb-postgres 相同的镜像），建库后 `pg_restore --no-owner --no-privileges --exit-on-error` 导入。
 3. 从 1Password 取封印密钥：`op read --out-file`，秘密引用要用库、条目、附件的 ID（`op` 的秘密引用不认中文库名）。核对 SHA-256 后放到 OpenBao 的 `seal/<编号>.key`（0600，uid 100）。
 4. 起 OpenBao，配置同 `openbao.hcl`（静态封印的编号不变）。`/openbao/audit` 必须可写：审计设备也存在库里，打不开审计文件的话，OpenBao 会在解封后重新封印（日志报 `failed to setup audit table`）。
-5. `bao status` 应为已解封。用 `terraform` AppRole 登录读 `pki/roles/<服务名>`，结果应与 Terraform 配置一致（`bao_terraform.py plan` 为 0）。
+5. `bao status` 应为已解封。用管理登录读 `pki/roles/<服务名>`，结果应与 Terraform 配置一致（`bao_terraform.py plan` 为 0）。
 6. 正式恢复后，再按下一节核对 18200 的证书和 Agent。
 
 演练时要隔离：用 `docker network create --internal` 建的网络，不映射端口，不挂生产目录，审计目录用 tmpfs。演练完删掉临时容器、卷、网络和密钥副本。

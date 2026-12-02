@@ -25,6 +25,7 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import java.net.InetAddress;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -67,19 +68,41 @@ class FilterlessInvokerTlsIntegrationTest {
         Metrics.globalRegistry.remove(registry);
     }
 
+    /**
+     * 补审 I-1：不经过滤器链的调用只认 Dubbo 内部的元数据接口。业务接口的调用不经过滤器链，只可能是过滤器被配置去掉了（导出与引用时
+     * 另有兜底拒绝），这里不再按调用自带的接口名求期望——应用级服务发现时那个名字（URL 路径）由对端提供——两种模式都按求不出期望拒绝。
+     */
     @ParameterizedTest
     @EnumSource(value = RpcSecurityMode.class, names = {"STRICT", "PERMISSIVE"})
-    void listedInterfaceWithoutTheFilterChainIsCheckedAgainstItsProvider(RpcSecurityMode mode) {
+    void businessInterfaceWithoutTheFilterChainIsRejectedWithNoExpectation(RpcSecurityMode mode) {
         harness = new TlsDubboHarness(mode, rules("user", "ai"));
         IdentityRecordingProvider provider = new IdentityRecordingProvider();
         ServiceConfig<RetryProbeService> service = harness.export(harness.withIdentity("user", harness.identity("user")), provider);
         RetryProbeService probe = filterless(harness.withIdentity("ai", harness.identity("ai")), RetryProbeService.class,
                 TlsDubboHarness.address(service));
 
-        assertThat(probe.read("k")).isEqualTo("read:k");
+        assertThatThrownBy(() -> probe.read("k")).isInstanceOf(RpcException.class);
 
-        assertThat(decisions("consumer", TlsDubboHarness.SERVICE, "allowed", "allowed")).isEqualTo(1.0);
-        assertThat(decisions("consumer", "unknown", "rejected", "no_expectation")).isZero();
+        assertThat(provider.invocations.get()).isZero();
+        assertThat(decisions("consumer", "unknown", "rejected", "no_expectation")).isEqualTo(1.0);
+        assertThat(decisions("consumer", TlsDubboHarness.SERVICE, "allowed", "allowed")).isZero();
+    }
+
+    /** 补审 I-1：调用自带的接口名（URL 路径）写成 Dubbo 框架包下的名字，也不能借框架接口“信任域内任意身份”的宽松规则发出去。 */
+    @Test
+    void frameworkLookingPathOnABusinessCallGetsNoLeniency() {
+        harness = new TlsDubboHarness(STRICT, rules("user", "ai"));
+        IdentityRecordingProvider provider = new IdentityRecordingProvider();
+        ServiceConfig<RetryProbeService> service = harness.export(harness.withIdentity("user", harness.identity("user")), provider);
+        String spoofed = "tri://" + InetAddress.getLoopbackAddress().getHostAddress() + ":"
+                + service.getExportedUrls().get(0).getPort() + "/org.apache.dubbo.metadata.Spoofed";
+        RetryProbeService probe = filterless(harness.withIdentity("ai", harness.identity("ai")), RetryProbeService.class, spoofed);
+
+        assertThatThrownBy(() -> probe.read("k")).isInstanceOf(RpcException.class);
+
+        assertThat(provider.invocations.get()).isZero();
+        assertThat(decisions("consumer", "unknown", "rejected", "no_expectation")).isEqualTo(1.0);
+        assertThat(decisions("consumer", "org.apache.dubbo.metadata.Spoofed", "allowed", "allowed")).isZero();
     }
 
     @ParameterizedTest
@@ -94,7 +117,7 @@ class FilterlessInvokerTlsIntegrationTest {
         assertThatThrownBy(() -> probe.read("k")).isInstanceOf(RpcException.class);
 
         assertThat(impostor.invocations.get()).isZero();
-        assertThat(decisions("consumer", TlsDubboHarness.SERVICE, "rejected", "server_mismatch")).isEqualTo(1.0);
+        assertThat(decisions("consumer", "unknown", "rejected", "no_expectation")).isEqualTo(1.0);
     }
 
     /** 照 Dubbo 取提供方元数据的做法调 MetadataService：框架接口不在策略表里，接受信任域内任意身份，两端都放行。 */
@@ -125,21 +148,21 @@ class FilterlessInvokerTlsIntegrationTest {
         assertThatThrownBy(() -> probe.read("k")).isInstanceOf(RpcException.class);
 
         assertThat(provider.invocations.get()).isZero();
-        assertThat(decisions("consumer", TlsDubboHarness.SERVICE, "rejected", "interface_not_in_policy")).isEqualTo(1.0);
+        assertThat(decisions("consumer", "unknown", "rejected", "no_expectation")).isEqualTo(1.0);
     }
 
     @Test
-    void unlistedInterfaceWithoutTheFilterChainIsOnlyRecordedInPermissive() {
+    void unlistedInterfaceWithoutTheFilterChainIsRejectedInPermissiveToo() {
         harness = new TlsDubboHarness(PERMISSIVE, Map.of());
         IdentityRecordingProvider provider = new IdentityRecordingProvider();
         ServiceConfig<RetryProbeService> service = harness.export(harness.withIdentity("user", harness.identity("user")), provider);
         RetryProbeService probe = filterless(harness.withIdentity("ai", harness.identity("ai")), RetryProbeService.class,
                 TlsDubboHarness.address(service));
 
-        assertThat(probe.read("k")).isEqualTo("read:k");
+        assertThatThrownBy(() -> probe.read("k")).isInstanceOf(RpcException.class);
 
-        assertThat(decisions("consumer", TlsDubboHarness.SERVICE, "would_reject", "interface_not_in_policy")).isEqualTo(1.0);
-        assertThat(decisions("consumer", TlsDubboHarness.SERVICE, "allowed", "allowed")).isEqualTo(1.0);
+        assertThat(provider.invocations.get()).isZero();
+        assertThat(decisions("consumer", "unknown", "rejected", "no_expectation")).isEqualTo(1.0);
     }
 
     /**

@@ -14,7 +14,7 @@ plugins {
 group = 'com'
 
 // 设置 Maven version，必须保持与消费者项目依赖版本一致。
-version = '2.1.4'
+version = '2.1.5'
 
 // 设置项目描述，便于发布后的元数据识别。
 description = 'utils'
@@ -305,7 +305,8 @@ def tlsTest = tasks.register('tlsTest', Test) {
 }
 
 // 测试 JVM 只对 Netty 的 IntObjectHashMap 关断言，其余照常开：Dubbo 3.3.7 回收 HTTP/2 流控额度时在业务线程上查流表
-// （IntObjectHashMap，非线程安全），开着断言时并发删表项会抛 AssertionError，Triple 调用卡到超时；生产不开断言，表现为偶尔跳过回收。
+// （IntObjectHashMap，非线程安全），开着断言时并发删表项会抛 AssertionError，Triple 调用卡到超时；生产不开断言，多半是偶尔跳过回收，
+// 也可能记错流，极少数情况下一元调用以成功返回 null（详见 docs/ai-coding/TESTING_SPEC.md）。
 // 上游 3.3 分支提交 d1d1bde70 已改为在事件循环里查表，升到含该提交的 Dubbo 后去掉这里（DubboFlowControlOffEventLoopGuardTest 会失败提醒）。
 tasks.withType(Test).configureEach {
     jvmArgs '-da:io.netty.util.collection.IntObjectHashMap'

@@ -8,6 +8,7 @@ import com.kellen.security.identity.openbao.OpenBaoSettings;
 import com.kellen.security.rpc.FleetRpcSecurityPolicyAutoConfiguration;
 import com.kellen.security.rpc.RpcAccessPolicy;
 import com.kellen.security.rpc.RpcSecurityMode;
+import com.kellen.security.rpc.RpcSecurityPolicySource;
 import com.kellen.security.rpc.RpcSecurityProperties;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Metrics;
@@ -44,15 +45,15 @@ import java.util.random.RandomGenerator;
  */
 @AutoConfiguration(after = FleetRpcSecurityPolicyAutoConfiguration.class)
 @Conditional(FleetServiceIdentityAutoConfiguration.OnStartupModeNotOff.class)
-@EnableConfigurationProperties({RpcSecurityProperties.class, IdentityProperties.class})
+@EnableConfigurationProperties(IdentityProperties.class)
 public class FleetServiceIdentityAutoConfiguration {
 
     @Bean(destroyMethod = "close")
     @Lazy(false)
-    ServiceIdentityRuntime fleetServiceIdentityRuntime(IdentityProperties identity, RpcSecurityProperties rpc,
+    ServiceIdentityRuntime fleetServiceIdentityRuntime(IdentityProperties identity, RpcSecurityPolicySource rpc,
                                                        RpcAccessPolicy policy, Environment environment,
                                                        ObjectProvider<MeterRegistry> meterRegistry) {
-        return ServiceIdentityRuntime.start(identity, rpc, policy, environment,
+        return ServiceIdentityRuntime.start(identity, rpc.get(), policy, environment,
                 meterRegistry.getIfAvailable(() -> Metrics.globalRegistry));
     }
 
@@ -62,13 +63,13 @@ public class FleetServiceIdentityAutoConfiguration {
     }
 
     /**
-     * 启动模式不是 off。
+     * 本 JVM 的启动模式不是 off（与补丁 1、身份桥同一口径，见 {@link FleetRpcSecurityEnvironmentPostProcessor#effectiveStartupMode}）。
      */
     static final class OnStartupModeNotOff extends SpringBootCondition {
 
         @Override
         public ConditionOutcome getMatchOutcome(ConditionContext context, AnnotatedTypeMetadata metadata) {
-            RpcSecurityMode mode = FleetRpcSecurityEnvironmentPostProcessor.startupMode(context.getEnvironment());
+            RpcSecurityMode mode = FleetRpcSecurityEnvironmentPostProcessor.effectiveStartupMode(context.getEnvironment());
             return mode == RpcSecurityMode.OFF ? ConditionOutcome.noMatch("fleet.security.rpc.mode 是 off")
                     : ConditionOutcome.match("fleet.security.rpc.mode 是 " + mode);
         }
@@ -99,7 +100,7 @@ public class FleetServiceIdentityAutoConfiguration {
 
         static ServiceIdentityRuntime start(IdentityProperties identity, RpcSecurityProperties rpc, RpcAccessPolicy policy,
                                             Environment environment, MeterRegistry meterRegistry) {
-            RpcSecurityMode startupMode = FleetRpcSecurityEnvironmentPostProcessor.startupMode(environment);
+            RpcSecurityMode startupMode = FleetRpcSecurityEnvironmentPostProcessor.effectiveStartupMode(environment);
             String serviceName = required(environment.getProperty("spring.application.name"), "spring.application.name");
             String trustDomain = required(rpc.getTrustDomain(), "fleet.security.rpc.trust-domain");
             if (identity.getDirectory() == null) {

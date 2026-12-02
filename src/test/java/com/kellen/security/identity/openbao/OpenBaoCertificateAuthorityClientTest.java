@@ -217,6 +217,34 @@ class OpenBaoCertificateAuthorityClientTest {
                 .noneMatch(line -> line.contains("s-secret-debug"));
     }
 
+    /**
+     * 补审：Apache HttpClient 的 DEBUG 日志（wire、headers）会把 OpenBao 的令牌与 secret_id 原样写进日志，它的日志器 utils 管不住；
+     * 发现开着就在跟 OpenBao 通信前记一条 WARN，写明风险与排查该看哪里。
+     */
+    @Test
+    void apacheHttpClientDebugLoggingIsWarnedAboutBeforeTalkingToOpenBao() throws Exception {
+        writeAppRole("r-1", "s-secret-wire");
+        ch.qos.logback.classic.Logger http = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger("org.apache.hc.client5.http");
+        ch.qos.logback.classic.Level previous = http.getLevel();
+        ch.qos.logback.classic.Logger ours = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(OpenBaoCertificateAuthorityClient.class);
+        ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent> appender =
+                new ch.qos.logback.core.read.ListAppender<>();
+        appender.start();
+        http.setLevel(ch.qos.logback.classic.Level.DEBUG);
+        ours.addAppender(appender);
+        try {
+            client().bootstrap(CertificateSigningRequests.newKeyPair());
+        } finally {
+            ours.detachAppender(appender);
+            http.setLevel(previous);
+        }
+
+        assertThat(appender.list).anySatisfy(event -> {
+            assertThat(event.getLevel()).isEqualTo(ch.qos.logback.classic.Level.WARN);
+            assertThat(event.getFormattedMessage()).contains("org.apache.hc.client5.http");
+        });
+    }
+
     @Test
     void deniedSigningIsSignDeniedAndTheTokenIsStillRevoked() {
         openBao.denySign = true;

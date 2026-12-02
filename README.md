@@ -6,7 +6,7 @@
 
 ## 当前定位
 
-- 发布坐标：`com:utils:2.1.4`
+- 发布坐标：`com:utils:2.1.5`
 - Java 版本：`21`
 - Gradle：`9.9.1`（wrapper 校验官方分发 SHA-256）
 - Spring Boot：`4.0.9`
@@ -215,3 +215,13 @@ AI 或新接手开发者按下面顺序阅读，不要只根据类名推断行�
 `2.1.3` 加服务身份与 Dubbo mTLS（设计第一期，缺省不开、不改行为）：`fleet.security.rpc.mode` 默认 `off`，与 2.1.2 相同。设成 `permissive` 或 `strict` 并重启后：服务启动时从私有目录读本服务的 X.509 证书（SPIFFE ID `spiffe://<信任域>/<服务名>`），没有或已过期就用私有目录里的 AppRole 凭据向 OpenBao 取一张 24 小时证书，之后到期前自动续期（失败每分钟重试，剩不到三分之一寿命时记 ERROR）；启动检查（证书、私钥、信任包指纹、目录权限、身份）不过就启动失败并给出原因与做法。Dubbo Triple 连接两端都出示证书：提供方按 `fleet.security.rpc.services.[接口全名].callers` 放行调用方，消费方建流前核对服务端证书的身份等于表里的 `provider`；表里没有的接口两边都拒绝，`org.apache.dubbo.` 开头的框架接口在信任域内互通。宽松模式只记“本该拒绝”（服务端身份不符两种模式都拒），严格模式直接拒绝（禁止访问，统一重试不重试）。从 off 打开要重启；运行中 `permissive` 与 `strict` 可经 Nacos 互换，改成 `off` 只降到宽松。配置：`fleet.security.rpc.{mode,trust-domain,services}`（策略表放 Nacos，白名单改动即时生效）；每台机器不同的三项走 OS 环境变量 `FLEET_SECURITY_IDENTITY_DIRECTORY`、`FLEET_SECURITY_IDENTITY_BUNDLE_SHA256`、`FLEET_SECURITY_IDENTITY_OPENBAO_URI`。Dubbo 3.3.7 缺的能力由三处过渡补丁补上（关 Netty 默认主机名校验、读 Triple 对端证书、消费端换证书后重建 SslContext），各有守护测试与删除条件；换证书只对新连接生效，已建立的连接与进行中的请求不受影响（与上游 Dubbo 3.3 分支的做法一致）。另修统一重试的判类竞态：目录复查恰在“没有可用提供方”与判类之间放回提供方时，仍按未发出重试。新增指标 `fleet.rpc.identity.decisions`、`fleet.identity.certificate.remaining`、`fleet.identity.renewals`、`fleet.rpc.identity.consumer.refreshes`。消费方只需升级版本（模式保持 off）；接入步骤见 `docs/ai-coding/AUTH_SPEC.md`「服务身份」，新增 Dubbo 接口要同时登记到策略表（`docs/ai-coding/RPC_API_CODING_SPEC.md`）。回滚：模式改回 `off` 并重启，或退回 2.1.2。
 
 `2.1.4` 修 2.1.3 在 `permissive`、`strict` 下拒掉 Dubbo 自己取提供方元数据的调用：Dubbo 3.3.7 建 `MetadataService` 引用时取协议不要包装（`MetadataUtils#referProxy` 的 `getExtension(协议, false)`），引用没有过滤器链，消费方期望过滤器不执行，建流时线程上没有期望，2.1.3 就按“没有期望”拒绝（宽松与严格都拒）；消费方需要经 RPC 取提供方元数据时（本地缓存没有、提供方修订号变了）每隔几秒报一次错，提供方元数据变化后可能路由不到它。2.1.4 起调用线程上没有期望时，建流工厂按这次调用自带的接口名（`TripleClientCall` 的 `requestMetadata.service`，3.3.7 在调建流工厂前已赋值；没有公开取法，属过渡做法）用与过滤器相同的规则求期望：框架接口接受信任域内任意身份，表里的接口核对提供方，表里没有的严格模式拒绝、宽松模式只记“本该拒绝”；接口名也读不到才按“没有期望”拒绝。公共 API 不变。
+
+`2.1.5` 收掉服务身份第一期补审的问题（行为变化，公共 API 不变）：
+- 身份过滤器不能被配置去掉：启动模式不是 off 时，服务或引用最终的 filter 配置（含配置中心的外部配置）去掉了 `kellenServiceIdentity`、`kellenServerExpectation`（或 `-default`），就在导出或引用之前启动失败（新增 Dubbo `ConfigPostProcessor` 扩展 `IdentityFilterGuard`）。共享的 `dubbo.yaml` 同时设 `dubbo.registry.use-as-config-center: false`，Dubbo 不再读服务账号可写的注册分组里的外部配置。
+- 不经过滤器链的调用只认 Dubbo 取元数据的 `MetadataService`、`MetadataServiceV2`，其余按“没有期望”拒绝。2.1.4 按调用自带的接口名求期望，而应用级服务发现时这个名字取自对端提供的路径。
+- 安全策略推送：快照按 SPIFFE ID 校验信任域与服务名，不合法就整份拒收、计数并继续用上一份。策略不再注册成 `@ConfigurationProperties` bean，环境后处理器在配置刷新时也不再读环境，写错的推送不再中断整次 Spring Cloud 刷新。启动时模式不是 off 而策略不合法，直接启动失败。
+- 同一 JVM 里，自动配置条件、身份桥与补丁 1 统一按本 JVM 的启动模式。续期遇到虚拟机错误，抛出前记 ERROR。发现 `org.apache.hc.client5.http` 开着 DEBUG 时记 WARN（它会把 OpenBao 的令牌与 `secret_id` 写进日志）。
+- 过渡补丁 4（读调用自带的接口名）挪进 `patch` 包，改名 `TripleRequestedServicePatch` 并配守护测试；过渡补丁共四处。
+- 测试 JVM 只对 Netty 的 `IntObjectHashMap` 关断言（Dubbo 3.3.7 的流控竞态，见 `docs/ai-coding/TESTING_SPEC.md`），换证书并发用例改为核对返回值。
+
+消费方只需升级版本。回滚：退回 2.1.4（`dubbo.yaml` 那一项可以保留）。

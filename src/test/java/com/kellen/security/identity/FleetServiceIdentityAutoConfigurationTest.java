@@ -1,6 +1,7 @@
 package com.kellen.security.identity;
 
 import com.kellen.config.dubbo.tls.DubboIdentityBridge;
+import com.kellen.config.dubbo.tls.JvmStartupModes;
 import com.kellen.security.rpc.FleetRpcSecurityPolicyAutoConfiguration;
 import com.kellen.security.rpc.RpcAccessPolicy;
 import com.kellen.security.rpc.RpcSecurityMode;
@@ -81,6 +82,38 @@ class FleetServiceIdentityAutoConfigurationTest {
             });
         });
         assertThat(DubboIdentityBridge.forModel(null)).as("上下文关闭后卸下").isEmpty();
+    }
+
+    /** 补审：同一 JVM 里后来的上下文换了模式，自动配置条件按本 JVM 的启动模式（补丁 1 的口径）：启动时 off 就不装身份。 */
+    @Test
+    void aJvmThatStartedOffInstallsNoIdentityEvenIfALaterContextSaysStrict() throws Exception {
+        store().store(identity(pki.issue("user", Duration.ofHours(24))));
+        JvmStartupModes.record(RpcSecurityMode.OFF);
+        try {
+            runner.withPropertyValues(identityProperties("strict", "https://127.0.0.1:" + closedPort())).run(context -> {
+                assertThat(context).hasNotFailed();
+                assertThat(context).doesNotHaveBean(WorkloadIdentitySource.class);
+                assertThat(DubboIdentityBridge.forModel(null)).isEmpty();
+            });
+        } finally {
+            JvmStartupModes.reset();
+        }
+    }
+
+    /** 补审：身份桥里的启动模式也按本 JVM 的启动模式，不按后来上下文里的配置。 */
+    @Test
+    void bridgeCarriesTheJvmStartupModeRatherThanTheContextMode() throws Exception {
+        store().store(identity(pki.issue("user", Duration.ofHours(24))));
+        JvmStartupModes.record(RpcSecurityMode.STRICT);
+        try {
+            runner.withPropertyValues(identityProperties("permissive", "https://127.0.0.1:" + closedPort())).run(context -> {
+                assertThat(context).hasNotFailed();
+                assertThat(DubboIdentityBridge.forModel(null)).hasValueSatisfying(installed ->
+                        assertThat(installed.startupMode()).isEqualTo(RpcSecurityMode.STRICT));
+            });
+        } finally {
+            JvmStartupModes.reset();
+        }
     }
 
     @Test

@@ -173,8 +173,13 @@ public class RenewingWorkloadIdentitySource implements WorkloadIdentitySource, A
                     renewed.notAfter());
             notifyListeners(renewed);
         } catch (Throwable e) {
-            // 周期任务只要抛出任何 Throwable 就不再执行，所以除虚拟机错误外都在这里接住，照常排下一次。
-            rethrowIfFatal(e);
+            // 周期任务只要抛出任何 Throwable 就不再执行，所以除虚拟机错误外都在这里接住，照常排下一次。虚拟机错误照旧抛出，
+            // 抛出前记 ERROR：续期随之永久停止，否则要等证书过期、调用失败才暴露。
+            if (e instanceof VirtualMachineError fatal) {
+                log.error("服务身份 {} 续期时遇到虚拟机错误，续期已停止，证书到期（{}）前须重启服务：{}", expected, old.notAfter(),
+                        fatal.toString());
+                throw fatal;
+            }
             nextAttempt = clock.instant().plus(RenewalSchedule.RETRY_INTERVAL);
             Duration remaining = Duration.between(clock.instant(), old.notAfter());
             if (e instanceof LinkageError) {

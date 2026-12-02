@@ -35,6 +35,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
 import static com.kellen.security.identity.CertificateAuthorityException.Reason.BAD_RESPONSE;
@@ -69,6 +70,11 @@ public class OpenBaoCertificateAuthorityClient implements CertificateAuthorityCl
     private final String commonName;
 
     /**
+     * 已就 Apache HttpClient 的 DEBUG 日志警告过（每个客户端一次，免得每次续期都刷屏）。
+     */
+    private final AtomicBoolean warnedAboutHttpDebugLogging = new AtomicBoolean();
+
+    /**
      * 组装客户端。
      *
      * @param settings   连接参数
@@ -86,8 +92,22 @@ public class OpenBaoCertificateAuthorityClient implements CertificateAuthorityCl
         this.commonName = commonName;
     }
 
+    /**
+     * Apache HttpClient 的 DEBUG 日志（{@code org.apache.hc.client5.http.wire}、{@code .headers}）会把 OpenBao 的令牌头与 AppRole 的
+     * secret_id 原样写进日志，这两个日志器由各服务的日志配置决定，utils 管不住；发现开着就在通信前记一条 WARN，写明风险与排查该看哪里。
+     */
+    private void warnIfHttpDebugLoggingExposesSecrets() {
+        boolean exposed = LoggerFactory.getLogger("org.apache.hc.client5.http.wire").isDebugEnabled()
+                || LoggerFactory.getLogger("org.apache.hc.client5.http.headers").isDebugEnabled();
+        if (exposed && warnedAboutHttpDebugLogging.compareAndSet(false, true)) {
+            log.warn("org.apache.hc.client5.http 的 DEBUG 日志开着：它会把 OpenBao 的令牌与 AppRole 的 secret_id 原样写进日志，"
+                    + "请调回 INFO。排查 OpenBao 连接看本类的日志、fleet.identity.renewals 指标与 OpenBao 的审计日志");
+        }
+    }
+
     @Override
     public WorkloadIdentity renew(WorkloadIdentity current, KeyPair next) {
+        warnIfHttpDebugLoggingExposesSecrets();
         HttpComponentsClientHttpRequestFactory factory = OpenBaoTlsClients.forCertificateLogin(settings, current);
         try {
             VaultToken token = login(() -> new ClientCertificateAuthentication(ClientCertificateAuthenticationOptions.builder()
@@ -101,6 +121,7 @@ public class OpenBaoCertificateAuthorityClient implements CertificateAuthorityCl
 
     @Override
     public WorkloadIdentity bootstrap(KeyPair next) {
+        warnIfHttpDebugLoggingExposesSecrets();
         AppRoleCredential credential = store.loadAppRole().orElseThrow(() -> new CertificateAuthorityException(
                 NO_BOOTSTRAP_CREDENTIAL, "私有目录里没有 AppRole 凭据：" + store.appRoleFile()));
         List<X509Certificate> bundle = store.loadBundle();

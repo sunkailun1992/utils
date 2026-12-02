@@ -105,12 +105,25 @@ final class TlsDubboHarness implements AutoCloseable {
      * @param tag 灰度标签（{@code dubbo.tag}），没有就传 {@code null}
      */
     <T> ServiceConfig<T> export(ApplicationModel application, Class<T> type, T implementation, String tag) {
+        return export(application, type, implementation, tag, null);
+    }
+
+    /**
+     * 导出一个接口，可指定服务上的 filter 配置。
+     *
+     * @param tag    灰度标签（{@code dubbo.tag}），没有就传 {@code null}
+     * @param filter 服务上的 filter 配置，没有就传 {@code null}
+     */
+    <T> ServiceConfig<T> export(ApplicationModel application, Class<T> type, T implementation, String tag, String filter) {
         ServiceConfig<T> service = new ServiceConfig<>(application.newModule());
         service.setInterface(type);
         service.setRef(implementation);
         service.setRegistry(new RegistryConfig(RegistryConfig.NO_AVAILABLE));
         if (tag != null) {
             service.setTag(tag);
+        }
+        if (filter != null) {
+            service.setFilter(filter);
         }
         ProtocolConfig protocol = new ProtocolConfig("tri", freePort());
         protocol.setHost(InetAddress.getLoopbackAddress().getHostAddress());

@@ -1,5 +1,6 @@
 # 认证方法（设计第一期第 2 节）：各服务凭当前证书经证书认证续期，证书缺失或过期时用 AppRole 取证；两种登录的令牌都只活 5 分钟，
-# 只带本服务的签发策略。维护者经 Keycloak（OIDC）登录，按组 openbao-admin 拿 admin 策略。
+# 只带本服务的签发策略。维护者经 Keycloak（OIDC）登录，只有组 openbao-admin 的成员能登录，拿 admin 策略。Terraform 也用这条管理
+# 登录运行，不留专用的长期凭据（补审 I-2：原来的 AppRole terraform 能改策略与认证方式、能签任意身份，实际等同管理员）。
 
 resource "vault_auth_backend" "cert" {
   type        = "cert"
@@ -21,7 +22,7 @@ resource "vault_cert_auth_backend_role" "service" {
 resource "vault_auth_backend" "approle" {
   type        = "approle"
   path        = "approle"
-  description = "First enrollment and re-enrollment after expiry; the agent and Terraform"
+  description = "First enrollment and re-enrollment after expiry; the agent"
 }
 
 # dev 的 secret_id 长期有效（兼作证书过期后的取证，设计第四轮）；正式环境改为只能用一次。
@@ -47,17 +48,6 @@ resource "vault_approle_auth_backend_role" "openbao_agent" {
   secret_id_num_uses = 0
 }
 
-# Terraform 自己（照 Keycloak 的 terraform-admin）：root token 吊销后由 bao_terraform.py 用它登录。
-resource "vault_approle_auth_backend_role" "terraform" {
-  backend            = vault_auth_backend.approle.path
-  role_name          = "terraform"
-  token_ttl          = 1800
-  token_max_ttl      = 3600
-  token_policies     = ["terraform"]
-  secret_id_ttl      = 0
-  secret_id_num_uses = 0
-}
-
 resource "vault_jwt_auth_backend" "oidc" {
   path                  = "oidc"
   type                  = "oidc"
@@ -79,6 +69,11 @@ resource "vault_jwt_auth_backend_role" "admin" {
   user_claim      = "preferred_username"
   groups_claim    = "groups"
   bound_audiences = ["github-openbao"]
+  # 只有 openbao-admin 组的成员能登录（groups 是列表，含这个值即可）；github-dev 域里其余账号（含业务用户）登录即被拒，
+  # 不再能拿到 default 策略的令牌（补审）。
+  bound_claims = {
+    groups = "openbao-admin"
+  }
   allowed_redirect_uris = [
     "https://${var.nas_host}:18210/ui/vault/auth/oidc/oidc/callback",
     "http://localhost:8250/oidc/callback",

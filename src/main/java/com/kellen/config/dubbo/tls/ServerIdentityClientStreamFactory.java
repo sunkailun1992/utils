@@ -1,5 +1,6 @@
 package com.kellen.config.dubbo.tls;
 
+import com.kellen.config.dubbo.tls.patch.TripleRequestedServicePatch;
 import com.kellen.security.identity.SpiffeId;
 import com.kellen.security.rpc.RpcAccessReason;
 import com.kellen.security.rpc.RpcSecurityMode;
@@ -9,6 +10,8 @@ import io.netty.handler.ssl.SslHandler;
 import io.netty.util.concurrent.Future;
 import org.apache.dubbo.common.extension.Activate;
 import org.apache.dubbo.remoting.api.connection.AbstractConnectionClient;
+import org.apache.dubbo.metadata.MetadataService;
+import org.apache.dubbo.metadata.MetadataServiceV2;
 import org.apache.dubbo.rpc.RpcException;
 import org.apache.dubbo.rpc.model.FrameworkModel;
 import org.apache.dubbo.rpc.protocol.tri.call.TripleClientCall;
@@ -22,6 +25,7 @@ import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.Executor;
 
 /**
@@ -30,8 +34,9 @@ import java.util.concurrent.Executor;
  *
  * <p>取 {@link ServerExpectationFilter} 放在调用线程上的期望，等这条连接的 TLS 握手完成（最多 3 秒），读服务端证书的
  * SPIFFE ID；连接不是 TLS、握手失败或身份与期望不符，都抛禁止访问，此时还没建流、没发请求帧，两种模式都拒绝。调用线程上没有
- * 期望的，是不经过过滤器链的调用（Dubbo 取提供方元数据的 MetadataService 引用就是这样建的），按这次调用自带的接口名
- * （{@link TripleRequestedService}）用与过滤器相同的规则求期望；接口名也读不到才按“没有期望”拒绝。
+ * 期望的，是不经过过滤器链的调用：只有 Dubbo 取提供方元数据时自己建的 MetadataService、MetadataServiceV2 引用是这样，按这次调用
+ * 自带的接口名（{@link TripleRequestedServicePatch}）认出它们，用与过滤器相同的规则求期望；其余一律按“没有期望”拒绝（见
+ * {@link #DUBBO_METADATA_SERVICES}）。
  * 相符就在核对过的这条连接上建流（与内置 {@code Http2ClientStreamFactory} 相同的一行），不返回 {@code null} 交给内置工厂：
  * 内置工厂会再取一次连接，重连恰好在两次取连接之间完成时会拿到没核对过的新连接。未安装或启动模式是 {@code off} 时返回
  * {@code null}，由内置工厂照常建流。</p>
@@ -44,6 +49,13 @@ public class ServerIdentityClientStreamFactory implements ClientStreamFactory {
     static final Duration HANDSHAKE_TIMEOUT = Duration.ofSeconds(3);
 
     private static final String UNKNOWN_SERVICE = "unknown";
+
+    /**
+     * 不经过滤器链、线程上没有期望时，只认这两个 Dubbo 内部的元数据接口（Dubbo 取提供方元数据时自己建的引用，路径由本端写死）。
+     * 其余调用不经过滤器链，只可能是身份过滤器被配置去掉了（{@link IdentityFilterGuard} 在导出与引用时另有拒绝），而调用自带的接口名
+     * 取自 URL 路径，应用级服务发现时由对端提供，不能拿来求期望。
+     */
+    static final Set<String> DUBBO_METADATA_SERVICES = Set.of(MetadataService.class.getName(), MetadataServiceV2.class.getName());
 
     @Override
     public ClientStream createClientStream(AbstractConnectionClient client, FrameworkModel frameworkModel, Executor executor,
@@ -65,7 +77,7 @@ public class ServerIdentityClientStreamFactory implements ClientStreamFactory {
             service = pending.get().interfaceName();
             expectation = pending.get().expectation();
         } else {
-            Optional<String> requested = TripleRequestedService.of(clientCall);
+            Optional<String> requested = TripleRequestedServicePatch.of(clientCall).filter(DUBBO_METADATA_SERVICES::contains);
             if (requested.isEmpty()) {
                 throw reject(UNKNOWN_SERVICE, RpcAccessReason.NO_EXPECTATION, Optional.empty());
             }

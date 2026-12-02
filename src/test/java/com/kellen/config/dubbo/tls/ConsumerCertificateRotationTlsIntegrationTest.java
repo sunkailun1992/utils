@@ -132,9 +132,15 @@ class ConsumerCertificateRotationTlsIntegrationTest {
         try {
             List<Future<?>> running = IntStream.range(0, 4).<Future<?>>mapToObj(thread -> callers.submit(() -> {
                 for (int i = 0; !stop.get(); i++) {
+                    String key = thread + "-" + i;
                     try {
-                        probe.write(thread + "-" + i);
-                        successes.incrementAndGet();
+                        String result = probe.write(key);
+                        if (("read:" + key).equals(result)) {
+                            successes.incrementAndGet();
+                        } else {
+                            // 补审：只数成功次数时，以“成功”返回错值或 null 的调用也会被算成成功
+                            failures.add(new IllegalStateException("返回值不对：" + key + " → " + result));
+                        }
                     } catch (RuntimeException failure) {
                         failures.add(failure);
                     }

@@ -22,6 +22,10 @@ dubbo:
     username: ${custom.nacos-username:}
     # 连接认证密码；真实值由私有环境注入或引用，禁止写入 Git 和日志。
     password: ${custom.nacos-password:}
+    # 不把注册中心兼作 Dubbo 配置中心（Dubbo 缺省 true）。开着时 Dubbo 启动会读注册分组里的 dubbo.properties 当外部配置，
+    # 而服务账号对注册分组有写权限，能借它改 dubbo.provider.filter 去掉身份过滤器（服务身份第一期补审 I-1）。
+    # 本服务群不用 Dubbo 的动态配置与治理规则，灰度路由靠静态标签；元数据仍写注册中心，不受影响。取值 true/false，改后重启生效。
+    use-as-config-center: false
     # 透传给 Nacos 注册客户端的附加参数。
     parameters:
       # 引用当前个人命名空间 ID，保持配置、发现和 Registry 隔离一致。

@@ -127,6 +127,19 @@ class RenewingWorkloadIdentitySourceTest {
         assertThat(events(Level.ERROR)).hasSize(1);
     }
 
+    /** 补审：续期遇到虚拟机错误照旧抛出（不吞），但抛出前记 ERROR——周期任务随之永久取消，否则要等证书过期才暴露。 */
+    @Test
+    void virtualMachineErrorDuringRenewalIsLoggedBeforeRenewalStops() {
+        storeValid(T0);
+        RenewingWorkloadIdentitySource source = source(RenewalScheduleTest.fixed(0.5));
+        source.start();
+        authority.fatalErrorsLeft = 1;
+
+        assertThatThrownBy(() -> runUntil(T0.plus(Duration.ofHours(16)))).isInstanceOf(OutOfMemoryError.class);
+
+        assertThat(events(Level.ERROR)).anySatisfy(event -> assertThat(event.getFormattedMessage()).contains("续期已停止"));
+    }
+
     @Test
     void subscriberLinkageErrorDoesNotStopTheOthers() {
         storeValid(T0);
@@ -303,6 +316,8 @@ class RenewingWorkloadIdentitySourceTest {
 
         private int linkageErrorsLeft;
 
+        private int fatalErrorsLeft;
+
         private boolean noCredential;
 
         private String issueFor = "user";
@@ -327,6 +342,10 @@ class RenewingWorkloadIdentitySourceTest {
             if (linkageErrorsLeft > 0) {
                 linkageErrorsLeft--;
                 throw new NoSuchMethodError("依赖版本偏差");
+            }
+            if (fatalErrorsLeft > 0) {
+                fatalErrorsLeft--;
+                throw new OutOfMemoryError("probe");
             }
             if (failuresLeft > 0) {
                 failuresLeft--;

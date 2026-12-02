@@ -13,6 +13,7 @@ import org.springframework.core.env.Environment;
 import org.springframework.core.env.MapPropertySource;
 
 import java.nio.file.Path;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
@@ -33,33 +34,32 @@ public class FleetRpcSecurityEnvironmentPostProcessor implements EnvironmentPost
     public static final String PROPERTY_SOURCE = "fleetDubboSsl";
 
     /**
-     * 本 JVM 第一次运行时的启动模式。Spring Cloud 每次刷新配置都会实例化并重跑全部环境后处理器，那时读到的是刷新后的模式；
+     * 本 JVM 第一次运行时记下的状态。Spring Cloud 每次刷新配置都会实例化并重跑全部环境后处理器，那时读到的是刷新后的配置；
      * 补丁 1 改的是整个 JVM 的系统属性，只能按启动模式做一次（设计：启动时 off 就一直是 off）。
      */
-    private static final AtomicReference<RpcSecurityMode> JVM_STARTUP_MODE = new AtomicReference<>();
+    private static final JvmState JVM = new JvmState();
 
     private final Properties system;
 
     private final Supplier<String> probe;
 
-    private final AtomicReference<RpcSecurityMode> startupMode;
+    private final JvmState jvm;
 
     /**
-     * 生产用：作用于本 JVM 的系统属性，启动模式记在本 JVM 一份。
+     * 生产用：作用于本 JVM 的系统属性，状态记在本 JVM 一份。
      */
     public FleetRpcSecurityEnvironmentPostProcessor() {
-        this(System.getProperties(), NettyEndpointVerificationPatch::probeNetty, JVM_STARTUP_MODE);
+        this(System.getProperties(), NettyEndpointVerificationPatch::probeNetty, JVM);
     }
 
     FleetRpcSecurityEnvironmentPostProcessor(Properties system, Supplier<String> probe) {
-        this(system, probe, new AtomicReference<>());
+        this(system, probe, new JvmState());
     }
 
-    FleetRpcSecurityEnvironmentPostProcessor(Properties system, Supplier<String> probe,
-                                             AtomicReference<RpcSecurityMode> startupMode) {
+    FleetRpcSecurityEnvironmentPostProcessor(Properties system, Supplier<String> probe, JvmState jvm) {
         this.system = system;
         this.probe = probe;
-        this.startupMode = startupMode;
+        this.jvm = jvm;
     }
 
     /**
@@ -68,17 +68,19 @@ public class FleetRpcSecurityEnvironmentPostProcessor implements EnvironmentPost
      * @return 启动模式
      */
     public static Optional<RpcSecurityMode> jvmStartupMode() {
-        return Optional.ofNullable(JVM_STARTUP_MODE.get());
+        return Optional.ofNullable(JVM.mode.get());
     }
 
     /** 测试用：记下本 JVM 的启动模式。 */
     static void recordJvmStartupModeForTests(RpcSecurityMode mode) {
-        JVM_STARTUP_MODE.set(mode);
+        JVM.mode.set(mode);
+        JVM.dubboSsl.set(null);
     }
 
-    /** 测试用：清掉记下的启动模式。 */
+    /** 测试用：清掉记下的启动模式与生成的属性。 */
     static void resetJvmStartupModeForTests() {
-        JVM_STARTUP_MODE.set(null);
+        JVM.mode.set(null);
+        JVM.dubboSsl.set(null);
     }
 
     @Override
@@ -86,12 +88,21 @@ public class FleetRpcSecurityEnvironmentPostProcessor implements EnvironmentPost
         return ConfigDataEnvironmentPostProcessor.ORDER + 10;
     }
 
+    /**
+     * 第一次运行时按当时的配置定下启动模式与 {@code dubbo.ssl.*}，以后（配置刷新时）只复用记下的结果、不再读环境：身份目录与
+     * 信任域改了要重启才生效，刷新时读环境只会让一次写错的推送在这里抛错，中断整次刷新（其余配置也不生效，策略快照的拒收与
+     * 计数也走不到）。
+     */
     @Override
     public void postProcessEnvironment(ConfigurableEnvironment environment, SpringApplication application) {
-        RpcSecurityMode configured = startupMode(environment);
-        RpcSecurityMode recorded = startupMode.compareAndExchange(null, configured);
-        boolean first = recorded == null;
-        RpcSecurityMode mode = first ? configured : recorded;
+        RpcSecurityMode mode = jvm.mode.get();
+        boolean first = false;
+        if (mode == null) {
+            RpcSecurityMode configured = startupMode(environment);
+            RpcSecurityMode recorded = jvm.mode.compareAndExchange(null, configured);
+            first = recorded == null;
+            mode = first ? configured : recorded;
+        }
         if (mode == RpcSecurityMode.OFF) {
             return;
         }
@@ -99,6 +110,15 @@ public class FleetRpcSecurityEnvironmentPostProcessor implements EnvironmentPost
             NettyEndpointVerificationPatch.apply(system);
             NettyEndpointVerificationPatch.selfCheck(probe);
         }
+        Map<String, Object> ssl = jvm.dubboSsl.get();
+        if (ssl == null) {
+            jvm.dubboSsl.compareAndSet(null, dubboSsl(environment));
+            ssl = jvm.dubboSsl.get();
+        }
+        environment.getPropertySources().addLast(new MapPropertySource(PROPERTY_SOURCE, ssl));
+    }
+
+    private static Map<String, Object> dubboSsl(ConfigurableEnvironment environment) {
         IdentityFileStore store = new IdentityFileStore(Path.of(required(environment, "fleet.security.identity.directory")),
                 required(environment, "fleet.security.rpc.trust-domain"), required(environment, "spring.application.name"));
         Map<String, Object> ssl = new LinkedHashMap<>();
@@ -108,11 +128,32 @@ public class FleetRpcSecurityEnvironmentPostProcessor implements EnvironmentPost
         ssl.put("dubbo.ssl.client-key-cert-chain-path", store.certificateFile().toString());
         ssl.put("dubbo.ssl.client-private-key-path", store.privateKeyFile().toString());
         ssl.put("dubbo.ssl.client-trust-cert-collection-path", store.bundleFile().toString());
-        environment.getPropertySources().addLast(new MapPropertySource(PROPERTY_SOURCE, ssl));
+        return Collections.unmodifiableMap(ssl);
     }
 
     /**
-     * 启动模式：启动时的 {@code fleet.security.rpc.mode}，没配就是 off。自动配置与本处用同一个口径。
+     * 本 JVM 第一次运行时记下的启动模式与生成的 {@code dubbo.ssl.*}。
+     */
+    static final class JvmState {
+
+        final AtomicReference<RpcSecurityMode> mode = new AtomicReference<>();
+
+        final AtomicReference<Map<String, Object>> dubboSsl = new AtomicReference<>();
+    }
+
+    /**
+     * 本 JVM 的启动模式：已记下就用记下的，还没运行过（不经 Spring Boot 启动的进程）才按这个环境的配置。自动配置条件、身份桥与
+     * 补丁 1 都用这一个口径，同一 JVM 里后来的上下文换了模式也不会各说各的（例如装上严格模式的身份桥，主机名校验却没关）。
+     *
+     * @param environment 环境
+     * @return 启动模式
+     */
+    public static RpcSecurityMode effectiveStartupMode(Environment environment) {
+        return jvmStartupMode().orElseGet(() -> startupMode(environment));
+    }
+
+    /**
+     * 按这个环境的配置算启动模式：{@code fleet.security.rpc.mode}，没配就是 off。
      *
      * @param environment 环境
      * @return 启动模式

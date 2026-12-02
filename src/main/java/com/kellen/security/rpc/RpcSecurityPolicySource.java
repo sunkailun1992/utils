@@ -1,5 +1,6 @@
 package com.kellen.security.rpc;
 
+import com.kellen.security.identity.SpiffeId;
 import io.micrometer.core.instrument.Metrics;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -14,8 +15,8 @@ import java.util.function.Supplier;
  * 服务间调用安全策略的快照：判定读的是一份不可变的副本，配置刷新时绑出新的一份，校验通过才整份替换，不通过就保留上一份并记
  * ERROR（Envoy、Istio 拒收坏配置的做法）。
  *
- * <p>不直接读 {@code @ConfigurationProperties} 那个 bean：Spring Cloud 重绑时先把它逐字段重置再绑定，并发读者会看到模式是 off、
- * 信任域为空的中间状态；绑定失败时它还会停在重置状态。</p>
+ * <p>策略不注册成 {@code @ConfigurationProperties} bean，只由本快照从环境绑定：Spring Cloud 重绑那类 bean 时先逐字段重置再绑定，
+ * 并发读者会看到模式是 off、信任域为空的中间状态；一次写错的推送（例如模式拼错）还会在重绑时抛错，中断整次刷新，其余配置也不生效。</p>
  */
 public final class RpcSecurityPolicySource implements Supplier<RpcSecurityProperties> {
 
@@ -25,9 +26,18 @@ public final class RpcSecurityPolicySource implements Supplier<RpcSecurityProper
 
     /**
      * @param initial 启动时绑定的策略（复制一份，不再读它）
+     * @throws IllegalStateException 模式不是 off 而策略不合法（启动失败并写明原因，不等到每次调用才抛错）
      */
     public RpcSecurityPolicySource(RpcSecurityProperties initial) {
-        this.current = new AtomicReference<>(copyOf(initial));
+        RpcSecurityProperties copy = copyOf(initial);
+        if (copy.getMode() != null && copy.getMode() != RpcSecurityMode.OFF) {
+            try {
+                validate(copy);
+            } catch (IllegalArgumentException e) {
+                throw new IllegalStateException("服务间调用的安全策略（fleet.security.rpc）不合法：" + e.getMessage(), e);
+            }
+        }
+        this.current = new AtomicReference<>(copy);
     }
 
     @Override
@@ -57,6 +67,10 @@ public final class RpcSecurityPolicySource implements Supplier<RpcSecurityProper
         return true;
     }
 
+    /**
+     * 按判定时的口径校验：信任域、每个提供方与调用方都实际构造一次 SPIFFE ID（服务名恰好一段）。只查非空时，大写或带空格的值会被
+     * 接受，之后每次判定都抛意外异常、全服务群调用失败且没有决定计数。
+     */
     private static void validate(RpcSecurityProperties policy) {
         if (policy.getMode() == null) {
             throw new IllegalArgumentException("mode 未配置");
@@ -64,6 +78,7 @@ public final class RpcSecurityPolicySource implements Supplier<RpcSecurityProper
         if (policy.getTrustDomain() == null || policy.getTrustDomain().isBlank()) {
             throw new IllegalArgumentException("trust-domain 未配置");
         }
+        String trustDomain = policy.getTrustDomain();
         policy.getServices().forEach((name, rule) -> {
             if (rule.getProvider() == null || rule.getProvider().isBlank()) {
                 throw new IllegalArgumentException(name + " 缺少 provider");
@@ -71,7 +86,17 @@ public final class RpcSecurityPolicySource implements Supplier<RpcSecurityProper
             if (rule.getCallers().stream().anyMatch(caller -> caller == null || caller.isBlank())) {
                 throw new IllegalArgumentException(name + " 的 callers 里有空值");
             }
+            requireServiceIdentity(trustDomain, rule.getProvider(), name + " 的 provider");
+            rule.getCallers().forEach(caller -> requireServiceIdentity(trustDomain, caller, name + " 的 callers"));
         });
+    }
+
+    private static void requireServiceIdentity(String trustDomain, String serviceName, String where) {
+        try {
+            SpiffeId.forService(trustDomain, serviceName).serviceName();
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            throw new IllegalArgumentException(where + " 不是合法的服务身份（" + serviceName + "）：" + e.getMessage(), e);
+        }
     }
 
     private static RpcSecurityProperties copyOf(RpcSecurityProperties source) {
