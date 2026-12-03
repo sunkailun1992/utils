@@ -79,9 +79,9 @@ public class FleetHttpSecurityAutoConfiguration {
     }
 
     /**
-     * 本 JVM 的 HTTP 启动模式不是 off（只看记下的，同身份来源的条件）。
+     * 本 JVM 的 HTTP 启动模式不是 off（只看记下的，同身份来源的条件）。utils 的 servlet 身份过滤器也用它。
      */
-    static final class OnHttpStartupModeNotOff extends SpringBootCondition {
+    public static final class OnHttpStartupModeNotOff extends SpringBootCondition {
 
         @Override
         public ConditionOutcome getMatchOutcome(ConditionContext context, AnnotatedTypeMetadata metadata) {

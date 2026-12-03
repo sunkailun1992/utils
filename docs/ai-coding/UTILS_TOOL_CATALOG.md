@@ -39,13 +39,18 @@
 使用原则：
 
 - `com.kellen.security.identity`：服务身份（SPIFFE X.509 证书，2.1.3 起；2.2.0 起在子制品 `com:fleet-identity`，utils 以 api 引入，不依赖 Dubbo 与 Servlet）。`FleetWorkloadIdentityAutoConfiguration`（任一链路启动模式不是 off 时做启动检查、起续期的身份来源；信任域读 `fleet.security.trust-domain`）、`SecurityMode`、`SecurityStartupModes`（各链路的 JVM 启动模式）、`IdentityProperties`（配置前缀 `fleet.security.identity`）、`RenewingWorkloadIdentitySource`、`IdentityFileStore`、`WorkloadIdentityValidator`、`openbao.OpenBaoCertificateAuthorityClient`。Dubbo 接线是 utils 的 `com.kellen.config.dubbo.tls.FleetDubboIdentityAutoConfiguration`（RPC 启动模式不是 off 时装身份桥、换证后重建消费端 SslContext）。
-- `com.kellen.security.rpc`：服务间调用的安全策略。`RpcSecurityProperties`（配置前缀 `fleet.security.rpc`：模式、信任域、策略表）、`RpcAccessPolicy`、`RpcCallerContext`（提供方读调用方身份）。
+- `com.kellen.security.mtls`（`com:fleet-identity`，2.2.0 起）：`SpiffeTrustManager`（按当前信任包做 PKIX、按 SPIFFE ID 核对、不做主机名校验）、`FleetTlsContexts`（`jdkClient`、`nettyClient`、`exactly`、`inTrustDomain`，换证时作废缓存的会话）。
+- `com.kellen.security.http`（`com:fleet-identity`，2.2.0 起）：内部 HTTP 的安全策略（配置前缀 `fleet.security.http`）。`HttpSecurityPolicy`、`HttpSecurityPolicySource`、`HttpAccessPolicy`、`HttpIdentityDecisions`（`fleet.http.identity.decisions`）、`FleetHttpSecurityEnvironmentPostProcessor`（锁定 HTTP 启动模式、设端口 TLS）、`FleetIdentitySslBundleRegistrar`（证书包 `fleet-identity`）。详见 [认证规范](AUTH_SPEC.md)「内部 HTTP mTLS」。
+- `com.kellen.security.http.servlet`（2.2.0 起）：`HttpPeerIdentityFilter`（挂在 Actuator 链与资源服务器链里核对调用方证书身份）、`HttpCallerIdentity`。
+- `com.kellen.security.rpc`：服务间调用的安全策略。`RpcSecurityProperties`（配置前缀 `fleet.security.rpc`：模式、策略表；信任域 2.2.0 起取共用的 `fleet.security.trust-domain`）、`RpcAccessPolicy`、`RpcCallerContext`（提供方读调用方身份）。
 - `com.kellen.config.dubbo.tls`：Dubbo mTLS 接入。`FleetCertProvider`（证书 SPI）、`ServiceIdentityFilter`（提供方放行调用方）、`ServerExpectationFilter` 与 `ServerIdentityClientStreamFactory`（消费方核对服务端），`patch` 子包是四处过渡补丁（各有删除条件与守护测试）。
 
 - 业务代码通过 `UserContextHolder.get()` 读取当前用户。
 - 请求结束必须清理用户上下文。
 - 身份只来自 Keycloak 访问令牌；自签 JWT（jjwt、`JwtUtils`）与旧 Redis token 用户模式已在第5阶段删除。
 - 密钥、token、签名串不得写入普通业务日志。
+
+- `com.kellen.http.internal`（2.2.0 起）：`FleetInternalHttp`（服务之间的内部 HTTP 客户端：`webClient(服务)`、`restClient(服务)`，经 Nacos 加 Spring Cloud LoadBalancer 选实例、灰度不回落、mTLS 按目标服务核对身份）、`CanaryTargetResolver`。
 
 ## 三、租户、数据源与 MyBatis-Plus
 

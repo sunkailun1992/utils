@@ -1,6 +1,6 @@
 # 配置分类：安全与可观测性
 # dataId：fleet-security-policy.yaml | group：FLEET_SECURITY | namespace：github-dev
-# 用途：服务间调用的安全模式、信任域与接口白名单。
+# 用途：服务间调用与内部 HTTP 的安全模式、信任域与调用方白名单。
 # 导入服务：ai、ai-agent、ai-memory、mcp、message、rag、report、user。
 # 维护：唯一的跨分组特例，服务账号只读、只由维护者账号发布，受它约束的服务改不了它；不放凭据。
 
@@ -44,3 +44,22 @@ fleet:
           provider: ai-memory
           # 允许的调用方服务名。
           callers: [ai-agent]
+    # 内部 HTTP（各服务 HTTPS 端口加客户端证书），说明见 utils 的 docs/ai-coding/AUTH_SPEC.md「内部 HTTP mTLS」。
+    http:
+      # 安全模式：off（明文）、permissive（HTTPS，客户端证书可选，没证书或不在白名单只记“本该拒绝”）、strict（拒绝）。
+      # 从 off 打开要重启服务，调用方同时改用 HTTPS；运行中 permissive 与 strict 可互换，改成 off 只降到 permissive。off 必须加引号。
+      mode: "off"
+      # 管理路由（Actuator 端点与独立管理端口上的全部请求）允许的调用方；运维令牌 actuatorReq 照旧。
+      management-callers: [prometheus, dev-tools]
+      # 其余业务接口允许的调用方（浏览器经网关进来）；访问令牌照旧。
+      default-callers: [gateway, dev-tools]
+      # 具名路由：某服务上命中这些路径的请求只允许这些调用方，按顺序取第一条；名字不能用 management、default。
+      routes:
+        # ai 直连 ai-agent 的流式分析与模型查询，外部客户端仍经网关。
+        ai-agent-api:
+          # 提供方服务名。
+          service: ai-agent
+          # 路径模式（Spring PathPattern 写法）。
+          paths: ["/api/agents/**"]
+          # 允许的调用方服务名。
+          callers: [gateway, ai, dev-tools]

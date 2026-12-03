@@ -40,6 +40,12 @@ version = '1.5.2'
 - 消费者升级公共包后，必须至少执行编译验证；涉及认证、租户、多数据源、Seata、Dubbo、网关头、序列化或数据库行为时补充测试。
 - 公共包版本变化并从 `main` 发布该确定提交时，必须同步发布远程私有 Maven 制品；消费者仓库再更新依赖版本并验证。
 
+## 子制品
+
+- `fleet-observability`、`traffic-canary`、`fleet-identity`（2.2.0 起）是独立坐标的子制品，各有自己的 `version`；改了哪个子制品的生产代码就提升它自己的版本，utils 的 POM 依赖它的新版本。
+- 发布按制品分别执行：根项目 `./gradlew :publish` 只发 utils，改了的子制品各自 `./gradlew :<子项目>:publish`；版本没变的子制品不要再发（私服回 409）。发布前后都用私有工具 `maven-probe.py` 与 `maven-readback.py` 逐个核对。
+- 2.2.0 的跨制品改动：`com:fleet-identity:1.0.0`（新）、`com:fleet-observability:0.1.5`、`com:utils:2.2.0`；`traffic-canary` 没变，仍是 0.1.1。
+
 ## 交付检查
 
 - 最终说明写明旧版本、新版本、升级原因、是否发布 Maven、消费者是否同步、执行过哪些测试。

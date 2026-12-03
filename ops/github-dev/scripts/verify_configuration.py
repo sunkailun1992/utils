@@ -207,6 +207,44 @@ def check_storage_credential_scope(config, catalog, retired):
     assert "oss" not in yaml_json(config["ai-spring.yaml"]).get("ai", {}), "AI 存储策略由控制台数据库维护"
 
 
+TRUST_DOMAIN = re.compile(r"[a-z0-9._-]+")
+SERVICE_NAME = re.compile(r"[A-Za-z0-9._-]+")
+HTTP_MODES = ("off", "permissive", "strict")
+RESERVED_HTTP_ROUTES = ("management", "default")
+
+
+def check_fleet_security_policy(policy):
+    """服务身份策略：共用信任域；内部 HTTP 部分的模式、调用方（能与信任域构成合法 SPIFFE ID）、路由名唯一且不占保留名、路径模式。
+
+    与 utils 运行时的校验同一口径（HttpSecurityPolicy#validate、SpiffeId）；重复的路由名在解析 YAML 时已被拒绝。
+    """
+    security = policy["fleet"]["security"]
+    trust_domain = security.get("trust-domain")
+    assert isinstance(trust_domain, str) and TRUST_DOMAIN.fullmatch(trust_domain), "fleet.security.trust-domain 缺失或不合法"
+    http = security.get("http")
+    if http is None:
+        return
+    mode = http.get("mode")
+    assert isinstance(mode, str) and mode in HTTP_MODES, \
+        f"fleet.security.http.mode 必须是带引号的 {'/'.join(HTTP_MODES)}：{mode!r}"
+
+    def service(name, where):
+        assert isinstance(name, str) and SERVICE_NAME.fullmatch(name) and name not in (".", ".."), \
+            f"fleet.security.http.{where} 不是合法的服务身份：{name!r}"
+
+    for key in ("management-callers", "default-callers"):
+        for caller in http.get(key, []):
+            service(caller, key)
+    for name, route in (http.get("routes") or {}).items():
+        assert name not in RESERVED_HTTP_ROUTES, f"fleet.security.http.routes.{name} 占用了保留的路由名 {name}"
+        service(route.get("service"), f"routes.{name}.service")
+        paths = route.get("paths") or []
+        assert paths and all(isinstance(path, str) and path.startswith("/") for path in paths), \
+            f"fleet.security.http.routes.{name}.paths 必须是非空的、以 / 开头的路径模式"
+        for caller in route.get("callers", []):
+            service(caller, f"routes.{name}.callers")
+
+
 def check_parameter_comments(source):
     """通过 YAML 节点定位参数，避免把字符串中的冒号误识别为键。"""
     result = subprocess.run(["ruby", "-ryaml", "-rjson", "-e", """
@@ -723,6 +761,7 @@ def check():
                                    json.loads((CONFIG.parent / "retired-dataids.json").read_text()))
     check_retired_keys(templates)
     check_resource_server_audiences(templates)
+    check_fleet_security_policy(yaml_json((NACOS / "FLEET_SECURITY" / "fleet-security-policy.yaml").read_text()))
     auth = yaml_json((CONFIG / "security-auth.yaml").read_text())
     assert auth["tenant"]["ignore-without-tenant"] is False
     inventory = migration_inventory(ROOT)

@@ -6,7 +6,7 @@
 
 ## 当前定位
 
-- 发布坐标：`com:utils:2.1.7`
+- 发布坐标：`com:utils:2.2.0`（服务身份核心另发 `com:fleet-identity:1.0.0`，utils 以 api 引入）
 - Java 版本：`21`
 - Gradle：`9.9.1`（wrapper 校验官方分发 SHA-256）
 - Spring Boot：`4.0.9`
@@ -240,3 +240,10 @@ AI 或新接手开发者按下面顺序阅读，不要只根据类名推断行�
 - 补测试：双向流两侧核对（客户端流在调用端与双向流同一段代码）、OpenBao 接得通 TCP 却不应答时证书过期的启动在超时内失败。
 
 消费方只需升级版本。回滚：退回 2.1.6。
+
+`2.2.0` 加内部 HTTP mTLS（服务身份第二期，缺省不开）并拆出身份核心（配置一处不兼容：信任域改读共用的 `fleet.security.trust-domain`，不再读 `fleet.security.rpc.trust-domain`）：
+- 身份核心挪到新子制品 `com:fleet-identity:1.0.0`（包名不变，不依赖 Dubbo 与 Servlet），网关可以单独引入；utils 以 `api` 引入它，身份的测试夹具（`TestPki`、`FakeIdentitySource` 等）以 `test-fixtures` 分类器发布。`FleetServiceIdentityAutoConfiguration` 拆成 fleet-identity 的 `FleetWorkloadIdentityAutoConfiguration`（RPC 或 HTTP 任一启动模式不是 off 就建身份来源）与 utils 的 `FleetDubboIdentityAutoConfiguration`（只接 Dubbo）。
+- 内部 HTTP：`fleet.security.http.mode` 默认 `off`，行为同 2.1.7。打开后各服务 HTTP 端口（含独立管理端口）用身份证书走 HTTPS（`client-auth: want`，证书换新不重启），servlet 服务按策略表的 HTTP 部分核对调用方证书身份，新增内部 HTTP 客户端 `FleetInternalHttp`（Nacos 加 LoadBalancer 选实例、灰度不回落、按目标服务核对身份）。详见 `docs/ai-coding/AUTH_SPEC.md`「内部 HTTP mTLS」。
+- utils 新引入 `spring-cloud-starter-loadbalancer`；`fleet-observability` 升 0.1.5（路由观测加跳 `http_consumer`）。
+
+升级步骤：先在 Nacos `FLEET_SECURITY/fleet-security-policy.yaml` 发布 `fleet.security.trust-domain`（旧键先留给 2.1.x 的服务），再升级并重启服务；没有新键时模式不是 off 的服务启动失败并写明缺这一项。回滚：退回 2.1.7（新键与 `http` 一节可以留在 Nacos，2.1.7 不读）。

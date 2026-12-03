@@ -247,7 +247,7 @@
     {
       "dataId": "fleet-security-policy.yaml",
       "group": "FLEET_SECURITY",
-      "description": "服务间调用的安全模式、信任域与接口白名单；个人 github-dev 配置，唯一的跨分组特例，服务账号只读。",
+      "description": "服务间调用与内部 HTTP 的安全模式、信任域与调用方白名单；个人 github-dev 配置，唯一的跨分组特例，服务账号只读。",
       "category": "安全与可观测性",
       "consumers": [
         "ai",
