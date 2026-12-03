@@ -10,7 +10,7 @@ plugins {
 }
 
 group = 'com'
-version = '1.0.1'
+version = '1.0.2'
 description = 'Workload identity for the personal Java fleet: SPIFFE X.509 certificates issued by OpenBao and renewed in process, without Dubbo or Servlet'
 
 repositories {

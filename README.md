@@ -6,7 +6,7 @@
 
 ## 当前定位
 
-- 发布坐标：`com:utils:2.2.1`（服务身份核心另发 `com:fleet-identity:1.0.1`，utils 以 api 引入）
+- 发布坐标：`com:utils:2.2.2`（服务身份核心另发 `com:fleet-identity:1.0.2`，utils 以 api 引入）
 - Java 版本：`21`
 - Gradle：`9.9.1`（wrapper 校验官方分发 SHA-256）
 - Spring Boot：`4.0.9`
@@ -254,3 +254,10 @@ AI 或新接手开发者按下面顺序阅读，不要只根据类名推断行�
 - 独立管理端口按 Spring Boot `ManagementPortType` 的口径判定：管理端口写 0（随机端口）也是独立端口，同样上 TLS。
 
 消费方只需升级版本。回滚：退回 2.2.0。
+
+`2.2.2`（`fleet-identity` 1.0.2）修服务身份第二期终审的两处问题（行为变化，公共 API 只增不改）：
+- 内部 HTTP 客户端在 TLS 模式下，负载均衡之后的地址必须是 https：注册中心的实例没声明 TLS（Nacos 没有 `secure` 元数据时，LoadBalancer 会把 https 基址重建成 http）就抛 `InsecureInstanceException`、请求不发出，记 `fleet.http.identity.decisions{side=client, reason=insecure_instance}`。2.2.1 会静默退回明文、绕过身份核对。走不走 TLS 由本服务的模式决定，注册中心的自报信息只可能导致拒绝，不可能导致降级。
+- servlet 服务的 HTTP 身份过滤器改为挂到每一条安全链（发布 `Customizer<HttpSecurity>`，服务自己加的链也覆盖到），并加启动守卫：HTTP 启动模式不是 off 时，`springSecurityFilterChain` 里任一条链（含 `web.ignoring()` 生成的空链）缺身份过滤器就启动失败。
+- `fleet-identity` 1.0.2：判定原因加 `INSECURE_INSTANCE`。
+
+消费方只需升级版本；用 `web.ignoring()` 绕开 Spring Security 的服务要改用注入的 `HttpSecurity` 建链。回滚：退回 2.2.1。

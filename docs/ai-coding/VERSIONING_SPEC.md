@@ -46,6 +46,7 @@ version = '1.5.2'
 - 发布按制品分别执行：根项目 `./gradlew :publish` 只发 utils，改了的子制品各自 `./gradlew :<子项目>:publish`；版本没变的子制品不要再发（私服回 409）。发布前后都用私有工具 `maven-probe.py` 与 `maven-readback.py` 逐个核对。
 - 2.2.0 的跨制品改动：`com:fleet-identity:1.0.0`（新）、`com:fleet-observability:0.1.5`、`com:utils:2.2.0`；`traffic-canary` 没变，仍是 0.1.1。
 - 2.2.1：`com:fleet-identity:1.0.1`、`com:utils:2.2.1`；`fleet-observability` 仍是 0.1.5，`traffic-canary` 仍是 0.1.1。
+- 2.2.2：`com:fleet-identity:1.0.2`、`com:utils:2.2.2`；`fleet-observability` 仍是 0.1.5，`traffic-canary` 仍是 0.1.1。
 
 ## 交付检查
 
