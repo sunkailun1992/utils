@@ -47,6 +47,7 @@ version = '1.5.2'
 - 2.2.0 的跨制品改动：`com:fleet-identity:1.0.0`（新）、`com:fleet-observability:0.1.5`、`com:utils:2.2.0`；`traffic-canary` 没变，仍是 0.1.1。
 - 2.2.1：`com:fleet-identity:1.0.1`、`com:utils:2.2.1`；`fleet-observability` 仍是 0.1.5，`traffic-canary` 仍是 0.1.1。
 - 2.2.2：`com:fleet-identity:1.0.2`、`com:utils:2.2.2`；`fleet-observability` 仍是 0.1.5，`traffic-canary` 仍是 0.1.1。
+- 2.2.3：`com:utils:2.2.3`；`fleet-identity` 仍是 1.0.2，`fleet-observability` 仍是 0.1.5，`traffic-canary` 仍是 0.1.1。
 
 ## 交付检查
 

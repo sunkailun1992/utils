@@ -37,7 +37,10 @@ import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.web.client.RestClient;
+import org.springframework.web.reactive.function.client.ExchangeFilterFunction;
 import org.springframework.web.reactive.function.client.WebClient;
+import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 import java.net.InetAddress;
 import java.net.URLDecoder;
@@ -288,6 +291,22 @@ class FleetOAuth2ClientTest {
         WebClient client = WebClient.builder().filter(clients.webClientFilter("github-rag-engine")).build();
         client.get().uri(DOWNSTREAM).retrieve().bodyToMono(String.class).block();
         assertThat(DOWNSTREAM_AUTHORIZATION).singleElement().asString().startsWith("Bearer cc-");
+    }
+
+    @Test
+    void webClientConfigurationKeepsTheCurrentUserWhenAnEarlierFilterSwitchesThreads() {
+        signIn("u-hop", "subject-hop");
+        // 内部 HTTP 客户端的负载均衡过滤器排在令牌过滤器前面，选到实例后在 boundedElastic 线程上往下调
+        // （Nacos 的响应式服务发现在那条线程上取实例列表），令牌过滤器执行时线程变量里已经没有当前用户。
+        ExchangeFilterFunction switchThreads = (request, next) -> Mono.just(request)
+                .publishOn(Schedulers.boundedElastic()).flatMap(next::exchange);
+        WebClient client = WebClient.builder().filter(switchThreads)
+                .apply(clients.webClientConfiguration("github-ai-agent")).build();
+        String body = client.get().uri(DOWNSTREAM).retrieve().bodyToMono(String.class).block();
+        assertThat(body).isEqualTo("ok");
+        assertThat(TOKEN_REQUESTS).singleElement().satisfies(request ->
+                assertThat(request).containsEntry("subject_token", "subject-hop").containsEntry("audience", "github-ai-agent"));
+        assertThat(DOWNSTREAM_AUTHORIZATION).singleElement().asString().startsWith("Bearer exchanged-");
     }
 
     @Test

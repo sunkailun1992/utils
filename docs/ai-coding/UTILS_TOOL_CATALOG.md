@@ -31,7 +31,7 @@
 - `com.kellen.security.oauth2.SecurityContextRpcService` / `SecurityContextResult`：按 `user_id` 加载业务上下文的 Dubbo 契约，由 user 服务提供。
 - `com.kellen.security.oauth2.SecurityUserCache`：业务上下文两级缓存（Caffeine → Redis），按灰度或稳定路由（2.1.2 起）与用户版本分键，user 服务改动用户后调用 `bumpVersion`。
 - `com.kellen.security.oauth2.FleetAuthenticationToken` / `MachineAuthenticationToken`：用户令牌与机器令牌的认证结果。
-- `com.kellen.security.oauth2.client.FleetOAuth2Clients`：出站令牌（客户端凭证、RFC 8693 令牌交换）的 `RestClient` 拦截器与 `WebClient` 过滤器。
+- `com.kellen.security.oauth2.client.FleetOAuth2Clients`：出站令牌（客户端凭证、RFC 8693 令牌交换）的 `RestClient` 拦截器、`WebClient` 过滤器与 `WebClient` 构建配置（`webClientConfiguration`，2.2.3 起，建请求时记下当前用户）。
 - `com.kellen.security.config.ActuatorSecurityConfig`：独立 Actuator 安全链，health 公开，其余端点使用外置 `security.actuator.token` 与 `actuatorReq` 校验，缺失时失败关闭。
 - `com.kellen.security.SecurityUser`：当前登录用户模型。
 - `com.kellen.security.UserContextHolder`：用户上下文（TransmittableThreadLocal）。

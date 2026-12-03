@@ -6,7 +6,7 @@
 
 ## 当前定位
 
-- 发布坐标：`com:utils:2.2.2`（服务身份核心另发 `com:fleet-identity:1.0.2`，utils 以 api 引入）
+- 发布坐标：`com:utils:2.2.3`（服务身份核心另发 `com:fleet-identity:1.0.2`，utils 以 api 引入）
 - Java 版本：`21`
 - Gradle：`9.9.1`（wrapper 校验官方分发 SHA-256）
 - Spring Boot：`4.0.9`
@@ -261,3 +261,7 @@ AI 或新接手开发者按下面顺序阅读，不要只根据类名推断行�
 - `fleet-identity` 1.0.2：判定原因加 `INSECURE_INSTANCE`。
 
 消费方只需升级版本；用 `web.ignoring()` 绕开 Spring Security 的服务要改用注入的 `HttpSecurity` 建链。回滚：退回 2.2.1。
+
+`2.2.3` 给 `FleetOAuth2Clients` 加 `webClientConfiguration(注册ID)`（公共 API 只增不改）：`WebClient.builder().apply(...)` 的构建配置，即 Spring Security 文档的 `oauth2Configuration()` 写法，每个请求建立时从当前线程记下当前用户与 servlet 请求，再挂上与 `webClientFilter(注册ID)` 相同的过滤器。叠在内部 HTTP 客户端上必须用它：`FleetInternalHttp#webClient(服务)` 的负载均衡在 `boundedElastic` 线程上往下调（Nacos 的响应式服务发现在那条线程上取实例），排在后面的 `webClientFilter` 只能从 Reactor 上下文取当前用户，而 Spring Security 放进去的值到第一次读取时才从当时线程取，换线程后取不到，令牌交换失败（`未取得访问令牌，已阻止调用下游`）。`fleet-identity` 仍是 1.0.2。
+
+消费方把 `.filter(clients.webClientFilter(注册ID))` 改成 `.apply(clients.webClientConfiguration(注册ID))`；不经内部 HTTP 客户端、过滤器在订阅线程上执行的可以不改。回滚：退回 2.2.2。

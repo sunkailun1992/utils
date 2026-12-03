@@ -19,12 +19,14 @@ import org.springframework.security.oauth2.core.OAuth2Error;
 import org.springframework.util.StringUtils;
 import org.springframework.web.reactive.function.client.ClientRequest;
 import org.springframework.web.reactive.function.client.ExchangeFilterFunction;
+import org.springframework.web.reactive.function.client.WebClient;
 import reactor.core.publisher.Mono;
 
 import java.util.List;
+import java.util.function.Consumer;
 
 /**
- * 出站服务间调用带上 Keycloak 访问令牌：给 {@code RestClient} 的拦截器与给 {@code WebClient} 的过滤器，
+ * 出站服务间调用带上 Keycloak 访问令牌：给 {@code RestClient} 的拦截器与给 {@code WebClient} 的过滤器（或带建请求时记下当前用户的构建配置），
  * 都基于 Spring Security 内置实现（{@link OAuth2ClientHttpRequestInterceptor}、{@link ServletOAuth2AuthorizedClientExchangeFilterFunction}），
  * 按 {@code spring.security.oauth2.client.registration.<注册ID>} 的授权类型取令牌：
  *
@@ -76,7 +78,9 @@ public class FleetOAuth2Clients {
     }
 
     /**
-     * 给 {@code WebClient} 用的过滤器。令牌交换的当前用户取自订阅时的安全上下文（Spring Security 在 servlet 线程订阅时写入 Reactor 上下文）。
+     * 给 {@code WebClient} 用的过滤器（{@code WebClient.builder().filter(...)}）。令牌交换的当前用户取自请求属性，没有时取自 Reactor 上下文：
+     * Spring Security 在订阅时把它放进去，但到第一次读取时才从当时线程的线程变量里取值，所以这个过滤器要在订阅线程上执行。
+     * 前面有会换线程的过滤器时（如 {@code FleetInternalHttp} 的负载均衡）用 {@link #webClientConfiguration(String)}。
      *
      * @param registrationId 客户端注册 ID
      * @return 过滤器
@@ -84,17 +88,25 @@ public class FleetOAuth2Clients {
      */
     public ExchangeFilterFunction webClientFilter(String registrationId) {
         ClientRegistration registration = registration(registrationId);
-        ServletOAuth2AuthorizedClientExchangeFilterFunction oauth2 = new ServletOAuth2AuthorizedClientExchangeFilterFunction(authorizedClientManager);
-        oauth2.setDefaultClientRegistrationId(registrationId);
-        ExchangeFilterFunction principal = isTokenExchange(registration)
-                ? (request, next) -> next.exchange(request)
-                : ExchangeFilterFunction.ofRequestProcessor(request -> Mono.just(ClientRequest.from(request)
-                .attributes(ServletOAuth2AuthorizedClientExchangeFilterFunction.authentication(clientPrincipal(registrationId))).build()));
-        ExchangeFilterFunction guard = (request, next) -> {
-            requireBearer(request.headers(), registrationId);
-            return next.exchange(request);
-        };
-        return principal.andThen(oauth2).andThen(guard);
+        return webClientFilter(registration, oauth2(registrationId));
+    }
+
+    /**
+     * 给 {@code WebClient} 用的构建配置（{@code WebClient.builder().apply(...)}），即 Spring Security 文档的
+     * {@link ServletOAuth2AuthorizedClientExchangeFilterFunction#oauth2Configuration()} 写法：每个请求建立时从当前线程记下当前用户与
+     * servlet 请求、放进请求属性，再挂上与 {@link #webClientFilter(String)} 相同的过滤器。前面的过滤器换了线程也照样以当前用户做令牌交换
+     * （{@code FleetInternalHttp} 的负载均衡在 {@code boundedElastic} 线程上往下调：Nacos 的响应式服务发现在那条线程上取实例）。
+     * 请求要在有当前用户的线程上建立：servlet 请求线程，或在该线程上订阅的 {@code Flux.defer}。
+     *
+     * @param registrationId 客户端注册 ID
+     * @return 构建配置
+     * @throws IllegalArgumentException 注册 ID 不存在
+     */
+    public Consumer<WebClient.Builder> webClientConfiguration(String registrationId) {
+        ClientRegistration registration = registration(registrationId);
+        ServletOAuth2AuthorizedClientExchangeFilterFunction oauth2 = oauth2(registrationId);
+        ExchangeFilterFunction filter = webClientFilter(registration, oauth2);
+        return builder -> builder.defaultRequest(oauth2.defaultRequest()).filter(filter);
     }
 
     /**
@@ -115,6 +127,26 @@ public class FleetOAuth2Clients {
                     registrationId);
         }
         return authorized.getAccessToken().getTokenValue();
+    }
+
+    private ServletOAuth2AuthorizedClientExchangeFilterFunction oauth2(String registrationId) {
+        ServletOAuth2AuthorizedClientExchangeFilterFunction oauth2 = new ServletOAuth2AuthorizedClientExchangeFilterFunction(authorizedClientManager);
+        oauth2.setDefaultClientRegistrationId(registrationId);
+        return oauth2;
+    }
+
+    private static ExchangeFilterFunction webClientFilter(ClientRegistration registration,
+                                                          ServletOAuth2AuthorizedClientExchangeFilterFunction oauth2) {
+        String registrationId = registration.getRegistrationId();
+        ExchangeFilterFunction principal = isTokenExchange(registration)
+                ? (request, next) -> next.exchange(request)
+                : ExchangeFilterFunction.ofRequestProcessor(request -> Mono.just(ClientRequest.from(request)
+                .attributes(ServletOAuth2AuthorizedClientExchangeFilterFunction.authentication(clientPrincipal(registrationId))).build()));
+        ExchangeFilterFunction guard = (request, next) -> {
+            requireBearer(request.headers(), registrationId);
+            return next.exchange(request);
+        };
+        return principal.andThen(oauth2).andThen(guard);
     }
 
     private ClientRegistration registration(String registrationId) {
