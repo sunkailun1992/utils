@@ -253,6 +253,7 @@
         "ai",
         "ai-agent",
         "ai-memory",
+        "gateway",
         "mcp",
         "message",
         "rag",

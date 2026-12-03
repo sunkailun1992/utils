@@ -1,7 +1,7 @@
 # 配置分类：安全与可观测性
 # dataId：fleet-security-policy.yaml | group：FLEET_SECURITY | namespace：github-dev
 # 用途：服务间调用与内部 HTTP 的安全模式、信任域与调用方白名单。
-# 导入服务：ai、ai-agent、ai-memory、mcp、message、rag、report、user。
+# 导入服务：ai、ai-agent、ai-memory、gateway、mcp、message、rag、report、user。
 # 维护：唯一的跨分组特例，服务账号只读、只由维护者账号发布，受它约束的服务改不了它；不放凭据。
 
 # 服务群公共配置。
