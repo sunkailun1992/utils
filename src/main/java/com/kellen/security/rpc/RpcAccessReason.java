@@ -26,7 +26,7 @@ public enum RpcAccessReason {
     /** 消费方要走 TLS，连接却是明文；或引用的远程协议不是 Triple（只有 Triple 在建流前核对服务端证书）。 */
     NO_TLS,
 
-    /** TLS 握手失败或超时。 */
+    /** TLS 握手失败（TLS 层报错，如证书不受信任、对端不是 TLS）。握手没在等待时间内完成或途中连接断开属连接未就绪，不记这一项。 */
     HANDSHAKE_FAILED,
 
     /** 服务端身份与期望不符。 */

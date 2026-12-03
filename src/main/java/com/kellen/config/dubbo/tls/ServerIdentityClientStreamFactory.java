@@ -1,5 +1,6 @@
 package com.kellen.config.dubbo.tls;
 
+import com.kellen.config.dubbo.UnprocessedRequestFilter;
 import com.kellen.config.dubbo.tls.patch.TripleRequestedServicePatch;
 import com.kellen.security.identity.SpiffeId;
 import com.kellen.security.rpc.RpcAccessReason;
@@ -7,6 +8,7 @@ import com.kellen.security.rpc.RpcSecurityMode;
 import com.kellen.security.rpc.ServerExpectation;
 import io.netty.channel.Channel;
 import io.netty.handler.ssl.SslHandler;
+import io.netty.handler.ssl.SslHandshakeTimeoutException;
 import io.netty.util.concurrent.Future;
 import org.apache.dubbo.common.extension.Activate;
 import org.apache.dubbo.remoting.api.connection.AbstractConnectionClient;
@@ -20,20 +22,27 @@ import org.apache.dubbo.rpc.protocol.tri.stream.ClientStream;
 import org.apache.dubbo.rpc.protocol.tri.stream.ClientStreamFactory;
 import org.apache.dubbo.rpc.protocol.tri.transport.TripleWriteQueue;
 
+import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLPeerUnverifiedException;
+import java.io.IOException;
 import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 消费方建流前核对服务端身份（公共 SPI {@code ClientStreamFactory}；Dubbo 3.3.7 没有核对服务端证书身份的扩展点，属过渡做法）。
  * 排在内置建流工厂之前（order {@code -200}）。
  *
- * <p>取 {@link ServerExpectationFilter} 放在调用线程上的期望，等这条连接的 TLS 握手完成（最多 3 秒），读服务端证书的
- * SPIFFE ID；连接不是 TLS、握手失败或身份与期望不符，都抛禁止访问，此时还没建流、没发请求帧，两种模式都拒绝。调用线程上没有
+ * <p>取 {@link ServerExpectationFilter} 放在调用线程上的期望，等这条连接的 TLS 握手完成（最多等本次调用的剩余时间，封顶 3 秒），
+ * 读服务端证书的 SPIFFE ID；连接不是 TLS、TLS 层报错（握手失败）或身份与期望不符，都抛禁止访问，此时还没建流、没发请求帧，两种模式
+ * 都拒绝。连接未就绪——取不到连接、连接已断开、握手没在等待时间内完成、握手途中连接断开——不是身份问题：不记身份判定，抛网络错误并
+ * 标“未发出”，由统一重试处理。调用线程上没有
  * 期望的，是不经过过滤器链的调用：只有 Dubbo 取提供方元数据时自己建的 MetadataService、MetadataServiceV2 引用是这样，按这次调用
  * 自带的接口名（{@link TripleRequestedServicePatch}）认出它们，用与过滤器相同的规则求期望；其余一律按“没有期望”拒绝（见
  * {@link #DUBBO_METADATA_SERVICES}）。
@@ -85,15 +94,29 @@ public class ServerIdentityClientStreamFactory implements ClientStreamFactory {
             expectation = ServerExpectationFilter.expectationFor(installed.get(), service);
         }
         if (!(client.getChannel(true) instanceof Channel channel)) {
-            throw reject(service, RpcAccessReason.HANDSHAKE_FAILED, Optional.empty());
+            throw notReady(service, pending, "没有连接");
         }
         SslHandler ssl = channel.pipeline().get(SslHandler.class);
         if (ssl == null) {
+            // 连接关闭后 Netty 会拆掉整条处理链，看不到 SslHandler 不等于明文
+            if (!channel.isActive()) {
+                throw notReady(service, pending, "连接已断开");
+            }
             throw reject(service, RpcAccessReason.NO_TLS, Optional.empty());
         }
         Future<Channel> handshake = ssl.handshakeFuture();
-        if (!handshake.awaitUninterruptibly(HANDSHAKE_TIMEOUT.toMillis()) || !handshake.isSuccess()) {
+        long waitMillis = handshakeWaitMillis(pending);
+        if (!handshake.awaitUninterruptibly(waitMillis)) {
+            throw notReady(service, pending, "TLS 握手 " + waitMillis + " 毫秒内没完成");
+        }
+        if (!handshake.isSuccess()) {
+            if (transportFailure(handshake.cause())) {
+                throw notReady(service, pending, "TLS 握手途中连接断开或读写失败");
+            }
             throw reject(service, RpcAccessReason.HANDSHAKE_FAILED, Optional.empty());
+        }
+        if (!channel.isActive()) {
+            throw notReady(service, pending, "连接已断开");
         }
         Optional<SpiffeId> peer = peerIdentity(ssl);
         RpcAccessReason reason = installed.get().policy().checkServer(expectation, peer);
@@ -111,6 +134,38 @@ public class ServerIdentityClientStreamFactory implements ClientStreamFactory {
         } catch (SSLPeerUnverifiedException e) {
             return Optional.empty();
         }
+    }
+
+    /**
+     * 握手失败是不是连接层的问题，而不是证书或 TLS 本身：原因链上有非 TLS 的 IO 异常（连接关闭、读写失败；Netty 4.2 把写 TLS 控制帧失败
+     * 包成 {@code SSLException("failure when writing TLS control frames")}，原因才是 IO 异常），或是 Netty 自己的握手超时。
+     * 证书不受信任、对端报警、对端不是 TLS 等，原因链上没有这样的 IO 异常。
+     */
+    static boolean transportFailure(Throwable failure) {
+        Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Throwable current = failure; current != null && seen.add(current); current = current.getCause()) {
+            if (current instanceof SslHandshakeTimeoutException
+                    || (current instanceof IOException && !(current instanceof SSLException))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 握手最多等本次调用的剩余时间，再封顶 3 秒；不经过滤器链的元数据调用没有截止时间，按 3 秒。 */
+    private static long handshakeWaitMillis(Optional<ServerExpectationHolder.Pending> pending) {
+        long cap = HANDSHAKE_TIMEOUT.toMillis();
+        return pending.map(current -> Math.max(0, Math.min(cap,
+                TimeUnit.NANOSECONDS.toMillis(current.deadlineNanos() - System.nanoTime())))).orElse(cap);
+    }
+
+    /**
+     * 连接未就绪：还没建流、没发请求帧，不是身份问题，不记身份判定。经过滤器链的调用在调用对象上标“未发出”，统一重试按 gRFC A6 的
+     * 透明重试处理（与 {@link UnprocessedRequestFilter} 相同）。
+     */
+    private static RpcException notReady(String service, Optional<ServerExpectationHolder.Pending> pending, String detail) {
+        pending.ifPresent(current -> UnprocessedRequestFilter.markNotSent(current.invocation()));
+        return new RpcException(RpcException.NETWORK_EXCEPTION, "请求未发出：到 " + service + " 的连接未就绪（" + detail + "）");
     }
 
     private static RpcException reject(String service, RpcAccessReason reason, Optional<SpiffeId> peer) {

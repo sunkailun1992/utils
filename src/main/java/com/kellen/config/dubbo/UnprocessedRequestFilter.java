@@ -44,6 +44,23 @@ public class UnprocessedRequestFilter implements Filter {
     public UnprocessedRequestFilter() {
     }
 
+    /**
+     * 标记这次尝试的请求没有发出（同一调用路径上其它确定“还没发请求帧”的环节用，例如建流前核对服务端身份时连接未就绪）。
+     *
+     * @param invocation 本次调用
+     */
+    public static void markNotSent(Invocation invocation) {
+        invocation.put(NOT_SENT, Boolean.TRUE);
+    }
+
+    /**
+     * @param invocation 本次调用
+     * @return 这次尝试是否标了“未发出”
+     */
+    public static boolean isMarkedNotSent(Invocation invocation) {
+        return Boolean.TRUE.equals(invocation.get(NOT_SENT));
+    }
+
     @Override
     public Result invoke(Invoker<?> invoker, Invocation invocation) throws RpcException {
         // 协议层的调用模式要到 AbstractInvoker#prepareInvocation 才写入；没写入时这里按 URL 与返回类型推断。
@@ -53,7 +70,7 @@ public class UnprocessedRequestFilter implements Filter {
         invocation.put(IDEMPOTENT, invoker.getUrl().getMethodParameter(
                 RpcUtils.getMethodName(invocation), DubboRetryPolicy.IDEMPOTENT_KEY, false));
         if (!invoker.isAvailable()) {
-            invocation.put(NOT_SENT, Boolean.TRUE);
+            markNotSent(invocation);
             throw new RpcException(RpcException.NETWORK_EXCEPTION,
                     "请求未发出：提供方 " + invoker.getUrl().getAddress() + " 的连接不可用");
         }

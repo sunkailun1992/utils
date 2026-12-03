@@ -10,10 +10,14 @@ import org.apache.dubbo.rpc.Filter;
 import org.apache.dubbo.rpc.Invocation;
 import org.apache.dubbo.rpc.Invoker;
 import org.apache.dubbo.rpc.Result;
+import org.apache.dubbo.rpc.RpcContext;
 import org.apache.dubbo.rpc.RpcException;
+import org.apache.dubbo.rpc.TimeoutCountDown;
 import org.apache.dubbo.rpc.protocol.injvm.InjvmProtocol;
+import org.apache.dubbo.rpc.support.RpcUtils;
 
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 消费方期望过滤器（公共 SPI {@code Filter}，按提供方实例执行，在选路之后、建连接客户端调用之前）：按策略表求本次调用期望的
@@ -25,6 +29,9 @@ import java.util.Optional;
  */
 @Activate(group = CommonConstants.CONSUMER, order = -20_000)
 public class ServerExpectationFilter implements Filter {
+
+    /** Triple 调用端没配超时时的默认值（{@code TripleInvoker#doInvoke} 里写死的 3000 毫秒）。 */
+    private static final long TRIPLE_DEFAULT_TIMEOUT_MILLIS = 3000;
 
     @Override
     public Result invoke(Invoker<?> invoker, Invocation invocation) throws RpcException {
@@ -51,9 +58,23 @@ public class ServerExpectationFilter implements Filter {
                     "Server identity rejected: " + service + " " + RpcAccessReason.NO_TLS + "（协议 " + url.getProtocol() + "）");
         }
         ServerExpectation expectation = expectationFor(installed.get(), service);
-        try (ServerExpectationHolder.Scope ignored = ServerExpectationHolder.enter(service, expectation)) {
+        try (ServerExpectationHolder.Scope ignored = ServerExpectationHolder.enter(service, expectation, invocation,
+                deadlineNanos(invoker, invocation))) {
             return invoker.invoke(invocation);
         }
+    }
+
+    /**
+     * 本次调用的截止时刻，与 Triple 调用端算超时的口径相同（{@code RpcUtils#calculateTimeout}）：统一重试放了倒计时就取剩余时间，
+     * 否则按方法超时（Triple 的默认 3 秒）。不调 {@code calculateTimeout} 本身，它会改写调用的附件。
+     */
+    static long deadlineNanos(Invoker<?> invoker, Invocation invocation) {
+        long now = System.nanoTime();
+        Object countdown = RpcContext.getClientAttachment().getObjectAttachment(CommonConstants.TIME_COUNTDOWN_KEY);
+        long remainingMillis = countdown instanceof TimeoutCountDown remaining ? remaining.timeRemaining(TimeUnit.MILLISECONDS)
+                : RpcUtils.getTimeout(invoker.getUrl(), RpcUtils.getMethodName(invocation), RpcContext.getClientAttachment(),
+                        invocation, TRIPLE_DEFAULT_TIMEOUT_MILLIS);
+        return now + TimeUnit.MILLISECONDS.toNanos(Math.max(0, remainingMillis));
     }
 
     /**
