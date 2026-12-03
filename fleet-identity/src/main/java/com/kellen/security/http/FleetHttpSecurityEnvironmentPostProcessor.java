@@ -65,14 +65,26 @@ public class FleetHttpSecurityEnvironmentPostProcessor implements EnvironmentPos
             tls.put("server.ssl.client-auth", "want");
             tls.put("spring.cloud.nacos.discovery.secure", "true");
         }
-        String managementPort = environment.getProperty("management.server.port");
-        if (managementPort != null && !managementPort.isBlank() && !managementPort.trim().startsWith("-")
-                && !managementPort.trim().equals(environment.getProperty("server.port", "8080").trim())) {
+        if (separateManagementPort(environment)) {
             requireNotDisabled(environment, "management.server.ssl.enabled");
             tls.put("management.server.ssl.bundle", FleetIdentitySslBundleRegistrar.BUNDLE);
             tls.put("management.server.ssl.client-auth", "want");
         }
         return Collections.unmodifiableMap(tls);
+    }
+
+    /**
+     * 是否有独立管理端口，与 Spring Boot 的 {@code ManagementPortType} 同一口径：没配或为负（关掉）不算；主端口没配而管理端口是 8080、
+     * 或两者相同且不是 0 时与主端口相同；管理端口是 0（随机端口）总是独立的。
+     */
+    private static boolean separateManagementPort(Environment environment) {
+        Integer management = environment.getProperty("management.server.port", Integer.class);
+        if (management == null || management < 0) {
+            return false;
+        }
+        Integer server = environment.getProperty("server.port", Integer.class);
+        boolean same = (server == null && management == 8080) || (management != 0 && management.equals(server));
+        return !same;
     }
 
     private static void requireNotDisabled(Environment environment, String key) {

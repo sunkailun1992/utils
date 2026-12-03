@@ -92,6 +92,28 @@ class FleetHttpSecurityEnvironmentPostProcessorTest {
         assertThat(environment.getProperty("management.server.ssl.client-auth")).isEqualTo("want");
     }
 
+    /** 同 Spring Boot 的 ManagementPortType：管理端口写 0 是另起一个随机端口，即使主端口也是 0。 */
+    @Test
+    void randomManagementPortIsASeparatePort() {
+        MockEnvironment environment = new MockEnvironment().withProperty("fleet.security.http.mode", "permissive")
+                .withProperty("server.port", "0").withProperty("management.server.port", "0");
+
+        new FleetHttpSecurityEnvironmentPostProcessor().postProcessEnvironment(environment, new SpringApplication());
+
+        assertThat(environment.getProperty("management.server.ssl.bundle")).isEqualTo("fleet-identity");
+    }
+
+    /** 主端口没配时是 8080：管理端口写 8080 与主端口相同。 */
+    @Test
+    void managementPortEqualToTheDefaultServerPortIsTheSamePort() {
+        MockEnvironment environment = new MockEnvironment().withProperty("fleet.security.http.mode", "permissive")
+                .withProperty("management.server.port", "8080");
+
+        new FleetHttpSecurityEnvironmentPostProcessor().postProcessEnvironment(environment, new SpringApplication());
+
+        assertThat(environment.getProperty("management.server.ssl.bundle")).isNull();
+    }
+
     @Test
     void offModeAddsNothing() {
         MockEnvironment environment = new MockEnvironment().withProperty("management.server.port", "17100");
