@@ -1,8 +1,11 @@
 package com.kellen.security.http;
 
+import com.kellen.security.identity.FakeIdentitySource;
 import com.kellen.security.identity.SecurityMode;
 import com.kellen.security.identity.SecurityStartupModes;
 import com.kellen.security.identity.SpiffeId;
+import com.kellen.security.identity.TestPki;
+import com.kellen.security.identity.WorkloadIdentitySource;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Metrics;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -158,9 +161,11 @@ class HttpSecurityPolicySourceTest {
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("fleet.security.trust-domain");
     }
 
+    /** HTTP 启动模式不是 off 时自动配置要登记证书包，生产里身份来源一定在（FleetWorkloadIdentityAutoConfiguration），这里用替身。 */
     private static ApplicationContextRunner runner(Map<String, Object> initial) {
         return new ApplicationContextRunner()
                 .withConfiguration(AutoConfigurations.of(FleetHttpSecurityAutoConfiguration.class))
+                .withBean(WorkloadIdentitySource.class, () -> new FakeIdentitySource(TestPki.create("github-dev"), "user"))
                 .withInitializer(context -> context.getEnvironment().getPropertySources()
                         .addFirst(new MapPropertySource(SOURCE, initial)));
     }
