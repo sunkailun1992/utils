@@ -7,6 +7,7 @@ import com.kellen.security.identity.CertificateSigningRequests;
 import com.kellen.security.identity.IdentityFileStore;
 import com.kellen.security.identity.SpiffeId;
 import com.kellen.security.identity.WorkloadIdentity;
+import com.kellen.security.identity.WorkloadIdentityValidator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.client.HttpComponentsClientHttpRequestFactory;
@@ -69,6 +70,8 @@ public class OpenBaoCertificateAuthorityClient implements CertificateAuthorityCl
 
     private final String commonName;
 
+    private final String bundleSha256;
+
     /**
      * 已就 Apache HttpClient 的 DEBUG 日志警告过（每个客户端一次，免得每次续期都刷屏）。
      */
@@ -82,14 +85,17 @@ public class OpenBaoCertificateAuthorityClient implements CertificateAuthorityCl
      * @param self       本服务的身份
      * @param dnsName    DNS SAN，例如 {@code user.github-dev.internal}
      * @param commonName CN，即服务名
+     * @param bundleSha256 信任包根证书的 SHA-256 指纹（{@code fleet.security.identity.bundle.sha256}）：AppRole 取证从磁盘读信任包，
+     *                     先核对再连 OpenBao
      */
     public OpenBaoCertificateAuthorityClient(OpenBaoSettings settings, IdentityFileStore store, SpiffeId self,
-                                             String dnsName, String commonName) {
+                                             String dnsName, String commonName, String bundleSha256) {
         this.settings = settings;
         this.store = store;
         this.self = self;
         this.dnsName = dnsName;
         this.commonName = commonName;
+        this.bundleSha256 = bundleSha256;
     }
 
     /**
@@ -125,6 +131,8 @@ public class OpenBaoCertificateAuthorityClient implements CertificateAuthorityCl
         AppRoleCredential credential = store.loadAppRole().orElseThrow(() -> new CertificateAuthorityException(
                 NO_BOOTSTRAP_CREDENTIAL, "私有目录里没有 AppRole 凭据：" + store.appRoleFile()));
         List<X509Certificate> bundle = store.loadBundle();
+        // 信任包是这条连接唯一的信任锚，每次从磁盘重读：先按配置的指纹核对，不符就不连，免得把 AppRole 凭据交给换过根证书的一端。
+        new WorkloadIdentityValidator().validateBundle(bundle, bundleSha256);
         HttpComponentsClientHttpRequestFactory factory = OpenBaoTlsClients.anonymous(settings, bundle);
         try {
             VaultToken token = login(() -> appRoleLogin(VaultClients.createRestTemplate(endpoint(), factory), credential));

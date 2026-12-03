@@ -208,7 +208,15 @@ class OpenBaoContainerIT {
 
     private static OpenBaoCertificateAuthorityClient client(IdentityFileStore store, String service, OpenBaoSettings settings) {
         return new OpenBaoCertificateAuthorityClient(settings, store, SpiffeId.forService("github-dev", service),
-                service + ".github-dev.internal", service);
+                service + ".github-dev.internal", service, rootSha256());
+    }
+
+    private static String rootSha256() {
+        try {
+            return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(PKI.root().getEncoded()));
+        } catch (java.security.GeneralSecurityException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     private static OpenBaoSettings settings(SpiffeId serverIdentity) {

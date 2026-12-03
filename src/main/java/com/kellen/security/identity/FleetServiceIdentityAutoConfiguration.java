@@ -126,7 +126,7 @@ public class FleetServiceIdentityAutoConfiguration {
             OpenBaoSettings settings = new OpenBaoSettings(openBao.getUri(), openBao.getPkiMount(), openBao.getCertAuthMount(),
                     openBao.getAppRoleMount(), serverIdentity, openBao.getConnectTimeout(), openBao.getReadTimeout());
             CertificateAuthorityClient authority = new OpenBaoCertificateAuthorityClient(settings, store, self,
-                    serviceName + "." + trustDomain + ".internal", serviceName);
+                    serviceName + "." + trustDomain + ".internal", serviceName, bundleSha256);
 
             Clock clock = Clock.systemUTC();
             ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(runnable -> {

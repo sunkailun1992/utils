@@ -3,6 +3,7 @@ package com.kellen.security.identity.openbao;
 import com.kellen.security.identity.CertificateAuthorityException;
 import com.kellen.security.identity.CertificateSigningRequests;
 import com.kellen.security.identity.IdentityFileStore;
+import com.kellen.security.identity.InvalidWorkloadIdentityException;
 import com.kellen.security.identity.SpiffeId;
 import com.kellen.security.identity.TestPki;
 import com.kellen.security.identity.WorkloadIdentity;
@@ -36,8 +37,10 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.security.GeneralSecurityException;
 import java.security.KeyPair;
 import java.security.KeyStore;
+import java.security.MessageDigest;
 import java.security.PublicKey;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateEncodingException;
@@ -48,6 +51,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.HexFormat;
 import java.util.List;
 
 import static com.kellen.security.identity.CertificateAuthorityException.Reason.LOGIN_DENIED;
@@ -147,6 +151,18 @@ class OpenBaoCertificateAuthorityClientTest {
     void bootstrapWithoutCredentialFailsWithReason() {
         assertThatThrownBy(() -> client().bootstrap(CertificateSigningRequests.newKeyPair()))
                 .isInstanceOf(CertificateAuthorityException.class).extracting("reason").isEqualTo(NO_BOOTSTRAP_CREDENTIAL);
+        assertThat(server.getRequestCount()).isZero();
+    }
+
+    /** 运行中证书过期改用 AppRole 时，信任包从磁盘重读：与配置的指纹不符就不连 OpenBao，免得把 AppRole 凭据交给换过根证书的一端。 */
+    @Test
+    void bootstrapRefusesABundleThatNoLongerMatchesTheConfiguredFingerprintBeforeConnecting() throws Exception {
+        writeAppRole("r-1", "s-1");
+        pki.otherRoot().writeBundle(store.bundleFile());
+
+        assertThatThrownBy(() -> client().bootstrap(CertificateSigningRequests.newKeyPair()))
+                .isInstanceOf(InvalidWorkloadIdentityException.class).extracting("reason")
+                .isEqualTo(InvalidWorkloadIdentityException.Reason.BUNDLE_FINGERPRINT_MISMATCH);
         assertThat(server.getRequestCount()).isZero();
     }
 
@@ -271,7 +287,7 @@ class OpenBaoCertificateAuthorityClientTest {
         }
         OpenBaoSettings settings = new OpenBaoSettings(URI.create("https://127.0.0.1:" + closedPort), "pki", "cert",
                 "approle", SpiffeId.parse("spiffe://github-dev/openbao"), Duration.ofSeconds(2), Duration.ofSeconds(2));
-        assertThatThrownBy(() -> new OpenBaoCertificateAuthorityClient(settings, store, USER, "user.github-dev.internal", "user")
+        assertThatThrownBy(() -> new OpenBaoCertificateAuthorityClient(settings, store, USER, "user.github-dev.internal", "user", rootSha256())
                 .renew(identity(pki.issue("user", Duration.ofHours(24))), CertificateSigningRequests.newKeyPair()))
                 .isInstanceOf(CertificateAuthorityException.class).extracting("reason").isEqualTo(UNREACHABLE);
     }
@@ -283,7 +299,15 @@ class OpenBaoCertificateAuthorityClientTest {
     private OpenBaoCertificateAuthorityClient client(SpiffeId serverIdentity) {
         OpenBaoSettings settings = new OpenBaoSettings(URI.create("https://127.0.0.1:" + server.getPort()), "pki", "cert",
                 "approle", serverIdentity, Duration.ofSeconds(5), Duration.ofSeconds(10));
-        return new OpenBaoCertificateAuthorityClient(settings, store, USER, "user.github-dev.internal", "user");
+        return new OpenBaoCertificateAuthorityClient(settings, store, USER, "user.github-dev.internal", "user", rootSha256());
+    }
+
+    private String rootSha256() {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(pki.root().getEncoded()));
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     private WorkloadIdentity identity(TestPki.IssuedIdentity issued) {
