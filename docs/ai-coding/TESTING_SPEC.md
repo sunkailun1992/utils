@@ -32,6 +32,7 @@
 - 测试结果只能由输入决定，不依赖真实时间、线程调度、连接复用、端口、执行顺序或本机遗留状态。需要时间的逻辑注入 `Clock`；等待异步结果用有总时限的条件等待，不用固定 `Thread.sleep` 赌时序。
 - 本地 HTTP 桩服务每个测试独占随机端口，并在 `@AfterEach` 停止。同一测试对同一被测实例请求多次时，桩响应设 `Connection: close`，不依赖 JDK `HttpServer` 的 keep-alive 连接回收时序。更复杂的桩可评估 MockWebServer 或 WireMock，新增依赖按依赖变更处理。
 - 连接池、事件循环、静态单例、系统属性等进程级共享状态，不能成为测试之间的隐含依赖；用到时写明隔离方式，不依赖测试类或测试方法的执行顺序。
+- 只核对 TLS 握手进展的用例（如建流工厂等握手、握手途中断开）用 Netty 本地通道（`LocalChannel`）模拟对端，不经网络、不占端口；要在“调用正等着握手”时触发对端动作，就让调用在另一线程里跑，等它进入 `TIMED_WAITING` 再动作，不用 `sleep` 赌时序。
 - 新增或修改涉及网络、并发、超时、流式的测试，合并前本机连续三轮运行该测试类全部通过：`./gradlew test --rerun --tests '<测试类全名>'`。
 - 偶发失败按缺陷处理：先查明原因再修，不用自动重试、放宽断言、`@Disabled` 或删除测试换取通过。确需临时禁用时，在注解里写明原因与恢复条件，并在交付说明中列出。
 - 测试任务只对 Netty 的 `io.netty.util.collection.IntObjectHashMap` 关 JVM 断言（`build.gradle` 给全部测试任务加 `-da:io.netty.util.collection.IntObjectHashMap`），其余类照常开，`TestJvmAssertionScopeTest` 核对范围。原因（2026-12-02 查明）：Dubbo 3.3.7 回收 HTTP/2 流控额度时，在业务线程上查连接的流表（这个哈希表不是线程安全的）；开着断言时事件循环同时删表项会抛 `AssertionError`，同批排队的回包任务无人执行，Triple 调用卡到超时（开断言时单线程连续调用 2.5 秒，约三成会出现一次）。生产不开断言，多数情况是偶尔跳过一次回收（大响应的流控窗口可能逐渐用尽）；也可能把额度记到别的流上；并发扩容时若查表抛错，正文已被读走却没交出，一元调用会以成功返回 null（罕见）。上游 3.3 分支提交 d1d1bde70 已把查表与回收一起放进事件循环；升到含该提交的 Dubbo 后 `DubboFlowControlOffEventLoopGuardTest` 会失败，届时删掉这个参数和这两个测试。
