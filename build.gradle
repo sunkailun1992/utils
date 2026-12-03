@@ -315,6 +315,21 @@ tasks.withType(Test).configureEach {
     jvmArgs '-da:io.netty.util.collection.IntObjectHashMap'
 }
 
+// 测试任务一个一个跑（含 fleet-identity、fleet-observability）：各测试都在本机起真实服务器（Tomcat、Netty、Dubbo Triple），
+// 有的先取空闲端口再绑定。开着 org.gradle.parallel 时不同测试任务的 JVM 会同时跑，端口会撞：2026-12-03 一次 clean build 里
+// :tlsTest 与 :test 并发，ActuatorPathVariantProtectionTest 的原始请求打到了另一个 JVM 的 Triple 服务上，全部 404。
+// 用共享构建服务限并发为 1（Gradle 文档“用构建服务限制共享资源的并发”），编译、打包等其余任务照常并行。
+abstract class FleetTestPorts implements org.gradle.api.services.BuildService<org.gradle.api.services.BuildServiceParameters.None> {
+}
+def fleetTestPorts = gradle.sharedServices.registerIfAbsent('fleetTestPorts', FleetTestPorts) {
+    maxParallelUsages = 1
+}
+allprojects {
+    tasks.withType(Test).configureEach {
+        usesService(fleetTestPorts)
+    }
+}
+
 tasks.named('check') {
     dependsOn ':fleet-observability:check'
     dependsOn ':fleet-identity:check'
