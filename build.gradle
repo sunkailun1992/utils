@@ -14,7 +14,7 @@ plugins {
 group = 'com'
 
 // 设置 Maven version，必须保持与消费者项目依赖版本一致。
-version = '2.2.0'
+version = '2.2.1'
 
 // 设置项目描述，便于发布后的元数据识别。
 description = 'utils'
@@ -251,6 +251,8 @@ dependencies {
     api 'com.alibaba.cloud:spring-cloud-starter-alibaba-nacos-discovery'
     // Spring Cloud LoadBalancer：内部 HTTP 客户端经 Nacos 发现选实例（网关解析 lb:// 用的也是它；nacos-discovery 把它标为可选，要自己引入）。
     api 'org.springframework.cloud:spring-cloud-starter-loadbalancer'
+    // 内部 HTTP 客户端的 WebClient 在服务带 reactor-netty（WebFlux）时用 Netty 连接器：取消流式响应会真正关掉上游连接。
+    compileOnly 'io.projectreactor.netty:reactor-netty-http'
     // rocketmq-spring：RocketMQTemplate 与 @RocketMQMessageListener；没配 rocketmq.name-server 的服务不创建生产者与监听容器。
     api("org.apache.rocketmq:rocketmq-spring-boot-starter:${rocketmqSpringVersion}") {
         // rocketmq-client 5.3.3 起自带 ACL 签名类（org.apache.rocketmq.acl.common），rocketmq-acl 只发到 5.3.2，排除以免同名类冲突。

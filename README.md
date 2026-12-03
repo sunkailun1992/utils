@@ -6,7 +6,7 @@
 
 ## 当前定位
 
-- 发布坐标：`com:utils:2.2.0`（服务身份核心另发 `com:fleet-identity:1.0.0`，utils 以 api 引入）
+- 发布坐标：`com:utils:2.2.1`（服务身份核心另发 `com:fleet-identity:1.0.1`，utils 以 api 引入）
 - Java 版本：`21`
 - Gradle：`9.9.1`（wrapper 校验官方分发 SHA-256）
 - Spring Boot：`4.0.9`
@@ -247,3 +247,10 @@ AI 或新接手开发者按下面顺序阅读，不要只根据类名推断行�
 - utils 新引入 `spring-cloud-starter-loadbalancer`；`fleet-observability` 升 0.1.5（路由观测加跳 `http_consumer`）。
 
 升级步骤：先在 Nacos `FLEET_SECURITY/fleet-security-policy.yaml` 发布 `fleet.security.trust-domain`（旧键先留给 2.1.x 的服务），再升级并重启服务；没有新键时模式不是 off 的服务启动失败并写明缺这一项。回滚：退回 2.1.7（新键与 `http` 一节可以留在 Nacos，2.1.7 不读）。
+
+`2.2.1`（`fleet-identity` 1.0.1）修 2.2.0 在接入 ai、网关时发现的三处问题（行为变化，公共 API 不变）：
+- 内部 HTTP 客户端的 `webClient` 在服务带 reactor-netty（WebFlux）时改用 Netty 连接器：调用方取消流式响应（例如用户关掉页面）时真正关掉到上游的连接，上游随之停下；2.2.0 用 JDK 连接器，取消后连接还开着。
+- `FleetInternalHttp` 关闭时不再等在途请求（JDK `HttpClient#close` 会一直等到流式响应结束，应用关不掉）。
+- 独立管理端口按 Spring Boot `ManagementPortType` 的口径判定：管理端口写 0（随机端口）也是独立端口，同样上 TLS。
+
+消费方只需升级版本。回滚：退回 2.2.0。

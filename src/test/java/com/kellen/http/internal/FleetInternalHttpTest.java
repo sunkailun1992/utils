@@ -212,6 +212,31 @@ class FleetInternalHttpTest {
         assertThat(stable.getRequestCount()).isEqualTo(1);
     }
 
+    /** 调用方取消流式响应（例如用户关掉页面）时，到上游的连接要真正关掉，上游才会停下（ai 取消患者分析流的场景）。 */
+    @Test
+    void cancellingAStreamClosesTheUpstreamConnection() {
+        SecurityStartupModes.record("http", SecurityMode.OFF);
+        java.util.concurrent.CountDownLatch closed = new java.util.concurrent.CountDownLatch(1);
+        reactor.netty.DisposableServer upstream = reactor.netty.http.server.HttpServer.create().host("127.0.0.1").port(0)
+                .handle((request, response) -> {
+                    request.withConnection(connection -> connection.onDispose(closed::countDown));
+                    return response.header("Content-Type", "text/event-stream")
+                            .sendString(reactor.core.publisher.Flux.just("data: first\n\n").concatWith(reactor.core.publisher.Flux.never()));
+                }).bindNow(Duration.ofSeconds(5));
+        try {
+            new ApplicationContextRunner().withConfiguration(configurations()).withPropertyValues(properties())
+                    .withPropertyValues("spring.cloud.discovery.client.simple.instances.ai-agent[0].uri=http://127.0.0.1:" + upstream.port())
+                    .run(context -> {
+                        List<String> first = context.getBean(FleetInternalHttp.class).webClient("ai-agent").build().get()
+                                .uri("/stream").retrieve().bodyToFlux(String.class).take(1).collectList().block(Duration.ofSeconds(10));
+                        assertThat(first).containsExactly("first");
+                        assertThat(closed.await(5, TimeUnit.SECONDS)).as("取消后上游连接已关闭").isTrue();
+                    });
+        } finally {
+            upstream.disposeNow();
+        }
+    }
+
     private ApplicationContextRunner runner() {
         SecurityStartupModes.record("http", SecurityMode.PERMISSIVE);
         return new ApplicationContextRunner().withConfiguration(configurations())

@@ -19,8 +19,10 @@ import org.springframework.cloud.client.loadbalancer.reactive.ReactorLoadBalance
 import org.springframework.http.HttpRequest;
 import org.springframework.http.client.ClientHttpRequestInterceptor;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
+import org.springframework.http.client.reactive.ClientHttpConnector;
 import org.springframework.http.client.reactive.JdkClientHttpConnector;
 import org.springframework.http.client.support.HttpRequestWrapper;
+import org.springframework.util.ClassUtils;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.reactive.function.client.ClientRequest;
 import org.springframework.web.reactive.function.client.ExchangeFilterFunction;
@@ -38,6 +40,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * 服务之间的内部 HTTP 客户端（设计第二期；第二期计划取舍 6）：
@@ -49,8 +52,9 @@ import java.util.concurrent.ConcurrentMap;
  *   <li>每个目标服务一个连接池（一个 JDK {@link HttpClient}），带本服务的客户端证书，按目标服务的稳定身份
  *   {@code spiffe://<信任域>/<服务>} 核对对端（灰度实例出示的也是稳定身份）；不符时握手失败、请求不发出，记
  *   {@code fleet.http.identity.decisions{side=client, reason=server_mismatch}}。</li>
- *   <li>{@link #webClient} 与 {@link #restClient} 都用 JDK 连接器（不依赖 reactor-netty），调用方再按需叠加
- *   {@code FleetOAuth2Clients#webClientFilter} 或 {@code #interceptor}。</li>
+ *   <li>{@link #webClient} 在服务带 reactor-netty（WebFlux）时用 Netty 连接器（取消流式响应会真正关掉上游连接，上游随之停下），
+ *   没有时用 JDK 连接器；{@link #restClient} 用 JDK 客户端。调用方再按需叠加 {@code FleetOAuth2Clients#webClientFilter} 或
+ *   {@code #interceptor}。关闭时不等在途请求（流式响应可能永不结束）。</li>
  * </ul>
  *
  * <p>响应式调用在订阅时可能已换线程：调用方在建请求时用 {@link #CANARY_ATTRIBUTE} 带上 {@link CanaryContext#get()} 的快照；没带时取
@@ -73,7 +77,14 @@ public class FleetInternalHttp implements AutoCloseable {
 
     private final String trustDomain;
 
+    private static final boolean REACTOR_NETTY = ClassUtils.isPresent("reactor.netty.http.client.HttpClient",
+            FleetInternalHttp.class.getClassLoader());
+
     private final ConcurrentMap<String, HttpClient> clients = new ConcurrentHashMap<>();
+
+    private final ConcurrentMap<String, ClientHttpConnector> connectors = new ConcurrentHashMap<>();
+
+    private final List<Runnable> disposers = new CopyOnWriteArrayList<>();
 
     /**
      * @param canary        灰度目标
@@ -101,7 +112,7 @@ public class FleetInternalHttp implements AutoCloseable {
     public WebClient.Builder webClient(String service) {
         return WebClient.builder()
                 .baseUrl(baseUrl(service))
-                .clientConnector(new JdkClientHttpConnector(client(service)))
+                .clientConnector(connector(service))
                 .filter(canaryFilter(service))
                 .filter(new ReactorLoadBalancerExchangeFilterFunction(loadBalancers, List.of()))
                 .filter(identityMismatchFilter(service));
@@ -120,15 +131,27 @@ public class FleetInternalHttp implements AutoCloseable {
                 .requestInterceptor(identityMismatchInterceptor(service));
     }
 
+    /**
+     * 立即关掉连接，不等在途请求（{@code HttpClient#close} 会一直等到流式响应结束）。
+     */
     @Override
     public void close() {
-        clients.values().forEach(HttpClient::close);
+        clients.values().forEach(HttpClient::shutdownNow);
         clients.clear();
+        disposers.forEach(Runnable::run);
+        disposers.clear();
+        connectors.clear();
     }
 
     private String baseUrl(String service) {
         SpiffeId.forService(trustDomain == null ? "unused" : trustDomain, service).serviceName();
         return (identity == null ? "http://" : "https://") + service;
+    }
+
+    private ClientHttpConnector connector(String service) {
+        return connectors.computeIfAbsent(service, name -> REACTOR_NETTY
+                ? NettyConnectors.create(name, identity, trustDomain, disposers)
+                : new JdkClientHttpConnector(client(name)));
     }
 
     private HttpClient client(String service) {
@@ -225,6 +248,27 @@ public class FleetInternalHttp implements AutoCloseable {
                         Optional.empty()), "rejected");
                 return;
             }
+        }
+    }
+
+    /**
+     * 只在类路径上有 reactor-netty 时才加载（引用了它的类型）。每个目标服务一个连接池，TLS 用 {@link FleetTlsContexts#nettyClient}。
+     */
+    private static final class NettyConnectors {
+
+        static ClientHttpConnector create(String service, WorkloadIdentitySource identity, String trustDomain,
+                                          List<Runnable> disposers) {
+            reactor.netty.resources.ConnectionProvider provider =
+                    reactor.netty.resources.ConnectionProvider.create("fleet-internal-" + service);
+            disposers.add(provider::dispose);
+            reactor.netty.http.client.HttpClient http = reactor.netty.http.client.HttpClient.create(provider)
+                    .option(io.netty.channel.ChannelOption.CONNECT_TIMEOUT_MILLIS, 5000);
+            if (identity != null) {
+                io.netty.handler.ssl.SslContext ssl = FleetTlsContexts.nettyClient(identity,
+                        FleetTlsContexts.exactly(SpiffeId.forService(trustDomain, service)));
+                http = http.secure(spec -> spec.sslContext(ssl));
+            }
+            return new org.springframework.http.client.reactive.ReactorClientHttpConnector(http);
         }
     }
 
