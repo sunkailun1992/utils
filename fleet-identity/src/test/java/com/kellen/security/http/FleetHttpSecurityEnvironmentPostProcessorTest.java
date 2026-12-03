@@ -64,6 +64,53 @@ class FleetHttpSecurityEnvironmentPostProcessorTest {
     }
 
     @Test
+    void nonOffModeAddsTlsPropertiesWithTheHighestPriority() {
+        MockEnvironment environment = new MockEnvironment().withProperty("fleet.security.http.mode", "permissive")
+                .withProperty("server.port", "8080").withProperty("management.server.port", "8080")
+                .withProperty("server.ssl.client-auth", "need");
+
+        new FleetHttpSecurityEnvironmentPostProcessor().postProcessEnvironment(environment, new SpringApplication());
+
+        assertThat(environment.getPropertySources().iterator().next().getName()).isEqualTo("fleetHttpTls");
+        assertThat(environment.getProperty("server.ssl.bundle")).isEqualTo("fleet-identity");
+        assertThat(environment.getProperty("server.ssl.client-auth")).as("最高优先级，运行中模式可在 permissive 与 strict 间互换").isEqualTo("want");
+        assertThat(environment.getProperty("spring.cloud.nacos.discovery.secure")).isEqualTo("true");
+        assertThat(environment.getProperty("management.server.ssl.bundle")).as("管理端口与主端口相同").isNull();
+    }
+
+    @Test
+    void gatewayShapeOnlySecuresTheSeparateManagementPort() {
+        MockEnvironment environment = new MockEnvironment().withProperty("fleet.security.http.mode", "strict")
+                .withProperty("fleet.security.http.server-tls", "false")
+                .withProperty("server.port", "7100").withProperty("management.server.port", "17100");
+
+        new FleetHttpSecurityEnvironmentPostProcessor().postProcessEnvironment(environment, new SpringApplication());
+
+        assertThat(environment.getProperty("server.ssl.bundle")).isNull();
+        assertThat(environment.getProperty("spring.cloud.nacos.discovery.secure")).isNull();
+        assertThat(environment.getProperty("management.server.ssl.bundle")).isEqualTo("fleet-identity");
+        assertThat(environment.getProperty("management.server.ssl.client-auth")).isEqualTo("want");
+    }
+
+    @Test
+    void offModeAddsNothing() {
+        MockEnvironment environment = new MockEnvironment().withProperty("management.server.port", "17100");
+
+        new FleetHttpSecurityEnvironmentPostProcessor().postProcessEnvironment(environment, new SpringApplication());
+
+        assertThat(environment.getPropertySources().contains("fleetHttpTls")).isFalse();
+    }
+
+    @Test
+    void explicitlyDisabledManagementSslFailsStartup() {
+        MockEnvironment environment = new MockEnvironment().withProperty("fleet.security.http.mode", "permissive")
+                .withProperty("management.server.port", "17100").withProperty("management.server.ssl.enabled", "false");
+
+        assertThatThrownBy(() -> new FleetHttpSecurityEnvironmentPostProcessor().postProcessEnvironment(environment,
+                new SpringApplication())).isInstanceOf(IllegalStateException.class).hasMessageContaining("management.server.ssl.enabled");
+    }
+
+    @Test
     void unknownStartupModeFailsStartupWithTheKey() {
         assertThatThrownBy(() -> new FleetHttpSecurityEnvironmentPostProcessor().postProcessEnvironment(
                 new MockEnvironment().withProperty("fleet.security.http.mode", "stirct"), new SpringApplication()))

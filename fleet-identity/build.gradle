@@ -95,6 +95,36 @@ tasks.named('test') {
     useJUnitPlatform { excludeTags 'tls' }
 }
 
+// 服务端 TLS 的集成测试（真实 Tomcat 与 Netty）：单独的测试套件与类路径。test 的类路径不带 Servlet 与 Dubbo，
+// FleetIdentityClasspathTest 才能证明本模块不依赖它们；这里另带 Web 服务器。CI 的 ./gradlew tlsTest 一起跑。
+testing {
+    suites {
+        tlsTest(JvmTestSuite) {
+            useJUnitJupiter()
+            dependencies {
+                implementation project()
+                implementation testFixtures(project())
+                implementation 'org.springframework.boot:spring-boot-starter-webmvc'
+                implementation 'org.springframework.boot:spring-boot-starter-webflux'
+                implementation 'org.springframework.boot:spring-boot-starter-actuator'
+                implementation 'org.springframework.boot:spring-boot-starter-test'
+                implementation 'org.springframework.cloud:spring-cloud-context'
+                runtimeOnly 'org.junit.platform:junit-platform-launcher'
+            }
+            targets {
+                all {
+                    testTask.configure {
+                        maxParallelForks = 1
+                        shouldRunAfter(tasks.named('test'))
+                    }
+                }
+            }
+        }
+    }
+}
+
+tasks.named('check') { dependsOn testing.suites.tlsTest }
+
 publishing {
     publications {
         mavenJava(MavenPublication) {

@@ -8,15 +8,36 @@ import org.springframework.boot.context.config.ConfigDataEnvironmentPostProcesso
 import org.springframework.core.Ordered;
 import org.springframework.core.env.ConfigurableEnvironment;
 import org.springframework.core.env.Environment;
+import org.springframework.core.env.MapPropertySource;
+
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 /**
  * 内部 HTTP 的环境后处理器，在配置导入（Nacos 等）之后运行：第一次运行时按 {@code fleet.security.http.mode} 锁定本 JVM 的 HTTP 启动
  * 模式（记进 {@link SecurityStartupModes}），以后配置刷新重跑时沿用记下的模式（设计：启动时 off 就一直是 off）。
+ *
+ * <p>启动模式不是 off 时以最高优先级加属性源 {@value #PROPERTY_SOURCE}（第二期计划取舍 3：permissive 与 strict 的端口都用
+ * {@code client-auth: want}，由应用层按实时模式拒绝，运行中两者可经 Nacos 互换）：</p>
+ * <ul>
+ *   <li>主端口：{@code server.ssl.bundle=fleet-identity}、{@code server.ssl.client-auth=want}，并登记 Nacos 实例为
+ *   {@code secure}（网关与调用方按 https 连）；网关设 {@code fleet.security.http.server-tls=false}，主端口（浏览器入口）不变。</li>
+ *   <li>独立管理端口（{@code management.server.port} 与主端口不同）：{@code management.server.ssl.*} 同上。</li>
+ *   <li>显式关掉 SSL（{@code server.ssl.enabled=false} 或独立管理端口的 {@code management.server.ssl.enabled=false}）就启动失败，
+ *   不悄悄改写。</li>
+ * </ul>
  */
 public class FleetHttpSecurityEnvironmentPostProcessor implements EnvironmentPostProcessor, Ordered {
 
     /** 模式的配置键。 */
     public static final String MODE = HttpSecurityPolicy.PREFIX + ".mode";
+
+    /** 主端口是否走 TLS 的配置键（只有网关设 false）。 */
+    public static final String SERVER_TLS = HttpSecurityPolicy.PREFIX + ".server-tls";
+
+    /** 生成的属性源名。 */
+    public static final String PROPERTY_SOURCE = "fleetHttpTls";
 
     @Override
     public int getOrder() {
@@ -27,6 +48,37 @@ public class FleetHttpSecurityEnvironmentPostProcessor implements EnvironmentPos
     public void postProcessEnvironment(ConfigurableEnvironment environment, SpringApplication application) {
         if (SecurityStartupModes.of(HttpAccessPolicy.LINK).isEmpty()) {
             SecurityStartupModes.record(HttpAccessPolicy.LINK, startupMode(environment));
+        }
+        if (SecurityStartupModes.of(HttpAccessPolicy.LINK).orElse(SecurityMode.OFF) == SecurityMode.OFF) {
+            return;
+        }
+        Map<String, Object> tls = tlsProperties(environment);
+        environment.getPropertySources().remove(PROPERTY_SOURCE);
+        environment.getPropertySources().addFirst(new MapPropertySource(PROPERTY_SOURCE, tls));
+    }
+
+    private static Map<String, Object> tlsProperties(Environment environment) {
+        Map<String, Object> tls = new LinkedHashMap<>();
+        if (environment.getProperty(SERVER_TLS, Boolean.class, true)) {
+            requireNotDisabled(environment, "server.ssl.enabled");
+            tls.put("server.ssl.bundle", FleetIdentitySslBundleRegistrar.BUNDLE);
+            tls.put("server.ssl.client-auth", "want");
+            tls.put("spring.cloud.nacos.discovery.secure", "true");
+        }
+        String managementPort = environment.getProperty("management.server.port");
+        if (managementPort != null && !managementPort.isBlank() && !managementPort.trim().startsWith("-")
+                && !managementPort.trim().equals(environment.getProperty("server.port", "8080").trim())) {
+            requireNotDisabled(environment, "management.server.ssl.enabled");
+            tls.put("management.server.ssl.bundle", FleetIdentitySslBundleRegistrar.BUNDLE);
+            tls.put("management.server.ssl.client-auth", "want");
+        }
+        return Collections.unmodifiableMap(tls);
+    }
+
+    private static void requireNotDisabled(Environment environment, String key) {
+        if ("false".equalsIgnoreCase(String.valueOf(environment.getProperty(key)).trim())) {
+            throw new IllegalStateException("内部 HTTP 的安全模式不是 off，端口必须走 TLS，但配置了 " + key + "=false：去掉这项；"
+                    + "只有网关的主端口（浏览器入口）可以用 " + SERVER_TLS + "=false 保持明文");
         }
     }
 
