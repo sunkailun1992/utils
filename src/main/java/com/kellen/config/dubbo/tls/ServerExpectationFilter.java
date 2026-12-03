@@ -16,6 +16,7 @@ import org.apache.dubbo.rpc.TimeoutCountDown;
 import org.apache.dubbo.rpc.protocol.injvm.InjvmProtocol;
 import org.apache.dubbo.rpc.support.RpcUtils;
 
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
@@ -25,10 +26,17 @@ import java.util.concurrent.TimeUnit;
  *
  * <p>接口名取引用地址里的接口（泛化调用也是真实接口，不是 {@code GenericService}）。策略表里没有的接口：严格模式抛禁止访问，
  * 不建流、不发请求；宽松模式记“本该拒绝”，改为接受信任域内任意已认证身份。未安装或启动模式是 {@code off} 时直接放行。
- * injvm 调用不出进程，直接放行；不是 Triple 的远程协议（如 {@code dubbo}）不经建流核对，两种模式都按 {@code NO_TLS} 拒绝。</p>
+ * injvm 调用不出进程，直接放行；不是 Triple 协议族（{@code tri}、{@code grpc}）的远程协议（如 {@code dubbo}）不经建流核对，两种模式
+ * 都按 {@code NO_TLS} 拒绝。</p>
  */
 @Activate(group = CommonConstants.CONSUMER, order = -20_000)
 public class ServerExpectationFilter implements Filter {
+
+    /**
+     * Triple 协议族：调用都走 {@code TripleInvoker} 与 {@link ServerIdentityClientStreamFactory}，建流前核对服务端证书。{@code grpc} 是
+     * {@code GrpcProtocol extends TripleProtocol}。
+     */
+    static final List<String> TRIPLE_PROTOCOLS = List.of(CommonConstants.TRIPLE, "grpc");
 
     /** Triple 调用端没配超时时的默认值（{@code TripleInvoker#doInvoke} 里写死的 3000 毫秒）。 */
     private static final long TRIPLE_DEFAULT_TIMEOUT_MILLIS = 3000;
@@ -51,8 +59,9 @@ public class ServerExpectationFilter implements Filter {
             // injvm 不出进程、没有服务端可核对；提供方那一侧记“放行（本地）”
             return invoker.invoke(invocation);
         }
-        if (!CommonConstants.TRIPLE.equals(url.getProtocol())) {
-            // 只有 Triple 在建流前核对服务端证书（ServerIdentityClientStreamFactory）；别的远程协议核对不了，与明文连接一样两种模式都拒绝
+        if (!TRIPLE_PROTOCOLS.contains(url.getProtocol())) {
+            // 只有 Triple 协议族在建流前核对服务端证书（ServerIdentityClientStreamFactory）；别的远程协议核对不了，与明文连接一样两种模式都拒绝。
+            // 没写协议的引用已由 IdentityFilterGuard 限定为 Triple 协议族，走到这里的是写明了别的协议的引用
             RpcIdentityDecisions.record("consumer", service, "rejected", RpcAccessReason.NO_TLS);
             throw new RpcException(RpcException.FORBIDDEN_EXCEPTION,
                     "Server identity rejected: " + service + " " + RpcAccessReason.NO_TLS + "（协议 " + url.getProtocol() + "）");

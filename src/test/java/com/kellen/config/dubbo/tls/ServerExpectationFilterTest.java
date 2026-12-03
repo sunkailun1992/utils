@@ -109,6 +109,17 @@ class ServerExpectationFilterTest {
         assertThat(decisions(SERVICE, "rejected", "no_tls")).isEqualTo(2.0);
     }
 
+    /** grpc 协议是 Triple 的子类（{@code GrpcProtocol extends TripleProtocol}），建流走同一个工厂、同样核对服务端证书，照常求期望。 */
+    @Test
+    void grpcProtocolIsTripleAndGetsAnExpectation() {
+        install(STRICT);
+        RecordingInvoker<RetryProbeService> invoker = new RecordingInvoker<>(RetryProbeService.class, "grpc", SERVICE, () -> { });
+
+        filter.invoke(invoker, invocation());
+
+        assertThat(invoker.seen).containsExactly(Optional.of(new Exact(SpiffeId.forService("github-dev", "user"))));
+    }
+
     /** injvm 调用不出进程，没有服务端可核对：不求期望直接调用（接口不在策略表里也一样），提供方那一侧记“本地”。 */
     @Test
     void injvmCallPassesThroughWithoutAnExpectation() {

@@ -3,6 +3,7 @@ package com.kellen.config.dubbo.tls;
 import com.kellen.security.rpc.RpcSecurityMode;
 import org.apache.dubbo.common.constants.CommonConstants;
 import org.apache.dubbo.common.extension.Activate;
+import org.apache.dubbo.common.utils.StringUtils;
 import org.apache.dubbo.config.AbstractConfig;
 import org.apache.dubbo.config.ConfigPostProcessor;
 import org.apache.dubbo.config.ReferenceConfig;
@@ -26,6 +27,10 @@ import java.util.Map;
  * 配置从哪来，都按 Dubbo 拼 URL 的口径（提供方或消费方配置在前、服务或引用自己的在后，见 {@link AbstractConfig#appendParameters}）
  * 算出最终的 filter，过滤器不在就拒绝导出或引用，不放出一个不核对身份的提供方或消费方。显式列回（例如
  * {@code -default,kellenServiceIdentity}）的照常放行。</p>
+ *
+ * <p>引用另有一项：没写协议的引用限定为 Triple 协议族（{@code tri,grpc}，2.1.7 起）。只有它们在建流前核对服务端证书；不限定时引用
+ * 订阅提供方的全部协议，提供方同时导出别的协议就会被负载均衡随机选到、在消费方按 {@code no_tls} 拒绝。写明了协议的引用与 Dubbo
+ * 内部模块的引用不动。</p>
  *
  * <p>唯一放过的是 Dubbo 自己的元数据服务（见 {@link #dubboOwnMetadataService}）：Dubbo 在应用的内部模块里导出它们，固定
  * {@code filter=-default}，拦下它提供方就不导出元数据服务，消费方本地元数据缓存未命中时找不到服务（2.1.5 的回归，2.1.6 修）。</p>
@@ -66,6 +71,12 @@ public class IdentityFilterGuard implements ConfigPostProcessor {
         }
         AbstractConfig.appendParameters(parameters, referenceConfig);
         require(parameters.get(CommonConstants.REFERENCE_FILTER_KEY), CONSUMER_FILTER, "引用", referenceConfig.getInterface());
+        ScopeModel scope = referenceConfig.getScopeModel();
+        if (StringUtils.isEmpty(parameters.get(CommonConstants.PROTOCOL_KEY)) && (scope == null || !scope.isInternal())) {
+            // 只有 Triple 协议族在建流前核对服务端证书。没写协议的引用会订阅提供方的全部协议（ProtocolServiceKey 空协议匹配全部），
+            // 提供方同时导出别的协议时负载均衡会随机选到它，被期望过滤器按 no_tls 拒绝、不换实例；限定协议就只选 Triple 的实例
+            referenceConfig.setProtocol(String.join(",", ServerExpectationFilter.TRIPLE_PROTOCOLS));
+        }
     }
 
     /**
