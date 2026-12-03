@@ -35,7 +35,7 @@ import java.nio.charset.StandardCharsets;
  *
  * @author 孙凯伦
  */
-class FleetSecurityErrorHandler implements AuthenticationEntryPoint, AccessDeniedHandler {
+public class FleetSecurityErrorHandler implements AuthenticationEntryPoint, AccessDeniedHandler {
 
     private static final Logger log = LoggerFactory.getLogger(FleetSecurityErrorHandler.class);
 

@@ -1,5 +1,6 @@
 package com.kellen.security.oauth2;
 
+import com.kellen.security.http.servlet.HttpPeerIdentityFilter;
 import org.springframework.beans.factory.BeanFactoryUtils;
 import org.springframework.beans.factory.ListableBeanFactory;
 import org.springframework.beans.factory.ObjectProvider;
@@ -37,6 +38,7 @@ import org.springframework.security.oauth2.jwt.JwtDecoder;
 import org.springframework.security.oauth2.server.resource.authentication.BearerTokenAuthenticationToken;
 import org.springframework.security.oauth2.server.resource.web.authentication.BearerTokenAuthenticationFilter;
 import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.context.SecurityContextHolderFilter;
 import org.springframework.security.web.authentication.AuthenticationEntryPointFailureHandler;
 import org.springframework.security.web.servlet.util.matcher.PathPatternRequestMatcher;
 
@@ -182,13 +184,15 @@ public class FleetResourceServerAutoConfiguration {
      * @param converter  令牌转换器
      * @param properties utils 资源服务器配置
      * @param resourceServer Spring Boot 的资源服务器配置（签发方即 Keycloak 域地址）
+     * @param identityFilter 内部 HTTP 的身份过滤器（HTTP 启动模式是 off 时没有），排在令牌校验之前
      * @return 过滤链
      */
     @Bean
     @Order(SecurityFilterProperties.BASIC_AUTH_ORDER)
     public SecurityFilterChain fleetApiSecurityFilterChain(HttpSecurity http, JwtDecoder jwtDecoder,
                                                            FleetJwtAuthenticationConverter converter, FleetOAuth2Properties properties,
-                                                           OAuth2ResourceServerProperties resourceServer) {
+                                                           OAuth2ResourceServerProperties resourceServer,
+                                                           ObjectProvider<HttpPeerIdentityFilter> identityFilter) {
         FleetSecurityErrorHandler errors = new FleetSecurityErrorHandler();
         http.csrf(csrf -> csrf.disable());
         http.sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS));
@@ -217,6 +221,7 @@ public class FleetResourceServerAutoConfiguration {
                 }));
         http.exceptionHandling(exceptions -> exceptions.authenticationEntryPoint(errors).accessDeniedHandler(errors));
         http.addFilterAfter(new FleetSecurityContextFilter(), BearerTokenAuthenticationFilter.class);
+        identityFilter.ifAvailable(filter -> http.addFilterBefore(filter, SecurityContextHolderFilter.class));
         return http.build();
     }
 }

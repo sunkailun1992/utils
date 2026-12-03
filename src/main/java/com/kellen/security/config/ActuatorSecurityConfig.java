@@ -1,9 +1,11 @@
 package com.kellen.security.config;
 
+import com.kellen.security.http.servlet.HttpPeerIdentityFilter;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.security.autoconfigure.actuate.web.servlet.EndpointRequest;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -15,6 +17,7 @@ import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.core.AuthenticationException;
 import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.context.SecurityContextHolderFilter;
 import org.springframework.util.StringUtils;
 
 /**
@@ -82,13 +85,18 @@ public class ActuatorSecurityConfig {
      * <p>必须排在资源服务器默认链之前：默认链只校验用户或机器访问令牌，不能替代运维令牌；
      * 没有接入资源服务器的服务也没有别的链保护这些端点。</p>
      *
-     * @param http Spring Security HTTP 配置对象
+     * <p>内部 HTTP 的安全模式不是 off 时，先按策略表的管理路由核对调用方证书身份（{@link HttpPeerIdentityFilter}，在运维令牌之前），
+     * 独立管理端口经同一条链一并覆盖。</p>
+     *
+     * @param http             Spring Security HTTP 配置对象
+     * @param identityFilter   HTTP 身份过滤器（HTTP 启动模式是 off 时没有）
      * @return Actuator 专用过滤链
      * @throws Exception 安全链构造异常
      */
     @Bean
     @Order(FILTER_CHAIN_ORDER)
-    public SecurityFilterChain actuatorSecurityFilterChain(HttpSecurity http) throws Exception {
+    public SecurityFilterChain actuatorSecurityFilterChain(HttpSecurity http, ObjectProvider<HttpPeerIdentityFilter> identityFilter)
+            throws Exception {
         if (!StringUtils.hasText(environment.getProperty(TOKEN_PROPERTY))) {
             log.warn("security.actuator.token 未配置，除 health 外的 Actuator 端点将一律返回 401");
         }
@@ -100,6 +108,7 @@ public class ActuatorSecurityConfig {
                 .requestMatchers(EndpointRequest.to(HEALTH_ENDPOINT_ID)).permitAll()
                 .anyRequest().access(new ActuatorTokenAuthorizationManager(() -> environment.getProperty(TOKEN_PROPERTY))));
         http.exceptionHandling(exceptions -> exceptions.authenticationEntryPoint(this::rejectWithoutToken));
+        identityFilter.ifAvailable(filter -> http.addFilterBefore(filter, SecurityContextHolderFilter.class));
         return http.build();
     }
 

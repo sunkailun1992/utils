@@ -1,0 +1,317 @@
+package com.kellen.security.http.servlet;
+
+import com.kellen.security.config.ActuatorSecurityConfig;
+import com.kellen.security.http.FleetHttpSecurityAutoConfiguration;
+import com.kellen.security.identity.FakeIdentitySource;
+import com.kellen.security.identity.SecurityStartupModes;
+import com.kellen.security.identity.TestPki;
+import com.kellen.security.mtls.FleetTlsContexts;
+import com.kellen.security.mtls.SpiffeTrustManager;
+import com.kellen.security.oauth2.FleetResourceServerAutoConfiguration;
+import com.kellen.security.oauth2.StubSecurityContextRpcService;
+import com.kellen.security.oauth2.test.FakeIssuer;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Metrics;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import jakarta.servlet.http.HttpServletRequest;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.SpringBootConfiguration;
+import org.springframework.boot.WebApplicationType;
+import org.springframework.boot.actuate.autoconfigure.endpoint.EndpointAutoConfiguration;
+import org.springframework.boot.actuate.autoconfigure.endpoint.jackson.JacksonEndpointAutoConfiguration;
+import org.springframework.boot.actuate.autoconfigure.endpoint.web.WebEndpointAutoConfiguration;
+import org.springframework.boot.actuate.autoconfigure.env.EnvironmentEndpointAutoConfiguration;
+import org.springframework.boot.actuate.autoconfigure.web.server.ManagementContextAutoConfiguration;
+import org.springframework.boot.autoconfigure.ImportAutoConfiguration;
+import org.springframework.boot.autoconfigure.availability.ApplicationAvailabilityAutoConfiguration;
+import org.springframework.boot.autoconfigure.context.ConfigurationPropertiesAutoConfiguration;
+import org.springframework.boot.autoconfigure.context.PropertyPlaceholderAutoConfiguration;
+import org.springframework.boot.autoconfigure.ssl.SslAutoConfiguration;
+import org.springframework.boot.health.autoconfigure.actuate.endpoint.AvailabilityProbesAutoConfiguration;
+import org.springframework.boot.health.autoconfigure.actuate.endpoint.HealthEndpointAutoConfiguration;
+import org.springframework.boot.health.autoconfigure.contributor.HealthContributorAutoConfiguration;
+import org.springframework.boot.health.autoconfigure.registry.HealthContributorRegistryAutoConfiguration;
+import org.springframework.boot.http.converter.autoconfigure.HttpMessageConvertersAutoConfiguration;
+import org.springframework.boot.jackson.autoconfigure.JacksonAutoConfiguration;
+import org.springframework.boot.security.autoconfigure.SecurityAutoConfiguration;
+import org.springframework.boot.security.autoconfigure.web.servlet.SecurityFilterAutoConfiguration;
+import org.springframework.boot.security.autoconfigure.web.servlet.ServletWebSecurityAutoConfiguration;
+import org.springframework.boot.security.oauth2.server.resource.autoconfigure.servlet.OAuth2ResourceServerAutoConfiguration;
+import org.springframework.boot.servlet.autoconfigure.actuate.web.ServletManagementContextAutoConfiguration;
+import org.springframework.boot.tomcat.autoconfigure.actuate.web.server.TomcatServletManagementContextAutoConfiguration;
+import org.springframework.boot.tomcat.autoconfigure.servlet.TomcatServletWebServerAutoConfiguration;
+import org.springframework.boot.web.server.context.WebServerApplicationContext;
+import org.springframework.boot.webmvc.autoconfigure.DispatcherServletAutoConfiguration;
+import org.springframework.boot.webmvc.autoconfigure.WebMvcAutoConfiguration;
+import org.springframework.boot.webmvc.autoconfigure.actuate.endpoint.web.WebMvcHealthEndpointExtensionAutoConfiguration;
+import org.springframework.cloud.context.environment.EnvironmentChangeEvent;
+import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Import;
+import org.springframework.core.env.MapPropertySource;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSession;
+import javax.net.ssl.TrustManager;
+import java.io.IOException;
+import java.net.ServerSocket;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * servlet 服务按策略表核对 HTTP 调用方身份（真实 Tomcat TLS 加 JDK 客户端，{@link FakeIssuer} 签访问令牌）：身份过滤器在 Actuator
+ * 链与资源服务器链里各一个；permissive 只记“本该拒绝”，strict 握手完成后回 403；原有的访问令牌与运维令牌照旧；独立管理端口只认
+ * 管理调用方；运行中经 Nacos 从 permissive 切到 strict 不用重启。
+ */
+@Tag("tls")
+class HttpPeerIdentityTlsTest {
+
+    private static final TestPki PKI = TestPki.create("github-dev");
+
+    private static final FakeIssuer KEYCLOAK = FakeIssuer.start();
+
+    private static final String ACTUATOR_TOKEN = "unit-test-actuator-token";
+
+    private final SimpleMeterRegistry registry = new SimpleMeterRegistry();
+
+    private ConfigurableApplicationContext context;
+
+    @BeforeEach
+    void addRegistry() {
+        Metrics.globalRegistry.add(registry);
+    }
+
+    @AfterEach
+    void stop() {
+        if (context != null) {
+            context.close();
+        }
+        Metrics.globalRegistry.remove(registry);
+        SecurityStartupModes.resetForTests();
+    }
+
+    @AfterAll
+    static void stopIssuer() {
+        KEYCLOAK.close();
+    }
+
+    @Test
+    void permissiveWithoutClientCertificateIsAllowedAndRecordedAsWouldReject() throws Exception {
+        start("permissive");
+
+        assertThat(get(noClientCert(), "/actuator/health").status()).isEqualTo(200);
+        assertThat(decisions("would_reject", "no_identity")).isEqualTo(1.0);
+    }
+
+    @Test
+    void strictWithoutClientCertificateIs403AfterTheHandshake() throws Exception {
+        start("strict");
+
+        Response response = get(noClientCert(), "/api/probe", bearer());
+        assertThat(response.session()).as("握手照常完成，由应用层拒绝").isPresent();
+        assertThat(response.status()).isEqualTo(403);
+        assertThat(decisions("rejected", "no_identity")).isEqualTo(1.0);
+    }
+
+    @Test
+    void strictCallerNotInTheRouteIs403() throws Exception {
+        start("strict");
+
+        assertThat(get(clientCert("rag"), "/api/probe", bearer()).status()).isEqualTo(403);
+        assertThat(decisions("rejected", "caller_not_allowed")).isEqualTo(1.0);
+    }
+
+    @Test
+    void gatewayIdentityStillNeedsAnAccessToken() throws Exception {
+        start("strict");
+
+        assertThat(get(clientCert("gateway"), "/api/probe").status()).isEqualTo(401);
+        assertThat(get(clientCert("gateway"), "/api/probe", bearer()).status()).isEqualTo(200);
+    }
+
+    @Test
+    void prometheusCanScrapeManagementButNotBusinessRoutes() throws Exception {
+        start("strict");
+
+        assertThat(get(clientCert("prometheus"), "/actuator/env", "actuatorReq", ACTUATOR_TOKEN).status()).isEqualTo(200);
+        assertThat(get(clientCert("prometheus"), "/actuator/env").status()).as("运维令牌照旧").isEqualTo(401);
+        assertThat(get(clientCert("prometheus"), "/api/probe", bearer()).status()).isEqualTo(403);
+    }
+
+    @Test
+    void managementRouteOnASeparatePortOnlyAcceptsManagementCallers() throws Exception {
+        int managementPort = freePort();
+        start("strict", "management.server.port=" + managementPort);
+        String health = "https://localhost:" + managementPort + "/actuator/health";
+
+        assertThat(get(clientCert("gateway"), URI.create(health)).status()).isEqualTo(403);
+        assertThat(get(clientCert("prometheus"), URI.create(health)).status()).isEqualTo(200);
+        assertThat(get(clientCert("prometheus"), URI.create("https://localhost:" + managementPort + "/not-an-endpoint")).status())
+                .as("独立管理端口上的非端点路径也按管理路由核对：prometheus 过了身份这一层，落到资源服务器链再要访问令牌").isEqualTo(401);
+        assertThat(get(clientCert("gateway"), URI.create("https://localhost:" + managementPort + "/not-an-endpoint")).status())
+                .isEqualTo(403);
+    }
+
+    @Test
+    void callerIdentityIsAvailableToTheApplication() throws Exception {
+        start("strict");
+
+        assertThat(get(clientCert("gateway"), "/api/probe", bearer()).body()).isEqualTo("spiffe://github-dev/gateway");
+    }
+
+    @Test
+    void liveSwitchFromPermissiveToStrictTakesEffectWithoutRestart() throws Exception {
+        start("permissive");
+        assertThat(get(noClientCert(), "/actuator/health").status()).isEqualTo(200);
+
+        Map<String, Object> pushed = Map.of("fleet.security.http.mode", "strict");
+        context.getEnvironment().getPropertySources().addFirst(new MapPropertySource("pushed", pushed));
+        context.publishEvent(new EnvironmentChangeEvent(context, Set.of("fleet.security.http.mode")));
+
+        assertThat(get(noClientCert(), "/actuator/health").status()).isEqualTo(403);
+    }
+
+    private void start(String mode, String... extra) {
+        SecurityStartupModes.resetForTests();
+        SpringApplication application = new SpringApplication(TestApplication.class);
+        application.setWebApplicationType(WebApplicationType.SERVLET);
+        application.addInitializers(initialized -> initialized.getBeanFactory()
+                .registerSingleton("workloadIdentitySource", new FakeIdentitySource(PKI, "user")));
+        Map<String, Object> defaults = new LinkedHashMap<>();
+        defaults.put("server.port", "0");
+        defaults.put("spring.application.name", "user");
+        defaults.put("management.endpoints.web.exposure.include", "health,env");
+        defaults.put("security.actuator.token", ACTUATOR_TOKEN);
+        defaults.put("spring.security.oauth2.resourceserver.jwt.issuer-uri", KEYCLOAK.issuer());
+        defaults.put("spring.security.oauth2.resourceserver.jwt.jws-algorithms", "RS256");
+        defaults.put("spring.security.oauth2.resourceserver.jwt.audiences", "github-api");
+        defaults.put("fleet.security.oauth2.machine-clients", "github-rag");
+        defaults.put("fleet.security.trust-domain", "github-dev");
+        defaults.put("fleet.security.http.management-callers[0]", "prometheus");
+        defaults.put("fleet.security.http.management-callers[1]", "dev-tools");
+        defaults.put("fleet.security.http.default-callers[0]", "gateway");
+        defaults.put("fleet.security.http.default-callers[1]", "dev-tools");
+        application.setDefaultProperties(defaults);
+        List<String> args = new ArrayList<>();
+        args.add("--fleet.security.http.mode=" + mode);
+        for (String property : extra) {
+            args.add("--" + property);
+        }
+        context = application.run(args.toArray(String[]::new));
+    }
+
+    private Response get(SSLContext tls, String path, String... headers) throws Exception {
+        int port = ((WebServerApplicationContext) context).getWebServer().getPort();
+        return get(tls, URI.create("https://localhost:" + port + path), headers);
+    }
+
+    private static Response get(SSLContext tls, URI uri, String... headers) throws Exception {
+        try (HttpClient client = HttpClient.newBuilder().sslContext(tls).version(HttpClient.Version.HTTP_1_1)
+                .connectTimeout(Duration.ofSeconds(5)).build()) {
+            HttpRequest.Builder request = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(10)).GET();
+            for (int i = 0; i + 1 < headers.length; i += 2) {
+                request.header(headers[i], headers[i + 1]);
+            }
+            HttpResponse<String> response = client.send(request.build(), HttpResponse.BodyHandlers.ofString());
+            return new Response(response.statusCode(), response.body(), response.sslSession());
+        }
+    }
+
+    private static String[] bearer() {
+        return new String[]{"Authorization", "Bearer " + KEYCLOAK.machineToken("github-rag")};
+    }
+
+    private static SSLContext clientCert(String service) {
+        return FleetTlsContexts.jdkClient(new FakeIdentitySource(PKI, service), FleetTlsContexts.inTrustDomain("github-dev"));
+    }
+
+    private static SSLContext noClientCert() throws Exception {
+        SSLContext tls = SSLContext.getInstance("TLS");
+        tls.init(null, new TrustManager[]{new SpiffeTrustManager(() -> List.of(PKI.root()),
+                FleetTlsContexts.inTrustDomain("github-dev"))}, null);
+        return tls;
+    }
+
+    private static int freePort() throws IOException {
+        try (ServerSocket socket = new ServerSocket(0)) {
+            return socket.getLocalPort();
+        }
+    }
+
+    private double decisions(String result, String reason) {
+        Counter counter = registry.find("fleet.http.identity.decisions").tags("side", "server", "result", result, "reason", reason)
+                .counter();
+        return counter == null ? 0 : counter.count();
+    }
+
+    private record Response(int status, String body, Optional<SSLSession> session) {
+    }
+
+    /** 与服务相同的两条安全链（Actuator 链、资源服务器链）、真实 Tomcat 与独立管理端口，加一个探测接口。 */
+    @SpringBootConfiguration(proxyBeanMethods = false)
+    @ImportAutoConfiguration({
+            PropertyPlaceholderAutoConfiguration.class,
+            ConfigurationPropertiesAutoConfiguration.class,
+            ApplicationAvailabilityAutoConfiguration.class,
+            JacksonAutoConfiguration.class,
+            HttpMessageConvertersAutoConfiguration.class,
+            DispatcherServletAutoConfiguration.class,
+            WebMvcAutoConfiguration.class,
+            EndpointAutoConfiguration.class,
+            JacksonEndpointAutoConfiguration.class,
+            WebEndpointAutoConfiguration.class,
+            ManagementContextAutoConfiguration.class,
+            ServletManagementContextAutoConfiguration.class,
+            EnvironmentEndpointAutoConfiguration.class,
+            HealthContributorAutoConfiguration.class,
+            HealthContributorRegistryAutoConfiguration.class,
+            HealthEndpointAutoConfiguration.class,
+            AvailabilityProbesAutoConfiguration.class,
+            WebMvcHealthEndpointExtensionAutoConfiguration.class,
+            SecurityAutoConfiguration.class,
+            ServletWebSecurityAutoConfiguration.class,
+            SecurityFilterAutoConfiguration.class,
+            TomcatServletWebServerAutoConfiguration.class,
+            TomcatServletManagementContextAutoConfiguration.class,
+            SslAutoConfiguration.class,
+            OAuth2ResourceServerAutoConfiguration.class,
+            FleetResourceServerAutoConfiguration.class,
+            FleetHttpSecurityAutoConfiguration.class,
+            FleetHttpPeerIdentityAutoConfiguration.class
+    })
+    @Import({ActuatorSecurityConfig.class, TestApplication.ProbeController.class})
+    static class TestApplication {
+
+        @Bean
+        StubSecurityContextRpcService securityContextRpcService() {
+            return new StubSecurityContextRpcService();
+        }
+
+        @RestController
+        static class ProbeController {
+
+            @GetMapping("/api/probe")
+            String probe(HttpServletRequest request) {
+                return HttpCallerIdentity.of(request).map(String::valueOf).orElse("none");
+            }
+        }
+    }
+}
