@@ -83,10 +83,8 @@ def check_local_canary_profile(service, environment, documents):
         assert "dubbo" not in override, service
     if service == "ai":
         assert override["ai"]["bootstrap"]["seed-demo-content"] is False, service
-        assert override["ai"]["agent-client"]["canary"] == {
-            "gateway-base-url": "${LOCAL_CANARY_GATEWAY_BASE_URL:http://127.0.0.1:7100}",
-            "tags": "${local-canary.tag:kellen-local}",
-        }, service
+        # 服务身份第二期起 ai 经内部 HTTP 客户端直连 ai-agent（灰度不回落），不再经本机网关转交，也就没有灰度网关地址。
+        assert "agent-client" not in override["ai"], service
     if service == "ai-agent":
         assert override["ai"]["agent"]["registry"]["enabled"] is False, service
         assert override["ai"]["prompts"]["sync"]["enabled"] is False, service
@@ -114,7 +112,7 @@ def check_local_canary_template(source):
 # 第5阶段退役的键：认证改由 Keycloak 资源服务器、客户端凭证与令牌交换负责后，下列键（含其下级键）已无读取方，模板不得再出现。
 RETIRED_KEYS = {
     "security-auth.yaml": ("security.auth",),
-    "ai-spring.yaml": ("ai.agent-client.auth",),
+    "ai-spring.yaml": ("ai.agent-client.auth", "ai.agent-registry"),
     "ai-agent-spring.yaml": ("ai.agent.security",),
     "mcp-spring.yaml": ("mcp.oauth",),
     "rag-spring.yaml": ("rag.engine.api-key",),
@@ -159,7 +157,7 @@ def check_retired_keys(config):
                 node = node.get(part) if isinstance(node, dict) else None
             if node is not None:
                 found.append(f"{data_id}:{path}")
-    assert not found, f"模板仍含第5阶段退役的键：{', '.join(found)}"
+    assert not found, f"模板仍含已退役的键：{', '.join(found)}"
 
 
 def check_catalog(config, catalog, retired, consumers, groups=None):

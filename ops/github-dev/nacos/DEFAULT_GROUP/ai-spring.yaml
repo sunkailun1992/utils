@@ -73,18 +73,6 @@ ai:
   bootstrap:
     # 关闭启动演示种子，避免自动创建历史业务数据。
     seed-demo-content: false
-  # 从 Nacos AI Registry 读取 AgentCard 以发现 Agent。
-  agent-registry:
-    # 启用当前个人空间内的Agent发现；找不到Agent时业务保持既有失败/回退策略。
-    enabled: true
-    # Nacos 应用端连接地址，引用本地引导变量；不使用控制台端口。
-    server-addr: ${custom.nacos-ip}
-    # 引用当前个人命名空间 ID，保持配置、发现和 Registry 隔离一致。
-    namespace: ${custom.namespace}
-    # 连接认证用户名；引用私有环境或同一组件的公共连接配置。
-    username: ${custom.nacos-username:}
-    # 连接认证密码；真实值由私有环境注入或引用，禁止写入 Git 和日志。
-    password: ${custom.nacos-password:}
 
 # utils 资源服务器与出站 OAuth2 的扩展配置（第5阶段起由 utils 2.0.0 读取）。
 fleet:
