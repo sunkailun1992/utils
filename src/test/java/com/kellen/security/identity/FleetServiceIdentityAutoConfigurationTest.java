@@ -18,6 +18,7 @@ import org.springframework.core.env.StandardEnvironment;
 import org.springframework.core.env.SystemEnvironmentPropertySource;
 
 import java.io.IOException;
+import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -32,6 +33,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 /**
  * 服务身份自动配置：off 不建身份来源；其它模式启动时做完检查、装好身份桥，失败就启动失败并带原因；每台机器的值从环境变量绑上。
@@ -145,6 +147,32 @@ class FleetServiceIdentityAutoConfigurationTest {
                 });
 
         assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(15));
+    }
+
+    /**
+     * Review Focus 5 的另一半：OpenBao 地址接得通 TCP 却从不应答（黑洞：防火墙吞包、进程挂住），启动也要在连接与读超时之内失败，
+     * 不能挂住。用不调 accept 的监听套接字模拟：内核完成三次握手后把连接放进等待队列，TLS 的 ClientHello 发出去没有回应。
+     */
+    @Test
+    void expiredCertificateWithABlackHoleAuthorityFailsWithinTheTimeouts() throws Exception {
+        IdentityFileStore store = store();
+        store.store(identity(pki.issue("user", NOW.minus(Duration.ofHours(25)), NOW.minus(Duration.ofHours(1)))));
+        Files.writeString(store.appRoleFile(), "{\"role_id\":\"r\",\"secret_id\":\"s\"}", StandardCharsets.UTF_8);
+        Files.setPosixFilePermissions(store.appRoleFile(), PosixFilePermissions.fromString("rw-------"));
+        try (ServerSocket blackHole = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+            long start = System.nanoTime();
+
+            assertTimeoutPreemptively(Duration.ofSeconds(30), () -> runner
+                    .withPropertyValues(identityProperties("strict", "https://127.0.0.1:" + blackHole.getLocalPort()))
+                    .withPropertyValues("fleet.security.identity.openbao.connect-timeout=1s",
+                            "fleet.security.identity.openbao.read-timeout=2s")
+                    .run(context -> {
+                        assertThat(context).hasFailed();
+                        assertThat(reason(context.getStartupFailure())).isEqualTo(InvalidWorkloadIdentityException.Reason.EXPIRED);
+                    }));
+
+            assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(15));
+        }
     }
 
     /** 计划 Pre-flight Ruling P2：三个环境变量经宽松绑定落到属性上。 */

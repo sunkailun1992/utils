@@ -102,6 +102,33 @@ class ServerIdentityTlsIntegrationTest {
     }
 
     /**
+     * 双向流（客户端流在调用端与它走同一段代码）：建流时同样取到期望，核对过服务端身份才建流；提供方在流开始时核对调用方身份并放行。
+     */
+    @Test
+    void bidirectionalStreamIsCheckedOnBothSidesBeforeAnyMessage() throws Exception {
+        Map<String, RpcSecurityProperties.ServiceRule> policy = rules("user", "ai");
+        policy.put(StreamingProbeService.class.getName(), rule("user", "ai"));
+        harness = new TlsDubboHarness(STRICT, policy);
+        ApplicationModel user = harness.withIdentity("user", harness.identity("user"));
+        ServiceConfig<StreamingProbeService> streamingService =
+                harness.export(user, StreamingProbeService.class, new EchoStreamingProvider(), null);
+        StreamingProbeService streaming = harness.reference(harness.withIdentity("ai", harness.identity("ai")),
+                StreamingProbeService.class, TlsDubboHarness.address(streamingService)).get();
+        CollectingObserver responses = new CollectingObserver();
+        ExpectationRecordingStreamFactory.start();
+
+        StreamObserver<String> requests = streaming.chat(responses);
+        requests.onNext("a");
+        requests.onNext("b");
+        requests.onCompleted();
+
+        assertThat(responses.completed.get(3, SECONDS)).containsExactly("chat:a", "chat:b");
+        assertThat(ExpectationRecordingStreamFactory.stop()).containsExactly(Optional.of(exact("user")));
+        assertThat(decisions("consumer", StreamingProbeService.class.getName(), "allowed", "allowed")).isEqualTo(1.0);
+        assertThat(decisions("provider", StreamingProbeService.class.getName(), "allowed", "allowed")).isEqualTo(1.0);
+    }
+
+    /**
      * Triple 在建引用时就连上提供方（TripleProtocol#refer），所以这里核对的是“不建流、不发请求”：建流工厂一次都没被调用，
      * 提供方没收到请求，拒绝在消费方计了一次。
      */
@@ -155,6 +182,12 @@ class ServerIdentityTlsIntegrationTest {
         return counter == null ? 0 : counter.count();
     }
 
+    private double decisions(String side, String service, String result, String reason) {
+        Counter counter = registry.find("fleet.rpc.identity.decisions")
+                .tags("side", side, "service", service, "result", result, "reason", reason).counter();
+        return counter == null ? 0 : counter.count();
+    }
+
     private double count(String name) {
         return registry.find(name).counters().stream().mapToDouble(Counter::count).sum();
     }
@@ -163,13 +196,33 @@ class ServerIdentityTlsIntegrationTest {
         return new Exact(SpiffeId.forService("github-dev", service));
     }
 
-    /** 服务端流的提供方：回一条再结束。 */
+    /** 流式调用的提供方：服务端流回一条再结束；双向流每收一条回一条，对方结束时结束。 */
     private static final class EchoStreamingProvider implements StreamingProbeService {
 
         @Override
         public void watch(String key, StreamObserver<String> responses) {
             responses.onNext("watch:" + key);
             responses.onCompleted();
+        }
+
+        @Override
+        public StreamObserver<String> chat(StreamObserver<String> responses) {
+            return new StreamObserver<>() {
+                @Override
+                public void onNext(String data) {
+                    responses.onNext("chat:" + data);
+                }
+
+                @Override
+                public void onError(Throwable throwable) {
+                    responses.onError(throwable);
+                }
+
+                @Override
+                public void onCompleted() {
+                    responses.onCompleted();
+                }
+            };
         }
     }
 
