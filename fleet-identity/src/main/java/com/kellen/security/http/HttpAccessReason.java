@@ -18,5 +18,11 @@ public enum HttpAccessReason {
     CALLER_NOT_ALLOWED,
 
     /** 只用于调用方一侧：出站请求的对端身份不是目标服务，请求没有发出。 */
-    SERVER_MISMATCH
+    SERVER_MISMATCH,
+
+    /**
+     * 只用于调用方一侧：TLS 模式下负载均衡选中的实例没有声明 TLS（注册中心没有 secure 元数据，重建的地址是 http），
+     * 不退回明文，请求没有发出。走不走 TLS 由调用方自己的模式决定，不由注册中心的自报信息决定。
+     */
+    INSECURE_INSTANCE
 }

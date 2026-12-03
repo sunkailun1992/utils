@@ -21,6 +21,10 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.cloud.client.DefaultServiceInstance;
+import org.springframework.cloud.client.ServiceInstance;
+import org.springframework.cloud.client.discovery.DiscoveryClient;
+import org.springframework.cloud.client.discovery.ReactiveDiscoveryClient;
 import org.springframework.cloud.client.discovery.composite.CompositeDiscoveryClientAutoConfiguration;
 import org.springframework.cloud.client.discovery.composite.reactive.ReactiveCompositeDiscoveryClientAutoConfiguration;
 import org.springframework.cloud.client.discovery.simple.SimpleDiscoveryClientAutoConfiguration;
@@ -28,6 +32,7 @@ import org.springframework.cloud.client.discovery.simple.reactive.SimpleReactive
 import org.springframework.cloud.client.loadbalancer.reactive.ReactorLoadBalancerClientAutoConfiguration;
 import org.springframework.cloud.loadbalancer.config.BlockingLoadBalancerClientAutoConfiguration;
 import org.springframework.context.ApplicationContext;
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
@@ -201,6 +206,44 @@ class FleetInternalHttpTest {
         });
     }
 
+    /**
+     * 终审 C1：Nacos 实例没声明 TLS（没有 secure 元数据）时 {@code getScheme()} 是 http，LoadBalancer 重建地址会把 https 基址改成
+     * http。TLS 模式下必须拒绝：明文实例收不到请求，记 {@code insecure_instance}——走不走 TLS 不能由注册中心的自报信息决定。
+     */
+    @Test
+    void insecureRegistryInstanceInTlsModeReceivesNoRequest() throws Exception {
+        stable = plainServer();
+
+        registryRunner(stable.getPort()).run(context -> {
+            assertThatThrownBy(() -> webGet(context, "ai-agent")).isInstanceOf(InsecureInstanceException.class);
+            assertThat(stable.getRequestCount()).as("明文实例不能收到请求").isZero();
+            assertThat(decisions("ai-agent", "insecure_instance")).isEqualTo(1.0);
+        });
+    }
+
+    @Test
+    void restClientRefusesAnInsecureRegistryInstanceToo() throws Exception {
+        stable = plainServer();
+
+        registryRunner(stable.getPort()).run(context -> {
+            assertThatThrownBy(() -> restGet(context, "ai-agent")).isInstanceOf(InsecureInstanceException.class);
+            assertThat(stable.getRequestCount()).as("明文实例不能收到请求").isZero();
+            assertThat(decisions("ai-agent", "insecure_instance")).isEqualTo(1.0);
+        });
+    }
+
+    /** 声明了 TLS 的注册中心实例照常走 https 并核对身份（修 C1 不能误伤正常实例）。 */
+    @Test
+    void secureRegistryInstanceIsCalledOverTls() throws Exception {
+        stable = tlsServer("ai-agent");
+
+        registryRunner(stable.getPort(), true).run(context -> {
+            assertThat(webGet(context, "ai-agent")).isEqualTo(200);
+            assertThat(restGet(context, "ai-agent")).isEqualTo(200);
+            assertThat(stable.getRequestCount()).isEqualTo(2);
+        });
+    }
+
     @Test
     void offModeUsesPlainHttpThroughTheLoadBalancer() throws Exception {
         SecurityStartupModes.record("http", SecurityMode.OFF);
@@ -246,6 +289,57 @@ class FleetInternalHttpTest {
                         "spring.cloud.discovery.client.simple.instances.ai-agent[0].uri=https://localhost:" + stable.getPort(),
                         "spring.cloud.discovery.client.simple.instances.ai-agent-canary-kellen-local[0].uri=https://localhost:"
                                 + canary.getPort());
+    }
+
+    private ApplicationContextRunner registryRunner(int port) {
+        return registryRunner(port, false);
+    }
+
+    /** TLS 模式（permissive 启动），ai-agent 只有一个仿 Nacos 的实例，{@code secure} 为它是否声明了 TLS。 */
+    private ApplicationContextRunner registryRunner(int port, boolean secure) {
+        SecurityStartupModes.record("http", SecurityMode.PERMISSIVE);
+        ServiceInstance instance = new DefaultServiceInstance("ai-agent-registry", "ai-agent", "localhost", port, secure) {
+            /** SCA NacosServiceInstance 的写法：scheme 取 getUri()，没声明 secure 时是 http。 */
+            @Override
+            public String getScheme() {
+                return getUri().getScheme();
+            }
+        };
+        return new ApplicationContextRunner().withConfiguration(configurations())
+                .withBean(WorkloadIdentitySource.class, () -> ai)
+                .withBean("registryDiscovery", DiscoveryClient.class, () -> new DiscoveryClient() {
+                    @Override
+                    public String description() {
+                        return "registry-like";
+                    }
+
+                    @Override
+                    public List<ServiceInstance> getInstances(String serviceId) {
+                        return "ai-agent".equals(serviceId) ? List.of(instance) : List.of();
+                    }
+
+                    @Override
+                    public List<String> getServices() {
+                        return List.of("ai-agent");
+                    }
+                })
+                .withBean("registryReactiveDiscovery", ReactiveDiscoveryClient.class, () -> new ReactiveDiscoveryClient() {
+                    @Override
+                    public String description() {
+                        return "registry-like";
+                    }
+
+                    @Override
+                    public Flux<ServiceInstance> getInstances(String serviceId) {
+                        return "ai-agent".equals(serviceId) ? Flux.just(instance) : Flux.empty();
+                    }
+
+                    @Override
+                    public Flux<String> getServices() {
+                        return Flux.just("ai-agent");
+                    }
+                })
+                .withPropertyValues(properties());
     }
 
     private static AutoConfigurations configurations() {
@@ -317,8 +411,12 @@ class FleetInternalHttpTest {
     }
 
     private double serverMismatches(String route) {
+        return decisions(route, "server_mismatch");
+    }
+
+    private double decisions(String route, String reason) {
         Counter counter = registry.find("fleet.http.identity.decisions").tags("side", "client", "route", route,
-                "result", "rejected", "reason", "server_mismatch").counter();
+                "result", "rejected", "reason", reason).counter();
         return counter == null ? 0 : counter.count();
     }
 

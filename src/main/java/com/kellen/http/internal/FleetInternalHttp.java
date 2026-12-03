@@ -14,6 +14,8 @@ import org.springframework.cloud.client.ServiceInstance;
 import org.springframework.cloud.client.loadbalancer.LoadBalancerClient;
 import org.springframework.cloud.client.loadbalancer.LoadBalancerInterceptor;
 import org.springframework.cloud.client.loadbalancer.LoadBalancerRequestFactory;
+import org.springframework.cloud.client.loadbalancer.LoadBalancerRequestTransformer;
+import org.springframework.cloud.client.loadbalancer.reactive.LoadBalancerClientRequestTransformer;
 import org.springframework.cloud.client.loadbalancer.reactive.ReactiveLoadBalancer;
 import org.springframework.cloud.client.loadbalancer.reactive.ReactorLoadBalancerExchangeFilterFunction;
 import org.springframework.http.HttpRequest;
@@ -52,6 +54,9 @@ import java.util.concurrent.CopyOnWriteArrayList;
  *   <li>每个目标服务一个连接池（一个 JDK {@link HttpClient}），带本服务的客户端证书，按目标服务的稳定身份
  *   {@code spiffe://<信任域>/<服务>} 核对对端（灰度实例出示的也是稳定身份）；不符时握手失败、请求不发出，记
  *   {@code fleet.http.identity.decisions{side=client, reason=server_mismatch}}。</li>
+ *   <li>TLS 模式下负载均衡之后地址必须是 https：注册中心的实例没声明 TLS（Nacos 没有 secure 元数据时 LoadBalancer 会把 https 基址
+ *   重建成 http）就抛 {@link InsecureInstanceException}、请求不发出，记 {@code reason=insecure_instance}（终审 C1）。走不走 TLS 由本服务的
+ *   模式决定，注册中心的自报信息只可能导致拒绝，不可能导致降级。</li>
  *   <li>{@link #webClient} 在服务带 reactor-netty（WebFlux）时用 Netty 连接器（取消流式响应会真正关掉上游连接，上游随之停下），
  *   没有时用 JDK 连接器；{@link #restClient} 用 JDK 客户端。调用方再按需叠加 {@code FleetOAuth2Clients#webClientFilter} 或
  *   {@code #interceptor}。关闭时不等在途请求（流式响应可能永不结束）。</li>
@@ -114,7 +119,8 @@ public class FleetInternalHttp implements AutoCloseable {
                 .baseUrl(baseUrl(service))
                 .clientConnector(connector(service))
                 .filter(canaryFilter(service))
-                .filter(new ReactorLoadBalancerExchangeFilterFunction(loadBalancers, List.of()))
+                .filter(new ReactorLoadBalancerExchangeFilterFunction(loadBalancers,
+                        identity == null ? List.of() : List.of(requireTls(service))))
                 .filter(identityMismatchFilter(service));
     }
 
@@ -127,7 +133,8 @@ public class FleetInternalHttp implements AutoCloseable {
                 .baseUrl(baseUrl(service))
                 .requestFactory(new JdkClientHttpRequestFactory(client(service)))
                 .requestInterceptor(canaryInterceptor(service))
-                .requestInterceptor(new LoadBalancerInterceptor(loadBalancer, new LoadBalancerRequestFactory(loadBalancer)))
+                .requestInterceptor(new LoadBalancerInterceptor(loadBalancer, new LoadBalancerRequestFactory(loadBalancer,
+                        identity == null ? List.of() : List.of(requireTlsBlocking(service)))))
                 .requestInterceptor(identityMismatchInterceptor(service));
     }
 
@@ -224,6 +231,30 @@ public class FleetInternalHttp implements AutoCloseable {
                 throw e;
             }
         };
+    }
+
+    /** 响应式：LoadBalancer 重建地址之后（官方扩展点 {@link LoadBalancerClientRequestTransformer}）核对仍是 https。 */
+    private static LoadBalancerClientRequestTransformer requireTls(String service) {
+        return (request, instance) -> {
+            requireHttps(service, request.url());
+            return request;
+        };
+    }
+
+    /** 阻塞式：同上，用 {@link LoadBalancerRequestTransformer}（{@code getURI()} 已是重建后的地址）。 */
+    private static LoadBalancerRequestTransformer requireTlsBlocking(String service) {
+        return (request, instance) -> {
+            requireHttps(service, request.getURI());
+            return request;
+        };
+    }
+
+    private static void requireHttps(String service, URI uri) {
+        if (!"https".equalsIgnoreCase(uri.getScheme())) {
+            HttpIdentityDecisions.record("client", new HttpAccessDecision(service, HttpAccessReason.INSECURE_INSTANCE,
+                    Optional.empty()), "rejected");
+            throw new InsecureInstanceException(service);
+        }
     }
 
     private static ExchangeFilterFunction identityMismatchFilter(String service) {
