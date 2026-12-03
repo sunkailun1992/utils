@@ -19,13 +19,14 @@ import java.util.function.Consumer;
 import java.util.random.RandomGenerator;
 
 import static com.kellen.security.identity.InvalidWorkloadIdentityException.Reason.EXPIRED;
+import static com.kellen.security.identity.InvalidWorkloadIdentityException.Reason.KEY_MISMATCH;
 import static com.kellen.security.identity.InvalidWorkloadIdentityException.Reason.MISSING;
 
 /**
  * 在服务进程内续期的身份来源（设计第一期第 2 节）。
  *
  * <ul>
- *   <li>启动：读文件并校验；证书缺失或已过期时用 AppRole 取证，取不到就启动失败。</li>
+ *   <li>启动：读文件并校验；证书缺失、已过期或私钥与证书不是一对（换证书中途崩溃）时用 AppRole 取证，取不到就启动失败。</li>
  *   <li>续期：寿命过 2/3（加抖动）时，本机生成新密钥，凭当前证书登录换新证书；证书已过期则改用 AppRole。
  *       新证书先校验再原子写盘，然后通知订阅方。</li>
  *   <li>失败每分钟重试并告警；剩余不足 1/3 仍失败记 ERROR。</li>
@@ -105,7 +106,7 @@ public class RenewingWorkloadIdentitySource implements WorkloadIdentitySource, A
             identity = store.load(expected);
             validator.validate(identity, expected, clock.instant());
         } catch (InvalidWorkloadIdentityException e) {
-            if (e.reason() != MISSING && e.reason() != EXPIRED) {
+            if (e.reason() != MISSING && e.reason() != EXPIRED && e.reason() != KEY_MISMATCH) {
                 throw e;
             }
             identity = bootstrapAtStart(e.reason());
@@ -151,14 +152,21 @@ public class RenewingWorkloadIdentitySource implements WorkloadIdentitySource, A
     private WorkloadIdentity bootstrapAtStart(InvalidWorkloadIdentityException.Reason reason) {
         try {
             WorkloadIdentity identity = obtain(true, null);
-            log.info("服务身份 {} 已用 AppRole 取得证书（启动时{}），到期 {}", expected,
-                    reason == MISSING ? "没有证书" : "证书已过期", identity.notAfter());
+            log.info("服务身份 {} 已用 AppRole 取得证书（启动时{}），到期 {}", expected, describe(reason), identity.notAfter());
             return identity;
         } catch (RuntimeException e) {
             throw new InvalidWorkloadIdentityException(reason,
-                    "服务身份 " + expected + " 启动时" + (reason == MISSING ? "没有证书" : "证书已过期")
-                            + "，用 AppRole 取证失败：" + e.getMessage(), e);
+                    "服务身份 " + expected + " 启动时" + describe(reason) + "，用 AppRole 取证失败：" + e.getMessage(), e);
         }
+    }
+
+    private static String describe(InvalidWorkloadIdentityException.Reason reason) {
+        return switch (reason) {
+            case MISSING -> "没有证书";
+            case EXPIRED -> "证书已过期";
+            case KEY_MISMATCH -> "私钥与证书不是一对（上次换证书可能在两次改名之间中断）";
+            default -> reason.name();
+        };
     }
 
     private void tick() {

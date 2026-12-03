@@ -193,6 +193,21 @@ class RenewingWorkloadIdentitySourceTest {
         assertThat(counter("approle", "success")).isEqualTo(1);
     }
 
+    /** 换证书先换私钥后换证书：两次改名之间崩溃会留下新私钥配旧证书。启动时与缺失、过期一样用 AppRole 重新取一对。 */
+    @Test
+    void keyLeftWithoutItsCertificateByACrashAtStartBootstrapsWithAppRole() throws Exception {
+        storeValid(T0.minus(Duration.ofHours(1)));
+        TestPki.IssuedIdentity interrupted = pki.issue("user", T0.minus(Duration.ofMinutes(1)), T0.plus(DAY));
+        Files.write(store.privateKeyFile(),
+                new WorkloadIdentity(id("user"), interrupted.chain(), interrupted.privateKey(), List.of(pki.root())).privateKeyPem());
+        RenewingWorkloadIdentitySource source = source();
+
+        source.start();
+
+        assertThat(authority.calls).containsExactly("bootstrap");
+        assertThat(store.load(id("user")).leaf().getSerialNumber()).isEqualTo(source.current().leaf().getSerialNumber());
+    }
+
     @Test
     void expiredAtStartBootstrapsWithAppRole() {
         storeValid(T0.minus(Duration.ofHours(25)));

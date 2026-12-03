@@ -24,7 +24,8 @@ class FleetServiceIdentityFailureAnalyzer extends AbstractFailureAnalyzer<Invali
                             + "服务目录下的 approle.json（目录 0700、文件 0600），服务启动时会用它取证书。";
             case EXPIRED -> "证书已过期，又没能取到新证书。" + (authority != null ? action(authority)
                     : "确认私有目录里有本服务的 approle.json，且 OpenBao 可达后再启动。");
-            case KEY_MISMATCH -> "私钥与证书不配对：删掉私有目录里本服务的 cert.pem 与 key.pem 后重启，服务会用 AppRole 重新取证。";
+            case KEY_MISMATCH -> "私钥与证书不是一对（换证书可能在两次改名之间中断），又没能用 AppRole 重新取证。"
+                    + (authority != null ? action(authority) : "确认私有目录里有本服务的 approle.json，且 OpenBao 可达后再启动。");
             case UNTRUSTED_CHAIN -> "证书链不到信任包：核对 bundle.pem 是不是本环境的根证书、证书是不是本环境的 OpenBao 签的。";
             case NOT_YET_VALID -> "证书还没到生效时间：检查本机的时间同步（NTP、chrony）。";
             case URI_SAN_COUNT -> "证书里的 URI 身份不是恰好一个，不是按本平台的签发角色签的：删掉 cert.pem 与 key.pem 后重启，重新取证。";

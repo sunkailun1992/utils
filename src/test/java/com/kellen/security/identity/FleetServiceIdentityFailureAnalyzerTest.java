@@ -40,4 +40,14 @@ class FleetServiceIdentityFailureAnalyzerTest {
 
         assertThat(analysis.getAction()).contains("OpenBao").contains("可达");
     }
+
+    /** 启动时私钥与证书不是一对会先用 AppRole 重新取证；还失败才走到这里，做法看取证失败的原因，不再让人删文件重启。 */
+    @Test
+    void keyMismatchThatAppRoleCouldNotRepairPointsAtTheAppRoleFailure() {
+        FailureAnalysis analysis = analyzer.analyze(new InvalidWorkloadIdentityException(
+                InvalidWorkloadIdentityException.Reason.KEY_MISMATCH, "私钥与证书不是一对",
+                new CertificateAuthorityException(CertificateAuthorityException.Reason.NO_BOOTSTRAP_CREDENTIAL, "没有凭据")));
+
+        assertThat(analysis.getAction()).contains("approle.json").doesNotContain("删掉");
+    }
 }

@@ -8,10 +8,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
 import static com.kellen.security.identity.InvalidWorkloadIdentityException.Reason.MISSING;
@@ -75,6 +77,40 @@ class IdentityFileStoreTest {
         try (Stream<Path> files = Files.list(store.certificateFile().getParent())) {
             assertThat(files.map(p -> p.getFileName().toString())).containsExactlyInAnyOrder("cert.pem", "key.pem");
         }
+    }
+
+    /**
+     * 掉电后磁盘上要么是旧的一对、要么已是新文件：每个文件先写临时文件并刷盘，再原子改名，改名后刷所在目录，让改名本身落盘
+     * （Lucene {@code IOUtils.fsync}、Kafka {@code Utils.atomicMoveWithFallback} 的做法）。
+     */
+    @Test
+    void eachFileIsFlushedBeforeItsRenameAndTheDirectoryAfterIt(@TempDir Path root) throws Exception {
+        List<String> flushes = new ArrayList<>();
+        AtomicReference<WorkloadIdentity> next = new AtomicReference<>();
+        IdentityFileStore[] self = new IdentityFileStore[1];
+        IdentityFileStore store = new IdentityFileStore(root, "github-dev", "user", (path, directory) -> {
+            WorkloadIdentity incoming = next.get();
+            if (incoming == null) {
+                return;
+            }
+            String key = Arrays.equals(Files.readAllBytes(self[0].privateKeyFile()), incoming.privateKeyPem()) ? "new" : "old";
+            String cert = Arrays.equals(Files.readAllBytes(self[0].certificateFile()), incoming.chainPem()) ? "new" : "old";
+            String what = directory ? "dir " + root.relativize(path) : "file " + path.getFileName().toString().replaceAll("pem\\d+\\.tmp$", "pem*.tmp");
+            flushes.add(what + " key=" + key + " cert=" + cert);
+        });
+        self[0] = store;
+        pki.writeBundle(store.bundleFile());
+        store.store(identity(pki.issue("user", Duration.ofHours(24))));
+        WorkloadIdentity replacement = identity(pki.issue("user", Duration.ofHours(24)));
+        next.set(replacement);
+
+        store.store(replacement);
+
+        assertThat(flushes).containsExactly(
+                "file .key.pem*.tmp key=old cert=old",
+                "dir github-dev/user key=new cert=old",
+                "file .cert.pem*.tmp key=new cert=old",
+                "dir github-dev/user key=new cert=new");
     }
 
     @Test
