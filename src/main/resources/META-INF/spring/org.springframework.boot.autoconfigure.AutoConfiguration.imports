@@ -8,3 +8,4 @@ com.kellen.security.oauth2.client.FleetOAuth2ClientAutoConfiguration
 com.kellen.security.rpc.FleetRpcSecurityPolicyAutoConfiguration
 com.kellen.config.dubbo.tls.FleetDubboIdentityAutoConfiguration
 com.kellen.security.http.servlet.FleetHttpPeerIdentityAutoConfiguration
+com.kellen.http.internal.FleetInternalHttpAutoConfiguration

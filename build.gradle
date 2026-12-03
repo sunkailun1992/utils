@@ -249,6 +249,8 @@ dependencies {
     api "com.alibaba:transmittable-thread-local:${ttlVersion}"
     // Nacos Discovery：提供服务注册发现和优雅停机端点依赖的 Nacos 注册对象。
     api 'com.alibaba.cloud:spring-cloud-starter-alibaba-nacos-discovery'
+    // Spring Cloud LoadBalancer：内部 HTTP 客户端经 Nacos 发现选实例（网关解析 lb:// 用的也是它；nacos-discovery 把它标为可选，要自己引入）。
+    api 'org.springframework.cloud:spring-cloud-starter-loadbalancer'
     // rocketmq-spring：RocketMQTemplate 与 @RocketMQMessageListener；没配 rocketmq.name-server 的服务不创建生产者与监听容器。
     api("org.apache.rocketmq:rocketmq-spring-boot-starter:${rocketmqSpringVersion}") {
         // rocketmq-client 5.3.3 起自带 ACL 签名类（org.apache.rocketmq.acl.common），rocketmq-acl 只发到 5.3.2，排除以免同名类冲突。

@@ -11,7 +11,7 @@ public final class TrafficRouteObservation {
     static final String EVENT = "traffic.route.decision";
     private static final FleetEventSink SINK = new Slf4jFleetEventSink();
     private static final Map<String, Set<String>> VALUES = Map.of(
-            "traffic_route_hop", Set.of("gateway", "http_provider", "dubbo_consumer", "dubbo_provider"),
+            "traffic_route_hop", Set.of("gateway", "http_provider", "http_consumer", "dubbo_consumer", "dubbo_provider"),
             "traffic_route_mode", Set.of("stable", "canary"),
             "traffic_route_decision", Set.of("selected", "rejected", "unavailable", "failed"));
 

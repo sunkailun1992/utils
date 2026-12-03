@@ -68,6 +68,13 @@ class EcsStructuredLoggingTest {
         assertThat(invalid.toString()).doesNotContain(PRIVATE);
     }
 
+    @Test void internalHttpConsumerHopIsRecorded() throws Exception {
+        JsonNode output = capture("com.kellen.observability.fleet.events", () ->
+                TrafficRouteObservation.record(io.opentelemetry.api.trace.Span.getInvalid(), "http_consumer", "canary", "selected"));
+        assertThat(output.path("traffic_route_hop").asString()).isEqualTo("http_consumer");
+        assertThat(output.path("traffic_route_decision").asString()).isEqualTo("selected");
+    }
+
     @Test void realAiKeyValuesKeepTypedUsageAndDropUnknownMdcAndRawContent() throws Exception {
         JsonNode output = capture("com.kellen.agent.service.AiModelCallObserver", () -> {
             MDC.put("private", PRIVATE);
