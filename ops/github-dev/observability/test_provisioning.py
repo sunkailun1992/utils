@@ -43,6 +43,46 @@ class GrafanaReadAuthorizationTest(unittest.TestCase):
         self.assertIn('\nGITHUB_ES_READ_AUTHORIZATION=\n', (ROOT / '.env.example').read_text())
 
 
+class PrometheusMtlsTest(unittest.TestCase):
+    """服务身份第二期：Prometheus 以 prometheus 身份 HTTPS 抓取，证书由 OpenBao Agent 签发续签、写进两者共用的内存盘。"""
+
+    def services(self):
+        return yaml_json((ROOT / 'compose.yaml').read_text())['services']
+
+    def test_agent_only_runs_in_the_mtls_profile_with_a_pinned_image(self):
+        agent = self.services()['openbao-agent']
+        self.assertEqual(agent['profiles'], ['mtls'])
+        self.assertIn('@sha256:', agent['image'])
+        self.assertIn('prometheus-certs:/etc/prometheus/certs', agent['volumes'])
+
+    def test_prometheus_reads_the_certificates_read_only_once_they_exist(self):
+        prometheus = self.services()['prometheus']
+        self.assertIn('prometheus-certs:/etc/prometheus/certs:ro', prometheus['volumes'])
+        # 镜像以 nobody 运行；Agent 写的 key.pem 是 0640、组 1000
+        self.assertEqual(prometheus['group_add'], ['1000'])
+        dependency = prometheus['depends_on']['openbao-agent']
+        self.assertEqual(dependency['condition'], 'service_healthy')
+        self.assertIs(dependency['required'], False, 'off 不开 mtls profile 时 Prometheus 照常起')
+
+    def test_certificate_volume_is_memory_backed_and_owned_by_the_agent(self):
+        volume = yaml_json((ROOT / 'compose.yaml').read_text())['volumes']['prometheus-certs']
+        self.assertEqual(volume['driver_opts']['type'], 'tmpfs')
+        self.assertEqual(set(volume['driver_opts']['o'].split(',')),
+                         {'size=1m', 'uid=100', 'gid=1000', 'mode=0750'})
+
+    def test_off_mode_does_not_need_mtls_only_variables(self):
+        """Compose 对未启用 profile 的服务也做插值（NAS 上 2.29.7 实测）：mtls 专用变量写成必填会让 off 解析失败。"""
+        self.assertNotIn(':?', json.dumps(self.services()['openbao-agent'], ensure_ascii=False))
+
+    def test_agent_issues_the_prometheus_identity_into_the_certificate_directory(self):
+        text = (ROOT / 'openbao-agent' / 'agent.hcl').read_text()
+        self.assertIn('pkiCert "pki/issue/prometheus"', text)
+        self.assertIn('"uri_sans=spiffe://github-dev/prometheus"', text)
+        self.assertIn('destination = "/etc/prometheus/certs/agent-cache.pem"', text)
+        for name in ('cert.pem', 'key.pem', 'ca.pem'):
+            self.assertIn(f'writeToFile "/etc/prometheus/certs/{name}"', text)
+
+
 class JaegerCompatibilityTest(unittest.TestCase):
     def test_persistent_badger_has_headroom_beyond_the_go_soft_limit(self):
         jaeger = yaml_json((ROOT / 'compose.yaml').read_text())['services']['jaeger']
@@ -60,7 +100,7 @@ class JaegerCompatibilityTest(unittest.TestCase):
 
     def test_v3_mode_and_native_ui_preserve_internal_query_and_storage(self):
         services = yaml_json((ROOT / 'compose.yaml').read_text())['services']
-        self.assertEqual(set(services), {'collector', 'jaeger', 'prometheus', 'grafana'})
+        self.assertEqual(set(services), {'collector', 'jaeger', 'prometheus', 'grafana', 'openbao-agent'})
         self.assertEqual(
             services['grafana']['environment'].get('GF_FEATURE_TOGGLES_ENABLE'),
             'jaegerEnableGrpcEndpoint',

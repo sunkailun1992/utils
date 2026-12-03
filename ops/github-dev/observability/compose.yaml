@@ -55,6 +55,15 @@ services:
       - ./generated/prometheus.json:/etc/prometheus/prometheus.json:ro
       - ./alerts.yaml:/etc/prometheus/alerts.yaml:ro
       - prometheus-data:/prometheus
+      # 服务身份第二期：targets.json 的 http_mtls 为 true 时出示这里的 prometheus 证书（openbao-agent 写入）
+      - prometheus-certs:/etc/prometheus/certs:ro
+    # 镜像以 nobody 运行；加组 1000 才能读 Agent 写的 key.pem（0640，组 1000）
+    group_add: ["1000"]
+    depends_on:
+      openbao-agent:
+        condition: service_healthy
+        # off 不开 mtls profile、没有 Agent 时照常起
+        required: false
     secrets: [actuator_token, prometheus_client_secret]
     mem_limit: 768m
     cpus: 0.5
@@ -92,6 +101,40 @@ services:
     security_opt: ["no-new-privileges:true"]
     restart: unless-stopped
     depends_on: [prometheus, jaeger]
+  openbao-agent:
+    # 服务身份第二期：只在 mtls profile（docker compose --profile mtls up -d）。prometheus 身份，pkiCert 签 24 小时证书、约 90% 寿命续签，
+    # 写进与 Prometheus 共用的 prometheus-certs 卷。与 OpenBao 同一版本、锁定清单摘要；NAS 拉不到镜像仓库时按
+    # ../openbao/README.md 的做法用 crane 取 linux/amd64 镜像后 docker load、核对镜像 ID，再用 OPENBAO_AGENT_IMAGE 指向本地标签。
+    profiles: [mtls]
+    image: ${OPENBAO_AGENT_IMAGE:-openbao/openbao:2.7.3@sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9}
+    command: ["agent", "-config=/openbao/agent/config/agent.hcl"]
+    environment:
+      # 都给缺省值：Compose 对未启用 profile 的服务也做插值，写成必填会让 off 解析失败。
+      # 缺省是与 orb-openbao 同一编排网络时的地址；不在同一网络就填宿主上 OpenBao 的地址（https://<NAS>:18200）。
+      BAO_ADDR: ${PROMETHEUS_OPENBAO_ADDR:-https://orb-openbao:8200}
+      # 镜像以 openbao（100:1000）运行，入口脚本不做 chown / setcap
+      SKIP_CHOWN: "true"
+      SKIP_SETCAP: "true"
+    volumes:
+      - ./openbao-agent/agent.hcl:/openbao/agent/config/agent.hcl:ro
+      # 离线根（公开）：校验 OpenBao，也由模板写成 ca.pem 给 Prometheus 校验各服务
+      - ${PROMETHEUS_TRUST_BUNDLE:-./.private/openbao-ca.pem}:/openbao/ca/ca.pem:ro
+      # AppRole 凭据：bao_enroll.py prometheus 写入（目录 100:1000 0700，文件 0600）
+      - ${PROMETHEUS_AGENT_AUTH_DIR:-./.private/openbao-agent-auth}:/openbao/agent/auth:ro
+      - prometheus-certs:/etc/prometheus/certs
+    healthcheck:
+      test: ["CMD-SHELL", "test -s /etc/prometheus/certs/cert.pem && test -s /etc/prometheus/certs/key.pem && test -s /etc/prometheus/certs/ca.pem"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+    mem_limit: 128m
+    cpus: 0.25
+    read_only: true
+    tmpfs: ["/tmp:size=8m,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
 secrets:
   otlp_token:
     file: ./.private/otlp_token
@@ -105,3 +148,11 @@ volumes:
   jaeger-data: {}
   prometheus-data: {}
   grafana-data: {}
+  # Agent 与 Prometheus 共用的证书目录：内存盘（私钥不落盘），属主 100:1000、0750（Agent 以 openbao 100:1000 写入）；
+  # 用它的容器都停下后清空，Agent 下次起来重新签发。off 时是空目录，不影响明文抓取。
+  prometheus-certs:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,uid=100,gid=1000,mode=0750"

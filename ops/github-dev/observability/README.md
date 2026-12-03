@@ -51,6 +51,16 @@ docker compose run --rm --no-deps jaeger validate --config=/etc/jaeger/config.ya
 
 启动仅此独立项目：`docker compose up -d`。不要运行`down -v`，不要覆盖业务编排。Grafana默认宿主13000、Collector默认14318、Jaeger原生UI默认16686，均仅loopback绑定；跨主机必须显式私网绑定和网络访问源限制。`JAEGER_UI_PORT`可覆盖UI宿主端口；Prometheus和Jaeger OTLP不映射宿主端口，Grafana仍走内部网络查询。
 
+## 服务身份第二期：HTTPS 抓取（http_mtls）
+
+各服务的管理端口与检索引擎切到 permissive / strict 后，Prometheus 改 HTTPS 抓取，并出示自己的客户端证书（`spiffe://github-dev/prometheus`）。与各服务、引擎同时切（宽松模式也不收明文）：
+
+1. 登记 Agent 凭据：私有工具 `bao_enroll.py prometheus`（经响应包装在 NAS 的临时容器里写进凭据目录，目录 100:1000 0700、文件 0600，不经过维护者本机）。凭据目录与离线根证书由 `PROMETHEUS_AGENT_AUTH_DIR`、`PROMETHEUS_TRUST_BUNDLE` 指定，缺省在 `.private/` 下；OpenBao 地址 `PROMETHEUS_OPENBAO_ADDR` 缺省 `https://orb-openbao:8200`（与 orb-openbao 同网络时）。
+2. 私有 `targets.json` 设 `"http_mtls": true`，重新生成 `generated/prometheus.json`：9 个服务与引擎的任务都加 `scheme: https` 与 `tls_config`（`ca_file`、`cert_file`、`key_file` 在 `/etc/prometheus/certs/`，`server_name` 为 `<服务>.github-dev.internal`，引擎为 `rag-engine.github-dev.internal`）。目标照旧按 IP:端口连，证书不带 IP SAN，所以按 `server_name` 核对。运维令牌 `actuatorReq` 与引擎的 Keycloak 客户端凭证照旧（令牌请求走 oauth2 自己的连接，不用抓取的 `tls_config`）。
+3. 带 profile 启动：`docker compose --profile mtls up -d`。`openbao-agent` 以 prometheus 身份用 `pkiCert` 签 24 小时证书（只当客户端），约在 90% 寿命时续签，写进与 Prometheus 共用的 `prometheus-certs` 卷（内存盘，私钥不落盘）；Prometheus 等它健康后才起，以附加组 1000 读 `key.pem`（0640）。Prometheus 每次建连接时读证书文件，换证后新连接自动用新证书，不用重载。
+
+回退到 off：`http_mtls` 改回 false 重新生成，`docker compose up -d`（不带 profile）。off 时 `prometheus-certs` 是空目录，不影响明文抓取；mtls 专用的变量都有缺省值，off 时不用设。
+
 ## Jaeger兼容与完整链路搜索
 
 当前固定Jaeger 2.23.0已移除旧的服务列表与条件搜索HTTP接口；Grafana 13.3.0 的现场只读插件 API 核出官方 Jaeger 插件 13.0.8、Elasticsearch 插件 12.9.5，插件版本与 Grafana 服务版本分别记录。Jaeger 插件仍有调用旧接口的路径。Compose通过`GF_FEATURE_TOGGLES_ENABLE=jaegerEnableGrpcEndpoint`启用官方实验性v3兼容入口，使数据源健康检查、服务/操作列表和Trace ID查询使用v3。数据源URL保持内部地址`http://jaeger:16686`，不能追加`/api/v3`。

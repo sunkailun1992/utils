@@ -7,6 +7,9 @@ import re
 from urllib.parse import urlsplit
 
 SERVICES = ("gateway", "user", "message", "ai", "ai-agent", "ai-memory", "rag", "report", "mcp")
+# 服务身份第二期：Prometheus 的客户端证书由 OpenBao Agent（prometheus 身份）写进这里，cert.pem 为叶子加中间 CA，ca.pem 为离线根。
+CERTS = "/etc/prometheus/certs"
+TRUST_DOMAIN = "github-dev"
 
 
 def address(value):
@@ -39,10 +42,20 @@ def token_url(value):
     return value
 
 
+def tls_config(server):
+    """mTLS 抓取：出示 prometheus 证书，按信任包与 <名字>.github-dev.internal 核对服务端证书（目标按 IP 连，证书不带 IP SAN）。"""
+    return {"ca_file": f"{CERTS}/ca.pem", "cert_file": f"{CERTS}/cert.pem", "key_file": f"{CERTS}/key.pem",
+            "server_name": f"{server}.{TRUST_DOMAIN}.internal"}
+
+
 def render(inventory):
-    """完整9服务和Engine各有一个目标，静态标签与URL分离。"""
-    if set(inventory) != {"environment", "services", "engine", "keycloak_token_url"}:
+    """完整9服务和Engine各有一个目标，静态标签与URL分离；http_mtls 为 true 时这 10 个改 HTTPS 加客户端证书。"""
+    required = {"environment", "services", "engine", "keycloak_token_url"}
+    if not required <= set(inventory) or not set(inventory) <= required | {"http_mtls"}:
         raise ValueError("inventory keys do not match schema")
+    mtls = inventory.get("http_mtls", False)
+    if not isinstance(mtls, bool):
+        raise ValueError("http_mtls must be true or false")
     if inventory["environment"] != "github-dev" or set(inventory["services"]) != set(SERVICES):
         raise ValueError("inventory must contain all nine personal services")
     jobs = []
@@ -50,23 +63,31 @@ def render(inventory):
     if len(set(targets)) != len(targets):
         raise ValueError("different services cannot share the same metrics endpoint")
     for service, target in zip(SERVICES, targets):
-        jobs.append({
+        job = {
             "job_name": f"fleet-{service}", "metrics_path": "/actuator/prometheus",
             "scrape_timeout": "3s", "sample_limit": 20000, "label_limit": 30,
             "label_value_length_limit": 256,
             "http_headers": {"actuatorReq": {"files": ["/run/secrets/actuator_token"]}},
             "static_configs": [{"targets": [target], "labels": {
                 "application": service, "environment": "github-dev"}}],
-        })
-    jobs.append({
+        }
+        if mtls:
+            job.update(scheme="https", tls_config=tls_config(service))
+        jobs.append(job)
+    engine = {
         "job_name": "fleet-rag-engine", "metrics_path": "/metrics", "scrape_timeout": "3s",
         # Engine只收Keycloak签给github-prometheus的RS256令牌；Prometheus内置oauth2按客户端凭证取令牌并在过期前续取。
+        # 令牌请求走 oauth2 自己的连接，不用下面抓取的 tls_config。
         "oauth2": {"client_id": "github-prometheus", "client_secret_file": "/run/secrets/prometheus_client_secret",
                    "token_url": token_url(inventory["keycloak_token_url"])},
         "static_configs": [{"targets": [address(inventory["engine"])], "labels": {
             "application": "rag-engine", "environment": "github-dev"}}],
         "sample_limit": 10000, "label_limit": 30,
-    })
+    }
+    if mtls:
+        # 引擎由 Envoy 边车终止 mTLS，证书身份 rag-engine
+        engine.update(scheme="https", tls_config=tls_config("rag-engine"))
+    jobs.append(engine)
     jobs.extend([
         {"job_name": "collector", "static_configs": [{"targets": ["collector:8888"]}]},
         {"job_name": "prometheus", "static_configs": [{"targets": ["localhost:9090"]}]},
@@ -86,7 +107,8 @@ def main():
         args.output.write_text(json.dumps(config, indent=2, ensure_ascii=False) + "\n")
     except (ValueError, TypeError, KeyError, OSError):
         parser.exit(2, "inventory invalid or output unavailable; no target or credential values logged\n")
-    print("rendered 9 Java targets + 1 Engine target; secret file references only")
+    scheme = "https with the prometheus client certificate" if config["scrape_configs"][0].get("scheme") else "http"
+    print(f"rendered 9 Java targets + 1 Engine target over {scheme}; secret file references only")
 
 
 if __name__ == "__main__":

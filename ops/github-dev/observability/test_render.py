@@ -70,6 +70,51 @@ class RenderTest(unittest.TestCase):
             with self.subTest(target=target), self.assertRaises(ValueError):
                 MODULE.render(fixture)
 
+    def mtls(self, value=True):
+        fixture = self.fixture()
+        fixture["http_mtls"] = value
+        return MODULE.render(fixture)["scrape_configs"]
+
+    def test_mtls_jobs_use_https_and_the_service_dns_name(self):
+        """服务身份第二期：各服务的管理端口改 HTTPS，Prometheus 出示自己的证书，按 <服务>.github-dev.internal 核对服务端证书；
+        运维令牌 actuatorReq 照旧。"""
+        jobs = {job["job_name"]: job for job in self.mtls()}
+        for service in MODULE.SERVICES:
+            job = jobs[f"fleet-{service}"]
+            self.assertEqual(job["scheme"], "https")
+            self.assertEqual(job["tls_config"], {
+                "ca_file": "/etc/prometheus/certs/ca.pem",
+                "cert_file": "/etc/prometheus/certs/cert.pem",
+                "key_file": "/etc/prometheus/certs/key.pem",
+                "server_name": f"{service}.github-dev.internal",
+            })
+            self.assertEqual(job["http_headers"]["actuatorReq"]["files"], ["/run/secrets/actuator_token"])
+
+    def test_engine_job_uses_the_engine_dns_name(self):
+        """引擎由 Envoy 边车终止 mTLS，证书 DNS SAN 是 rag-engine.github-dev.internal；Keycloak 客户端凭证照旧。"""
+        engine = next(job for job in self.mtls() if job["job_name"] == "fleet-rag-engine")
+        self.assertEqual(engine["scheme"], "https")
+        self.assertEqual(engine["tls_config"]["server_name"], "rag-engine.github-dev.internal")
+        self.assertEqual(engine["tls_config"]["cert_file"], "/etc/prometheus/certs/cert.pem")
+        self.assertEqual(engine["oauth2"]["client_id"], "github-prometheus")
+
+    def test_plain_targets_unchanged_without_the_flag(self):
+        plain = MODULE.render(self.fixture())
+        self.assertEqual(self.mtls(False), plain["scrape_configs"])
+        for job in plain["scrape_configs"]:
+            self.assertNotIn("scheme", job)
+            self.assertNotIn("tls_config", job)
+
+    def test_collector_and_self_scrape_stay_plain(self):
+        jobs = {job["job_name"]: job for job in self.mtls()}
+        for name in ("collector", "prometheus"):
+            self.assertNotIn("tls_config", jobs[name])
+
+    def test_http_mtls_must_be_a_boolean(self):
+        for value in ("true", 1, None, "yes"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.mtls(value)
+
     def test_ipv6_and_hostname_are_supported(self):
         fixture = self.fixture()
         fixture["services"]["gateway"] = "[::1]:17100"
