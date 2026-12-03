@@ -40,7 +40,6 @@ import java.time.Duration;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import static com.kellen.security.rpc.RpcSecurityMode.STRICT;
@@ -146,11 +145,11 @@ class ServerIdentityClientStreamFactoryTest {
     @Test
     void connectionClosedDuringTheHandshakeIsNotReady() throws Exception {
         install();
-        AtomicReference<Channel> peer = new AtomicReference<>();
-        when(client.getChannel(true)).thenReturn(tlsClientTo(peer::set));
+        CompletableFuture<Channel> peer = new CompletableFuture<>();
+        when(client.getChannel(true)).thenReturn(tlsClientTo(peer::complete));
         RpcInvocation invocation = new RpcInvocation();
 
-        RpcException failure = createWhileWaiting(invocation, () -> peer.get().close());
+        RpcException failure = createWhileWaiting(invocation, () -> peer.join().close());
 
         assertThat(failure.getCode()).as(failure.getMessage()).isEqualTo(RpcException.NETWORK_EXCEPTION);
         assertThat(UnprocessedRequestFilter.isMarkedNotSent(invocation)).isTrue();
@@ -160,11 +159,11 @@ class ServerIdentityClientStreamFactoryTest {
     @Test
     void tlsErrorDuringTheHandshakeIsStillRejectedAsAHandshakeFailure() throws Exception {
         install();
-        AtomicReference<Channel> peer = new AtomicReference<>();
-        when(client.getChannel(true)).thenReturn(tlsClientTo(peer::set));
+        CompletableFuture<Channel> peer = new CompletableFuture<>();
+        when(client.getChannel(true)).thenReturn(tlsClientTo(peer::complete));
         RpcInvocation invocation = new RpcInvocation();
 
-        RpcException failure = createWhileWaiting(invocation, () -> peer.get().writeAndFlush(
+        RpcException failure = createWhileWaiting(invocation, () -> peer.join().writeAndFlush(
                 Unpooled.copiedBuffer("HTTP/1.1 400 Bad Request\r\n\r\n", StandardCharsets.US_ASCII)));
 
         assertThat(failure.getCode()).as(failure.getMessage()).isEqualTo(RpcException.FORBIDDEN_EXCEPTION);

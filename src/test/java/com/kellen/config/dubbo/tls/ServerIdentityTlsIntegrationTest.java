@@ -174,6 +174,8 @@ class ServerIdentityTlsIntegrationTest {
                 .isInstanceOf(RpcException.class);
 
         assertThat(provider.invocations.get()).isZero();
+        // 明文的 Dubbo 端口认不出 TLS 就关连接、不回任何字节：这是连接未就绪，不是 TLS 层报错，不记身份判定
+        assertThat(decisions("consumer", "rejected", "handshake_failed")).isZero();
     }
 
     private double decisions(String side, String result, String reason) {

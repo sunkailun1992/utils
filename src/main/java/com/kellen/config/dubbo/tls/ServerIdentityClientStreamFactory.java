@@ -139,7 +139,9 @@ public class ServerIdentityClientStreamFactory implements ClientStreamFactory {
     /**
      * 握手失败是不是连接层的问题，而不是证书或 TLS 本身：原因链上有非 TLS 的 IO 异常（连接关闭、读写失败；Netty 4.2 把写 TLS 控制帧失败
      * 包成 {@code SSLException("failure when writing TLS control frames")}，原因才是 IO 异常），或是 Netty 自己的握手超时。
-     * 证书不受信任、对端报警、对端不是 TLS 等，原因链上没有这样的 IO 异常。
+     * 证书不受信任、对端报警、对端回的不是 TLS 数据（{@code NotSslRecordException}）等，原因链上没有这样的 IO 异常。对端不回话就关连接
+     * （例如提供方还是明文，Dubbo 的端口认不出 TLS 就关掉）原因链上是 {@code ClosedChannelException}，按连接未就绪处理，与 gRPC 把这类
+     * 失败归为 {@code UNAVAILABLE} 一致。
      */
     static boolean transportFailure(Throwable failure) {
         Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());

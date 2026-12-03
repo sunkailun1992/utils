@@ -159,7 +159,8 @@ class FleetServiceIdentityAutoConfigurationTest {
         store.store(identity(pki.issue("user", NOW.minus(Duration.ofHours(25)), NOW.minus(Duration.ofHours(1)))));
         Files.writeString(store.appRoleFile(), "{\"role_id\":\"r\",\"secret_id\":\"s\"}", StandardCharsets.UTF_8);
         Files.setPosixFilePermissions(store.appRoleFile(), PosixFilePermissions.fromString("rw-------"));
-        try (ServerSocket blackHole = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+        // 绑定与连接用同一个字面地址：按 getLoopbackAddress() 绑定在偏好 IPv6 时是 ::1，连 127.0.0.1 会被直接拒绝，测不到黑洞
+        try (ServerSocket blackHole = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))) {
             long start = System.nanoTime();
 
             assertTimeoutPreemptively(Duration.ofSeconds(30), () -> runner
@@ -171,7 +172,8 @@ class FleetServiceIdentityAutoConfigurationTest {
                         assertThat(reason(context.getStartupFailure())).isEqualTo(InvalidWorkloadIdentityException.Reason.EXPIRED);
                     }));
 
-            assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(15));
+            // 下限说明确实等到了超时：被拒的连接几毫秒就失败
+            assertThat(Duration.ofNanos(System.nanoTime() - start)).isBetween(Duration.ofMillis(500), Duration.ofSeconds(15));
         }
     }
 

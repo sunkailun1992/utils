@@ -26,7 +26,7 @@ import java.util.concurrent.atomic.AtomicReference;
  * 核对只看对端身份，旧证书过期后已建立的连接照常可用。</p>
  *
  * <p>{@code initBootstrap} 顺带换掉 {@code channelInitializedPromiseRef}，与 Dubbo 并发的断线重连会因此失败一次；刷新时保住原来的
- * 引用（见 {@code rebuild}）。</p>
+ * 引用（见 {@code rebuild}），失败窗口缩到 {@code initBootstrap} 执行的几毫秒（第一句换字段、建完 SslContext 才返回），关不死。</p>
  *
  * <p>删除条件：升级到包含上游 PR 16640 的 Dubbo（预计 3.3.8，届时每条新连接按当时的证书取 SslContext）。守护测试
  * ConsumerSslContextRefreshPatchGuardTest 钉住所依赖的内部结构，上游修好后其中“不刷新时重连仍出示原证书”的用例会失败，提醒删除。</p>
