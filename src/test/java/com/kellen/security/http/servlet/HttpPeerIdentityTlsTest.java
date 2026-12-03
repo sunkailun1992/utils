@@ -52,8 +52,14 @@ import org.springframework.boot.webmvc.autoconfigure.actuate.endpoint.web.WebMvc
 import org.springframework.cloud.context.environment.EnvironmentChangeEvent;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
+import org.springframework.core.Ordered;
+import org.springframework.core.annotation.Order;
 import org.springframework.core.env.MapPropertySource;
+import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.config.annotation.web.configuration.WebSecurityCustomizer;
+import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RestController;
 
@@ -75,6 +81,7 @@ import java.util.Optional;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * servlet 服务按策略表核对 HTTP 调用方身份（真实 Tomcat TLS 加 JDK 客户端，{@link FakeIssuer} 签访问令牌）：身份过滤器在 Actuator
@@ -189,9 +196,40 @@ class HttpPeerIdentityTlsTest {
         assertThat(get(noClientCert(), "/actuator/health").status()).isEqualTo(403);
     }
 
+    /** 终审 I1：服务自己加的专用链（排在最前、全部放行）也要核对调用方，不能只靠 Actuator 链与资源服务器链。 */
+    @Test
+    void aServiceDefinedChainAlsoChecksTheCaller() throws Exception {
+        start(new Class<?>[]{ServiceDefinedChain.class}, "strict");
+
+        assertThat(get(noClientCert(), "/auth/probe").status()).isEqualTo(403);
+        assertThat(get(clientCert("gateway"), "/auth/probe").status()).isEqualTo(200);
+    }
+
+    /** 终审 I1：有链上没有身份过滤器（例如 web.ignoring() 绕开 Spring Security 的路径）就启动失败，不能静默漏核。 */
+    @Test
+    void aChainWithoutTheIdentityFilterFailsStartup() {
+        assertThatThrownBy(() -> start(new Class<?>[]{IgnoringCustomizer.class}, "permissive"))
+                .hasStackTraceContaining("身份过滤器");
+    }
+
+    /** HTTP 启动模式 off 时端口是明文、不核对调用方，也就不查各条链。 */
+    @Test
+    void offModeDoesNotGuardTheChains() {
+        start(new Class<?>[]{IgnoringCustomizer.class}, "off");
+
+        assertThat(context.isActive()).isTrue();
+    }
+
     private void start(String mode, String... extra) {
+        start(new Class<?>[0], mode, extra);
+    }
+
+    private void start(Class<?>[] sources, String mode, String... extra) {
         SecurityStartupModes.resetForTests();
-        SpringApplication application = new SpringApplication(TestApplication.class);
+        Class<?>[] primary = new Class<?>[sources.length + 1];
+        primary[0] = TestApplication.class;
+        System.arraycopy(sources, 0, primary, 1, sources.length);
+        SpringApplication application = new SpringApplication(primary);
         application.setWebApplicationType(WebApplicationType.SERVLET);
         application.addInitializers(initialized -> initialized.getBeanFactory()
                 .registerSingleton("workloadIdentitySource", new FakeIdentitySource(PKI, "user")));
@@ -263,6 +301,38 @@ class HttpPeerIdentityTlsTest {
     }
 
     private record Response(int status, String body, Optional<SSLSession> session) {
+    }
+
+    /** 服务自己加的专用链（例如短信登录路径）：排在最前、全部放行（终审 I1）。 */
+    @Configuration(proxyBeanMethods = false)
+    @Import(ServiceDefinedChain.LoginController.class)
+    static class ServiceDefinedChain {
+
+        @Bean
+        @Order(Ordered.HIGHEST_PRECEDENCE)
+        SecurityFilterChain loginChain(HttpSecurity http) throws Exception {
+            return http.securityMatcher("/auth/**").authorizeHttpRequests(requests -> requests.anyRequest().permitAll())
+                    .csrf(csrf -> csrf.disable()).build();
+        }
+
+        @RestController
+        static class LoginController {
+
+            @GetMapping("/auth/probe")
+            String probe() {
+                return "login";
+            }
+        }
+    }
+
+    /** 绕开 Spring Security 的路径：web.ignoring() 生成的链上没有任何过滤器（终审 I1）。 */
+    @Configuration(proxyBeanMethods = false)
+    static class IgnoringCustomizer {
+
+        @Bean
+        WebSecurityCustomizer ignorePublic() {
+            return web -> web.ignoring().requestMatchers("/public/**");
+        }
     }
 
     /** 与服务相同的两条安全链（Actuator 链、资源服务器链）、真实 Tomcat 与独立管理端口，加一个探测接口。 */
