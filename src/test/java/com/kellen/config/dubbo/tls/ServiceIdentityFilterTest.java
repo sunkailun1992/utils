@@ -155,6 +155,19 @@ class ServiceIdentityFilterTest {
         assertThat(decisions("allowed", "allowed")).isEqualTo(1.0);
     }
 
+    /** injvm 调用在同一进程里、不经网络，没有对端证书：调用方就是本服务自己，记“放行（本地）”，严格模式也不拒绝。 */
+    @Test
+    void injvmCallIsAllowedAsLocalWithThisServiceAsTheCaller() {
+        install(STRICT, List.of("ai"));
+        RecordingInvoker invoker = new RecordingInvoker("injvm", SERVICE);
+
+        filter().invoke(invoker, invocation());
+
+        assertThat(invoker.seenCallers).containsExactly(Optional.of(SpiffeId.forService("github-dev", "user")));
+        assertThat(decisions("allowed", "local")).isEqualTo(1.0);
+        assertThat(decisions("rejected", "no_identity")).isZero();
+    }
+
     @Test
     void frameworkInterfacesAcceptAnyAuthenticatedServiceInTheTrustDomain() {
         install(STRICT, List.of("ai"));
@@ -215,7 +228,11 @@ class ServiceIdentityFilterTest {
         private final List<Optional<SpiffeId>> seenCallers = new ArrayList<>();
 
         private RecordingInvoker(String service) {
-            this.url = URL.valueOf("tri://127.0.0.1:50051/" + service).setScopeModel(application);
+            this("tri", service);
+        }
+
+        private RecordingInvoker(String protocol, String service) {
+            this.url = URL.valueOf(protocol + "://127.0.0.1:50051/" + service).setScopeModel(application);
         }
 
         @Override

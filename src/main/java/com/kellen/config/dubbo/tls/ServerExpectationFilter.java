@@ -11,6 +11,7 @@ import org.apache.dubbo.rpc.Invocation;
 import org.apache.dubbo.rpc.Invoker;
 import org.apache.dubbo.rpc.Result;
 import org.apache.dubbo.rpc.RpcException;
+import org.apache.dubbo.rpc.protocol.injvm.InjvmProtocol;
 
 import java.util.Optional;
 
@@ -19,7 +20,8 @@ import java.util.Optional;
  * 服务端身份，放在调用线程上给 {@link ServerIdentityClientStreamFactory} 建流前核对。
  *
  * <p>接口名取引用地址里的接口（泛化调用也是真实接口，不是 {@code GenericService}）。策略表里没有的接口：严格模式抛禁止访问，
- * 不建流、不发请求；宽松模式记“本该拒绝”，改为接受信任域内任意已认证身份。未安装或启动模式是 {@code off} 时直接放行。</p>
+ * 不建流、不发请求；宽松模式记“本该拒绝”，改为接受信任域内任意已认证身份。未安装或启动模式是 {@code off} 时直接放行。
+ * injvm 调用不出进程，直接放行；不是 Triple 的远程协议（如 {@code dubbo}）不经建流核对，两种模式都按 {@code NO_TLS} 拒绝。</p>
  */
 @Activate(group = CommonConstants.CONSUMER, order = -20_000)
 public class ServerExpectationFilter implements Filter {
@@ -37,6 +39,16 @@ public class ServerExpectationFilter implements Filter {
                         "Server identity rejected: " + service + " " + RpcAccessReason.IDENTITY_NOT_READY);
             }
             return invoker.invoke(invocation);
+        }
+        if (InjvmProtocol.NAME.equals(url.getProtocol())) {
+            // injvm 不出进程、没有服务端可核对；提供方那一侧记“放行（本地）”
+            return invoker.invoke(invocation);
+        }
+        if (!CommonConstants.TRIPLE.equals(url.getProtocol())) {
+            // 只有 Triple 在建流前核对服务端证书（ServerIdentityClientStreamFactory）；别的远程协议核对不了，与明文连接一样两种模式都拒绝
+            RpcIdentityDecisions.record("consumer", service, "rejected", RpcAccessReason.NO_TLS);
+            throw new RpcException(RpcException.FORBIDDEN_EXCEPTION,
+                    "Server identity rejected: " + service + " " + RpcAccessReason.NO_TLS + "（协议 " + url.getProtocol() + "）");
         }
         ServerExpectation expectation = expectationFor(installed.get(), service);
         try (ServerExpectationHolder.Scope ignored = ServerExpectationHolder.enter(service, expectation)) {

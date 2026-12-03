@@ -30,6 +30,7 @@ import java.util.List;
 import java.util.Optional;
 
 import static com.kellen.security.rpc.RpcSecurityMode.OFF;
+import static com.kellen.security.rpc.RpcSecurityMode.PERMISSIVE;
 import static com.kellen.security.rpc.RpcSecurityMode.STRICT;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -92,6 +93,35 @@ class ServerExpectationFilterTest {
         }
     }
 
+    /** 只有 Triple 在建流前核对服务端证书；别的远程协议（如 dubbo）没有这一步：装了身份就两种模式都拒绝，不发请求。 */
+    @Test
+    void remoteProtocolOtherThanTripleIsRejectedInBothModes() {
+        for (RpcSecurityMode mode : List.of(PERMISSIVE, STRICT)) {
+            DubboIdentityBridge.clear();
+            install(mode);
+            RecordingInvoker<RetryProbeService> invoker = new RecordingInvoker<>(RetryProbeService.class, "dubbo", SERVICE, () -> { });
+
+            assertThatThrownBy(() -> filter.invoke(invoker, invocation())).isInstanceOfSatisfying(
+                    org.apache.dubbo.rpc.RpcException.class,
+                    failure -> assertThat(failure.getCode()).isEqualTo(org.apache.dubbo.rpc.RpcException.FORBIDDEN_EXCEPTION));
+            assertThat(invoker.seen).isEmpty();
+        }
+        assertThat(decisions(SERVICE, "rejected", "no_tls")).isEqualTo(2.0);
+    }
+
+    /** injvm 调用不出进程，没有服务端可核对：不求期望直接调用（接口不在策略表里也一样），提供方那一侧记“本地”。 */
+    @Test
+    void injvmCallPassesThroughWithoutAnExpectation() {
+        install(STRICT);
+        String unlisted = "com.kellen.rpc.unlisted.UnlistedService";
+        RecordingInvoker<RetryProbeService> invoker = new RecordingInvoker<>(RetryProbeService.class, "injvm", unlisted, () -> { });
+
+        filter.invoke(invoker, invocation());
+
+        assertThat(invoker.seen).containsExactly(Optional.empty());
+        assertThat(decisions(unlisted, "rejected", "interface_not_in_policy")).isZero();
+    }
+
     @Test
     void genericReferenceIsCheckedAgainstTheRealInterface() {
         install(STRICT);
@@ -129,6 +159,12 @@ class ServerExpectationFilterTest {
                 new RpcAccessPolicy(() -> properties), mode));
     }
 
+    private double decisions(String service, String result, String reason) {
+        var counter = registry.find("fleet.rpc.identity.decisions")
+                .tags("side", "consumer", "service", service, "result", result, "reason", reason).counter();
+        return counter == null ? 0 : counter.count();
+    }
+
     private static Invocation invocation() {
         RpcInvocation invocation = new RpcInvocation();
         invocation.setMethodName("read");
@@ -149,8 +185,12 @@ class ServerExpectationFilterTest {
         private final List<Optional<ServerExpectation>> seen = new ArrayList<>();
 
         private RecordingInvoker(Class<T> type, String serviceInterface, Runnable during) {
+            this(type, "tri", serviceInterface, during);
+        }
+
+        private RecordingInvoker(Class<T> type, String protocol, String serviceInterface, Runnable during) {
             this.type = type;
-            this.url = URL.valueOf("tri://127.0.0.1:50051/" + serviceInterface + "?interface=" + serviceInterface)
+            this.url = URL.valueOf(protocol + "://127.0.0.1:50051/" + serviceInterface + "?interface=" + serviceInterface)
                     .setScopeModel(application);
             this.during = during;
         }

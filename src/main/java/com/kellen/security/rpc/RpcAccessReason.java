@@ -8,6 +8,9 @@ public enum RpcAccessReason {
     /** 放行。 */
     ALLOWED,
 
+    /** 放行：同一进程里的 injvm 调用，不经网络、没有对端证书，调用方就是本服务自己。 */
+    LOCAL,
+
     /** 对端没有经 TLS 握手验过的身份（明文连接，或 TLS 下没出示客户端证书）。 */
     NO_IDENTITY,
 
@@ -20,7 +23,7 @@ public enum RpcAccessReason {
     /** 调用方不在该接口的白名单里。 */
     CALLER_NOT_ALLOWED,
 
-    /** 消费方要走 TLS，连接却是明文。 */
+    /** 消费方要走 TLS，连接却是明文；或引用的远程协议不是 Triple（只有 Triple 在建流前核对服务端证书）。 */
     NO_TLS,
 
     /** TLS 握手失败或超时。 */
