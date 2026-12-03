@@ -4,6 +4,9 @@ import com.kellen.config.dubbo.RetryProbeService;
 import com.kellen.config.dubbo.tls.TlsDubboHarnessAccess;
 import com.kellen.security.identity.FakeIdentitySource;
 import io.netty.channel.Channel;
+import io.netty.util.concurrent.DefaultPromise;
+import io.netty.util.concurrent.GlobalEventExecutor;
+import io.netty.util.concurrent.Promise;
 import org.apache.dubbo.config.ServiceConfig;
 import org.apache.dubbo.remoting.api.connection.AbstractConnectionClient;
 import org.apache.dubbo.remoting.api.connection.ConnectionManager;
@@ -14,10 +17,12 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
+import java.lang.reflect.Field;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static com.kellen.security.rpc.RpcSecurityMode.STRICT;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -42,6 +47,34 @@ class ConsumerSslContextRefreshPatchGuardTest {
     @Test
     void internalsThePatchReliesOnStillExist() throws Exception {
         assertThat(NettyConnectionClient.class.getDeclaredMethod("initBootstrap").getParameterCount()).isZero();
+        assertThat(NettyConnectionClient.class.getDeclaredField("channelInitializedPromiseRef").getType())
+                .isEqualTo(AtomicReference.class);
+    }
+
+    /**
+     * Dubbo 断线重连不拿连接锁：{@code doConnect} 先在 {@code channelInitializedPromiseRef} 里放好本次的承诺，最后在
+     * {@code waitConnectionPreface} 里按字段取出来等。{@code initBootstrap} 会把这个字段换成新的空引用，刷新恰好落在两步之间时，
+     * 这次重连取到空值、空指针失败。刷新要让进行中的重连仍取到自己的承诺。
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void aReconnectInFlightDuringTheRefreshStillFindsItsPromise() throws Exception {
+        harness = TlsDubboHarnessAccess.create(STRICT, "ai");
+        ServiceConfig<RetryProbeService> service = harness.exportUser();
+        ApplicationModel consumer = harness.withIdentity("ai", harness.identity("ai"));
+        harness.call(consumer, service);
+        AbstractConnectionClient client = clientOf(consumer);
+        Field field = NettyConnectionClient.class.getDeclaredField("channelInitializedPromiseRef");
+        field.setAccessible(true);
+        Promise<Void> inFlight = new DefaultPromise<>(GlobalEventExecutor.INSTANCE);
+        ((AtomicReference<Promise<Void>>) field.get(client)).set(inFlight);
+        try {
+            assertThat(ConsumerSslContextRefreshPatch.refresh(List.of(client))).isEqualTo(1);
+
+            assertThat(((AtomicReference<Promise<Void>>) field.get(client)).get()).isSameAs(inFlight);
+        } finally {
+            ((AtomicReference<Promise<Void>>) field.get(client)).set(null);
+        }
     }
 
     @Test
