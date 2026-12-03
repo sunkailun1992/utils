@@ -36,6 +36,21 @@ public final class TriplePeerCertificatesPatch {
 
     private static final AttributeKey<SSLSession> SSL_SESSION = AttributeKey.valueOf(Constants.SSL_SESSION_KEY);
 
+    /** 每次调用都要读：{@code getNioChannel} 按通道类查一次、缓存（{@code NettyChannel} 之外的通道类没有这个方法，缓存为空）。 */
+    private static final ClassValue<Optional<Method>> GET_NIO_CHANNEL = new ClassValue<>() {
+        @Override
+        protected Optional<Method> computeValue(Class<?> type) {
+            try {
+                Method method = type.getMethod("getNioChannel");
+                method.setAccessible(true);
+                return Optional.of(method);
+            } catch (NoSuchMethodException | RuntimeException notAvailable) {
+                log.debug("通道类 {} 读不到 getNioChannel，它的连接按没有身份处理：{}", type.getName(), notAvailable.toString());
+                return Optional.empty();
+            }
+        }
+    };
+
     private TriplePeerCertificatesPatch() {
     }
 
@@ -87,13 +102,11 @@ public final class TriplePeerCertificatesPatch {
     /** {@code NettyChannel} 是包内类，{@code getNioChannel} 只能反射调用。 */
     private static io.netty.channel.Channel nioChannel(org.apache.dubbo.remoting.Channel channel)
             throws ReflectiveOperationException {
-        try {
-            Method method = channel.getClass().getMethod("getNioChannel");
-            method.setAccessible(true);
-            Object netty = method.invoke(channel);
-            return netty instanceof io.netty.channel.Channel nettyChannel ? nettyChannel : null;
-        } catch (NoSuchMethodException notNetty) {
+        Optional<Method> method = GET_NIO_CHANNEL.get(channel.getClass());
+        if (method.isEmpty()) {
             return null;
         }
+        Object netty = method.get().invoke(channel);
+        return netty instanceof io.netty.channel.Channel nettyChannel ? nettyChannel : null;
     }
 }

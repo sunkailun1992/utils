@@ -204,7 +204,8 @@ dependencies {
     // OAuth2 客户端：出站服务间调用按客户端凭证或 RFC 8693 令牌交换取 Keycloak 令牌，版本由 Spring Boot BOM 管理。
     api 'org.springframework.boot:spring-boot-starter-security-oauth2-client'
     // BouncyCastle PKIX：服务身份在进程内生成 PKCS#10 证书请求（JDK 没有公开接口），版本由导入的 BOM 管理（1.85；1.85.2 只发了 bcprov）。
-    api 'org.bouncycastle:bcpkix-jdk18on'
+    // 公共接口不出现 BouncyCastle 的类型，只在实现里用，不传给使用方的编译类路径（运行时照常带上）。
+    implementation 'org.bouncycastle:bcpkix-jdk18on'
     // Spring Vault：服务身份经它向 OpenBao 登录（证书认证、AppRole）并签发证书，版本由 Spring Cloud BOM 管理。
     implementation 'org.springframework.vault:spring-vault-core'
     // Apache HttpClient 5：连 OpenBao 的 HTTP 客户端，可按客户端关掉主机名校验、改核 SPIFFE 身份，版本由 Spring Boot BOM 管理。

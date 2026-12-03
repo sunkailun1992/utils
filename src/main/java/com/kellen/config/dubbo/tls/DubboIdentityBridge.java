@@ -5,10 +5,9 @@ import com.kellen.security.rpc.RpcAccessPolicy;
 import com.kellen.security.rpc.RpcSecurityMode;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 
-import java.util.Collections;
 import java.util.Map;
 import java.util.Optional;
-import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Dubbo 扩展点由 Dubbo 自己创建，拿不到 Spring 的 Bean：身份来源、策略与启动模式在 Dubbo 启动前装进这里。
@@ -16,7 +15,8 @@ import java.util.WeakHashMap;
  */
 public final class DubboIdentityBridge {
 
-    private static final Map<ApplicationModel, Installed> BY_MODEL = Collections.synchronizedMap(new WeakHashMap<>());
+    /** 每次 RPC 都要查（消费方过滤器、建流工厂、提供方过滤器），查找不加锁；单独安装随应用模型销毁移除。 */
+    private static final Map<ApplicationModel, Installed> BY_MODEL = new ConcurrentHashMap<>();
 
     private static volatile Installed defaultInstalled;
 
@@ -58,7 +58,9 @@ public final class DubboIdentityBridge {
      * @param installed 装进来的东西
      */
     public static void install(ApplicationModel model, Installed installed) {
-        BY_MODEL.put(model, installed);
+        if (BY_MODEL.put(model, installed) == null) {
+            model.addDestroyListener(destroyed -> BY_MODEL.remove(destroyed));
+        }
     }
 
     /**
