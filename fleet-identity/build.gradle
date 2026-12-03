@@ -69,6 +69,8 @@ dependencies {
     implementation 'org.slf4j:slf4j-api'
     // 出站 HTTP 客户端用的 Netty SslContext（网关与 WebClient 有 Netty，servlet 服务的 JDK 客户端不需要它）。
     compileOnly 'io.netty:netty-handler'
+    // 策略推送后的 EnvironmentChangeEvent（各服务与网关都有 Spring Cloud；没有时不注册刷新监听）。
+    compileOnly 'org.springframework.cloud:spring-cloud-context'
     compileOnly "org.projectlombok:lombok:${rootProject.lombokVersion}"
     annotationProcessor "org.projectlombok:lombok:${rootProject.lombokVersion}"
 
@@ -84,6 +86,7 @@ dependencies {
     testImplementation 'org.testcontainers:testcontainers'
     // reactor-netty 客户端：核对 Netty 客户端上下文（网关与 WebClient 的出站）。
     testImplementation 'io.projectreactor.netty:reactor-netty-http'
+    testImplementation 'org.springframework.cloud:spring-cloud-context'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 }
 

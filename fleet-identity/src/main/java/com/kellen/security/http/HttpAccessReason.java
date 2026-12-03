@@ -1,0 +1,22 @@
+package com.kellen.security.http;
+
+/**
+ * HTTP 身份判定的原因（指标 {@code reason} 标签取小写）。
+ */
+public enum HttpAccessReason {
+
+    /** 放行。 */
+    ALLOWED,
+
+    /** 没出示客户端证书（或读不到）。 */
+    NO_IDENTITY,
+
+    /** 证书身份不在本信任域。 */
+    FOREIGN_TRUST_DOMAIN,
+
+    /** 调用方不在这条路由的白名单里。 */
+    CALLER_NOT_ALLOWED,
+
+    /** 只用于调用方一侧：出站请求的对端身份不是目标服务，请求没有发出。 */
+    SERVER_MISMATCH
+}

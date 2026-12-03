@@ -1,3 +1,7 @@
 # 启动失败分析：服务身份检查没通过时给出原因与做法。
 org.springframework.boot.diagnostics.FailureAnalyzer=\
 com.kellen.security.identity.FleetServiceIdentityFailureAnalyzer
+
+# 启动早期（配置导入之后）：锁定本 JVM 的内部 HTTP 启动模式（fleet.security.http.mode）。
+org.springframework.boot.EnvironmentPostProcessor=\
+com.kellen.security.http.FleetHttpSecurityEnvironmentPostProcessor

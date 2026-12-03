@@ -1,1 +1,2 @@
 com.kellen.security.identity.FleetWorkloadIdentityAutoConfiguration
+com.kellen.security.http.FleetHttpSecurityAutoConfiguration
