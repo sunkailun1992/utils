@@ -1,13 +1,9 @@
 package com.kellen.security.identity;
 
-import com.kellen.config.dubbo.tls.DubboIdentityBridge;
-import com.kellen.config.dubbo.tls.JvmStartupModes;
-import com.kellen.security.rpc.FleetRpcSecurityPolicyAutoConfiguration;
-import com.kellen.security.rpc.RpcAccessPolicy;
-import com.kellen.security.rpc.RpcSecurityMode;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
@@ -36,9 +32,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 /**
- * 服务身份自动配置：off 不建身份来源；其它模式启动时做完检查、装好身份桥，失败就启动失败并带原因；每台机器的值从环境变量绑上。
+ * 服务身份自动配置（由第一期 FleetServiceIdentityAutoConfigurationTest 迁来）：本 JVM 记下的启动模式里有一条链路不是 off（RPC 或 HTTP）
+ * 就建身份来源，启动时做完检查，失败就启动失败并带原因；都是 off 不建；每台机器的值从环境变量绑上；信任域读共用的
+ * {@code fleet.security.trust-domain}。装 Dubbo 身份桥的用例在 utils 的 FleetDubboIdentityAutoConfigurationTest。
  */
-class FleetServiceIdentityAutoConfigurationTest {
+class FleetWorkloadIdentityAutoConfigurationTest {
 
     private static final Instant NOW = Instant.now();
 
@@ -48,89 +46,117 @@ class FleetServiceIdentityAutoConfigurationTest {
     private final TestPki pki = TestPki.create("github-dev");
 
     private final ApplicationContextRunner runner = new ApplicationContextRunner()
-            .withConfiguration(AutoConfigurations.of(FleetRpcSecurityPolicyAutoConfiguration.class,
-                    FleetServiceIdentityAutoConfiguration.class))
+            .withConfiguration(AutoConfigurations.of(FleetWorkloadIdentityAutoConfiguration.class))
             .withBean(MeterRegistry.class, SimpleMeterRegistry::new)
-            .withPropertyValues("spring.application.name=user", "fleet.security.rpc.trust-domain=github-dev");
+            .withPropertyValues("spring.application.name=user", "fleet.security.trust-domain=github-dev");
 
+    @BeforeEach
     @AfterEach
-    void clearBridge() {
-        DubboIdentityBridge.clear();
+    void resetStartupModes() {
+        SecurityStartupModes.resetForTests();
     }
 
     @Test
-    void offModeCreatesNoIdentitySource() {
-        runner.withPropertyValues("fleet.security.rpc.mode=off").run(context -> {
+    void noDemandCreatesNoIdentity() {
+        runner.run(context -> {
             assertThat(context).hasNotFailed();
             assertThat(context).doesNotHaveBean(WorkloadIdentitySource.class);
-            assertThat(context).hasSingleBean(RpcAccessPolicy.class);
-            assertThat(DubboIdentityBridge.forModel(null)).isEmpty();
         });
     }
 
     @Test
-    void permissiveWithValidFilesInstallsTheBridge() throws Exception {
-        IdentityFileStore store = store();
-        WorkloadIdentity issued = identity(pki.issue("user", Duration.ofHours(24)));
-        store.store(issued);
+    void bothLinksStartedOffCreateNoIdentitySource() throws Exception {
+        store().store(identity(pki.issue("user", Duration.ofHours(24))));
+        SecurityStartupModes.record("rpc", SecurityMode.OFF);
+        SecurityStartupModes.record("http", SecurityMode.OFF);
 
-        runner.withPropertyValues(identityProperties("permissive", "https://127.0.0.1:" + closedPort())).run(context -> {
+        runner.withPropertyValues(identityProperties("https://127.0.0.1:" + closedPort())).run(context -> {
             assertThat(context).hasNotFailed();
-            WorkloadIdentitySource source = context.getBean(WorkloadIdentitySource.class);
-            assertThat(source.current().leaf()).isEqualTo(issued.leaf());
-            assertThat(DubboIdentityBridge.forModel(null)).hasValueSatisfying(installed -> {
-                assertThat(installed.startupMode()).isEqualTo(RpcSecurityMode.PERMISSIVE);
-                assertThat(installed.source()).isSameAs(source);
-            });
+            assertThat(context).doesNotHaveBean(WorkloadIdentitySource.class);
         });
-        assertThat(DubboIdentityBridge.forModel(null)).as("上下文关闭后卸下").isEmpty();
     }
 
-    /** 补审：同一 JVM 里后来的上下文换了模式，自动配置条件按本 JVM 的启动模式（补丁 1 的口径）：启动时 off 就不装身份。 */
+    /** 补审（第一期）：同一 JVM 里后来的上下文换了模式，自动配置条件按本 JVM 记下的启动模式：启动时 off 就不建身份来源。 */
     @Test
-    void aJvmThatStartedOffInstallsNoIdentityEvenIfALaterContextSaysStrict() throws Exception {
+    void aJvmThatStartedOffCreatesNoIdentityEvenIfALaterContextSaysStrict() throws Exception {
         store().store(identity(pki.issue("user", Duration.ofHours(24))));
-        JvmStartupModes.record(RpcSecurityMode.OFF);
-        try {
-            runner.withPropertyValues(identityProperties("strict", "https://127.0.0.1:" + closedPort())).run(context -> {
-                assertThat(context).hasNotFailed();
-                assertThat(context).doesNotHaveBean(WorkloadIdentitySource.class);
-                assertThat(DubboIdentityBridge.forModel(null)).isEmpty();
-            });
-        } finally {
-            JvmStartupModes.reset();
-        }
+        SecurityStartupModes.record("rpc", SecurityMode.OFF);
+        SecurityStartupModes.record("http", SecurityMode.OFF);
+
+        runner.withPropertyValues(identityProperties("https://127.0.0.1:" + closedPort()))
+                .withPropertyValues("fleet.security.rpc.mode=strict", "fleet.security.http.mode=strict").run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context).doesNotHaveBean(WorkloadIdentitySource.class);
+                });
     }
 
-    /** 补审：身份桥里的启动模式也按本 JVM 的启动模式，不按后来上下文里的配置。 */
     @Test
-    void bridgeCarriesTheJvmStartupModeRatherThanTheContextMode() throws Exception {
+    void rpcDemandWithValidFilesStartsTheSource() throws Exception {
+        WorkloadIdentity issued = identity(pki.issue("user", Duration.ofHours(24)));
+        store().store(issued);
+        SecurityStartupModes.record("rpc", SecurityMode.PERMISSIVE);
+
+        runner.withPropertyValues(identityProperties("https://127.0.0.1:" + closedPort())).run(context -> {
+            assertThat(context).hasNotFailed();
+            assertThat(context.getBean(WorkloadIdentitySource.class).current().leaf()).isEqualTo(issued.leaf());
+        });
+    }
+
+    @Test
+    void startsForHttpDemandAlone() throws Exception {
+        WorkloadIdentity issued = identity(pki.issue("user", Duration.ofHours(24)));
+        store().store(issued);
+        SecurityStartupModes.record("http", SecurityMode.PERMISSIVE);
+
+        runner.withPropertyValues(identityProperties("https://127.0.0.1:" + closedPort())).run(context -> {
+            assertThat(context).hasNotFailed();
+            assertThat(context).hasSingleBean(WorkloadIdentitySource.class);
+            assertThat(context.getBean(WorkloadIdentitySource.class).current().leaf()).isEqualTo(issued.leaf());
+        });
+    }
+
+    @Test
+    void readsTheSharedTrustDomainKey() throws Exception {
         store().store(identity(pki.issue("user", Duration.ofHours(24))));
-        JvmStartupModes.record(RpcSecurityMode.STRICT);
-        try {
-            runner.withPropertyValues(identityProperties("permissive", "https://127.0.0.1:" + closedPort())).run(context -> {
-                assertThat(context).hasNotFailed();
-                assertThat(DubboIdentityBridge.forModel(null)).hasValueSatisfying(installed ->
-                        assertThat(installed.startupMode()).isEqualTo(RpcSecurityMode.STRICT));
-            });
-        } finally {
-            JvmStartupModes.reset();
-        }
+        SecurityStartupModes.record("http", SecurityMode.STRICT);
+
+        runner.withPropertyValues(identityProperties("https://127.0.0.1:" + closedPort())).run(context -> {
+            assertThat(context).hasNotFailed();
+            assertThat(context.getBean(WorkloadIdentitySource.class).current().id())
+                    .isEqualTo(SpiffeId.parse("spiffe://github-dev/user"));
+        });
+    }
+
+    /** 旧键 fleet.security.rpc.trust-domain 不再读：只配旧键就按信任域未配置启动失败，不悄悄沿用。 */
+    @Test
+    void theOldRpcTrustDomainKeyAloneIsNotRead() throws Exception {
+        store().store(identity(pki.issue("user", Duration.ofHours(24))));
+        SecurityStartupModes.record("rpc", SecurityMode.STRICT);
+
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(FleetWorkloadIdentityAutoConfiguration.class))
+                .withBean(MeterRegistry.class, SimpleMeterRegistry::new)
+                .withPropertyValues("spring.application.name=user", "fleet.security.rpc.trust-domain=github-dev")
+                .withPropertyValues(identityProperties("https://127.0.0.1:" + closedPort()))
+                .run(context -> {
+                    assertThat(context).hasFailed();
+                    assertThat(context.getStartupFailure()).rootCause().hasMessageContaining("fleet.security.trust-domain");
+                });
     }
 
     @Test
     void missingFilesFailStartupWithTheReason() throws Exception {
         store();
+        SecurityStartupModes.record("rpc", SecurityMode.STRICT);
 
-        runner.withPropertyValues(identityProperties("strict", "https://127.0.0.1:" + closedPort())).run(context -> {
+        runner.withPropertyValues(identityProperties("https://127.0.0.1:" + closedPort())).run(context -> {
             assertThat(context).hasFailed();
             assertThat(reason(context.getStartupFailure())).isEqualTo(InvalidWorkloadIdentityException.Reason.MISSING);
-            assertThat(DubboIdentityBridge.forModel(null)).isEmpty();
         });
     }
 
     /**
-     * 计划 Review Focus 5：证书过期、OpenBao 不可达（地址指向不监听的端口），私有目录里有 AppRole 凭据：快速启动失败，原因 EXPIRED。
+     * 第一期计划 Review Focus 5：证书过期、OpenBao 不可达（地址指向不监听的端口），私有目录里有 AppRole 凭据：快速启动失败，原因 EXPIRED。
      */
     @Test
     void expiredCertificateWithUnreachableAuthorityFailsFastWithReason() throws Exception {
@@ -138,9 +164,10 @@ class FleetServiceIdentityAutoConfigurationTest {
         store.store(identity(pki.issue("user", NOW.minus(Duration.ofHours(25)), NOW.minus(Duration.ofHours(1)))));
         Files.writeString(store.appRoleFile(), "{\"role_id\":\"r\",\"secret_id\":\"s\"}", StandardCharsets.UTF_8);
         Files.setPosixFilePermissions(store.appRoleFile(), PosixFilePermissions.fromString("rw-------"));
+        SecurityStartupModes.record("http", SecurityMode.STRICT);
         long start = System.nanoTime();
 
-        runner.withPropertyValues(identityProperties("strict", "https://127.0.0.1:" + closedPort()))
+        runner.withPropertyValues(identityProperties("https://127.0.0.1:" + closedPort()))
                 .withPropertyValues("fleet.security.identity.openbao.connect-timeout=2s").run(context -> {
                     assertThat(context).hasFailed();
                     assertThat(reason(context.getStartupFailure())).isEqualTo(InvalidWorkloadIdentityException.Reason.EXPIRED);
@@ -159,12 +186,13 @@ class FleetServiceIdentityAutoConfigurationTest {
         store.store(identity(pki.issue("user", NOW.minus(Duration.ofHours(25)), NOW.minus(Duration.ofHours(1)))));
         Files.writeString(store.appRoleFile(), "{\"role_id\":\"r\",\"secret_id\":\"s\"}", StandardCharsets.UTF_8);
         Files.setPosixFilePermissions(store.appRoleFile(), PosixFilePermissions.fromString("rw-------"));
+        SecurityStartupModes.record("rpc", SecurityMode.STRICT);
         // 绑定与连接用同一个字面地址：按 getLoopbackAddress() 绑定在偏好 IPv6 时是 ::1，连 127.0.0.1 会被直接拒绝，测不到黑洞
         try (ServerSocket blackHole = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))) {
             long start = System.nanoTime();
 
             assertTimeoutPreemptively(Duration.ofSeconds(30), () -> runner
-                    .withPropertyValues(identityProperties("strict", "https://127.0.0.1:" + blackHole.getLocalPort()))
+                    .withPropertyValues(identityProperties("https://127.0.0.1:" + blackHole.getLocalPort()))
                     .withPropertyValues("fleet.security.identity.openbao.connect-timeout=1s",
                             "fleet.security.identity.openbao.read-timeout=2s")
                     .run(context -> {
@@ -177,7 +205,7 @@ class FleetServiceIdentityAutoConfigurationTest {
         }
     }
 
-    /** 计划 Pre-flight Ruling P2：三个环境变量经宽松绑定落到属性上。 */
+    /** 第一期计划 Pre-flight Ruling P2：三个环境变量经宽松绑定落到属性上。 */
     @Test
     void bindsIdentityPropertiesFromEnvironmentVariables() {
         StandardEnvironment environment = new StandardEnvironment();
@@ -204,8 +232,8 @@ class FleetServiceIdentityAutoConfigurationTest {
         return store;
     }
 
-    private String[] identityProperties(String mode, String openBao) throws Exception {
-        return new String[]{"fleet.security.rpc.mode=" + mode, "fleet.security.identity.directory=" + root,
+    private String[] identityProperties(String openBao) throws Exception {
+        return new String[]{"fleet.security.identity.directory=" + root,
                 "fleet.security.identity.bundle.sha256=" + HexFormat.of().formatHex(
                         MessageDigest.getInstance("SHA-256").digest(pki.root().getEncoded())),
                 "fleet.security.identity.openbao.uri=" + openBao};

@@ -8,12 +8,14 @@
 fleet:
   # 安全相关。
   security:
+    # 信任域：证书 SPIFFE ID 的主机部分（spiffe://<信任域>/<服务名>），与 OpenBao 的签发角色一致；服务间 RPC 与内部 HTTP 共用（utils 2.2.0 起读它）。
+    trust-domain: github-dev
     # 服务间调用（Dubbo Triple 加双向 TLS），说明见 utils 的 docs/ai-coding/AUTH_SPEC.md「服务身份」。
     rpc:
       # 安全模式：off（明文，不建身份来源）、permissive（走双向 TLS，只记“本该拒绝”）、strict（拒绝）。
       # 从 off 打开要重启服务；运行中 permissive 与 strict 可互换，改成 off 只降到 permissive。off 必须加引号，否则 YAML 读成布尔值。
       mode: "strict"
-      # 信任域：证书 SPIFFE ID 的主机部分（spiffe://<信任域>/<服务名>），与 OpenBao 的签发角色一致。
+      # 旧键：utils 2.1.x 的服务读它，值同上面的 fleet.security.trust-domain；全部服务升到 2.2.0 后删（第二期计划任务 15）。
       trust-domain: github-dev
       # 接口白名单：键用方括号写接口全名；表里没有的接口，提供方拒绝所有调用方，消费方拒绝发起调用。
       # 新增或改名 Dubbo 接口要同时登记到这里（utils docs/ai-coding/RPC_API_CODING_SPEC.md「服务身份与接口登记」）。

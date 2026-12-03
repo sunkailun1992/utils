@@ -23,7 +23,8 @@ public class RpcSecurityProperties {
     private RpcSecurityMode mode = RpcSecurityMode.OFF;
 
     /**
-     * 信任域，dev 为 {@code github-dev}，与 Nacos 命名空间同名。
+     * 信任域，dev 为 {@code github-dev}，与 Nacos 命名空间同名。由策略绑定从共用的 {@code fleet.security.trust-domain} 填入
+     * （RPC 与 HTTP 共用；第一期的 {@code fleet.security.rpc.trust-domain} 不再读）。
      */
     private String trustDomain;
 

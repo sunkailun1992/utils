@@ -1,0 +1,127 @@
+// 服务身份核心（设计第二期计划取舍 1）：SPIFFE 身份、OpenBao 签发与进程内续期、每次握手取当前证书的密钥与信任管理器。
+// 不依赖 Dubbo 与 Servlet：utils 以 api 引入它，网关（WebFlux、不依赖 utils）单独引入它。
+plugins {
+    id 'java-library'
+    id 'maven-publish'
+    // 测试夹具：TestPki、FakeIdentitySource 等测试替身，随主制品以 test-fixtures 分类器发布，供 utils 与各服务的 TLS 测试使用。
+    id 'java-test-fixtures'
+    // 与根项目同一套 BOM 管理依赖版本；插件已由根项目加载，这里不写版本。
+    id 'io.spring.dependency-management'
+}
+
+group = 'com'
+version = '1.0.0'
+description = 'Workload identity for the personal Java fleet: SPIFFE X.509 certificates issued by OpenBao and renewed in process, without Dubbo or Servlet'
+
+repositories {
+    mavenLocal()
+    mavenCentral()
+    maven { url = 'https://maven.aliyun.com/repository/public' }
+}
+
+java {
+    toolchain { languageVersion = JavaLanguageVersion.of(21) }
+    withSourcesJar()
+    withJavadocJar()
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = 21
+}
+
+tasks.withType(Javadoc).configureEach {
+    options.encoding = 'UTF-8'
+    options.charSet = 'UTF-8'
+    options.docEncoding = 'UTF-8'
+    // 与根项目一致：JavaDoc 报错即构建失败。
+    failOnError = true
+}
+
+// 与根项目一致：不发 Gradle Module Metadata，消费者只读 POM。
+tasks.withType(GenerateModuleMetadata).configureEach {
+    enabled = false
+}
+
+// 版本跟随根项目的 Spring Boot 与 Spring Cloud（Spring Vault 由 Spring Cloud BOM 管理）。
+dependencyManagement {
+    imports {
+        mavenBom "org.springframework.boot:spring-boot-dependencies:${rootProject.springBootVersion}"
+        mavenBom "org.springframework.cloud:spring-cloud-dependencies:${rootProject.springCloudVersion}"
+    }
+}
+
+dependencies {
+    // 自动配置、条件、配置绑定、失败分析与环境后处理器。
+    api 'org.springframework.boot:spring-boot-autoconfigure'
+    // 续期与判定指标。
+    api 'io.micrometer:micrometer-core'
+    // 连 OpenBao 的 RestOperations 与 HttpComponents 请求工厂（spring-web 不含 Servlet）。
+    implementation 'org.springframework:spring-web'
+    // 经 Spring Vault 向 OpenBao 登录（证书认证、AppRole）并签发证书。
+    implementation 'org.springframework.vault:spring-vault-core'
+    // 连 OpenBao 的 HTTP 客户端：关掉主机名校验、改核 SPIFFE 身份。
+    implementation 'org.apache.httpcomponents.client5:httpclient5'
+    // 进程内生成 PKCS#10 证书请求（JDK 没有公开接口）；公共接口不出现它的类型。
+    implementation 'org.bouncycastle:bcpkix-jdk18on'
+    // 读 AppRole 凭据文件。
+    implementation 'tools.jackson.core:jackson-databind'
+    implementation 'org.slf4j:slf4j-api'
+    compileOnly "org.projectlombok:lombok:${rootProject.lombokVersion}"
+    annotationProcessor "org.projectlombok:lombok:${rootProject.lombokVersion}"
+
+    // 测试夹具签发测试证书。
+    testFixturesImplementation 'org.bouncycastle:bcpkix-jdk18on'
+
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+    // 模拟 OpenBao 的 HTTPS 接口。mockwebserver3 要同版本的 okhttp；BOM 把 okhttp 管成 4.x，这里显式写版本（与根项目一致）。
+    testImplementation "com.squareup.okhttp3:mockwebserver3:${rootProject.okhttpVersion}"
+    testImplementation "com.squareup.okhttp3:okhttp:${rootProject.okhttpVersion}"
+    // 真实 OpenBao 的容器测试（OpenBaoContainerIT），本机没有 Docker 时跳过，CI 必跑。
+    testImplementation 'org.testcontainers:testcontainers-junit-jupiter'
+    testImplementation 'org.testcontainers:testcontainers'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+tasks.named('test') {
+    // 打了 tls 标签的测试只在 tlsTest 里跑（与根项目一致）。
+    useJUnitPlatform { excludeTags 'tls' }
+}
+
+publishing {
+    publications {
+        mavenJava(MavenPublication) {
+            from components.java
+            artifactId = 'fleet-identity'
+            pom { name = 'fleet-identity'; description = project.description }
+            // 测试夹具在 POM 里只能表达为 test-fixtures 分类器（不发 .module），消费者按分类器依赖。
+            suppressPomMetadataWarningsFor('testFixturesApiElements')
+            suppressPomMetadataWarningsFor('testFixturesRuntimeElements')
+            // 把 BOM 管理出的真实版本写进 POM，消费者不用同一套 BOM 也能解析。
+            versionMapping {
+                usage('java-api') {
+                    fromResolutionOf('runtimeClasspath')
+                }
+                usage('java-runtime') {
+                    fromResolutionResult()
+                }
+            }
+        }
+    }
+    repositories {
+        mavenLocal()
+        def target = providers.gradleProperty('privateMavenUrl').orElse(providers.environmentVariable('PRIVATE_MAVEN_URL'))
+        if (target.isPresent()) {
+            maven {
+                name = 'privateRelease'
+                url = uri(target.get())
+                credentials {
+                    username = providers.gradleProperty('privateMavenUsername')
+                            .orElse(providers.environmentVariable('PRIVATE_MAVEN_USERNAME')).getOrNull()
+                    password = providers.gradleProperty('privateMavenPassword')
+                            .orElse(providers.environmentVariable('PRIVATE_MAVEN_PASSWORD')).getOrNull()
+                }
+            }
+        }
+    }
+}

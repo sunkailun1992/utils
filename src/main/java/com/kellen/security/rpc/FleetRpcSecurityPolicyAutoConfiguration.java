@@ -1,5 +1,6 @@
 package com.kellen.security.rpc;
 
+import com.kellen.security.identity.FleetWorkloadIdentityAutoConfiguration;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
@@ -12,7 +13,7 @@ import org.springframework.core.env.ConfigurableEnvironment;
 import org.springframework.core.env.Environment;
 
 /**
- * 服务间调用的安全策略（{@code fleet.security.rpc}），总是注册。判定读不可变快照；Nacos 推送后整份重新绑定，校验通过才替换，
+ * 服务间调用的安全策略（{@code fleet.security.rpc}，信任域取共用的 {@code fleet.security.trust-domain}），总是注册。判定读不可变快照；Nacos 推送后整份重新绑定，校验通过才替换，
  * 删掉的接口与调用方立即失效，坏推送保留上一份（见 {@link RpcSecurityPolicySource}）。
  */
 @AutoConfiguration
@@ -58,7 +59,7 @@ public class FleetRpcSecurityPolicyAutoConfiguration {
     }
 
     /**
-     * 变更的键里有 {@code fleet.security.rpc.*} 就从环境里整份重新绑定；坏推送由快照拒收并计数，不抛出，不影响其余监听。
+     * 变更的键里有 {@code fleet.security.rpc.*} 或共用的信任域就从环境里整份重新绑定；坏推送由快照拒收并计数，不抛出，不影响其余监听。
      */
     static final class PolicyRefresher implements ApplicationListener<EnvironmentChangeEvent>, Ordered {
 
@@ -73,7 +74,8 @@ public class FleetRpcSecurityPolicyAutoConfiguration {
 
         @Override
         public void onApplicationEvent(EnvironmentChangeEvent event) {
-            if (event.getKeys().stream().anyMatch(key -> key.startsWith(PREFIX))) {
+            if (event.getKeys().stream().anyMatch(key -> key.startsWith(PREFIX)
+                    || key.equals(FleetWorkloadIdentityAutoConfiguration.TRUST_DOMAIN))) {
                 source.update(() -> bind(environment));
             }
         }
@@ -85,12 +87,16 @@ public class FleetRpcSecurityPolicyAutoConfiguration {
     }
 
     /**
-     * 从环境绑定一份策略；没配就是默认值（off）。
+     * 从环境绑定一份策略；没配就是默认值（off）。信任域只取共用的 {@code fleet.security.trust-domain}（RPC 与 HTTP 一致），
+     * 第一期的 {@code fleet.security.rpc.trust-domain} 不再读。
      *
      * @param environment 环境
      * @return 策略
      */
     static RpcSecurityProperties bind(Environment environment) {
-        return Binder.get(environment).bind(PREFIX, RpcSecurityProperties.class).orElseGet(RpcSecurityProperties::new);
+        Binder binder = Binder.get(environment);
+        RpcSecurityProperties policy = binder.bind(PREFIX, RpcSecurityProperties.class).orElseGet(RpcSecurityProperties::new);
+        policy.setTrustDomain(binder.bind(FleetWorkloadIdentityAutoConfiguration.TRUST_DOMAIN, String.class).orElse(null));
+        return policy;
     }
 }

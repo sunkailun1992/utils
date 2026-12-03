@@ -38,7 +38,7 @@
 
 使用原则：
 
-- `com.kellen.security.identity`：服务身份（SPIFFE X.509 证书，2.1.3 起）。`FleetServiceIdentityAutoConfiguration`（启动检查、续期、装 Dubbo 身份桥）、`IdentityProperties`（配置前缀 `fleet.security.identity`）、`RenewingWorkloadIdentitySource`、`IdentityFileStore`、`WorkloadIdentityValidator`、`openbao.OpenBaoCertificateAuthorityClient`。
+- `com.kellen.security.identity`：服务身份（SPIFFE X.509 证书，2.1.3 起；2.2.0 起在子制品 `com:fleet-identity`，utils 以 api 引入，不依赖 Dubbo 与 Servlet）。`FleetWorkloadIdentityAutoConfiguration`（任一链路启动模式不是 off 时做启动检查、起续期的身份来源；信任域读 `fleet.security.trust-domain`）、`SecurityMode`、`SecurityStartupModes`（各链路的 JVM 启动模式）、`IdentityProperties`（配置前缀 `fleet.security.identity`）、`RenewingWorkloadIdentitySource`、`IdentityFileStore`、`WorkloadIdentityValidator`、`openbao.OpenBaoCertificateAuthorityClient`。Dubbo 接线是 utils 的 `com.kellen.config.dubbo.tls.FleetDubboIdentityAutoConfiguration`（RPC 启动模式不是 off 时装身份桥、换证后重建消费端 SslContext）。
 - `com.kellen.security.rpc`：服务间调用的安全策略。`RpcSecurityProperties`（配置前缀 `fleet.security.rpc`：模式、信任域、策略表）、`RpcAccessPolicy`、`RpcCallerContext`（提供方读调用方身份）。
 - `com.kellen.config.dubbo.tls`：Dubbo mTLS 接入。`FleetCertProvider`（证书 SPI）、`ServiceIdentityFilter`（提供方放行调用方）、`ServerExpectationFilter` 与 `ServerIdentityClientStreamFactory`（消费方核对服务端），`patch` 子包是四处过渡补丁（各有删除条件与守护测试）。
 

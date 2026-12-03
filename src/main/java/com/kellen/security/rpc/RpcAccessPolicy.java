@@ -120,7 +120,7 @@ public class RpcAccessPolicy {
     private static String trustDomain(RpcSecurityProperties current) {
         String trustDomain = current.getTrustDomain();
         if (trustDomain == null || trustDomain.isBlank()) {
-            throw new IllegalStateException("fleet.security.rpc.trust-domain 未配置");
+            throw new IllegalStateException("fleet.security.trust-domain 未配置");
         }
         return trustDomain;
     }

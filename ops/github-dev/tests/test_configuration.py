@@ -409,7 +409,10 @@ class NacosOrganizationTests(unittest.TestCase):
     def test_fleet_security_policy_template_matches_the_design(self):
         text = (configuration.NACOS / "FLEET_SECURITY" / "fleet-security-policy.yaml").read_text()
         check_parameter_comments(text)
-        rpc = yaml_json(text)["fleet"]["security"]["rpc"]
+        security = yaml_json(text)["fleet"]["security"]
+        # 共用的信任域（第二期起 RPC 与 HTTP 都读它）；rpc 下的旧键留给 2.2.0 之前的服务，第二期计划任务 15 删
+        self.assertEqual(security["trust-domain"], "github-dev")
+        rpc = security["rpc"]
         # 模板里的 mode 就是当前发布阶段（off → permissive → strict，Task 15 逐步切换），改阶段时模板与这里一起改；
         # 写成带引号的字符串，否则 off 在 YAML 1.1 里读成布尔值、绑不到枚举
         self.assertEqual(rpc["mode"], "strict")

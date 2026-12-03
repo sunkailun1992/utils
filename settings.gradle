@@ -17,3 +17,5 @@ pluginManagement {
 rootProject.name = 'utils'
 include 'fleet-observability'
 include 'traffic-canary'
+// 服务身份核心：不依赖 Dubbo 与 Servlet，utils 与网关（WebFlux）共用。
+include 'fleet-identity'

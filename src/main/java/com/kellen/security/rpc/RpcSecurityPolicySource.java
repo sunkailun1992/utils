@@ -76,7 +76,7 @@ public final class RpcSecurityPolicySource implements Supplier<RpcSecurityProper
             throw new IllegalArgumentException("mode 未配置");
         }
         if (policy.getTrustDomain() == null || policy.getTrustDomain().isBlank()) {
-            throw new IllegalArgumentException("trust-domain 未配置");
+            throw new IllegalArgumentException("fleet.security.trust-domain 未配置");
         }
         String trustDomain = policy.getTrustDomain();
         policy.getServices().forEach((name, rule) -> {

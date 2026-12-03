@@ -25,6 +25,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * Nacos 推送策略后，Spring Cloud 发布 {@link EnvironmentChangeEvent} 重绑配置；删掉的接口与调用方必须立即失效，
  * 不能因为重绑 Map 时合并旧条目而继续放行（计划 Review Focus 1）。
+ *
+ * <p>本用例直接把 {@link RpcSecurityProperties} 注册成配置属性 bean、按它自己的前缀绑定，所以信任域写在
+ * {@code fleet.security.rpc.trust-domain}；生产不这样注册，由策略绑定从共用的 {@code fleet.security.trust-domain} 填入
+ * （见 RpcSecurityPolicyRefreshTest）。</p>
  */
 class RpcSecurityPropertiesRefreshTest {
 

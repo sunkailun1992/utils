@@ -139,7 +139,7 @@ class RpcSecurityPolicyRefreshTest {
     private static Map<String, Object> policy(String mode, boolean full) {
         Map<String, Object> policy = new LinkedHashMap<>();
         policy.put("fleet.security.rpc.mode", mode);
-        policy.put("fleet.security.rpc.trust-domain", "github-dev");
+        policy.put("fleet.security.trust-domain", "github-dev");
         policy.put("fleet.security.rpc.services.[" + SECURITY_CONTEXT + "].provider", "user");
         policy.put("fleet.security.rpc.services.[" + SECURITY_CONTEXT + "].callers[0]", "ai");
         if (full) {

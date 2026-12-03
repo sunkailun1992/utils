@@ -1,6 +1,8 @@
 package com.kellen.config.dubbo.tls;
 
 import com.kellen.config.dubbo.tls.patch.NettyEndpointVerificationPatch;
+import com.kellen.security.identity.SecurityMode;
+import com.kellen.security.identity.SecurityStartupModes;
 import com.kellen.security.rpc.RpcSecurityMode;
 import com.kellen.security.rpc.FleetRpcSecurityPolicyAutoConfiguration;
 import com.kellen.security.rpc.RpcSecurityPolicySource;
@@ -30,6 +32,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -178,15 +181,30 @@ class FleetRpcSecurityEnvironmentPostProcessorTest {
         assertThat(refreshed.getPropertySources().contains("fleetDubboSsl")).isTrue();
     }
 
+    /** 锁定启动模式时同时记进身份核心共用的启动模式（第二期计划任务 1）：身份来源按 RPC 或 HTTP 任一链路不是 off 建立。 */
+    @Test
+    void lockingTheStartupModeAlsoRecordsItForTheSharedIdentityCore() {
+        List<RpcSecurityMode> recorded = new ArrayList<>();
+        FleetRpcSecurityEnvironmentPostProcessor.JvmState jvm = new FleetRpcSecurityEnvironmentPostProcessor.JvmState(recorded::add);
+
+        new FleetRpcSecurityEnvironmentPostProcessor(system, () -> null, jvm)
+                .postProcessEnvironment(environment(identity("permissive")), new SpringApplication());
+        new FleetRpcSecurityEnvironmentPostProcessor(system, () -> null, jvm)
+                .postProcessEnvironment(environment(identity("strict")), new SpringApplication());
+
+        assertThat(recorded).as("刷新时仍报锁定的启动模式，不报刷新后的配置").containsOnly(RpcSecurityMode.PERMISSIVE);
+    }
+
     /** 经 Spring Cloud 真正的刷新（ConfigDataContextRefresher 会实例化并重跑全部环境后处理器）：启动时 off 的 JVM 保持不变。 */
     @Test
     void contextRefreshReRunsThePostProcessorButAJvmStartedOffStaysOff() {
         FleetRpcSecurityEnvironmentPostProcessor.resetJvmStartupModeForTests();
+        SecurityStartupModes.resetForTests();
         String before = System.getProperty(KEY);
         SpringApplication application = new SpringApplication(EmptyConfiguration.class);
         application.setWebApplicationType(WebApplicationType.NONE);
         application.setDefaultProperties(Map.of("spring.application.name", "user", "fleet.security.rpc.mode", "off",
-                "fleet.security.rpc.trust-domain", "github-dev", "fleet.security.identity.directory", root.toString()));
+                "fleet.security.trust-domain", "github-dev", "fleet.security.identity.directory", root.toString()));
         try (ConfigurableApplicationContext context = application.run()) {
             System.setProperty("fleet.security.rpc.mode", "permissive");
             ConfigDataContextRefresher refresher = new ConfigDataContextRefresher(context, new RefreshScope(),
@@ -197,7 +215,9 @@ class FleetRpcSecurityEnvironmentPostProcessorTest {
 
             assertThat(System.getProperty(KEY)).isEqualTo(before);
             assertThat(context.getEnvironment().getPropertySources().contains("fleetDubboSsl")).isFalse();
+            assertThat(SecurityStartupModes.of("rpc")).as("生产的环境后处理器记进共用的启动模式").contains(SecurityMode.OFF);
         } finally {
+            SecurityStartupModes.resetForTests();
             System.clearProperty("fleet.security.rpc.mode");
             if (before == null) {
                 System.clearProperty(KEY);
@@ -272,7 +292,7 @@ class FleetRpcSecurityEnvironmentPostProcessorTest {
     private void push(String mode, String trustDomain, String unrelated) {
         try {
             Files.writeString(pushed(), "fleet.security.rpc.mode=" + mode + "\n"
-                    + "fleet.security.rpc.trust-domain=" + trustDomain + "\n"
+                    + "fleet.security.trust-domain=" + trustDomain + "\n"
                     + UNRELATED + "=" + unrelated + "\n");
         } catch (IOException e) {
             throw new UncheckedIOException(e);
@@ -313,7 +333,7 @@ class FleetRpcSecurityEnvironmentPostProcessorTest {
     private Map<String, Object> identity(String mode) {
         Map<String, Object> properties = new HashMap<>();
         properties.put("fleet.security.rpc.mode", mode);
-        properties.put("fleet.security.rpc.trust-domain", "github-dev");
+        properties.put("fleet.security.trust-domain", "github-dev");
         properties.put("fleet.security.identity.directory", root.toString());
         properties.put("spring.application.name", "user");
         return properties;

@@ -1,7 +1,10 @@
 package com.kellen.config.dubbo.tls;
 
 import com.kellen.config.dubbo.tls.patch.NettyEndpointVerificationPatch;
+import com.kellen.security.identity.FleetWorkloadIdentityAutoConfiguration;
 import com.kellen.security.identity.IdentityFileStore;
+import com.kellen.security.identity.SecurityMode;
+import com.kellen.security.identity.SecurityStartupModes;
 import com.kellen.security.rpc.RpcSecurityMode;
 import org.springframework.boot.EnvironmentPostProcessor;
 import org.springframework.boot.SpringApplication;
@@ -19,6 +22,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
@@ -35,9 +39,11 @@ public class FleetRpcSecurityEnvironmentPostProcessor implements EnvironmentPost
 
     /**
      * 本 JVM 第一次运行时记下的状态。Spring Cloud 每次刷新配置都会实例化并重跑全部环境后处理器，那时读到的是刷新后的配置；
-     * 补丁 1 改的是整个 JVM 的系统属性，只能按启动模式做一次（设计：启动时 off 就一直是 off）。
+     * 补丁 1 改的是整个 JVM 的系统属性，只能按启动模式做一次（设计：启动时 off 就一直是 off）。锁定的模式同时记进身份核心共用的
+     * {@link SecurityStartupModes}（链路 {@code rpc}），身份来源按 RPC 或 HTTP 任一链路不是 off 建立。
      */
-    private static final JvmState JVM = new JvmState();
+    private static final JvmState JVM = new JvmState(
+            mode -> SecurityStartupModes.record("rpc", SecurityMode.valueOf(mode.name())));
 
     private final Properties system;
 
@@ -103,6 +109,7 @@ public class FleetRpcSecurityEnvironmentPostProcessor implements EnvironmentPost
             first = recorded == null;
             mode = first ? configured : recorded;
         }
+        jvm.onLocked.accept(mode);
         if (mode == RpcSecurityMode.OFF) {
             return;
         }
@@ -120,7 +127,8 @@ public class FleetRpcSecurityEnvironmentPostProcessor implements EnvironmentPost
 
     private static Map<String, Object> dubboSsl(ConfigurableEnvironment environment) {
         IdentityFileStore store = new IdentityFileStore(Path.of(required(environment, "fleet.security.identity.directory")),
-                required(environment, "fleet.security.rpc.trust-domain"), required(environment, "spring.application.name"));
+                required(environment, FleetWorkloadIdentityAutoConfiguration.TRUST_DOMAIN),
+                required(environment, "spring.application.name"));
         Map<String, Object> ssl = new LinkedHashMap<>();
         ssl.put("dubbo.ssl.server-key-cert-chain-path", store.certificateFile().toString());
         ssl.put("dubbo.ssl.server-private-key-path", store.privateKeyFile().toString());
@@ -139,6 +147,18 @@ public class FleetRpcSecurityEnvironmentPostProcessor implements EnvironmentPost
         final AtomicReference<RpcSecurityMode> mode = new AtomicReference<>();
 
         final AtomicReference<Map<String, Object>> dubboSsl = new AtomicReference<>();
+
+        /** 每次运行都报一次锁定的启动模式（接收方先记先得）；测试用的状态不报给全 JVM 共用的登记。 */
+        final Consumer<RpcSecurityMode> onLocked;
+
+        JvmState() {
+            this(mode -> {
+            });
+        }
+
+        JvmState(Consumer<RpcSecurityMode> onLocked) {
+            this.onLocked = onLocked;
+        }
     }
 
     /**

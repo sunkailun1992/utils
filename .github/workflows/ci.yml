@@ -43,7 +43,7 @@ jobs:
           python3 - <<'PY'
           import glob, re, sys
           rows = []
-          for path in sorted(glob.glob('build/test-results/test/TEST-*IT.xml')):
+          for path in sorted(glob.glob('build/test-results/test/TEST-*IT.xml') + glob.glob('fleet-identity/build/test-results/test/TEST-*IT.xml')):
               counts = re.search(r'tests="(\d+)" skipped="(\d+)" failures="(\d+)" errors="(\d+)"', open(path, encoding='utf-8').read())
               rows.append((path.split('TEST-')[-1][:-4], *map(int, counts.groups())))
           for name, tests, skipped, failures, errors in rows:
@@ -67,6 +67,8 @@ jobs:
             build/reports/tests/test/
             build/test-results/tlsTest/
             build/reports/tests/tlsTest/
+            fleet-identity/build/test-results/
+            fleet-identity/build/reports/tests/
           retention-days: 7
 
       - name: Migration route contract tests

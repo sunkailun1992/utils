@@ -29,7 +29,7 @@ class FleetServiceIdentityFailureAnalyzer extends AbstractFailureAnalyzer<Invali
             case UNTRUSTED_CHAIN -> "证书链不到信任包：核对 bundle.pem 是不是本环境的根证书、证书是不是本环境的 OpenBao 签的。";
             case NOT_YET_VALID -> "证书还没到生效时间：检查本机的时间同步（NTP、chrony）。";
             case URI_SAN_COUNT -> "证书里的 URI 身份不是恰好一个，不是按本平台的签发角色签的：删掉 cert.pem 与 key.pem 后重启，重新取证。";
-            case IDENTITY_MISMATCH -> "证书身份与本服务不符：核对 spring.application.name 与 fleet.security.rpc.trust-domain，"
+            case IDENTITY_MISMATCH -> "证书身份与本服务不符：核对 spring.application.name 与 fleet.security.trust-domain，"
                     + "以及私有目录里是不是放了别的服务的证书。";
             case BUNDLE_FINGERPRINT_MISMATCH -> "信任包与配置的指纹不符：核对交付的 bundle.pem（只放一张根证书）与环境变量 "
                     + "FLEET_SECURITY_IDENTITY_BUNDLE_SHA256。";
