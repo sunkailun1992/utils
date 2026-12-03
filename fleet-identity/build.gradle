@@ -67,6 +67,8 @@ dependencies {
     // 读 AppRole 凭据文件。
     implementation 'tools.jackson.core:jackson-databind'
     implementation 'org.slf4j:slf4j-api'
+    // 出站 HTTP 客户端用的 Netty SslContext（网关与 WebClient 有 Netty，servlet 服务的 JDK 客户端不需要它）。
+    compileOnly 'io.netty:netty-handler'
     compileOnly "org.projectlombok:lombok:${rootProject.lombokVersion}"
     annotationProcessor "org.projectlombok:lombok:${rootProject.lombokVersion}"
 
@@ -80,6 +82,8 @@ dependencies {
     // 真实 OpenBao 的容器测试（OpenBaoContainerIT），本机没有 Docker 时跳过，CI 必跑。
     testImplementation 'org.testcontainers:testcontainers-junit-jupiter'
     testImplementation 'org.testcontainers:testcontainers'
+    // reactor-netty 客户端：核对 Netty 客户端上下文（网关与 WebClient 的出站）。
+    testImplementation 'io.projectreactor.netty:reactor-netty-http'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 }
 
