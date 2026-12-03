@@ -220,7 +220,8 @@ class OfflineRootExtensionTests(unittest.TestCase):
 
 
 TF = OPENBAO / 'terraform'
-SERVICES = ['user', 'ai', 'ai-agent', 'ai-memory', 'mcp', 'message', 'rag', 'report']
+# 第一期的 8 个 Dubbo 服务与第二期的网关（同样有证书认证与 AppRole）。
+SERVICES = ['user', 'ai', 'ai-agent', 'ai-memory', 'mcp', 'message', 'rag', 'report', 'gateway']
 
 
 def tf_source():
@@ -236,7 +237,7 @@ def attr(block, name):
 
 
 class OpenBaoTerraformTests(unittest.TestCase):
-    def test_services_are_exactly_the_eight_dubbo_services(self):
+    def test_services_are_the_eight_dubbo_services_and_the_gateway(self):
         match = re.search(r'services\s*=\s*\[([^\]]*)\]', tf_source())
         self.assertIsNotNone(match)
         self.assertEqual(re.findall(r'"([^"]+)"', match.group(1)), SERVICES)
@@ -294,6 +295,25 @@ class OpenBaoTerraformTests(unittest.TestCase):
             self.assertEqual(attr(block, 'token_policies'), '["${each.key}-sign"]')
         policy = tf_block('vault_policy', 'sign')
         self.assertIn('path \\"pki/sign/${each.key}\\" { capabilities = [\\"update\\"] }', policy.replace('\\\\', '\\'))
+
+    def test_agent_workloads_and_dev_tools_have_their_own_narrow_roles(self):
+        """第二期：rag-engine、prometheus 的 Agent 只能 issue 自己的证书；dev-tools 只能 sign 自己的 CSR；用途按工作负载收窄，不许 IP SAN。"""
+        source = tf_source()
+        self.assertRegex(source, r'"rag-engine"\s*=\s*\{\s*server\s*=\s*true,\s*client\s*=\s*false\s*\}')
+        self.assertRegex(source, r'"prometheus"\s*=\s*\{\s*server\s*=\s*false,\s*client\s*=\s*true\s*\}')
+        self.assertRegex(source, r'tools\s*=\s*\["dev-tools"\]')
+        for kind, name in (('vault_pki_secret_backend_role', 'agent_workload'), ('vault_pki_secret_backend_role', 'tool')):
+            role = tf_block(kind, name)
+            self.assertEqual(attr(role, 'allow_ip_sans'), 'false')
+            self.assertEqual(attr(role, 'allowed_uri_sans'), '["spiffe://${local.trust_domain}/${each.key}"]')
+            self.assertEqual(attr(role, 'ttl'), '"86400"')
+        self.assertEqual(attr(tf_block('vault_pki_secret_backend_role', 'tool'), 'server_flag'), 'false')
+        self.assertIn('pki/issue/${each.key}', tf_block('vault_policy', 'agent_issue'))
+        self.assertNotIn('pki/sign', tf_block('vault_policy', 'agent_issue'))
+        self.assertIn('pki/sign/${each.key}', tf_block('vault_policy', 'tool_sign'))
+        self.assertEqual(attr(tf_block('vault_approle_auth_backend_role', 'agent_workload'), 'token_policies'), '["${each.key}-issue"]')
+        self.assertEqual(attr(tf_block('vault_approle_auth_backend_role', 'tool'), 'token_policies'), '["${each.key}-sign"]')
+        self.assertEqual(attr(tf_block('vault_approle_auth_backend_role', 'tool'), 'token_ttl'), '300')
 
     def test_agent_can_only_issue_openbao_certificates(self):
         policy = tf_block('vault_policy', 'openbao_issue')

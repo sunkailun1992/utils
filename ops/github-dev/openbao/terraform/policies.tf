@@ -11,6 +11,19 @@ resource "vault_policy" "openbao_issue" {
   policy = "path \"pki/issue/openbao\" { capabilities = [\"update\"] }"
 }
 
+# 第二期：Agent 续签的工作负载只能为自己签发（pki/issue）；开发工具只能签自己的 CSR（pki/sign）。
+resource "vault_policy" "agent_issue" {
+  for_each = local.agent_workloads
+  name     = "${each.key}-issue"
+  policy   = "path \"pki/issue/${each.key}\" { capabilities = [\"update\"] }"
+}
+
+resource "vault_policy" "tool_sign" {
+  for_each = toset(local.tools)
+  name     = "${each.key}-sign"
+  policy   = "path \"pki/sign/${each.key}\" { capabilities = [\"update\"] }"
+}
+
 resource "vault_policy" "admin" {
   name   = "admin"
   policy = <<-EOT

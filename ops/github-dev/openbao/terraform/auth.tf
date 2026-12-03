@@ -48,6 +48,31 @@ resource "vault_approle_auth_backend_role" "openbao_agent" {
   secret_id_num_uses = 0
 }
 
+# 第二期：rag-engine 与 prometheus 的 OpenBao Agent，只能为自己签证书（pki/issue，私钥由 OpenBao 生成交给 Agent）。同 orb-openbao-agent：
+# 令牌 1 小时、最长 4 小时，过期后 Agent 自动重登。
+resource "vault_approle_auth_backend_role" "agent_workload" {
+  for_each           = local.agent_workloads
+  backend            = vault_auth_backend.approle.path
+  role_name          = each.key
+  token_ttl          = 3600
+  token_max_ttl      = 14400
+  token_policies     = ["${each.key}-issue"]
+  secret_id_ttl      = 0
+  secret_id_num_uses = 0
+}
+
+# 第二期：本机开发工具，用私有目录里的 AppRole 凭据签自己的 CSR（脚本运行前先取一张新证书）；令牌同各服务，5 分钟。
+resource "vault_approle_auth_backend_role" "tool" {
+  for_each           = toset(local.tools)
+  backend            = vault_auth_backend.approle.path
+  role_name          = each.key
+  token_ttl          = 300
+  token_max_ttl      = 300
+  token_policies     = ["${each.key}-sign"]
+  secret_id_ttl      = 0
+  secret_id_num_uses = 0
+}
+
 resource "vault_jwt_auth_backend" "oidc" {
   path                  = "oidc"
   type                  = "oidc"

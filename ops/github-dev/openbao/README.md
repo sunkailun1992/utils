@@ -2,6 +2,17 @@
 
 个人 GitHub 服务身份第一期（2026-12-02 部署）：NAS 上的 OpenBao 2.7.3（`orb-openbao`）给 8 个 Dubbo 服务签发 SPIFFE X.509 证书（`spiffe://github-dev/<服务名>`，24 小时），各服务凭当前证书续期，证书缺失或过期时用 AppRole 取证（utils 2.1.3 起的服务身份模块）。设计见 kellen-workspace `docs/superpowers/specs/2026-12-01-dubbo-service-identity-and-user-context-design.md` 第一期，实施见同仓库计划 `2026-12-01-phase1-service-identity-dubbo-mtls.md` 的 Task 13。
 
+第二期（内部 HTTP mTLS，2026-12-03 起）在同一个 PKI 上加了四个身份，都是 24 小时、URI SAN 恰好 `spiffe://github-dev/<名字>`、DNS SAN 只许 `<名字>.github-dev.internal`、不许 IP SAN（同计划 `2026-12-03-phase2-internal-http-mtls.md` 的 Task 11）：
+
+| 身份 | 用途 | 怎么取证 | 凭据在哪 |
+|---|---|---|---|
+| `gateway` | 服务端与客户端（出站 mTLS、管理端口 HTTPS） | 同 8 个服务：证书认证续期，缺失或过期时用 AppRole 签自己的 CSR（`pki/sign/gateway`） | 私有目录 `github-dev/gateway/approle.json` |
+| `rag-engine` | 只当服务端（检索引擎的 Envoy 边车） | NAS 上的 OpenBao Agent 用 AppRole 登录，`pkiCert` 续签（`pki/issue/rag-engine`，私钥由 OpenBao 生成交给 Agent 写盘、不入库） | NAS 编排目录 `rag-engine/agent/auth/` |
+| `prometheus` | 只当客户端（HTTPS 抓取） | 同上（`pki/issue/prometheus`） | NAS 编排目录 `prometheus/agent/auth/` |
+| `dev-tools` | 只当客户端（本机 curl 与验证脚本，只在 dev 的白名单里） | 本机生成私钥，用 AppRole 签 CSR（`pki/sign/dev-tools`） | 私有目录 `github-dev/dev-tools/approle.json` |
+
+两个 Agent 的 AppRole 令牌 1 小时、最长 4 小时（同 `orb-openbao-agent`），其余 5 分钟；各身份的策略只许签自己的角色。
+
 | 宿主端口 | 给谁用 | 证书 |
 |---|---|---|
 | 18200 | 各服务、Terraform、私有工具 | 中间 CA 签，身份 `spiffe://github-dev/openbao`、DNS `openbao.github-dev.internal`，30 天，由 `orb-openbao-agent` 自动续签；按身份或服务器名、用离线根校验 |
@@ -20,7 +31,7 @@
 | `ca/root.cnf`、`ca/intermediate-ext.cnf` | 离线根证书，以及根给中间 CA 签名用的扩展（`pathlen:0`；名字约束 DNS `github-dev.internal`、URI `github-dev`） |
 | `agent/agent.hcl` | `orb-openbao-agent`：AppRole 角色 `openbao` 登录，用 `pkiCert` 续签 18200 的证书，续好后给 OpenBao 发 SIGHUP |
 | `compose.example.yaml` | NAS 私有编排里 `orb-openbao` 与 `orb-openbao-agent` 两段的原样 |
-| `terraform/` | PKI 挂载与自动清理、9 个签发角色（8 个服务与 `openbao`）、证书认证与 AppRole 的角色、维护者 OIDC 登录、策略 |
+| `terraform/` | PKI 挂载与自动清理、13 个签发角色（8 个服务、`gateway`、`rag-engine`、`prometheus`、`dev-tools` 与 `openbao`）、证书认证与 AppRole 的角色、维护者 OIDC 登录、策略 |
 
 私有值都不进 Git：NAS 地址、数据库连接串（`openbao/openbao.env`，0600）、封印密钥、恢复密钥、AppRole 凭据、根私钥与口令。
 
@@ -105,7 +116,13 @@ NAS 上的免密 sudo 只放行 docker，文件操作用临时容器做。从 Ma
   - 已签出的证书仍有效到期（最长 24 小时）。
   - 证书过期也切不断已建立的连接：TLS 只在握手时核对证书，各服务的连接建好后会一直用下去（消费端换证书只对新连接生效）。怀疑私钥泄露时，作废凭据后还要重启与该服务相连的服务（不清楚就全部重启），才能立刻切断。
   - 要退役一个身份，还得在 Terraform 里去掉它的签发角色、证书认证角色和 AppRole。
+- `gateway` 与 `dev-tools` 同上（`--all` 含 gateway，不含 dev-tools 与两个 Agent）：dev-tools 的凭据也在私有目录 `github-dev/dev-tools/approle.json`。
+- `python3 -I bao_enroll.py rag-engine prometheus`：两个 Agent 的凭据只放 NAS，不经过本机。
+  - `role_id` 与 `secret_id` 都用响应包装取出（单次可用、2 分钟），只把两个包装令牌经 ssh 的标准输入交给 NAS 上的临时容器（OpenBao 镜像、`orb_env_default` 网络，按服务器名加离线根连 `orb-openbao:8200`）。管理令牌不出本机。
+  - 容器解包后直接写进编排目录下的 `<名字>/agent/auth/role_id`、`secret_id`（`agent` 目录 0:1000 0750，`auth` 目录 100:1000 0700，文件 0600），用新凭据登录核对一次，再作废登记前已有的 `secret_id`。
+  - `--revoke` 同样作废全部 `secret_id`，并在 NAS 上删掉这两个文件。
 - 只输出“已写入”、登录核对拿到的策略和信任包指纹，不输出凭据。
+- 核对：`python3 -I bao_role_check.py`（不要管理登录）。四个第二期身份各用自己的凭据签一张 5 分钟的本角色证书，应为 200，且 URI SAN 与用途符合；用它的令牌签另一个身份的角色应为 403；带 IP SAN 应为 400。Agent 的两项在 NAS 的临时容器里做，私钥不出容器。只输出状态码、序列号前 16 位与用途。
 
 ## 备份
 

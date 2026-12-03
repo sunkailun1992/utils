@@ -57,6 +57,64 @@ resource "vault_pki_secret_backend_role" "service" {
   use_csr_sans          = true
 }
 
+# 第二期：Agent 续签的工作负载（rag-engine、prometheus）与本机开发工具（dev-tools）的签发角色。同服务角色：URI SAN 只允许本身份，
+# CN 与 DNS SAN 只允许名字与 <名字>.github-dev.internal，不许 IP SAN，EC P-256，24 小时，证书入库；用途按工作负载收窄。
+resource "vault_pki_secret_backend_role" "agent_workload" {
+  for_each              = local.agent_workloads
+  backend               = vault_mount.pki.path
+  name                  = each.key
+  issuer_ref            = "default"
+  allowed_uri_sans      = ["spiffe://${local.trust_domain}/${each.key}"]
+  allowed_domains       = [each.key, "${each.key}.${local.trust_domain}.internal"]
+  allow_bare_domains    = true
+  allow_subdomains      = false
+  allow_glob_domains    = false
+  allow_any_name        = false
+  allow_localhost       = false
+  allow_ip_sans         = false
+  enforce_hostnames     = true
+  key_type              = "ec"
+  key_bits              = 256
+  ttl                   = "86400"
+  max_ttl               = "86400"
+  server_flag           = each.value.server
+  client_flag           = each.value.client
+  code_signing_flag     = false
+  email_protection_flag = false
+  no_store              = false
+  require_cn            = true
+  use_csr_common_name   = true
+  use_csr_sans          = true
+}
+
+resource "vault_pki_secret_backend_role" "tool" {
+  for_each              = toset(local.tools)
+  backend               = vault_mount.pki.path
+  name                  = each.key
+  issuer_ref            = "default"
+  allowed_uri_sans      = ["spiffe://${local.trust_domain}/${each.key}"]
+  allowed_domains       = [each.key, "${each.key}.${local.trust_domain}.internal"]
+  allow_bare_domains    = true
+  allow_subdomains      = false
+  allow_glob_domains    = false
+  allow_any_name        = false
+  allow_localhost       = false
+  allow_ip_sans         = false
+  enforce_hostnames     = true
+  key_type              = "ec"
+  key_bits              = 256
+  ttl                   = "86400"
+  max_ttl               = "86400"
+  server_flag           = false
+  client_flag           = true
+  code_signing_flag     = false
+  email_protection_flag = false
+  no_store              = false
+  require_cn            = true
+  use_csr_common_name   = true
+  use_csr_sans          = true
+}
+
 # OpenBao 自己的服务器证书角色（由 orb-openbao-agent 续签）：身份 spiffe://github-dev/openbao，DNS 名 openbao.github-dev.internal，30 天；
 # 只当服务器证书用、不带 IP SAN：各服务按信任包与这个身份核对 OpenBao，工具按服务器名；维护者的浏览器走 18210 的 mkcert 证书。
 # 部署第 4 步引导时建的同一个角色，先前因 IP SAN 用通用接口管理；这里只把它从状态里移走（不删），再按角色资源接管。
