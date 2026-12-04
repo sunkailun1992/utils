@@ -14,7 +14,7 @@ plugins {
 group = 'com'
 
 // 设置 Maven version，必须保持与消费者项目依赖版本一致。
-version = '2.2.3'
+version = '2.2.4'
 
 // 设置项目描述，便于发布后的元数据识别。
 description = 'utils'
@@ -232,7 +232,11 @@ dependencies {
     // X File Storage 统一管理对象存储客户端；MinIO 保持兼容的 8.x 安全修复线。
     api "org.dromara.x-file-storage:x-file-storage-spring:${xFileStorageVersion}"
     api "io.minio:minio:${minioVersion}"
-    api "com.qcloud:cos_api:${tencentCosVersion}"
+    // 腾讯 COS：排除它依赖的已停更 bcprov-jdk15on 1.70（BouncyCastle 1.71 起改名 jdk18on），统一用 jdk18on。两者同包同类、坐标不同，
+    // Gradle 不当冲突处理；旧包排在前面会遮住 bcpkix 1.85 需要的新类，续期生成 CSR 失败（2026-12-04 各服务证书到期，见 VERSIONING_SPEC 2.2.4）。
+    api("com.qcloud:cos_api:${tencentCosVersion}") {
+        exclude group: 'org.bouncycastle', module: 'bcprov-jdk15on'
+    }
     // Aliyun OSS：X File Storage 阿里云 OSS 平台的驱动；PrivateObjectStorageService 用它生成 OSS 的 POST 表单签名。
     api "com.aliyun.oss:aliyun-sdk-oss:${aliyunOssVersion}"
     // Hutool：提供常用集合、转换、加密、Spring、Excel 等工具能力。

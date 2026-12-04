@@ -48,6 +48,7 @@ version = '1.5.2'
 - 2.2.1：`com:fleet-identity:1.0.1`、`com:utils:2.2.1`；`fleet-observability` 仍是 0.1.5，`traffic-canary` 仍是 0.1.1。
 - 2.2.2：`com:fleet-identity:1.0.2`、`com:utils:2.2.2`；`fleet-observability` 仍是 0.1.5，`traffic-canary` 仍是 0.1.1。
 - 2.2.3：`com:utils:2.2.3`；`fleet-identity` 仍是 1.0.2，`fleet-observability` 仍是 0.1.5，`traffic-canary` 仍是 0.1.1。
+- 2.2.4：`com:utils:2.2.4`；`fleet-identity` 仍是 1.0.2，`fleet-observability` 仍是 0.1.5，`traffic-canary` 仍是 0.1.1。
 
 ## 交付检查
 
