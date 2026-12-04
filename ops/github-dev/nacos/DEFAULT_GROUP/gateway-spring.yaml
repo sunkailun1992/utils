@@ -204,3 +204,11 @@ springdoc:
     csrf:
       # Swagger UI 从 XSRF-TOKEN Cookie 读值、写请求带 X-XSRF-TOKEN；文档开关仍由 swagger.yaml 控制。
       enabled: true
+# 网关自身的 Actuator 管理端点；公共的端点暴露范围在 actuator.yaml。
+management:
+  # 独立管理监听：网关主端口是浏览器入口（IDEA 本地只监听回环地址），并按路径挡掉 /actuator，运维采集只走这里。
+  server:
+    # 管理端口号。NAS 上的 Prometheus 按 https 抓 /actuator/prometheus：内部 HTTP 模式不是 off 时自动用网关证书走 mTLS，
+    # 只放行 prometheus、dev-tools 身份并另验运维令牌 actuatorReq，只开放探活与 Prometheus 两个端点；
+    # 不写地址即监听全部网卡，观测启动器用 MANAGEMENT_SERVER_ADDRESS、MANAGEMENT_SERVER_PORT 环境变量覆盖。
+    port: 17100
