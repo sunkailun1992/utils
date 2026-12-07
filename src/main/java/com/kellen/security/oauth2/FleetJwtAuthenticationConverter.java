@@ -1,7 +1,6 @@
 package com.kellen.security.oauth2;
 
-import com.kellen.config.web.CanaryGrantBindingFilter;
-import com.kellen.traffic.CanaryContext;
+import com.kellen.security.txn.TxnTokenSession;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
@@ -19,13 +18,13 @@ import org.springframework.web.context.request.ServletRequestAttributes;
 
 import java.util.Collection;
 import java.util.List;
-import java.util.function.Supplier;
 
 /**
  * 把已校验的访问令牌转成认证结果（Spring Security 资源服务器的 {@code jwtAuthenticationConverter} 扩展点）。
  *
  * <ul>
- *     <li>带 {@code user_id}：经 {@link SecurityUserCache} 按当前灰度路由取业务上下文（未命中时 Dubbo 调 user 服务），
+ *     <li>带 {@code user_id}：经 {@link ResolveSecurityContextSource} 取业务上下文（{@link SecurityUserCache} 按当前灰度路由缓存，
+ *     未命中时 Dubbo 调 user 服务），
  *     活动租户取请求头 {@code X-Tenant-Id}。用户不存在（账号未开通）、停用、租户被拒，以及 {@code user_id} 不属于令牌的 {@code sub}
  *     （user 服务登记的 Keycloak 用户对不上）都生成无权限的结果，授权阶段返回 403：令牌本身有效，按 RFC 6750 §3.1 不回 401，
  *     网关 BFF 也就不会把它当成会话失效反复重新登录。user 服务不可用（含请求时取不到提供方）抛
@@ -47,9 +46,7 @@ public class FleetJwtAuthenticationConverter implements Converter<Jwt, AbstractA
 
     private final FleetOAuth2Properties properties;
 
-    private final SecurityUserCache cache;
-
-    private final ObjectProvider<SecurityContextRpcService> contextService;
+    private final SecurityContextSource contextSource;
 
     private final JwtGrantedAuthoritiesConverter scopeAuthorities = new JwtGrantedAuthoritiesConverter();
 
@@ -63,8 +60,7 @@ public class FleetJwtAuthenticationConverter implements Converter<Jwt, AbstractA
     public FleetJwtAuthenticationConverter(FleetOAuth2Properties properties, SecurityUserCache cache,
                                            ObjectProvider<SecurityContextRpcService> contextService) {
         this.properties = properties;
-        this.cache = cache;
-        this.contextService = contextService;
+        this.contextSource = new ResolveSecurityContextSource(cache, contextService);
     }
 
     @Override
@@ -78,7 +74,7 @@ public class FleetJwtAuthenticationConverter implements Converter<Jwt, AbstractA
             }
             return new JwtAuthenticationToken(jwt, List.of(), clientId == null ? jwt.getSubject() : clientId);
         }
-        SecurityContextResult result = load(userId, requestedTenant());
+        SecurityContextResult result = contextSource.load(userId, requestedTenant(), TxnTokenSession.unavailable());
         return switch (result.getStatus()) {
             case OK -> belongsToSubject(jwt, result, userId)
                     ? new FleetAuthenticationToken(jwt, result, result.getUser().getAuthorities().stream()
@@ -105,38 +101,6 @@ public class FleetJwtAuthenticationConverter implements Converter<Jwt, AbstractA
         }
         log.warn("访问令牌的 sub 与 user 服务登记的 Keycloak 用户不一致，拒绝访问：user_id={}", userId);
         return false;
-    }
-
-    /**
-     * 取业务上下文：缓存的路由与随后 Dubbo 调用的路由取自同一份 {@link CanaryContext}（灰度授权在认证之前已写入），
-     * 灰度请求查到的结果只存在灰度一路。
-     *
-     * <p>灰度核验没通过的请求（{@link CanaryGrantBindingFilter#GRANT_REJECTED_ATTRIBUTE}）随后会被拒绝，不读也不写缓存：
-     * 它没有灰度上下文，结果却可能由灰度代码算出（user 的灰度实例上提供方就是本实例），记进 {@code stable} 一路会被稳定实例拿去用。</p>
-     */
-    private SecurityContextResult load(String userId, String tenantId) {
-        SecurityContextRpcService service = contextService.getIfAvailable();
-        if (service == null) {
-            throw new FleetSecurityContextUnavailableException("没有业务上下文提供方 SecurityContextRpcService", null);
-        }
-        Supplier<SecurityContextResult> loader = () -> {
-            try {
-                return service.resolve(userId, tenantId);
-            } catch (RuntimeException ex) {
-                throw new FleetSecurityContextUnavailableException("加载用户安全上下文失败：" + ex.getMessage(), ex);
-            }
-        };
-        if (rejectedByCanaryRules()) {
-            return loader.get();
-        }
-        CanaryContext.Snapshot canary = CanaryContext.get();
-        return cache.get(userId, tenantId, SecurityUserCache.route(canary == null ? null : canary.grant().tag()), loader);
-    }
-
-    private static boolean rejectedByCanaryRules() {
-        RequestAttributes attributes = RequestContextHolder.getRequestAttributes();
-        return attributes != null && Boolean.TRUE.equals(
-                attributes.getAttribute(CanaryGrantBindingFilter.GRANT_REJECTED_ATTRIBUTE, RequestAttributes.SCOPE_REQUEST));
     }
 
     private static String requestedTenant() {

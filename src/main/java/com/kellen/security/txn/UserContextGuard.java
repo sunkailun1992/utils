@@ -2,8 +2,6 @@ package com.kellen.security.txn;
 
 import com.kellen.security.identity.SecurityMode;
 import com.kellen.security.rpc.RpcCallerContext;
-import org.apache.dubbo.common.URL;
-import org.apache.dubbo.rpc.RpcContext;
 
 import java.util.Objects;
 
@@ -18,8 +16,6 @@ import java.util.Objects;
  * 否则记 {@code link=http}、{@code side=resource-server}，{@code service} 是 {@code -}。
  */
 public final class UserContextGuard {
-
-    private static final String NONE = "-";
 
     private final UserContextModes modes;
 
@@ -47,25 +43,11 @@ public final class UserContextGuard {
         if (mode == SecurityMode.OFF) {
             return;
         }
-        boolean rpc = RpcCallerContext.current().isPresent();
-        String link = rpc ? "rpc" : "http";
-        String side = rpc ? "provider" : "resource-server";
-        String service = rpc ? currentInterface() : NONE;
         if (mode == SecurityMode.PERMISSIVE) {
-            UserContextDecisions.record(link, side, service, "would_reject", reason);
+            UserContextDecisions.recordHere("would_reject", reason, null);
             return;
         }
-        UserContextDecisions.record(link, side, service, "rejected", reason);
+        UserContextDecisions.recordHere("rejected", reason, null);
         throw new UserContextRejectedException(reason);
-    }
-
-    /**
-     * 提供方的 {@code ContextFilter} 把当前调用的 URL 放进服务上下文；只在提供方同步执行期间（{@link RpcCallerContext} 有值）读，
-     * 别的时候服务上下文里可能是上一次调用留下的。
-     */
-    private static String currentInterface() {
-        URL url = RpcContext.getServiceContext().getUrl();
-        String name = url == null ? null : url.getServiceInterface();
-        return name == null || name.isBlank() ? NONE : name;
     }
 }

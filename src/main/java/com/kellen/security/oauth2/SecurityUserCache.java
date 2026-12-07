@@ -3,6 +3,7 @@ package com.kellen.security.oauth2;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.Ticker;
+import com.kellen.security.txn.SignedContextCodec;
 import com.kellen.utils.json.JsonUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -10,6 +11,7 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 
 import java.time.Duration;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.function.Supplier;
 
 /**
@@ -33,6 +35,12 @@ import java.util.function.Supplier;
  *
  * <p>只缓存加载成功的结果；用户不存在、停用、租户被拒每次都重新确认。Redis 不可用时直接走加载器，不影响请求。</p>
  *
+ * <p>签名的形式（第三期，{@link #getSigned}）：值是 user 签的业务上下文的 JWS 原文（{@link SignedSecurityContext}），Redis 键
+ * {@code fleet:security:sctx:<路由>:<userId>:<版本>:<租户或_>}，与不签名的形式分开、共用版本键，寿命同样 5 分钟（与签名同寿）。
+ * 不论来自 Redis 还是加载器，都先用 {@link SignedContextCodec} 核对签名、有效期、用户与（请求带了时的）租户再用：Redis 副本验不过就删掉、
+ * 重新加载；加载器的结果验不过按暂不可用处理。请求没带租户时键尾是 {@code _}，签名里的租户由 user 定，读出时不核租户。本地缓存存验过的
+ * 结果，键与不签名的形式分开，最多用到签名可用的最后一刻，不论本地缓存时长配多长。</p>
+ *
  * @author 孙凯伦
  */
 public class SecurityUserCache {
@@ -41,6 +49,11 @@ public class SecurityUserCache {
      * 业务上下文键前缀。
      */
     static final String KEY_PREFIX = "fleet:security:ctx:";
+
+    /**
+     * 签名业务上下文的键前缀（第三期）。
+     */
+    static final String SIGNED_KEY_PREFIX = "fleet:security:sctx:";
 
     /**
      * 版本键前缀。
@@ -77,21 +90,43 @@ public class SecurityUserCache {
 
     private final Cache<String, SecurityContextResult> local;
 
+    private final Cache<String, SignedEntry> signedLocal;
+
+    private final SignedContextCodec codec;
+
     /**
-     * 构造缓存：Redis 副本 5 分钟、本地上限 10000 条。
+     * 构造缓存：Redis 副本 5 分钟、本地上限 10000 条；不缓存签名的形式。
      *
      * @param redis    Redis 客户端，可为 null（只用本地缓存）
      * @param localTtl 本地缓存时长
      */
     public SecurityUserCache(StringRedisTemplate redis, Duration localTtl) {
-        this(redis, localTtl, DEFAULT_REDIS_TTL, DEFAULT_MAXIMUM_SIZE, Ticker.systemTicker());
+        this(redis, localTtl, null);
+    }
+
+    /**
+     * 构造缓存：Redis 副本 5 分钟、本地上限 10000 条，两种形式都缓存。
+     *
+     * @param redis    Redis 客户端，可为 null（只用本地缓存）
+     * @param localTtl 本地缓存时长
+     * @param codec    核对签名业务上下文的核对器；为空时 {@link #getSigned} 不可用
+     */
+    public SecurityUserCache(StringRedisTemplate redis, Duration localTtl, SignedContextCodec codec) {
+        this(redis, localTtl, DEFAULT_REDIS_TTL, DEFAULT_MAXIMUM_SIZE, Ticker.systemTicker(), codec);
     }
 
     SecurityUserCache(StringRedisTemplate redis, Duration localTtl, Duration redisTtl, long maximumSize, Ticker ticker) {
+        this(redis, localTtl, redisTtl, maximumSize, ticker, null);
+    }
+
+    SecurityUserCache(StringRedisTemplate redis, Duration localTtl, Duration redisTtl, long maximumSize, Ticker ticker,
+                      SignedContextCodec codec) {
         this.redis = redis;
         this.redisTtl = Objects.requireNonNull(redisTtl, "redisTtl");
         this.localTtl = Objects.requireNonNull(localTtl, "localTtl");
         this.local = Caffeine.newBuilder().ticker(ticker).expireAfterWrite(localTtl).maximumSize(maximumSize).build();
+        this.signedLocal = Caffeine.newBuilder().ticker(ticker).expireAfterWrite(localTtl).maximumSize(maximumSize).build();
+        this.codec = codec;
     }
 
     /**
@@ -116,14 +151,14 @@ public class SecurityUserCache {
      */
     public SecurityContextResult get(String userId, String tenantId, String route, Supplier<SecurityContextResult> loader) {
         Objects.requireNonNull(route, "route");
-        String localKey = userId + ":" + tenantPart(tenantId) + ":" + route;
+        String localKey = localKey(userId, tenantId, route);
         SecurityContextResult cached = local.getIfPresent(localKey);
         if (cached != null) {
             return cached;
         }
-        String redisKey = redisKey(route, userId, tenantId);
+        String redisKey = redisKey(KEY_PREFIX, route, userId, tenantId);
         if (redisKey != null) {
-            SecurityContextResult shared = readRedis(redisKey);
+            SecurityContextResult shared = readUnsigned(redisKey);
             if (shared != null) {
                 local.put(localKey, shared);
                 return shared;
@@ -133,10 +168,62 @@ public class SecurityUserCache {
         if (loaded.getStatus() == SecurityContextResult.Status.OK) {
             local.put(localKey, loaded);
             if (redisKey != null) {
-                writeRedis(redisKey, loaded);
+                writeRedis(redisKey, () -> JsonUtil.toJsonStr(loaded));
             }
         }
         return loaded;
+    }
+
+    /**
+     * 取用户在指定活动租户、指定路由下签名的业务上下文（第三期）。
+     *
+     * @param userId   用户 ID
+     * @param tenantId 请求头指定的租户，为空表示默认租户（读出时不核租户，默认租户由 user 定）
+     * @param route    路由段，取 {@link #route(String)} 的结果，不能为 null
+     * @param loader   缓存未命中时的加载器（凭事务令牌向 user 取），须与选路由时处在同一份灰度上下文里
+     * @return 结果与 user 给的原样；结果为 {@code OK} 时用户取自验过的签名
+     * @throws FleetSecurityContextUnavailableException 加载器给出的签名业务上下文验不过
+     * @throws IllegalStateException                    构造时没有给核对器
+     */
+    public SignedContextResult getSigned(String userId, String tenantId, String route, Supplier<SignedSecurityContext> loader) {
+        Objects.requireNonNull(route, "route");
+        if (codec == null) {
+            throw new IllegalStateException("缓存没有配核对签名业务上下文的 SignedContextCodec");
+        }
+        String expectedTenant = tenantId == null || tenantId.isBlank() ? null : tenantId;
+        String localKey = localKey(userId, tenantId, route);
+        SignedEntry cached = signedLocal.getIfPresent(localKey);
+        if (cached != null) {
+            if (codec.usable(cached.verified())) {
+                return cached.result();
+            }
+            signedLocal.invalidate(localKey);
+        }
+        String redisKey = redisKey(SIGNED_KEY_PREFIX, route, userId, tenantId);
+        if (redisKey != null) {
+            String shared = readRedis(redisKey);
+            if (shared != null) {
+                Optional<SignedContextCodec.Verified> verified = codec.verify(shared, userId, expectedTenant);
+                if (verified.isPresent()) {
+                    return remember(localKey, SignedSecurityContext.ok(shared), verified.get());
+                }
+                log.warn("Redis 里的签名业务上下文核对不通过（签名、有效期、用户或租户不对），删掉后重新加载");
+                deleteRedis(redisKey);
+            }
+        }
+        SignedSecurityContext loaded = Objects.requireNonNull(loader.get(), "loader result");
+        if (loaded.getStatus() != SecurityContextResult.Status.OK) {
+            return new SignedContextResult(SecurityContextResult.of(loaded.getStatus()), loaded);
+        }
+        SignedContextCodec.Verified verified = codec.verify(loaded.getJws(), userId, expectedTenant).orElseThrow(() -> {
+            log.warn("user 返回的签名业务上下文核对不通过（签名、有效期、用户或租户不对），按暂不可用处理");
+            return new FleetSecurityContextUnavailableException("user 返回的签名业务上下文核对不通过", null);
+        });
+        SignedContextResult result = remember(localKey, loaded, verified);
+        if (redisKey != null) {
+            writeRedis(redisKey, loaded::getJws);
+        }
+        return result;
     }
 
     /**
@@ -146,7 +233,9 @@ public class SecurityUserCache {
      * @param userId 用户 ID
      */
     public void bumpVersion(String userId) {
-        local.asMap().keySet().removeIf(key -> key.startsWith(userId + ":"));
+        String prefix = userId + ":";
+        local.asMap().keySet().removeIf(key -> key.startsWith(prefix));
+        signedLocal.asMap().keySet().removeIf(key -> key.startsWith(prefix));
         if (redis == null) {
             return;
         }
@@ -158,22 +247,32 @@ public class SecurityUserCache {
         }
     }
 
-    private String redisKey(String route, String userId, String tenantId) {
+    private SignedContextResult remember(String localKey, SignedSecurityContext signed, SignedContextCodec.Verified verified) {
+        SignedContextResult result = new SignedContextResult(SecurityContextResult.ok(verified.user()), signed);
+        signedLocal.put(localKey, new SignedEntry(result, verified));
+        return result;
+    }
+
+    private static String localKey(String userId, String tenantId, String route) {
+        return userId + ":" + tenantPart(tenantId) + ":" + route;
+    }
+
+    private String redisKey(String prefix, String route, String userId, String tenantId) {
         if (redis == null) {
             return null;
         }
         try {
             String version = redis.opsForValue().get(VERSION_KEY_PREFIX + userId);
-            return KEY_PREFIX + route + ":" + userId + ":" + (version == null ? "0" : version) + ":" + tenantPart(tenantId);
+            return prefix + route + ":" + userId + ":" + (version == null ? "0" : version) + ":" + tenantPart(tenantId);
         } catch (RuntimeException ex) {
             log.warn("读取安全上下文版本失败，本次直接加载：{}", ex.getMessage());
             return null;
         }
     }
 
-    private SecurityContextResult readRedis(String key) {
+    private SecurityContextResult readUnsigned(String key) {
+        String json = readRedis(key);
         try {
-            String json = redis.opsForValue().get(key);
             return json == null ? null : JsonUtil.toBean(json, SecurityContextResult.class);
         } catch (RuntimeException ex) {
             log.warn("读取安全上下文缓存失败，本次直接加载：{}", ex.getMessage());
@@ -181,15 +280,50 @@ public class SecurityUserCache {
         }
     }
 
-    private void writeRedis(String key, SecurityContextResult result) {
+    private String readRedis(String key) {
         try {
-            redis.opsForValue().set(key, JsonUtil.toJsonStr(result), redisTtl);
+            return redis.opsForValue().get(key);
+        } catch (RuntimeException ex) {
+            log.warn("读取安全上下文缓存失败，本次直接加载：{}", ex.getMessage());
+            return null;
+        }
+    }
+
+    private void writeRedis(String key, Supplier<String> value) {
+        try {
+            redis.opsForValue().set(key, value.get(), redisTtl);
         } catch (RuntimeException ex) {
             log.warn("写入安全上下文缓存失败：{}", ex.getMessage());
         }
     }
 
+    private void deleteRedis(String key) {
+        try {
+            redis.delete(key);
+        } catch (RuntimeException ex) {
+            log.warn("删除核对不通过的安全上下文缓存失败：{}", ex.getMessage());
+        }
+    }
+
     private static String tenantPart(String tenantId) {
         return tenantId == null || tenantId.isBlank() ? "_" : tenantId;
+    }
+
+    /**
+     * {@link #getSigned} 的结果。
+     *
+     * @param result 业务上下文；状态为 {@code OK} 时用户取自验过的签名
+     * @param signed user 给的原样（状态为 {@code OK} 时带 JWS）
+     */
+    public record SignedContextResult(SecurityContextResult result, SignedSecurityContext signed) {
+    }
+
+    /**
+     * 本地缓存里验过的签名业务上下文。
+     *
+     * @param result   结果
+     * @param verified 核对结果（含可用到的最后一刻）
+     */
+    private record SignedEntry(SignedContextResult result, SignedContextCodec.Verified verified) {
     }
 }

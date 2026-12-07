@@ -90,6 +90,22 @@ class SignedContextCodecTest {
         assertThat(codec.decode(jws, "u1", "t1")).isEmpty();
     }
 
+    /**
+     * 缓存用：核对通过时一并给出可用到的最后一刻（到期加 60 秒偏差），之后按同一个时钟判断还能不能用。
+     */
+    @Test
+    void verifyGivesTheLastUsableMoment() {
+        SignedContextCodec.Verified verified = codec.verify(encode(user), "u1", "t1").orElseThrow();
+
+        assertThat(verified.user()).usingRecursiveComparison().isEqualTo(user);
+        assertThat(verified.usableUntil()).isEqualTo(NOW.plus(Duration.ofMinutes(5)).plusSeconds(60));
+        clock.advance(Duration.ofMinutes(5).plusSeconds(60));
+        assertThat(codec.usable(verified)).as("到期加 60 秒偏差的那一刻仍可用").isTrue();
+        clock.advance(Duration.ofSeconds(1));
+        assertThat(codec.usable(verified)).isFalse();
+        assertThat(codec.verify(encode(user), "u2", null)).as("核对规则与 decode 相同").isEmpty();
+    }
+
     @Test
     void anotherTrustDomainsContextIsRejected() {
         SignedContextCodec other = new SignedContextCodec(tokens.jwkSource(), "other-td", clock);

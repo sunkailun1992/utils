@@ -97,6 +97,18 @@ public final class SignedContextCodec {
      * @return 签名、{@code typ}、{@code iss}、{@code aud}、有效期（各留 60 秒偏差）、用户（与租户）都对时为业务上下文，否则为空
      */
     public Optional<SecurityUser> decode(String jws, String expectedUserId, String expectedTenantOrNull) {
+        return verify(jws, expectedUserId, expectedTenantOrNull).map(Verified::user);
+    }
+
+    /**
+     * 同 {@link #decode}，另给出可用到的最后一刻，供缓存判断验过的副本还能用多久。
+     *
+     * @param jws                  紧凑序列化的 JWS
+     * @param expectedUserId       期望的用户 ID
+     * @param expectedTenantOrNull 期望的租户 ID；为空时不核租户
+     * @return 各项都对时为业务上下文与它可用到的最后一刻，否则为空
+     */
+    public Optional<Verified> verify(String jws, String expectedUserId, String expectedTenantOrNull) {
         if (expectedUserId == null) {
             return Optional.empty();
         }
@@ -107,17 +119,28 @@ public final class SignedContextCodec {
             }
             parsed.verifySignature(keys);
             parsed.requireIssuerAndAudience(issuer, trustDomain);
-            parsed.requireTimes(clock.instant());
+            Instant usableUntil = parsed.requireTimes(clock.instant()).plus(TxnTokens.CLOCK_SKEW);
             String tenantId = Es256Jws.optionalString(parsed.claims().getClaims(), TxnTokens.TENANT_ID);
             if (!expectedUserId.equals(parsed.claims().getSubject())
                     || expectedTenantOrNull != null && !expectedTenantOrNull.equals(tenantId)) {
                 return Optional.empty();
             }
             return user(parsed.requiredObject(CONTEXT_CLAIM))
-                    .filter(user -> expectedUserId.equals(user.getUserId()) && Objects.equals(tenantId, user.getTenantId()));
+                    .filter(user -> expectedUserId.equals(user.getUserId()) && Objects.equals(tenantId, user.getTenantId()))
+                    .map(user -> new Verified(user, usableUntil));
         } catch (TxnTokenRejectedException e) {
             return Optional.empty();
         }
+    }
+
+    /**
+     * 核对过的业务上下文此刻还能不能用：与核对时的有效期判断相同，到期加 60 秒偏差的那一刻仍可用。
+     *
+     * @param verified {@link #verify} 的结果
+     * @return 此刻（按本核对器的时钟）不晚于可用的最后一刻时为 {@code true}
+     */
+    public boolean usable(Verified verified) {
+        return !clock.instant().isAfter(verified.usableUntil());
     }
 
     private static Optional<SecurityUser> user(Map<String, Object> context) {
@@ -126,5 +149,14 @@ public final class SignedContextCodec {
         } catch (RuntimeException e) {
             return Optional.empty();
         }
+    }
+
+    /**
+     * 核对通过的业务上下文。
+     *
+     * @param user        业务上下文
+     * @param usableUntil 可用到的最后一刻：到期时刻加 60 秒偏差（{@link TxnTokens#CLOCK_SKEW}）
+     */
+    public record Verified(SecurityUser user, Instant usableUntil) {
     }
 }
