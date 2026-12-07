@@ -76,13 +76,13 @@ class IdentityFilterGuardTlsIntegrationTest {
                 .hasStackTraceContaining("kellenServiceIdentity");
     }
 
-    /** 去掉全部默认过滤器、再显式列回身份过滤器：身份过滤器仍在，照常导出并执行白名单。 */
+    /** 去掉全部默认过滤器、再显式列回身份与事务令牌过滤器：身份过滤器仍在，照常导出并执行白名单。 */
     @Test
     void identityFilterListedExplicitlyAfterRemovingDefaultsIsAllowedAndStillEnforces() {
         harness = new TlsDubboHarness(RpcSecurityMode.STRICT, rules("user", "ai"));
         IdentityRecordingProvider provider = new IdentityRecordingProvider();
         ServiceConfig<RetryProbeService> service = harness.export(harness.withIdentity("user", harness.identity("user")),
-                RetryProbeService.class, provider, null, "-default,kellenServiceIdentity");
+                RetryProbeService.class, provider, null, "-default,kellenServiceIdentity,kellenTxnTokenProvider");
         RetryProbeService outsider = harness.refer(harness.withIdentity("mcp", harness.identity("mcp")), service);
 
         assertThatThrownBy(() -> outsider.read("x")).isInstanceOf(RpcException.class);

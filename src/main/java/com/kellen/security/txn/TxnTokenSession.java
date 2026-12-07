@@ -175,7 +175,13 @@ public final class TxnTokenSession {
         }
     }
 
-    private static boolean printable(String value) {
+    /**
+     * {@code txn} 能不能写进日志：非空、至多 128 字符的可打印 ASCII（不含空白）。
+     *
+     * @param value 取值
+     * @return 能写进日志
+     */
+    static boolean printable(String value) {
         return !value.isEmpty() && value.length() <= MAX_TXN_LENGTH && value.chars().allMatch(c -> c > 0x20 && c < 0x7f);
     }
 }

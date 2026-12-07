@@ -19,15 +19,15 @@ import java.util.Map;
 
 /**
  * 安全过滤器不能被配置去掉：启动模式不是 {@code off} 时，服务或引用最终的 filter 配置去掉了其中任何一个，就在导出或引用之前失败。
- * 提供方是身份过滤器 {@code kellenServiceIdentity}，消费方是身份过滤器 {@code kellenServerExpectation} 与事务令牌过滤器
- * {@code kellenTxnTokenConsumer}（设计第三期加的）。
+ * 提供方是身份过滤器 {@code kellenServiceIdentity} 与事务令牌过滤器 {@code kellenTxnTokenProvider}，消费方是身份过滤器
+ * {@code kellenServerExpectation} 与事务令牌过滤器 {@code kellenTxnTokenConsumer}（两个事务令牌过滤器是设计第三期加的）。
  *
  * <p>白名单、服务端期望与用户上下文都在这些过滤器里执行，而 Dubbo 的 filter 配置能把它们去掉：{@code -名字} 去掉一个，{@code -default}
  * 去掉全部默认启用的。配置来源除了服务自己的 yml，还有 Dubbo 从配置中心读的外部配置（没配配置中心时 Dubbo 把注册中心当配置中心，
  * 读注册分组里的 {@code dubbo.properties}，而服务账号对注册分组有写权限）。设计要求策略不能让受它约束的服务自己改，所以这里不论
  * 配置从哪来，都按 Dubbo 拼 URL 的口径（提供方或消费方配置在前、服务或引用自己的在后，见 {@link AbstractConfig#appendParameters}）
  * 算出最终的 filter，过滤器不在就拒绝导出或引用，不放出一个不核对身份或用户上下文的提供方或消费方。显式列回（例如
- * {@code -default,kellenServerExpectation,kellenTxnTokenConsumer}）的照常放行；引用只列回身份过滤器的，按去掉了事务令牌过滤器拒绝。</p>
+ * {@code -default,kellenServerExpectation,kellenTxnTokenConsumer}）的照常放行；只列回身份过滤器的，按去掉了事务令牌过滤器拒绝。</p>
  *
  * <p>引用另有一项：没写协议的引用限定为 Triple 协议族（{@code tri,grpc}，2.1.7 起）。只有它们在建流前核对服务端证书；不限定时引用
  * 订阅提供方的全部协议，提供方同时导出别的协议就会被负载均衡随机选到、在消费方按 {@code no_tls} 拒绝。写明了协议的引用与 Dubbo
@@ -49,7 +49,10 @@ public class IdentityFilterGuard implements ConfigPostProcessor {
     /** 消费方的事务令牌过滤器（设计第三期）。 */
     static final String TXN_CONSUMER_FILTER = "kellenTxnTokenConsumer";
 
-    private static final List<String> PROVIDER_FILTERS = List.of(PROVIDER_FILTER);
+    /** 提供方的事务令牌过滤器（设计第三期）。 */
+    static final String TXN_PROVIDER_FILTER = "kellenTxnTokenProvider";
+
+    private static final List<String> PROVIDER_FILTERS = List.of(PROVIDER_FILTER, TXN_PROVIDER_FILTER);
 
     private static final List<String> CONSUMER_FILTERS = List.of(CONSUMER_FILTER, TXN_CONSUMER_FILTER);
 

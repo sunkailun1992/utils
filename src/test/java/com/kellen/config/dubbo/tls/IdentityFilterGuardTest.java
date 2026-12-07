@@ -7,6 +7,7 @@ import com.kellen.security.rpc.RpcAccessPolicy;
 import com.kellen.security.rpc.RpcSecurityMode;
 import com.kellen.security.rpc.RpcSecurityProperties;
 import org.apache.dubbo.config.ReferenceConfig;
+import org.apache.dubbo.config.ServiceConfig;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.FrameworkModel;
 import org.junit.jupiter.api.AfterEach;
@@ -69,7 +70,7 @@ class IdentityFilterGuardTest {
     }
 
     /**
-     * 事务令牌的过滤器（设计第三期）同身份过滤器一样不能被配置去掉：启动模式不是 off 时去掉了就拒绝引用；去掉全部默认的再列回时，
+     * 事务令牌的过滤器（设计第三期）同身份过滤器一样不能被配置去掉：启动模式不是 off 时去掉了就拒绝引用或导出；去掉全部默认的再列回时，
      * 要把它一起列回。
      */
     @Test
@@ -88,6 +89,23 @@ class IdentityFilterGuardTest {
         assertThatThrownBy(() -> guard.postProcessReferConfig(identityOnly)).isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("kellenTxnTokenConsumer");
         guard.postProcessReferConfig(listedBack);
+
+        ServiceConfig<RetryProbeService> withoutProvider = service(application, "-kellenTxnTokenProvider");
+        ServiceConfig<RetryProbeService> providerIdentityOnly = service(application, "-default,kellenServiceIdentity");
+        ServiceConfig<RetryProbeService> providerListedBack = service(application, "-default,kellenServiceIdentity,kellenTxnTokenProvider");
+
+        assertThatThrownBy(() -> guard.postProcessServiceConfig(withoutProvider)).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("kellenTxnTokenProvider");
+        assertThatThrownBy(() -> guard.postProcessServiceConfig(providerIdentityOnly)).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("kellenTxnTokenProvider");
+        guard.postProcessServiceConfig(providerListedBack);
+    }
+
+    private ServiceConfig<RetryProbeService> service(ApplicationModel application, String filter) {
+        ServiceConfig<RetryProbeService> service = new ServiceConfig<>(application.newModule());
+        service.setInterface(RetryProbeService.class);
+        service.setFilter(filter);
+        return service;
     }
 
     private ReferenceConfig<RetryProbeService> reference(ApplicationModel application, String protocol) {

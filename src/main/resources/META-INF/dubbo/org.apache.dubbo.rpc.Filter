@@ -3,3 +3,4 @@ kellenUnprocessedRequest=com.kellen.config.dubbo.UnprocessedRequestFilter
 kellenServiceIdentity=com.kellen.config.dubbo.tls.ServiceIdentityFilter
 kellenServerExpectation=com.kellen.config.dubbo.tls.ServerExpectationFilter
 kellenTxnTokenConsumer=com.kellen.config.dubbo.tls.TxnTokenConsumerFilter
+kellenTxnTokenProvider=com.kellen.config.dubbo.tls.TxnTokenProviderFilter

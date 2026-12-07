@@ -1,5 +1,6 @@
 package com.kellen.security.txn;
 
+import com.kellen.security.identity.SpiffeId;
 import com.kellen.security.rpc.RpcCallerContext;
 import io.micrometer.core.instrument.Metrics;
 import org.apache.dubbo.common.URL;
@@ -7,9 +8,11 @@ import org.apache.dubbo.rpc.RpcContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.Optional;
+
 /**
- * 用户上下文判定的指标与日志：计 {@code fleet.user.context.decisions}；拒绝与“本该拒绝”各记一条 WARN，只记链路、方向、接口与原因，
- * 不记令牌与业务数据。
+ * 用户上下文判定的指标与日志：计 {@code fleet.user.context.decisions}；拒绝与“本该拒绝”各记一条 WARN，只记链路、方向、接口与原因
+ * （Dubbo 提供方另记直接调用方与 {@code txn}），不记令牌与业务数据。
  */
 public final class UserContextDecisions {
 
@@ -51,9 +54,42 @@ public final class UserContextDecisions {
         record(rpc ? "rpc" : "http", rpc ? "provider" : "resource-server", rpc ? currentInterface() : NONE, result, reason, cause);
     }
 
-    private static void record(String link, String side, String service, String result, String reason, Throwable cause) {
+    /**
+     * 记 Dubbo 提供方的一次判定（提供方过滤器用）：指标同 {@link #record(String, String, String, String, String)}
+     * （{@code link=rpc}、{@code side=provider}）；拒绝与“本该拒绝”的 WARN 另带直接调用方身份与 {@code txn}，不带令牌。
+     *
+     * @param service 接口全名
+     * @param result  {@code allowed}、{@code rejected} 或 {@code would_reject}
+     * @param reason  原因码
+     * @param caller  直接调用方（mTLS 身份），可为空
+     * @param txn     验过的令牌的 {@code txn}；没带令牌或没验过时为 {@code null}
+     * @param cause   起因，可为空；日志里只写它的类名
+     */
+    public static void recordProvider(String service, String result, String reason, Optional<SpiffeId> caller, String txn,
+                                      Throwable cause) {
+        count("rpc", "provider", service, result, reason);
+        if ("allowed".equals(result)) {
+            return;
+        }
+        String verdict = "rejected".equals(result) ? "拒绝" : "本该拒绝";
+        String who = caller.map(String::valueOf).orElse(NONE);
+        // 令牌由 user 签发，txn 仍只在是可打印 ASCII 时写进日志（防伪造日志行）
+        String loggedTxn = txn == null || !TxnTokenSession.printable(txn) ? NONE : txn;
+        if (cause == null) {
+            log.warn("用户上下文{}（rpc，provider）：接口 {}，直接调用方 {}，txn {}，原因 {}", verdict, service, who, loggedTxn, reason);
+        } else {
+            log.warn("用户上下文{}（rpc，provider）：接口 {}，直接调用方 {}，txn {}，原因 {}（{}）", verdict, service, who, loggedTxn, reason,
+                    cause.getClass().getSimpleName());
+        }
+    }
+
+    private static void count(String link, String side, String service, String result, String reason) {
         Metrics.globalRegistry.counter(METRIC, "link", link, "side", side, "service", service, "result", result, "reason", reason)
                 .increment();
+    }
+
+    private static void record(String link, String side, String service, String result, String reason, Throwable cause) {
+        count(link, side, service, result, reason);
         if ("allowed".equals(result)) {
             return;
         }
