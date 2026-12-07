@@ -1,5 +1,9 @@
 package com.kellen.security.oauth2;
 
+import com.kellen.security.txn.SignedContextCodec;
+import com.kellen.security.txn.TxnSecurityContextSource;
+import com.kellen.security.txn.TxnTokenSessions;
+import com.kellen.security.txn.UserContextModes;
 import org.springframework.beans.factory.BeanFactoryUtils;
 import org.springframework.beans.factory.ListableBeanFactory;
 import org.springframework.beans.factory.ObjectProvider;
@@ -58,6 +62,10 @@ import java.util.List;
  *     <li>业务上下文经 {@link SecurityUserCache} 取自 {@link SecurityContextRpcService}：本服务提供时用本地实现（提供方标 {@code @Primary}），
  *     否则用 {@link FleetSecurityContextDubboAutoConfiguration} 建的 Dubbo 引用；转换器在请求时才取提供方。两者都没有时启动失败
  *     （{@link FleetSecurityContextProviderFailureAnalyzer} 给出原因与做法）。</li>
+ *     <li>第三期：转换器取业务上下文用 bean 名 {@value #SECURITY_CONTEXT_SOURCE} 的 {@link SecurityContextSource}。有用户上下文模式时
+ *     缺省是 {@link TxnSecurityContextSource}（off 时照旧 resolve，其余模式凭事务令牌取 user 签的业务上下文），没有时就是 resolve；
+ *     服务自己提供这种来源（如 user 的本地来源）时缺省的不建，Dubbo 提供方过滤器按这个 bean 名注入同一个来源。事务令牌自动配置注册了
+ *     会话工厂（{@link TxnTokenSessions}）时，转换器给每个外部请求开事务令牌会话、核对入站的 {@code Txn-Token} 头。</li>
  * </ul>
  *
  * @author 孙凯伦
@@ -77,6 +85,11 @@ public class FleetResourceServerAutoConfiguration {
      * 服务没有配置 {@code spring.security.oauth2.resourceserver.jwt.audiences} 时要求的受众：网关 BFF 转给业务后端的用户令牌受众。
      */
     public static final String DEFAULT_AUDIENCE = "github-api";
+
+    /**
+     * 业务上下文来源的 bean 名：Dubbo 提供方过滤器按名注入，服务自己提供来源时也用这个名字。
+     */
+    public static final String SECURITY_CONTEXT_SOURCE = "securityContextSource";
 
     /**
      * 由 Spring Boot 按自动配置加载。
@@ -129,16 +142,38 @@ public class FleetResourceServerAutoConfiguration {
     }
 
     /**
-     * 业务上下文缓存；没有 Redis 时只用本地缓存。
+     * 业务上下文缓存；没有 Redis 时只用本地缓存。有签名业务上下文的编解码器（配了信任域）时带上它，签名的业务上下文读出时验签。
      *
      * @param redis      Redis 客户端
      * @param properties utils 资源服务器配置
+     * @param codec      签名业务上下文的编解码器
      * @return 缓存
      */
     @Bean
     @ConditionalOnMissingBean
-    public SecurityUserCache securityUserCache(ObjectProvider<StringRedisTemplate> redis, FleetOAuth2Properties properties) {
-        return new SecurityUserCache(redis.getIfAvailable(), properties.getContextCacheTtl());
+    public SecurityUserCache securityUserCache(ObjectProvider<StringRedisTemplate> redis, FleetOAuth2Properties properties,
+                                               ObjectProvider<SignedContextCodec> codec) {
+        return new SecurityUserCache(redis.getIfAvailable(), properties.getContextCacheTtl(), codec.getIfAvailable());
+    }
+
+    /**
+     * 缺省的业务上下文来源：有用户上下文模式时凭事务令牌取（{@link TxnSecurityContextSource}，off 时与 permissive 下技术故障时退回
+     * resolve），没有时 resolve。服务自己提供 {@link SecurityContextSource} 时不建。
+     *
+     * @param cache              业务上下文缓存
+     * @param contextService     业务上下文提供方（resolve）
+     * @param userContextService user 的签名业务上下文接口
+     * @param modes              用户上下文模式
+     * @return 业务上下文来源
+     */
+    @Bean(SECURITY_CONTEXT_SOURCE)
+    @ConditionalOnMissingBean(SecurityContextSource.class)
+    public SecurityContextSource securityContextSource(SecurityUserCache cache, ObjectProvider<SecurityContextRpcService> contextService,
+                                                       ObjectProvider<UserContextRpcService> userContextService,
+                                                       ObjectProvider<UserContextModes> modes) {
+        ResolveSecurityContextSource resolve = new ResolveSecurityContextSource(cache, contextService);
+        UserContextModes current = modes.getIfAvailable();
+        return current == null ? resolve : new TxnSecurityContextSource(current, cache, userContextService, resolve);
     }
 
     /**
@@ -162,16 +197,19 @@ public class FleetResourceServerAutoConfiguration {
     /**
      * 访问令牌到认证结果的转换器。
      *
-     * @param properties     utils 资源服务器配置
-     * @param cache          业务上下文缓存
-     * @param contextService 业务上下文提供方
+     * @param properties            utils 资源服务器配置
+     * @param securityContextSource 业务上下文来源
+     * @param sessions              事务令牌会话工厂（配了信任域与用户上下文模式时有）
+     * @param modes                 用户上下文模式
      * @return 转换器
      */
     @Bean
     @ConditionalOnMissingBean
-    public FleetJwtAuthenticationConverter fleetJwtAuthenticationConverter(FleetOAuth2Properties properties, SecurityUserCache cache,
-                                                                           ObjectProvider<SecurityContextRpcService> contextService) {
-        return new FleetJwtAuthenticationConverter(properties, cache, contextService);
+    public FleetJwtAuthenticationConverter fleetJwtAuthenticationConverter(FleetOAuth2Properties properties,
+                                                                           SecurityContextSource securityContextSource,
+                                                                           ObjectProvider<TxnTokenSessions> sessions,
+                                                                           ObjectProvider<UserContextModes> modes) {
+        return new FleetJwtAuthenticationConverter(properties, securityContextSource, sessions.getIfAvailable(), modes.getIfAvailable());
     }
 
     /**

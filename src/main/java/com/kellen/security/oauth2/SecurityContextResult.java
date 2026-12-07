@@ -106,6 +106,10 @@ public final class SecurityContextResult implements Serializable {
         /**
          * 令牌的 {@code sub} 与 user 服务给该用户登记的 Keycloak 用户不一致（返回 403）。只由资源服务器本地判定，提供方不返回。
          */
-        SUBJECT_MISMATCH
+        SUBJECT_MISMATCH,
+        /**
+         * 入站的事务令牌（{@code Txn-Token} 头）没通过核对（返回 403“事务令牌无效”）。只由资源服务器本地判定，不经 RPC 返回、不进缓存。
+         */
+        TXN_TOKEN_REJECTED
     }
 }

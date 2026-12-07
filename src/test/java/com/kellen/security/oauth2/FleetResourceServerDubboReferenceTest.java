@@ -81,6 +81,14 @@ class FleetResourceServerDubboReferenceTest {
     }
 
     /**
+     * 第三期：凭事务令牌取签名业务上下文的接口同样经 Dubbo 引用 user，否则不是 off 时每个请求都取不到业务上下文（503）。
+     */
+    @Test
+    void userContextReferenceIsCreatedToo() {
+        assertThat(context.getBeansOfType(UserContextRpcService.class)).hasSize(1);
+    }
+
+    /**
      * 测试应用：在资源服务器组合上加 Dubbo 自动配置，不登记本地的业务上下文实现。
      */
     @SpringBootConfiguration

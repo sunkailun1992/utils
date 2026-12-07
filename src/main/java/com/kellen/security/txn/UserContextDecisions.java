@@ -12,7 +12,8 @@ import java.util.Optional;
 
 /**
  * 用户上下文判定的指标与日志：计 {@code fleet.user.context.decisions}；拒绝与“本该拒绝”各记一条 WARN，只记链路、方向、接口与原因
- * （Dubbo 提供方另记直接调用方与 {@code txn}），不记令牌与业务数据。
+ * （Dubbo 提供方另记直接调用方与 {@code txn}，资源服务器核对入站令牌另记 {@code txn}），不记令牌与业务数据。资源服务器在认证阶段
+ * 拿不到事务令牌或业务上下文（strict 回 503）记一条 ERROR。
  */
 public final class UserContextDecisions {
 
@@ -74,13 +75,57 @@ public final class UserContextDecisions {
         String verdict = "rejected".equals(result) ? "拒绝" : "本该拒绝";
         String who = caller.map(String::valueOf).orElse(NONE);
         // 令牌由 user 签发，txn 仍只在是可打印 ASCII 时写进日志（防伪造日志行）
-        String loggedTxn = txn == null || !TxnTokenSession.printable(txn) ? NONE : txn;
+        String shown = loggedTxn(txn);
         if (cause == null) {
-            log.warn("用户上下文{}（rpc，provider）：接口 {}，直接调用方 {}，txn {}，原因 {}", verdict, service, who, loggedTxn, reason);
+            log.warn("用户上下文{}（rpc，provider）：接口 {}，直接调用方 {}，txn {}，原因 {}", verdict, service, who, shown, reason);
         } else {
-            log.warn("用户上下文{}（rpc，provider）：接口 {}，直接调用方 {}，txn {}，原因 {}（{}）", verdict, service, who, loggedTxn, reason,
+            log.warn("用户上下文{}（rpc，provider）：接口 {}，直接调用方 {}，txn {}，原因 {}（{}）", verdict, service, who, shown, reason,
                     cause.getClass().getSimpleName());
         }
+    }
+
+    /**
+     * 记资源服务器核对入站事务令牌（{@value TxnTokens#HTTP_HEADER} 头）的一次判定：指标 {@code link=http}、
+     * {@code side=resource-server}、{@code service=-}；拒绝与“本该拒绝”记一行 WARN，带原因与验过的令牌的 {@code txn}，不带令牌。
+     *
+     * @param result {@code allowed}、{@code rejected} 或 {@code would_reject}
+     * @param reason 原因码
+     * @param txn    验过的令牌的 {@code txn}；没验过时为 {@code null}
+     * @param cause  起因，可为空；日志里只写它的类名
+     */
+    public static void recordResourceServer(String result, String reason, String txn, Throwable cause) {
+        count("http", "resource-server", NONE, result, reason);
+        if ("allowed".equals(result)) {
+            return;
+        }
+        String verdict = "rejected".equals(result) ? "拒绝" : "本该拒绝";
+        if (cause == null) {
+            log.warn("用户上下文{}（http，resource-server）：txn {}，原因 {}", verdict, loggedTxn(txn), reason);
+        } else {
+            log.warn("用户上下文{}（http，resource-server）：txn {}，原因 {}（{}）", verdict, loggedTxn(txn), reason,
+                    cause.getClass().getSimpleName());
+        }
+    }
+
+    /**
+     * 记资源服务器在认证阶段拿不到事务令牌或业务上下文（strict，回 503）：计 {@code rejected}，记一行 ERROR（设计：这说明配置不一致），
+     * 只写原因、{@code txn} 与起因的类名，不写令牌与业务数据。
+     *
+     * @param reason 原因码
+     * @param txn    本请求事务令牌的 {@code txn}；还没有令牌时为 {@code null}
+     * @param cause  起因，可为空
+     */
+    public static void recordUnavailable(String reason, String txn, Throwable cause) {
+        count("http", "resource-server", NONE, "rejected", reason);
+        log.error("用户上下文拒绝（http，resource-server）：业务上下文暂不可用，txn {}，原因 {}（{}）", loggedTxn(txn), reason,
+                cause == null ? NONE : cause.getClass().getSimpleName());
+    }
+
+    /**
+     * {@code txn} 只在是可打印 ASCII 时写进日志（防伪造日志行），否则写 {@code -}。
+     */
+    private static String loggedTxn(String txn) {
+        return txn == null || !TxnTokenSession.printable(txn) ? NONE : txn;
     }
 
     private static void count(String link, String side, String service, String result, String reason) {

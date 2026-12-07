@@ -14,7 +14,8 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.security.oauth2.server.resource.authentication.BearerTokenAuthenticationToken;
 
 /**
- * 资源服务器的业务上下文来源：本服务不提供 {@link SecurityContextRpcService} 时，经 Dubbo 引用 user 服务的实现。
+ * 资源服务器的业务上下文来源：本服务不提供 {@link SecurityContextRpcService} 时，经 Dubbo 引用 user 服务的实现；不提供
+ * {@link UserContextRpcService}（第三期，凭事务令牌取签名的业务上下文）时同样引用 user 的。
  *
  * <p>启用条件与 {@link FleetResourceServerAutoConfiguration} 相同，另要求 Dubbo 已启用（{@code @EnableDubbo} 或 Dubbo 自动配置
  * 登记了引用注解处理器）；没有引用也没有本地实现时，令牌用户按不存在处理（401）。</p>
@@ -54,6 +55,20 @@ public class FleetSecurityContextDubboAutoConfiguration {
     @DubboReference(init = false, check = false, lazy = true, timeout = 3000, retries = 0,
             parameters = {"traffic.canary.enabled", "true"})
     public ReferenceBean<SecurityContextRpcService> securityContextRpcService() {
+        return new ReferenceBean<>();
+    }
+
+    /**
+     * user 服务的签名业务上下文接口（第三期）：参数与 {@link #securityContextRpcService()} 相同。user 在提供方把 {@code current}
+     * 声明为幂等后，请求发出后的连接类失败才按次数与预算重试；事务令牌由 Dubbo 消费方过滤器按线程上绑定的会话带上。
+     *
+     * @return Dubbo 引用
+     */
+    @Bean
+    @ConditionalOnMissingBean(UserContextRpcService.class)
+    @DubboReference(init = false, check = false, lazy = true, timeout = 3000, retries = 0,
+            parameters = {"traffic.canary.enabled", "true"})
+    public ReferenceBean<UserContextRpcService> userContextRpcService() {
         return new ReferenceBean<>();
     }
 }
