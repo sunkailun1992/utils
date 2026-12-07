@@ -96,6 +96,8 @@ public final class TxnTokens {
     }
 
     /**
+     * 事务令牌的签发方。
+     *
      * @param trustDomain 信任域
      * @return 签发方：user 的 SPIFFE ID，{@code spiffe://<信任域>/user}
      * @throws IllegalArgumentException 信任域不合法
@@ -105,6 +107,8 @@ public final class TxnTokens {
     }
 
     /**
+     * 令牌带的范围是否满足要求。
+     *
      * @param granted  令牌带的范围
      * @param required 要求的范围
      * @return 带了要求的范围；{@value #SCOPE_RPC} 包含 {@value #SCOPE_CONTEXT}
@@ -114,6 +118,8 @@ public final class TxnTokens {
     }
 
     /**
+     * 签名钥在公钥集合与令牌头部里的标识。
+     *
      * @param keyName Transit 钥名
      * @param version 钥的版本（从 1 起）
      * @return 公钥集合与令牌头部里的 {@code kid}：{@code <钥名>.v<版本>}

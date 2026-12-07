@@ -41,6 +41,8 @@ public final class SignedContextCodec {
     private final Clock clock;
 
     /**
+     * 用 user 发布的公钥集合核对业务上下文。
+     *
      * @param keys        user 发布的公钥集合
      * @param trustDomain 信任域
      * @param clock       时钟
@@ -53,6 +55,8 @@ public final class SignedContextCodec {
     }
 
     /**
+     * 签一份业务上下文。
+     *
      * @param user     业务上下文
      * @param issuedAt 签发时刻
      * @param lifetime 寿命
@@ -85,6 +89,8 @@ public final class SignedContextCodec {
     }
 
     /**
+     * 核对并取出业务上下文；任何一项不对都返回空，不抛出。
+     *
      * @param jws                  紧凑序列化的 JWS
      * @param expectedUserId       期望的用户 ID
      * @param expectedTenantOrNull 期望的租户 ID；为空时不核租户

@@ -41,6 +41,8 @@ public final class TxnTokenVerifier {
     private final Clock clock;
 
     /**
+     * 用 user 发布的公钥集合验证本信任域的事务令牌。
+     *
      * @param keys        user 发布的公钥集合
      * @param trustDomain 信任域（令牌的受众；签发方是这个信任域里的 user）
      * @param clock       时钟
@@ -53,6 +55,8 @@ public final class TxnTokenVerifier {
     }
 
     /**
+     * 按类说明的顺序验证一张令牌。
+     *
      * @param compact 令牌原文
      * @return 验证通过的令牌
      * @throws TxnTokenRejectedException 没通过，原因码见类说明

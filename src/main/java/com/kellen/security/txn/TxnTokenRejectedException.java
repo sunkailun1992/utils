@@ -38,9 +38,12 @@ public final class TxnTokenRejectedException extends RuntimeException {
     /** 缺必需的声明。 */
     public static final String MISSING_CLAIM = "missing_claim";
 
+    /** 原因码。 */
     private final String reason;
 
     /**
+     * 用原因码建异常。
+     *
      * @param reason 原因码
      */
     public TxnTokenRejectedException(String reason) {
@@ -48,6 +51,8 @@ public final class TxnTokenRejectedException extends RuntimeException {
     }
 
     /**
+     * 用原因码与技术原因建异常。
+     *
      * @param reason 原因码
      * @param cause  技术原因（不能带令牌内容）
      */
@@ -57,6 +62,8 @@ public final class TxnTokenRejectedException extends RuntimeException {
     }
 
     /**
+     * 没通过验证的原因。
+     *
      * @return 原因码
      */
     public String reason() {
