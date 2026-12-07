@@ -295,6 +295,13 @@ class OpenBaoTerraformTests(unittest.TestCase):
             self.assertEqual(attr(block, 'token_policies'), '["${each.key}-sign"]')
         policy = tf_block('vault_policy', 'sign')
         self.assertIn('path \\"pki/sign/${each.key}\\" { capabilities = [\\"update\\"] }', policy.replace('\\\\', '\\'))
+        self.assertEqual(attr(policy, 'name'), '"${each.key}-sign"')
+        # 第三期：证书认证的角色按服务各一条（策略 <服务>-sign），另有且只有一条 user-tts（只签事务令牌、读公钥）
+        source = tf_source()
+        self.assertEqual(sorted(re.findall(r'resource\s+"vault_cert_auth_backend_role"\s+"([^"]+)"', source)), ['service', 'user_tts'])
+        self.assertEqual(attr(tf_block('vault_cert_auth_backend_role', 'user_tts'), 'name'), '"user-tts"')
+        self.assertEqual(sorted(re.findall(r'resource\s+"vault_policy"\s+"(user_tts)"', source)), ['user_tts'])
+        self.assertEqual(attr(tf_block('vault_policy', 'user_tts'), 'name'), '"user-tts"')
 
     def test_agent_workloads_and_dev_tools_have_their_own_narrow_roles(self):
         """第二期：rag-engine、prometheus 的 Agent 只能 issue 自己的证书；dev-tools 只能 sign 自己的 CSR；用途按工作负载收窄，不许 IP SAN。"""
@@ -348,6 +355,72 @@ class OpenBaoTerraformTests(unittest.TestCase):
         self.assertNotRegex(source, r'(?i)(secret_id|client_secret|token)\s*=\s*"[^"$]{8,}"')
         for name in ('oidc_client_secret',):
             self.assertRegex(source, r'variable "' + name + r'"\s*\{[^}]*sensitive\s*=\s*true')
+
+
+
+def local_value(name) -> str:
+    """locals.tf 里某个本地值的字面量（只认字符串）。"""
+    match = re.search(r'(?m)^\s*' + name + r'\s*=\s*"([^"]*)"\s*$', stanza(tf_source(), 'locals'))
+    if not match:
+        raise AssertionError('locals 里没有字符串 ' + name)
+    return match.group(1)
+
+
+def policy_paths(block) -> dict:
+    """策略正文（heredoc）里的 path 与 capabilities，本地值按 locals.tf 代入。"""
+    body = re.search(r'<<-?EOT\n(.*?)\n\s*EOT', block, re.S)
+    if not body:
+        raise AssertionError('策略不是 heredoc')
+    text = body.group(1).replace('${local.txn_signing_key}', local_value('txn_signing_key'))
+    paths = {}
+    for path, caps in re.findall(r'path\s+"([^"]+)"\s*\{\s*capabilities\s*=\s*\[([^\]]*)\]\s*\}', text):
+        paths[path] = [c.strip().strip('"') for c in caps.split(',') if c.strip()]
+    if len(re.findall(r'\bpath\s+"', text)) != len(paths):
+        raise AssertionError('有 path 没按“path {capabilities = [...]}”写，或重复')
+    return paths
+
+
+class TxnTokenSigningTests(unittest.TestCase):
+    """第三期（计划取舍 3、4）：事务令牌的签名钥在 Transit 里，ecdsa-p256、不可导出、不许删、每周自动轮换；
+    user 用单独的证书认证角色 user-tts 登录，令牌 15 分钟、最长 1 小时，只能用这把钥签名与读公钥。"""
+
+    def test_txn_signing_key_is_ecdsa_p256_not_exportable_and_rotates_weekly(self):
+        mount = tf_block('vault_mount', 'transit')
+        self.assertEqual(attr(mount, 'path'), '"transit"')
+        self.assertEqual(attr(mount, 'type'), '"transit"')
+        key = tf_block('vault_transit_secret_backend_key', 'txn_token')
+        self.assertEqual(attr(key, 'backend'), 'vault_mount.transit.path')
+        self.assertEqual(attr(key, 'name'), 'local.txn_signing_key')
+        self.assertEqual(local_value('txn_signing_key'), 'fleet-txn-token')
+        self.assertEqual(attr(key, 'type'), '"ecdsa-p256"')
+        self.assertEqual(attr(key, 'exportable'), 'false')
+        self.assertEqual(attr(key, 'deletion_allowed'), 'false')
+        # 168 小时，OpenBao 每小时检查一次是否到期
+        self.assertEqual(attr(key, 'auto_rotate_period'), '604800')
+        self.assertNotRegex(key, r'allow_plaintext_backup\s*=\s*true')
+        # 钥只在这个挂载里：同 pki 挂载，不许 Terraform 删掉重建
+        self.assertRegex(mount, r'lifecycle\s*\{\s*prevent_destroy\s*=\s*true\s*\}')
+
+    def test_user_tts_policy_only_signs_and_reads_the_txn_key(self):
+        policy = tf_block('vault_policy', 'user_tts')
+        self.assertEqual(attr(policy, 'name'), '"user-tts"')
+        paths = policy_paths(policy)
+        self.assertEqual(paths, {
+            'transit/sign/fleet-txn-token': ['update'],
+            'transit/keys/fleet-txn-token': ['read'],
+        })
+        for path in paths:
+            self.assertNotRegex(path, r'[*+]')
+
+    def test_user_tts_role_accepts_only_the_user_identity(self):
+        role = tf_block('vault_cert_auth_backend_role', 'user_tts')
+        self.assertEqual(attr(role, 'backend'), 'vault_auth_backend.cert.path')
+        self.assertEqual(attr(role, 'name'), '"user-tts"')
+        self.assertEqual(attr(role, 'certificate'), 'file(var.root_ca_pem_file)')
+        self.assertEqual(attr(role, 'allowed_uri_sans'), '["spiffe://${local.trust_domain}/user"]')
+        self.assertEqual(attr(role, 'token_policies'), '["user-tts"]')
+        self.assertEqual(attr(role, 'token_ttl'), '900')
+        self.assertEqual(attr(role, 'token_max_ttl'), '3600')
 
 
 if __name__ == '__main__':

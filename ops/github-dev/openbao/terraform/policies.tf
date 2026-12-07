@@ -24,6 +24,19 @@ resource "vault_policy" "tool_sign" {
   policy   = "path \"pki/sign/${each.key}\" { capabilities = [\"update\"] }"
 }
 
+# 第三期：user 以证书认证角色 user-tts 登录后，只能用事务令牌的钥签名、读它各版本的公钥；不能 rotate，不能碰别的钥。
+resource "vault_policy" "user_tts" {
+  name   = "user-tts"
+  policy = <<-EOT
+    path "transit/sign/${local.txn_signing_key}" {
+      capabilities = ["update"]
+    }
+    path "transit/keys/${local.txn_signing_key}" {
+      capabilities = ["read"]
+    }
+  EOT
+}
+
 resource "vault_policy" "admin" {
   name   = "admin"
   policy = <<-EOT

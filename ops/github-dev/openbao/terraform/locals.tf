@@ -13,4 +13,6 @@ locals {
   }
   # 第二期：本机开发工具（curl、全链路验证脚本）的客户端身份，只在 dev 的白名单里；本机生成私钥、用 AppRole 签 CSR
   tools = ["dev-tools"]
+  # 第三期：user 签事务令牌用的 Transit 钥（transit.tf 建钥，policies.tf 的 user-tts 策略只许用它签名与读公钥）
+  txn_signing_key = "fleet-txn-token"
 }

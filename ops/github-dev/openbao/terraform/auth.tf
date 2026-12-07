@@ -19,6 +19,18 @@ resource "vault_cert_auth_backend_role" "service" {
   token_policies   = ["${each.key}-sign"]
 }
 
+# 第三期（计划取舍 4）：user 的令牌服务另用一个角色登录，不给续期用的 user 角色加权限（那个角色的令牌只活 5 分钟、只能签自己的证书）。
+# 同样只认 user 的身份；令牌 15 分钟、最长 1 小时，由 Spring Vault 的会话管理器到期前续期、续不上重新登录。
+resource "vault_cert_auth_backend_role" "user_tts" {
+  backend          = vault_auth_backend.cert.path
+  name             = "user-tts"
+  certificate      = file(var.root_ca_pem_file)
+  allowed_uri_sans = ["spiffe://${local.trust_domain}/user"]
+  token_ttl        = 900
+  token_max_ttl    = 3600
+  token_policies   = ["user-tts"]
+}
+
 resource "vault_auth_backend" "approle" {
   type        = "approle"
   path        = "approle"
