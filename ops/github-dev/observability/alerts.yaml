@@ -49,3 +49,9 @@ groups:
           severity: warning
         annotations:
           summary: "图扩展P95超过0.4秒预算"
+      - alert: FleetTransitSignFailures
+        expr: increase(fleet_identity_transit_sign_seconds_count{result="failure"}[5m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "user签事务令牌时OpenBao Transit签名失败，外部请求取不到事务令牌"

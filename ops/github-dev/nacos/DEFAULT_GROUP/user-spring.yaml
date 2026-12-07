@@ -1,6 +1,6 @@
 # 配置分类：服务配置
 # dataId：user-spring.yaml | group：DEFAULT_GROUP | namespace：github-dev
-# 用途：用户服务主/灰度数据源、Keycloak 资源服务器与管理客户端。
+# 用途：用户服务主/灰度数据源、Keycloak 资源服务器与管理客户端、事务令牌服务。
 # 导入服务：user。
 # 维护：本轮迁移个人 PostgreSQL 数据源；其它业务值和顺序保持，凭据只在私有配置。
 
@@ -97,3 +97,39 @@ fleet:
       issuer-uri: ${custom.keycloak-issuer-uri}
       # 取管理令牌的客户端注册 ID（spring.security.oauth2.client.registration 下同名项）。
       client-registration-id: keycloak-admin
+  # 安全相关（utils 2.2.5 起）。
+  security:
+    # OAuth2 资源服务器（utils 的 FleetOAuth2Properties）。
+    oauth2:
+      # 不需要访问令牌的路径（Spring PathPattern）：写了就整体替换缺省值，所以连同缺省的四项写全；
+      # /internal/tts/** 是令牌服务的两个端点，靠策略表的 user-tts 路由（mTLS）与端点自己的调用方认证保护（verify_configuration.py 核对）。
+      permit-paths: ["/actuator/health/**", "/v3/api-docs/**", "/swagger-ui/**", "/error", "/internal/tts/**"]
+    # 事务令牌服务：给登记的服务签发事务令牌，说明见 utils 的 docs/ai-coding/AUTH_SPEC.md「用户上下文令牌」。
+    tts:
+      # 事务令牌寿命。
+      token-lifetime: 300s
+      # 签名走 OpenBao Transit 用的证书认证角色（策略 user-tts：只许用签名钥签名、读公钥）。
+      openbao-role: user-tts
+      # 签名钥：OpenBao Transit 里的 ecdsa-p256 钥，不可导出。
+      signing-key:
+        # 钥名。
+        name: fleet-txn-token
+        # 轮换后新版本先在公钥集合里发布这么久再用来签名，验证方的公钥缓存来得及刷新。
+        publish-lead: 10m
+      # 调用方登记表：键是服务名（mTLS 身份）；audiences 是它的资源服务器认的访问令牌受众（主体令牌须是其一），scopes 是能申请的范围。
+      # 按策略表推出：是某个 fleet.rpc 接口的调用方就登记 fleet.rpc，只取业务上下文的登记 fleet.context（verify_configuration.py 核对）。
+      requesters:
+        # ai：调 rag 检索，并经 Txn-Token 头把令牌带给 ai-agent。
+        ai: {audiences: [github-api], scopes: [fleet.rpc]}
+        # ai-agent：调 ai-memory 记忆检索（ai 转来的请求沿用 ai 的令牌）。
+        ai-agent: {audiences: [github-ai-agent], scopes: [fleet.rpc]}
+        # message：调 user 的用户查询。
+        message: {audiences: [github-api], scopes: [fleet.rpc]}
+        # ai-memory：只取自己的业务上下文。
+        ai-memory: {audiences: [github-api], scopes: [fleet.context]}
+        # mcp：只取自己的业务上下文。
+        mcp: {audiences: [github-mcp], scopes: [fleet.context]}
+        # rag：只取自己的业务上下文。
+        rag: {audiences: [github-api], scopes: [fleet.context]}
+        # report：只取自己的业务上下文。
+        report: {audiences: [github-api], scopes: [fleet.context]}

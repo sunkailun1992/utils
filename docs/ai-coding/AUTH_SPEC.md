@@ -1,12 +1,12 @@
 # 认证规范（Keycloak + OAuth2 资源服务器）
 
-> 涉及登录、访问令牌、接口鉴权、服务间调用身份、令牌交换或 Keycloak 配置时必读。安全通则见 [安全编码规范](SECURITY_CODING_SPEC.md)，Nacos 配置注释遵循 [Nacos 注释与归类规范](NACOS_COMMENT_SPEC.md)。
+> 涉及登录、访问令牌、接口鉴权、服务间调用身份、用户上下文（事务令牌）、令牌交换或 Keycloak 配置时必读。安全通则见 [安全编码规范](SECURITY_CODING_SPEC.md)，Nacos 配置注释遵循 [Nacos 注释与归类规范](NACOS_COMMENT_SPEC.md)。
 
 ## 定位
 
 - 第5阶段（2026-11-20/21）起，个人 GitHub 的身份只由 NAS 上的 Keycloak 26.8.2 签发（域 `github-dev`，HTTPS，证书由 mkcert 签发）。域、客户端与作用域由 [Terraform](../../ops/github-dev/keycloak/terraform/README.md) 管理。
 - 浏览器经网关 BFF 登录（授权码 + PKCE，会话在网关，前端不持有令牌）；网关把访问令牌转给后端。后端服务都是 OAuth2 资源服务器，只认 Keycloak 签发、受众正确的 RS256 访问令牌。
-- 访问令牌只证明身份（声明 `user_id`）。租户、部门、数据权限、权限码、角色与是否停用以 user 服务为准，由资源服务器按请求经 `SecurityContextRpcService` 加载。
+- 访问令牌只证明身份（声明 `user_id`）。租户、部门、数据权限、权限码、角色与是否停用以 user 服务为准，由资源服务器按请求经 `SecurityContextRpcService` 加载；用户上下文模式不是 off 时，改为凭事务令牌经 `UserContextRpcService` 取 user 签名的业务上下文（2.2.5 起，见「用户上下文令牌」）。
 - 自签 HS256 令牌（jjwt）、网关透传身份头、HMAC 服务签名与共享密钥都已删除，不留兼容层。
 - 依据：RFC 6749/6750（OAuth2 与 Bearer 令牌）、RFC 7636（PKCE）、RFC 8693（令牌交换）、RFC 9068（JWT 访问令牌）、RFC 8725（JWT 最佳实践）、RFC 9700（OAuth 安全最佳实践）、IETF 浏览器应用 BFF 草案、OWASP 身份传播；实现只用 Spring Security 与 Spring Boot 的标准组件和扩展点。
 
@@ -59,9 +59,11 @@ fleet:
 | ai → ai-agent | RFC 8693 令牌交换 | 用户令牌换成受众 `github-ai-agent`、`azp=github-ai`、同一 `user_id` 的令牌；ai-agent 用 `required-azp` 只收它 |
 | rag → RAG 引擎 | 客户端凭证 | `github-rag`，受众 `github-rag-engine` |
 | Prometheus → RAG 引擎 `/metrics` | 客户端凭证 | `github-prometheus`，只用于抓指标 |
+| 资源服务器 → user 令牌服务 | mTLS 客户端认证（RFC 8705）加 RFC 8693 令牌交换 | 访问令牌换事务令牌，2.2.5 起，见「用户上下文令牌」 |
+| 调要求用户上下文的 Dubbo 接口 | 事务令牌（附件 `txn-token`） | 用户上下文模式不是 off 时，2.2.5 起 |
 
-- Dubbo 调用不带认证对象（2.1.2 起）：Dubbo 3.3.7 自带的 Spring Security 集成会把调用方的认证对象（含访问令牌原文）序列化进附件 `security_authentication_context` 转给提供方；utils 的 `SecurityPropagationExclusion` 给所有引用与服务排除这套过滤器，本服务不再产生、也不再解析这个附件，令牌不离开收到它的服务（RFC 9700 §2.3、§4.9.3）。滚动升级期间有一处例外：Dubbo 调用端默认把入站附件全部带给下一跳（`ConsumerContextFilter`），上游仍是 2.1.1 时，本服务在处理它的请求时再调下游会把附件原样转出；8 个服务一起升到 2.1.2 后没有产生方。提供方要知道是哪个用户，按接口参数里的 `userId` 用 `resolve(userId)` 取业务上下文；要以用户身份调别的服务的 HTTP 接口，走上表的令牌交换。见 `RPC_API_CODING_SPEC.md`「Dubbo 调用不带认证对象」。
-- Dubbo 调用的服务身份（是哪个服务在调）与用户上下文校验另起设计，本规范暂不规定。
+- Dubbo 调用不带认证对象（2.1.2 起）：Dubbo 3.3.7 自带的 Spring Security 集成会把调用方的认证对象（含访问令牌原文）序列化进附件 `security_authentication_context` 转给提供方；utils 的 `SecurityPropagationExclusion` 给所有引用与服务排除这套过滤器，本服务不再产生、也不再解析这个附件，令牌不离开收到它的服务（RFC 9700 §2.3、§4.9.3）。滚动升级期间有一处例外：Dubbo 调用端默认把入站附件全部带给下一跳（`ConsumerContextFilter`），上游仍是 2.1.1 时，本服务在处理它的请求时再调下游会把附件原样转出；8 个服务一起升到 2.1.2 后没有产生方。提供方要知道是哪个用户：接口在策略表里标了 `user-context: required` 的，用户上下文模式不是 off 时由提供方过滤器按调用带来的事务令牌建立用户上下文（2.2.5 起，见「用户上下文令牌」）；其余接口与 off 模式下，按接口参数里的 `userId` 用 `resolve(userId)` 取业务上下文。要以用户身份调别的服务的 HTTP 接口，走上表的令牌交换。见 `RPC_API_CODING_SPEC.md`「Dubbo 调用不带认证对象」。
+- 是哪个服务在调，见「服务身份（2.1.3 起）」；替哪个用户在调，见「用户上下文令牌（2.2.5 起）」。
 
 服务配了 `spring.security.oauth2.client.registration.*` 就自动接入出站（`FleetOAuth2ClientAutoConfiguration`）：
 
@@ -130,6 +132,44 @@ fleet:
 - 回滚：Nacos 把 `http.mode` 改回 `permissive` 立即生效；要回到明文，改成 `off` 并把各服务、网关、Prometheus、引擎一起重启回明文。
 - 已知边界：不设连接最长寿命，换证书与收紧模式只对新连接生效；strict 下没证书的连接也能完成握手，再由应用层回 403。
 
+## 用户上下文令牌（2.2.5 起）
+
+服务身份第三期：提供方凭 user 签发的事务令牌知道“替哪个用户、在哪个租户办事”，不再信任接口参数或附件里的用户与租户。做法照 IETF OAuth 事务令牌草案（draft-ietf-oauth-transaction-tokens-11）：外部请求进入 fleet 后，资源服务器在用到时以访问令牌向 user 的令牌服务换一张短寿命的事务令牌，同一请求里往下的调用都带这一张（Dubbo 附件 `txn-token`；ai 调 ai-agent 的 HTTP 接口带 `Txn-Token` 头）。令牌不含权限码与角色，提供方按令牌里的用户与租户自己取业务上下文。依据另有 RFC 8693（令牌交换）、RFC 8705 §2.1（mTLS 客户端认证）、RFC 8725（JWT 最佳实践，§3.11 显式类型）、RFC 7518（ES256）。
+
+- 令牌：JWS，`typ` 为 `txntoken+jwt`，只用 ES256，`kid` 为 `fleet-txn-token.v<N>`；`iss` 为 `spiffe://<信任域>/user`，`aud` 为信任域，寿命 300 秒。声明有 `txn`（随机 UUID，日志只记它）、`sub`（`user_id`）、`scope`（`fleet.rpc` 或 `fleet.context`，前者包含后者）、`req_wl`（申请方的 SPIFFE ID）、`tctx`（`tenant_id`、`idp_sub`）、`rctx`（`req_ip`、`authn`、`transport`，只作记录）。不放权限码、角色、数据范围，也不放访问令牌。声明名与类型集中在 `TxnTokens`。
+- 令牌服务（user）：令牌端点 `POST /internal/tts/token`（表单，RFC 8693 令牌交换，`requested_token_type` 为 `urn:ietf:params:oauth:token-type:txn_token`），公钥集合 `GET /internal/tts/jwks`。两个路径只在内部 mTLS 端口上，不要访问令牌（user 的 `permit-paths` 加 `/internal/tts/**`），由 HTTP 策略的路由 `user-tts` 与端点自己的调用方认证保护：`client_id` 必须在登记表 `fleet.security.tts.requesters` 里，且 `spiffe://<信任域>/<client_id>` 等于 TLS 握手验过的对端身份，否则回 401 `invalid_client`。其余错误回 400（`unsupported_grant_type`、`invalid_request`、`invalid_target`、`invalid_scope`），`error_description` 只放 ASCII 原因码；Transit 不可用回 503；响应都带 `Cache-Control: no-store`。签名钥是 OpenBao Transit 里的 `fleet-txn-token`（`ecdsa-p256`，不可导出），user 以证书认证角色 `user-tts` 登录，只能签名与读公钥。
+- 一个外部请求至多一张：资源服务器认证时给请求开会话（`TxnTokenSession`，经 `TxnTokenBinding` 绑在处理请求的线程上），第一次用到才申请，之后本请求内都用这一张，并发的首次使用也只申请一次。申请按外部请求的灰度选 user，选不到不回落。会话随请求结束丢弃，不跨请求复用；令牌只在本请求的内存里。
+- 接入：
+  - 提供方：在 Nacos 策略表 `fleet.security.rpc.services` 的接口行写 `user-context: required`。可选 `scope`：不写为 `fleet.rpc`，业务上下文接口写 `fleet.context`。可选 `methods.<方法名>.authority`：调用这个方法的用户必须有的权限码；没列的方法只要有效的事务令牌。写法见 `RPC_API_CODING_SPEC.md`「要求用户上下文的接口」。
+  - 申请方：凡是某个 `required` 行的调用方，都要在 user 的 `fleet.security.tts.requesters` 登记，并加进路由 `user-tts` 的 `callers`。登记的受众要在本服务资源服务器的 `audiences` 里；范围按策略表推出：是任一 `fleet.rpc` 行的调用方就登记 `fleet.rpc`，否则登记 `fleet.context`。`verify_configuration.py` 核对这几处一致。
+  - 服务升到 utils 2.2.5 即可，不用改代码：消费方与提供方过滤器、`UserContextRpcService` 的 Dubbo 引用、资源服务器的会话与业务上下文来源都由自动配置提供。服务自己提供业务上下文来源时，bean 名必须是 `securityContextSource`（提供方过滤器按这个名字注入）。
+- 模式：`fleet.security.user-context.mode`（Nacos `FLEET_SECURITY/fleet-security-policy.yaml`，`off` 要加引号）。三档经 Nacos 实时互切，不按启动锁定（只在应用层，不涉及端口与握手）。不是 `off` 时，同一次配置快照里 RPC 与 HTTP 的实际模式都必须是 `strict`：不满足时这次推送不采纳、保持原值并记 ERROR；启动时不满足就启动失败，失败分析“用户上下文模式不能采纳”写明三个模式。
+
+  | 模式 | 资源服务器 | Dubbo 消费方 | Dubbo 提供方 |
+  |---|---|---|---|
+  | `off` | 照旧用 `resolve` 取业务上下文，不申请事务令牌 | 不带 `txn-token` | 不读不验，附件照样删掉 |
+  | `permissive` | 凭事务令牌取签名的业务上下文；技术故障退回 `resolve` 并记 `would_reject`；令牌服务明确拒绝照常回 403 | 要求用户上下文的接口带 `txn-token`；拿不到照常调用，记 `would_reject` | 带了就验，验过就建立用户上下文；没带或验不过记 `would_reject`，不建用户上下文，照常执行 |
+  | `strict` | 同上，但技术故障不退回，回 503 | 拿不到令牌就不发请求 | 没带、验不过、租户不符、权限码缺失都拒绝 |
+
+- 判定：
+  - 资源服务器（`TxnTokenSessions`，认证转换器在取业务上下文之前调用）：本服务是申请方才开会话。请求带 `Txn-Token` 头（网关剥掉外部请求的这个头，只有信任域内的调用方能带）时，验签并核对：范围含 `fleet.rpc`、`sub` 等于访问令牌的 `user_id`、`tctx.idp_sub` 等于访问令牌的 `sub`、有租户头时租户头等于 `tctx.tenant_id`。都通过就沿用这张，不再申请。不通过时 strict 回 403“事务令牌无效”（`SecurityContextResult.Status.TXN_TOKEN_REJECTED`），permissive 记 `would_reject` 后自己申请。同一请求带了不止一个这种头、或头是空白，按 `malformed`；公钥集合暂不可用是技术故障，strict 回 503。
+  - 业务上下文（缺省来源 `TxnSecurityContextSource`）：凭令牌调 `UserContextRpcService#current()`，user 用同一把 Transit 钥签结果（`typ` 为 `fleet-ctx+jwt`，寿命 5 分钟，与事务令牌互不接受）。缓存只存签名的形式（Redis 前缀 `fleet:security:sctx:`；版本键与旧格式共用，`bumpVersion` 一起作废），读出时验签；Redis 不可用或副本验不过就重新取，不当成用户被拒。不带租户头的请求缓存键尾是 `_`，读出只核用户。令牌服务明确拒绝（停用、租户不可访问等）时，两档都按原有的 403 文案返回，不退回。
+  - Dubbo 消费方（`TxnTokenConsumerFilter`）：先删掉调用上残留的 `txn-token` 附件（不分大小写）；接口标了 `required` 才写附件、才触发申请。拿不到时记 `missing_token`（线程上没有会话，例如定时任务、消息消费里的调用）或 `acquisition_failed`。
+  - Dubbo 提供方（`TxnTokenProviderFilter`，过滤器名 `kellenTxnTokenProvider`）：读出附件后从调用与服务端附件里删掉，业务代码读不到令牌，也不往下游转。接口标了 `required` 才核对，依次是：带了令牌（`missing_token`）；验签；范围满足这一行（`insufficient_scope`）；只有 `fleet.context` 的令牌只能由申请方自己用（`req_wl` 须等于直接调用方，否则 `requester_mismatch`）；附件写入的租户与令牌一致（`tenant_mismatch`）；按令牌的用户与租户取业务上下文（`context_denied`、`context_unavailable`）；方法要求的权限码（`missing_authority`）。都通过就绑定 `TxnTokenContext`、写 `UserContextHolder`，`TenantContextHolder` 写令牌租户，调用结束恢复原值。strict 下不通过抛 `RpcException`（`FORBIDDEN_EXCEPTION`），业务方法不执行。
+  - 业务核对：业务代码按令牌再核参数（例如 user 的 `getUserById` 核参数租户等于令牌租户）用 `UserContextGuard#check`：off 不做，permissive 记 `would_reject` 后照常往下，strict 抛 `UserContextRejectedException`。
+  - 验证（`TxnTokenVerifier`）逐项核对，原因码依次是 `malformed`、`bad_type`、`bad_algorithm`、`unknown_key`（不认识的 `kid` 先重取一次公钥集合，重取有频率上限）、`keys_unavailable`、`bad_signature`、`wrong_issuer`、`wrong_audience`、`expired`、`issued_in_future`（各留 60 秒偏差）、`missing_claim`。公钥集合经内部 HTTP 客户端从稳定的 user 取，不看请求的灰度。
+- 排查：
+  - 判定看 `fleet.user.context.decisions{link, side, service, result, reason}`：`side` 是 `resource-server`、`consumer` 或 `provider`，`result` 是 `allowed`、`rejected` 或 `would_reject`（消费方放行不计）。拒绝与“本该拒绝”各记一条 WARN（接口、直接调用方、原因与 `txn`，不记令牌）；资源服务器在认证阶段拿不到令牌或业务上下文（strict 回 503）记一条 ERROR，带起因的类名。
+  - 申请看 `fleet.txn.token.acquisitions{result}`：`issued`、`denied`（令牌服务回 400、401：多半是登记表或路由 `user-tts` 漏了这个服务，或受众不对）、`unavailable`。公钥集合看 `fleet.txn.jwks.fetches{result}`。user 一侧看 `fleet.tts.tokens{requester, result, reason}`、`fleet.tts.signing.key.active.version` 与 `fleet.identity.transit.sign{result}`（失败触发告警 `FleetTransitSignFailures`）。
+  - 启动失败“用户上下文模式不能采纳”：Nacos 里 `rpc.mode` 或 `http.mode` 不是 strict，或者这个 JVM 启动时某条链路是 off。
+  - 提供方把所有调用都记成 `context_unavailable`：查服务自己的业务上下文来源是不是用了 bean 名 `securityContextSource`。
+- 回滚：Nacos 把 `user-context.mode` 改回上一档，实时生效；或者各服务退回上一版本，Transit 钥与 OpenBao 策略留着，不影响旧版本。策略表删掉旧的 `SecurityContextRpcService` 那一行之后，要回到 `off` 得先把它加回。
+- 已知边界：
+  - 事务令牌是持有者令牌，5 分钟寿命内可被重放。它只在内部 mTLS 连接与本请求的内存里流转；只有 `fleet.context` 的令牌另限定只能由申请方自己用。
+  - 每签一张事务令牌都要调一次 OpenBao Transit（签名的业务上下文也是；资源服务器缓存签名的形式，减少调用）。
+  - OpenBao 是单节点，不可达时签不出新令牌：strict 下新的外部请求回 503，permissive 下退回 `resolve`；告警 `FleetTransitSignFailures`。
+  - Transit 钥每周自动轮换（`auto_rotate_period` 为 7 天），版本每周加一。不提高 `min_decryption_version`、不 `trim`，读钥接口的响应随之变长。新版本先发布进公钥集合，满 `publish-lead`（10 分钟）才用来签名。
+
 ## Keycloak 侧约定
 
 - 客户端与受众命名 `github-<服务>`；网关客户端 `github-gateway` 是机密客户端，只开授权码，PKCE S256 必填。
@@ -138,7 +178,8 @@ fleet:
 
 ## 禁止事项
 
-- 不自签令牌，不信任任何 HTTP 头传来的身份、角色、权限或租户。
+- 不自签令牌，不信任任何 HTTP 头传来的身份、角色、权限或租户。唯一的例外是 user 的令牌服务：它用 OpenBao Transit 里不可导出的钥签事务令牌与业务上下文。`Txn-Token` 头验签并与访问令牌逐项核对后才用，网关剥掉外部请求带的这个头（见「用户上下文令牌」）。
+- 事务令牌只在本请求的内存里，不进 Redis、日志（只记 `txn`）、Nacos、Git，也不放进接口参数；访问令牌只发给令牌端点，不进任何 Dubbo 附件。
 - 不为任何客户端开直接授权（密码模式，RFC 9700 要求不再使用）或隐式模式；测试也走授权码 + PKCE。
 - 不把令牌、客户端密钥写进日志、URL 查询串、异常信息、Git、Wiki 或 Nacos 明文。
 - 不在没有令牌时调用下游，不把 `jws-algorithms` 放宽到 RS256 以外，不给出站 provider 配 issuer-uri。
@@ -147,6 +188,7 @@ fleet:
 ## 测试
 
 - 单元测试：测试夹具 `com.kellen.security.oauth2.test.FakeIssuer`（本机回环随机端口提供 OIDC 发现文档与公钥集、签发 RS256 令牌，2.0.8 起取代 utils 自己的 `TestKeycloak` 与各服务复制的 `FakeIssuer`）配 `MockMvc` 或真实 HTTP，走 Spring Boot 真实的 issuer 发现；业务上下文用 `StubSecurityContextRpcService`。
+- 事务令牌（2.2.5 起）：测试夹具 `com.kellen.security.txn.test.TestTxnTokens` 在测试运行时生成 P-256 钥，按设计的缺省声明签令牌，`rotate()` 加新版本；Transit 用 fleet-identity 测试夹具里的 `com.kellen.security.identity.openbao.FakeTransit`。私钥不提交进仓库。
 - 消费者用测试夹具：`testImplementation "com:utils:${utilsVersion}:test-fixtures"`（Gradle `java-test-fixtures`，utils 不发 `.module`，按分类器依赖），不再在服务里复制签发方替身。
 - CI 集成测试：`KeycloakContainerIT` 用 Testcontainers 起 Keycloak 26.8.2，导入 `src/test/resources/keycloak/github-dev-realm.json`，验证真实登录、受众拒绝与令牌交换；本机没有 Docker 时跳过。
 - 真库测试：`KeycloakLiveTest` 对 NAS 的 `github-dev` 域跑同样三条，只在设置了 `FLEET_KC_TEST_ISSUER` 时运行。测试用户与私有 env 由本机工具 `~/.config/kellen-github/tools/kc_test_user.py ensure` 建立；运行方法：

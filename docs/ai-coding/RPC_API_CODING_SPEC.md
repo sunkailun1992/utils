@@ -28,16 +28,44 @@
 - 调用方的 Spring Security 认证对象（含访问令牌原文）不随 Dubbo 调用传递。dubbo-3.3.7.jar 自带的 Spring Security 集成（包 `org.apache.dubbo.spring.security`）只要类路径上有 Spring Security 与 Jackson 2 就自动生效、没有开关；utils 的 Dubbo `ConfigPostProcessor` 扩展 `SecurityPropagationExclusion` 在每个引用的 `filter` 末尾追加 `-authenticationPrepare,-contextHolderParametersSelectedTransfer`，在每个服务的 `filter` 末尾追加 `-authenticationResolver,-authenticationExceptionTranslator`，引用、服务和 `dubbo.consumer.filter` 里原有的过滤器配置照常保留。
 - 这样本服务既不产生、也不解析这个附件。另有一条与此无关的透传路：Dubbo 的 `ConsumerContextFilter` 在没有 `PenetrateAttachmentSelector` 时，把入站请求的全部附件带给下一跳；上游仍是 2.1.1、本服务在提供方线程里再调下游时，附件会被原样转出。服务群全部升到 2.1.2 后没有产生方。
 - 依据：RFC 9700 §2.3（访问令牌限定受众与最小权限）与 §4.9.3（不得明文转发访问令牌）；Envoy `jwt_authn` 的 `forward`、Istio `RequestAuthentication` 的 `forwardOriginalToken` 默认都是 false，验过的令牌默认不往后传。
-- 提供方要知道是哪个用户：接口参数显式带 `userId`，用 `SecurityContextRpcService.resolve(userId, tenantId)` 取业务上下文（资源服务器认证用的就是这条路径）；要以用户身份调别的服务的 HTTP 接口，走 RFC 8693 令牌交换（见 `AUTH_SPEC.md`「服务间调用」）。不要把令牌放进接口参数或附件绕过这条规则。
-- 不提供按服务重新打开的开关。以后提供方要做方法级鉴权，另行设计。utils 透传的横切上下文见上节，不含认证对象。
-- 提供方如何核验调用方的服务身份见下节；用户上下文的核验另起设计。
+- 提供方要知道是哪个用户：
+  - 接口在策略表里标 `user-context: required`（2.2.5 起，见「要求用户上下文的接口」）。用户上下文模式不是 off 时，提供方过滤器按调用带来的事务令牌建立用户上下文，业务代码读 `UserContextHolder` 与 `TenantContextHolder`，不信接口参数里的用户与租户。
+  - 没标的接口、off 模式下：接口参数显式带 `userId`，用 `SecurityContextRpcService.resolve(userId, tenantId)` 取业务上下文。
+  - 要以用户身份调别的服务的 HTTP 接口，走 RFC 8693 令牌交换（见 `AUTH_SPEC.md`「服务间调用」）。
+  - 不要把访问令牌放进接口参数或附件绕过这条规则。事务令牌只由 utils 的过滤器经附件 `txn-token` 传递，业务代码不读不写这个附件。
+- 不提供按服务重新打开的开关。提供方要按方法要求权限码，在策略表这一行写 `methods.<方法名>.authority`（见「要求用户上下文的接口」）。utils 透传的横切上下文见上节，不含认证对象。
+- 提供方如何核验调用方的服务身份见「服务身份与接口登记」，用户上下文的核验见「要求用户上下文的接口」。
 
 ## 服务身份与接口登记（2.1.3 起）
 
 - 新增或改名 Dubbo 接口，必须同时在 Nacos 的策略表登记提供方与调用方，否则严格模式下两边都拒绝（宽松模式记“本该拒绝”）。键用方括号写接口全名：`fleet.security.rpc.services.[com.kellen.rpc.user.UserRpcService].provider=user`，`callers` 列调用方服务名。
 - `provider`、`callers` 写服务名（`spring.application.name`），与证书里的 SPIFFE ID `spiffe://<信任域>/<服务名>` 对应；消费方期望的服务端身份只取这张表，不取注册中心里对方自己登记的应用名。
-- 提供方要知道调用方是哪个服务，读 `RpcCallerContext.current()`，只在本次调用里有效；用户是谁仍按上节显式传参。
+- 提供方要知道调用方是哪个服务，读 `RpcCallerContext.current()`，只在本次调用里有效；用户是谁见上节（接口要求用户上下文时由事务令牌给出，否则显式传参）。
 - 接入步骤、判定规则与回滚见 `docs/ai-coding/AUTH_SPEC.md`「服务身份」。
+
+## 要求用户上下文的接口（2.2.5 起）
+
+- 提供方要替调用的用户办事的接口（按用户的数据权限查、记操作人、按用户的租户读写），在策略表这一行加 `user-context: required`：
+
+  ```yaml
+  fleet:
+    security:
+      rpc:
+        services:
+          "[com.kellen.rpc.user.UserRpcService]":
+            provider: user
+            callers: [message]
+            user-context: required      # 调用要带事务令牌
+            scope: fleet.rpc            # 可选，缺省就是 fleet.rpc；只取调用方自己业务上下文的接口写 fleet.context
+            methods:                    # 可选：调用这个方法的用户必须有的权限码；没列的方法只要有效的事务令牌
+              <方法名>:
+                authority: <权限码>
+  ```
+
+- 标了之后，这一行的每个调用方都要在 user 的令牌服务登记表与 HTTP 路由 `user-tts` 里登记，`verify_configuration.py` 核对三处一致；做法见 `AUTH_SPEC.md`「用户上下文令牌」。
+- 提供方读用户：`UserContextHolder.get()` 是 user 按令牌的用户与租户算出的业务上下文；`TenantContextHolder` 是令牌租户（覆盖附件写入的租户）；要令牌本身（发起方 `req_wl`、`txn`）读 `TxnTokenContext.current()`。三者只在提供方同步执行期间、当前线程上有值，异步任务要在进入时取出。permissive 下令牌没通过核对时什么都不绑定、照常执行，业务代码要能处理没有用户上下文的情况。
+- 业务代码要按令牌再核参数（例如参数里的租户须等于令牌租户）时，用 `UserContextGuard#check(原因码, 是否通过)`，按模式处置，不自己抛异常。
+- 调用方不用改代码：在外部请求的线程上调用时，utils 的消费方过滤器带上本请求的事务令牌（第一次用到才申请）。不在外部请求里（定时任务、消息消费）调用要求用户上下文的接口，线程上没有令牌，strict 下请求不发出。
 
 ## 调用端统一重试（2.1.1 起）
 

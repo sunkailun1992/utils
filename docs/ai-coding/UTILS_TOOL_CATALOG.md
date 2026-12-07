@@ -29,6 +29,7 @@
 
 - `com.kellen.security.oauth2.FleetResourceServerAutoConfiguration`：OAuth2 资源服务器自动配置（配了 issuer-uri 的服务自动接入），配置前缀 `fleet.security.oauth2`（`FleetOAuth2Properties`），详见 [认证规范](AUTH_SPEC.md)。
 - `com.kellen.security.oauth2.SecurityContextRpcService` / `SecurityContextResult`：按 `user_id` 加载业务上下文的 Dubbo 契约，由 user 服务提供。
+- `com.kellen.security.oauth2.UserContextRpcService` / `SignedSecurityContext`（2.2.5 起）：凭事务令牌取 user 签名的业务上下文的 Dubbo 契约，`current()` 不带参数，用户与租户取自令牌，由 user 服务提供。`SecurityContextSource` 是资源服务器取业务上下文的来源，缺省 bean 名 `securityContextSource`：用户上下文模式 off 时交给 `ResolveSecurityContextSource`，否则用 `com.kellen.security.txn.TxnSecurityContextSource`。
 - `com.kellen.security.oauth2.SecurityUserCache`：业务上下文两级缓存（Caffeine → Redis），按灰度或稳定路由（2.1.2 起）与用户版本分键，user 服务改动用户后调用 `bumpVersion`。
 - `com.kellen.security.oauth2.FleetAuthenticationToken` / `MachineAuthenticationToken`：用户令牌与机器令牌的认证结果。
 - `com.kellen.security.oauth2.client.FleetOAuth2Clients`：出站令牌（客户端凭证、RFC 8693 令牌交换）的 `RestClient` 拦截器、`WebClient` 过滤器与 `WebClient` 构建配置（`webClientConfiguration`，2.2.3 起，建请求时记下当前用户）。
@@ -38,16 +39,21 @@
 
 使用原则：
 
-- `com.kellen.security.identity`：服务身份（SPIFFE X.509 证书，2.1.3 起；2.2.0 起在子制品 `com:fleet-identity`，utils 以 api 引入，不依赖 Dubbo 与 Servlet）。`FleetWorkloadIdentityAutoConfiguration`（任一链路启动模式不是 off 时做启动检查、起续期的身份来源；信任域读 `fleet.security.trust-domain`）、`SecurityMode`、`SecurityStartupModes`（各链路的 JVM 启动模式）、`IdentityProperties`（配置前缀 `fleet.security.identity`）、`RenewingWorkloadIdentitySource`、`IdentityFileStore`、`WorkloadIdentityValidator`、`openbao.OpenBaoCertificateAuthorityClient`。Dubbo 接线是 utils 的 `com.kellen.config.dubbo.tls.FleetDubboIdentityAutoConfiguration`（RPC 启动模式不是 off 时装身份桥、换证后重建消费端 SslContext）。
+- `com.kellen.security.identity`：服务身份（SPIFFE X.509 证书，2.1.3 起；2.2.0 起在子制品 `com:fleet-identity`，utils 以 api 引入，不依赖 Dubbo 与 Servlet）。`FleetWorkloadIdentityAutoConfiguration`（任一链路启动模式不是 off 时做启动检查、起续期的身份来源；信任域读 `fleet.security.trust-domain`）、`SecurityMode`、`SecurityStartupModes`（各链路的 JVM 启动模式）、`IdentityProperties`（配置前缀 `fleet.security.identity`）、`RenewingWorkloadIdentitySource`、`IdentityFileStore`、`WorkloadIdentityValidator`、`openbao.OpenBaoCertificateAuthorityClient`、`openbao.TransitOperations` 与 `openbao.OpenBaoTransit`（fleet-identity 1.0.3 起：按指定版本做 ES256 签名、读各版本公钥，user 的令牌服务用；证书认证登录与换证后重新登录由包内的 `OpenBaoSession` 负责；签名计 `fleet.identity.transit.sign`；测试夹具 `FakeTransit`）。Dubbo 接线是 utils 的 `com.kellen.config.dubbo.tls.FleetDubboIdentityAutoConfiguration`（RPC 启动模式不是 off 时装身份桥、换证后重建消费端 SslContext）。
 - `com.kellen.security.mtls`（`com:fleet-identity`，2.2.0 起）：`SpiffeTrustManager`（按当前信任包做 PKIX、按 SPIFFE ID 核对、不做主机名校验）、`FleetTlsContexts`（`jdkClient`、`nettyClient`、`exactly`、`inTrustDomain`，换证时作废缓存的会话）。
 - `com.kellen.security.http`（`com:fleet-identity`，2.2.0 起）：内部 HTTP 的安全策略（配置前缀 `fleet.security.http`）。`HttpSecurityPolicy`、`HttpSecurityPolicySource`、`HttpAccessPolicy`、`HttpIdentityDecisions`（`fleet.http.identity.decisions`）、`FleetHttpSecurityEnvironmentPostProcessor`（锁定 HTTP 启动模式、设端口 TLS）、`FleetIdentitySslBundleRegistrar`（证书包 `fleet-identity`）。详见 [认证规范](AUTH_SPEC.md)「内部 HTTP mTLS」。
 - `com.kellen.security.http.servlet`（2.2.0 起）：`HttpPeerIdentityFilter`（挂在 Actuator 链与资源服务器链里核对调用方证书身份）、`HttpCallerIdentity`。
-- `com.kellen.security.rpc`：服务间调用的安全策略。`RpcSecurityProperties`（配置前缀 `fleet.security.rpc`：模式、策略表；信任域 2.2.0 起取共用的 `fleet.security.trust-domain`）、`RpcAccessPolicy`、`RpcCallerContext`（提供方读调用方身份）。
-- `com.kellen.config.dubbo.tls`：Dubbo mTLS 接入。`FleetCertProvider`（证书 SPI）、`ServiceIdentityFilter`（提供方放行调用方）、`ServerExpectationFilter` 与 `ServerIdentityClientStreamFactory`（消费方核对服务端），`patch` 子包是四处过渡补丁（各有删除条件与守护测试）。
+- `com.kellen.security.rpc`：服务间调用的安全策略。`RpcSecurityProperties`（配置前缀 `fleet.security.rpc`：模式、策略表；信任域 2.2.0 起取共用的 `fleet.security.trust-domain`）、`RpcAccessPolicy`（2.2.5 起另给出接口的 `UserContextRule` 与申请方要的范围 `requesterScope`）、`RpcCallerContext`（提供方读调用方身份）。
+- `com.kellen.config.dubbo.tls`：Dubbo mTLS 接入。`FleetCertProvider`（证书 SPI）、`ServiceIdentityFilter`（提供方放行调用方）、`ServerExpectationFilter` 与 `ServerIdentityClientStreamFactory`（消费方核对服务端），`patch` 子包是四处过渡补丁（各有删除条件与守护测试）。2.2.5 起另有事务令牌的两个过滤器：`TxnTokenConsumerFilter`（消费方给要求用户上下文的接口带上本请求的令牌）、`TxnTokenProviderFilter`（`kellenTxnTokenProvider`，提供方验令牌、核对范围、租户与方法权限码后建立用户上下文）。
+- `com.kellen.security.txn`（2.2.5 起）：用户上下文令牌。
+  - 令牌与验证：`TxnTokens`（声明名、类型、头与附件名、端点路径）、`TxnTokenVerifier` 与 `VerifiedTxnToken`、`TxnJwkSources` / `RemoteTxnJwkSetSource`（从稳定的 user 取公钥集合）、`SignedContextCodec`（签名的业务上下文）。
+  - 申请方：`TxnTokenSession`（每个外部请求一张、用到才申请）、`TxnTokenSessions`（资源服务器开会话、核对入站 `Txn-Token` 头）、`TxnTokenBinding`（会话绑在处理请求的线程上）、`HttpTxnTokenServiceClient`（向 user 的令牌服务申请）、`TxnSecurityContextSource`（凭令牌取业务上下文）。
+  - 提供方与模式：`TxnTokenContext`（读本次调用验过的令牌）、`UserContextModes`（`fleet.security.user-context.mode`）、`UserContextGuard`（业务核对按模式处置）、`UserContextDecisions`（`fleet.user.context.decisions`）。
+  - 自动配置：`FleetUserContextAutoConfiguration`（总是注册）、`FleetTxnTokenAutoConfiguration`（配了信任域才生效）。详见 [认证规范](AUTH_SPEC.md)「用户上下文令牌」。
 
 - 业务代码通过 `UserContextHolder.get()` 读取当前用户。
 - 请求结束必须清理用户上下文。
-- 身份只来自 Keycloak 访问令牌；自签 JWT（jjwt、`JwtUtils`）与旧 Redis token 用户模式已在第5阶段删除。
+- 身份只来自 Keycloak 访问令牌（Dubbo 提供方经 user 按访问令牌签发的事务令牌得知用户，2.2.5 起）；自签 JWT（jjwt、`JwtUtils`）与旧 Redis token 用户模式已在第5阶段删除。
 - 密钥、token、签名串不得写入普通业务日志。
 
 - `com.kellen.http.internal`（2.2.0 起）：`FleetInternalHttp`（服务之间的内部 HTTP 客户端：`webClient(服务)`、`restClient(服务)`，经 Nacos 加 Spring Cloud LoadBalancer 选实例、灰度不回落、mTLS 按目标服务核对身份）、`CanaryTargetResolver`。

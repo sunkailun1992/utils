@@ -410,19 +410,33 @@ class NacosOrganizationTests(unittest.TestCase):
         text = (configuration.NACOS / "FLEET_SECURITY" / "fleet-security-policy.yaml").read_text()
         check_parameter_comments(text)
         security = yaml_json(text)["fleet"]["security"]
-        # 共用的信任域（第二期起 RPC 与 HTTP 都读它）；rpc 下的旧键留给 2.2.0 之前的服务，第二期计划任务 15 删
+        # 共用的信任域（第二期起 RPC 与 HTTP 都读它）
         self.assertEqual(security["trust-domain"], "github-dev")
-        rpc = security["rpc"]
-        # 模板里的 mode 就是当前发布阶段（off → permissive → strict，Task 15 逐步切换），改阶段时模板与这里一起改；
+        # 用户上下文模式（第三期，utils 2.2.5 起读它）：上线时逐档改（off → permissive → strict，第三期计划任务 18），模板与这里一起改；
         # 写成带引号的字符串，否则 off 在 YAML 1.1 里读成布尔值、绑不到枚举
+        self.assertEqual(security["user-context"], {"mode": "off"})
+        rpc = security["rpc"]
+        # 模板里的 mode 就是当前发布阶段，改阶段时模板与这里一起改
         self.assertEqual(rpc["mode"], "strict")
-        self.assertEqual(rpc["trust-domain"], "github-dev")
+        # rpc 下的旧信任域键第二期已从 Nacos 删掉，第三期删模板（计划取舍 18）
+        self.assertNotIn("trust-domain", rpc)
+        everyone = ["ai", "ai-agent", "ai-memory", "mcp", "message", "rag", "report"]
         self.assertEqual(rpc["services"], {
-            "[com.kellen.security.oauth2.SecurityContextRpcService]": {
-                "provider": "user", "callers": ["ai", "ai-agent", "ai-memory", "mcp", "message", "rag", "report"]},
-            "[com.kellen.rpc.user.UserRpcService]": {"provider": "user", "callers": ["message"]},
-            "[com.kellen.rpc.rag.RagRetrievalRpcService]": {"provider": "rag", "callers": ["ai"]},
-            "[com.kellen.rpc.memory.MemoryRetrievalRpcService]": {"provider": "ai-memory", "callers": ["ai-agent"]}})
+            # 凭事务令牌取签名的业务上下文（第三期）：只要 fleet.context
+            "[com.kellen.security.oauth2.UserContextRpcService]": {
+                "provider": "user", "callers": everyone, "user-context": "required", "scope": "fleet.context"},
+            # 旧接口：第三期计划任务 18 第 5 步删
+            "[com.kellen.security.oauth2.SecurityContextRpcService]": {"provider": "user", "callers": everyone},
+            "[com.kellen.rpc.user.UserRpcService]": {"provider": "user", "callers": ["message"], "user-context": "required"},
+            "[com.kellen.rpc.rag.RagRetrievalRpcService]": {"provider": "rag", "callers": ["ai"], "user-context": "required"},
+            "[com.kellen.rpc.memory.MemoryRetrievalRpcService]": {
+                "provider": "ai-memory", "callers": ["ai-agent"], "user-context": "required"}})
+        http = security["http"]
+        # 运行中早已是 strict（计划取舍 18：模板跟上）
+        self.assertEqual(http["mode"], "strict")
+        # 令牌服务的两个端点只给登记的申请方与 dev-tools
+        self.assertEqual(http["routes"]["user-tts"], {
+            "service": "user", "paths": ["/internal/tts/**"], "callers": everyone + ["dev-tools"]})
 
     def test_catalog_rejects_missing_consumers_and_reintroduced_retired_files(self):
         templates = {"service.yaml": "# 配置分类：服务配置\n# dataId：service.yaml | group：DEFAULT_GROUP | namespace：github-dev\n# 用途：示例用途。\n# 导入服务：service。\n"}
@@ -481,8 +495,16 @@ class RetiredKeyTests(unittest.TestCase):
     """第5阶段退役的键（自签令牌、共享密钥、服务签名与旧 OAuth 设置）不得留在模板里。"""
 
     def test_phase5_retired_keys_are_absent_from_the_templates(self):
-        templates = {file.name: file.read_text() for file in configuration.CONFIG.iterdir()}
+        templates = {file.name: file.read_text() for group in configuration.GROUPS
+                     for file in (configuration.NACOS / group).iterdir()}
         configuration.check_retired_keys(templates)
+
+    def test_the_old_rpc_trust_domain_key_is_retired(self):
+        # 第二期起各服务读共用的 fleet.security.trust-domain，rpc 下的旧键已从 Nacos 删掉（第三期计划取舍 18）
+        templates = {name: "kept: 1\n" for name in configuration.RETIRED_KEYS}
+        templates["fleet-security-policy.yaml"] = "fleet:\n  security:\n    rpc:\n      trust-domain: github-dev\n"
+        with self.assertRaisesRegex(AssertionError, r"fleet-security-policy\.yaml:fleet\.security\.rpc\.trust-domain"):
+            configuration.check_retired_keys(templates)
 
     def test_a_retired_key_left_in_a_template_is_reported_by_path(self):
         templates = {name: "kept: 1\n" for name in configuration.RETIRED_KEYS}

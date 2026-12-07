@@ -9,6 +9,15 @@ from render_nacos import yaml_json
 ROOT = Path(__file__).resolve().parents[1]
 
 class ObservabilityConfigurationTests(unittest.TestCase):
+    def test_transit_sign_failure_alert_is_defined(self):
+        # 设计稿：OpenBao 不可用时签不出新令牌，外部请求失败并告警。Timer fleet.identity.transit.sign 在 Prometheus 里是 *_seconds_count
+        rules = {rule['alert']: rule for group in yaml_json((ROOT / 'observability/alerts.yaml').read_text())['groups']
+                 for rule in group['rules']}
+        rule = rules['FleetTransitSignFailures']
+        self.assertEqual(rule['expr'], 'increase(fleet_identity_transit_sign_seconds_count{result="failure"}[5m]) > 0')
+        self.assertEqual(rule['labels'], {'severity': 'warning'})
+        self.assertTrue(rule['annotations']['summary'].strip())
+
     def test_retired_monitoring_has_no_template_or_active_catalog_entry(self):
         active = {row['dataId'] for row in json.loads((ROOT / 'nacos/catalog.json').read_text())['entries']}
         retired = {row['dataId'] for row in json.loads((ROOT / 'nacos/retired-dataids.json').read_text())['retired']}

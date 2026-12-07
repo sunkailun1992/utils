@@ -238,7 +238,7 @@
     },
     {
       "dataId": "user-spring.yaml",
-      "description": "用户服务主/灰度数据源、Keycloak 资源服务器与管理客户端；个人 github-dev 配置，凭据由私有环境注入。",
+      "description": "用户服务主/灰度数据源、Keycloak 资源服务器与管理客户端、事务令牌服务；个人 github-dev 配置，凭据由私有环境注入。",
       "category": "服务配置",
       "consumers": [
         "user"
@@ -247,7 +247,7 @@
     {
       "dataId": "fleet-security-policy.yaml",
       "group": "FLEET_SECURITY",
-      "description": "服务间调用与内部 HTTP 的安全模式、信任域与调用方白名单；个人 github-dev 配置，唯一的跨分组特例，服务账号只读。",
+      "description": "服务间调用、内部 HTTP 与用户上下文的安全模式、信任域与调用方白名单；个人 github-dev 配置，唯一的跨分组特例，服务账号只读。",
       "category": "安全与可观测性",
       "consumers": [
         "ai",

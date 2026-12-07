@@ -1,4 +1,7 @@
-"""服务身份策略（FLEET_SECURITY）的离线核对：共用信任域、内部 HTTP 部分的调用方与路由（第二期计划任务 7）。"""
+"""服务身份与用户上下文策略（FLEET_SECURITY）的离线核对：共用信任域、RPC 与内部 HTTP 两部分的调用方与路由（第二期计划任务 7）；
+用户上下文三列与模式、user 令牌服务的调用方登记表与放行路径（第三期计划任务 9）。"""
+import copy
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -8,22 +11,52 @@ import verify_configuration as configuration
 from render_nacos import yaml_json
 
 TEMPLATE = configuration.NACOS / "FLEET_SECURITY" / "fleet-security-policy.yaml"
+OAUTH2_PROPERTIES = (Path(__file__).resolve().parents[3]
+                     / "src/main/java/com/kellen/security/oauth2/FleetOAuth2Properties.java")
+CONTEXT = "[com.kellen.security.oauth2.UserContextRpcService]"
+RAG = "[com.kellen.rpc.rag.RagRetrievalRpcService]"
+USER_RPC = "[com.kellen.rpc.user.UserRpcService]"
 
 POLICY = """
 fleet:
   security:
     trust-domain: github-dev
+    user-context:
+      mode: "off"
     rpc:
       mode: "strict"
-      trust-domain: github-dev
-      services: {}
+      services:
+        "[com.kellen.security.oauth2.UserContextRpcService]":
+          provider: user
+          callers: [ai, rag]
+          user-context: required
+          scope: fleet.context
+        "[com.kellen.rpc.rag.RagRetrievalRpcService]":
+          provider: rag
+          callers: [ai]
+          user-context: required
+          methods:
+            retrieve: {authority: "rag:retrieve"}
+        "[com.kellen.rpc.user.UserRpcService]":
+          provider: user
+          callers: [message]
     http:
-      mode: "off"
+      mode: "strict"
       management-callers: [prometheus, dev-tools]
       default-callers: [gateway, dev-tools]
       routes:
         ai-agent-api: {service: ai-agent, paths: ["/api/agents/**"], callers: [gateway, ai, dev-tools]}
+        user-tts: {service: user, paths: ["/internal/tts/**"], callers: [ai, rag, dev-tools]}
 """
+
+# user-spring.yaml 的 fleet.security.tts：ai 调 fleet.rpc 接口（检索），rag 只取自己的业务上下文。
+TTS = """
+requesters:
+  ai: {audiences: [github-api], scopes: [fleet.rpc]}
+  rag: {audiences: [github-api], scopes: [fleet.context]}
+"""
+
+AUDIENCES = {"ai": ["github-api"], "rag": ["github-api"], "ai-agent": ["github-ai-agent"]}
 
 
 class FleetSecurityPolicyTests(unittest.TestCase):
@@ -80,6 +113,175 @@ class FleetSecurityPolicyTests(unittest.TestCase):
         policy["fleet"]["security"]["http"]["routes"]["ai-agent-api"]["paths"] = ["api/agents/**"]
         with self.assertRaisesRegex(AssertionError, "paths"):
             configuration.check_fleet_security_policy(policy)
+
+    def test_rpc_mode_must_be_a_quoted_known_value(self):
+        for bad in (False, "stirct", None):
+            policy = self.policy()
+            policy["fleet"]["security"]["rpc"]["mode"] = bad
+            with self.subTest(bad=bad), self.assertRaisesRegex(AssertionError, r"rpc\.mode 必须是带引号"):
+                configuration.check_fleet_security_policy(policy)
+
+    def test_rpc_callers_and_providers_are_valid_spiffe_names(self):
+        for where, mutate in (
+                ("provider", lambda rows: rows[RAG].update(provider="Rag Service")),
+                ("provider", lambda rows: rows[RAG].pop("provider")),
+                ("callers", lambda rows: rows[RAG]["callers"].append("a/b")),
+                ("callers", lambda rows: rows[RAG]["callers"].append("..")),
+                ("callers", lambda rows: rows[RAG]["callers"].append(""))):
+            policy = self.policy()
+            mutate(policy["fleet"]["security"]["rpc"]["services"])
+            with self.subTest(where=where), \
+                    self.assertRaisesRegex(AssertionError, rf"RagRetrievalRpcService\]\.{where} 不是合法的服务身份"):
+                configuration.check_fleet_security_policy(policy)
+
+    def test_required_rows_have_known_scopes_and_non_blank_authorities(self):
+        for message, mutate in (
+                ("只认 required", lambda rows: rows[RAG].update({"user-context": "requried"})),
+                ("scope 只许", lambda rows: rows[RAG].update(scope="fleet.all")),
+                ("scope 只许", lambda rows: rows[CONTEXT].update(scope="")),
+                ("缺少 authority", lambda rows: rows[RAG]["methods"].update(search={"authority": " "})),
+                ("缺少 authority", lambda rows: rows[RAG]["methods"].update(search={})),
+                ("缺少 authority", lambda rows: rows[RAG]["methods"].update(search=None)),
+                ("没有标", lambda rows: rows[RAG].pop("user-context")),
+                ("没有标", lambda rows: rows[CONTEXT].pop("user-context"))):
+            policy = self.policy()
+            mutate(policy["fleet"]["security"]["rpc"]["services"])
+            with self.subTest(message=message), self.assertRaisesRegex(AssertionError, message):
+                configuration.check_fleet_security_policy(policy)
+        # 不写 scope 就是 fleet.rpc，两种范围都认；没标 required、也没写 scope 与 methods 的行照常
+        policy = self.policy()
+        rows = policy["fleet"]["security"]["rpc"]["services"]
+        rows[RAG]["scope"] = "fleet.rpc"
+        rows[USER_RPC]["user-context"] = None
+        configuration.check_fleet_security_policy(policy)
+
+    def test_user_context_mode_needs_strict_rpc_and_http(self):
+        for mode in ("permissive", "strict"):
+            policy = self.policy()
+            policy["fleet"]["security"]["user-context"]["mode"] = mode
+            configuration.check_fleet_security_policy(policy)
+            for part in ("rpc", "http"):
+                for relaxed_mode in ("permissive", "off"):
+                    relaxed = self.policy()
+                    relaxed["fleet"]["security"]["user-context"]["mode"] = mode
+                    relaxed["fleet"]["security"][part]["mode"] = relaxed_mode
+                    with self.subTest(mode=mode, part=part, relaxed=relaxed_mode), \
+                            self.assertRaisesRegex(AssertionError, "都必须是 strict"):
+                        configuration.check_fleet_security_policy(relaxed)
+            missing = self.policy()
+            missing["fleet"]["security"]["user-context"]["mode"] = mode
+            del missing["fleet"]["security"]["http"]
+            with self.subTest(mode=mode, part="没有 http 一节"), self.assertRaisesRegex(AssertionError, "都必须是 strict"):
+                configuration.check_fleet_security_policy(missing)
+        # off 不要求 RPC 与 HTTP 是 strict；没有 user-context 一节按 off
+        policy = self.policy()
+        policy["fleet"]["security"]["http"]["mode"] = "permissive"
+        configuration.check_fleet_security_policy(policy)
+        del policy["fleet"]["security"]["user-context"]
+        configuration.check_fleet_security_policy(policy)
+        for bad in (False, "stirct", None):
+            policy = self.policy()
+            policy["fleet"]["security"]["user-context"]["mode"] = bad
+            with self.subTest(bad=bad), self.assertRaisesRegex(AssertionError, r"user-context\.mode 必须是带引号"):
+                configuration.check_fleet_security_policy(policy)
+
+
+class TxnTokenServiceRegistryTests(unittest.TestCase):
+    """user 令牌服务的调用方登记表（user-spring.yaml 的 fleet.security.tts）与策略表推出的申请方、各服务资源服务器的受众一致；
+    user-tts 路由与 user 的放行路径（计划取舍 7、21）。"""
+
+    def setUp(self):
+        self.policy = yaml_json(POLICY)
+        self.tts = yaml_json(TTS)
+
+    def check(self, policy=None, tts=None, audiences=None):
+        configuration.check_tts_registry(self.policy if policy is None else policy, self.tts if tts is None else tts,
+                                         AUDIENCES if audiences is None else audiences)
+
+    def test_the_templates_pass(self):
+        templates = {file.name: file.read_text() for group in configuration.GROUPS
+                     for file in (configuration.NACOS / group).iterdir()}
+        user = yaml_json(templates["user-spring.yaml"])
+        configuration.check_tts_registry(yaml_json(templates["fleet-security-policy.yaml"]), user["fleet"]["security"]["tts"],
+                                         configuration.resource_server_audiences(templates))
+        configuration.check_user_permit_paths(user)
+
+    def test_tts_registry_matches_the_policy_requesters(self):
+        self.check()
+        # 行的先后不影响推导：fleet.rpc 的行排在 fleet.context 的行前面，ai 照样要 fleet.rpc
+        policy = copy.deepcopy(self.policy)
+        rows = policy["fleet"]["security"]["rpc"]["services"]
+        policy["fleet"]["security"]["rpc"]["services"] = {RAG: rows[RAG], **{key: rows[key] for key in rows if key != RAG}}
+        self.assertEqual(next(iter(policy["fleet"]["security"]["rpc"]["services"])), RAG)
+        self.check(policy=policy)
+        for message, mutate in (
+                # fleet.rpc 接口的调用方只登记了 fleet.context：申请不到
+                (r"ai\.scopes 应为 \[fleet\.rpc\]", lambda tts: tts["requesters"]["ai"].update(scopes=["fleet.context"])),
+                # 只取业务上下文的服务登记了 fleet.rpc：多给
+                (r"rag\.scopes 应为 \[fleet\.context\]", lambda tts: tts["requesters"]["rag"].update(scopes=["fleet.rpc"])),
+                (r"rag\.scopes 应为 \[fleet\.context\]",
+                 lambda tts: tts["requesters"]["rag"].update(scopes=["fleet.context", "fleet.rpc"])),
+                ("没有登记.*rag", lambda tts: tts["requesters"].pop("rag")),
+                ("多登记.*message", lambda tts: tts["requesters"].update(
+                    message={"audiences": ["github-api"], "scopes": ["fleet.rpc"]}))):
+            tts = copy.deepcopy(self.tts)
+            mutate(tts)
+            with self.subTest(message=message), self.assertRaisesRegex(AssertionError, message):
+                self.check(tts=tts)
+        # 策略表把一个接口标成要求用户上下文，它的调用方没登记也报出来
+        policy = copy.deepcopy(self.policy)
+        policy["fleet"]["security"]["rpc"]["services"][USER_RPC]["user-context"] = "required"
+        with self.assertRaisesRegex(AssertionError, "没有登记.*message"):
+            self.check(policy=policy)
+
+    def test_tts_audiences_match_each_services_resource_server(self):
+        for mutate in (
+                lambda tts: tts["requesters"]["ai"].update(audiences=["github-ai-agent"]),
+                lambda tts: tts["requesters"]["ai"].update(audiences=[]),
+                lambda tts: tts["requesters"]["rag"].update(audiences=["github-api", "github-mcp"])):
+            tts = copy.deepcopy(self.tts)
+            mutate(tts)
+            with self.subTest(requesters=tts["requesters"]), self.assertRaisesRegex(AssertionError, "audiences"):
+                self.check(tts=tts)
+        # rag 没配资源服务器
+        with self.assertRaisesRegex(AssertionError, r"rag\.audiences"):
+            self.check(audiences={"ai": ["github-api"]})
+        jwt = "spring:\n  security:\n    oauth2:\n      resourceserver:\n        jwt:\n          audiences: {}\n"
+        templates = {"ai-spring.yaml": jwt.format("github-api, github-ai"), "mcp-spring.yaml": jwt.format("[github-mcp]"),
+                     "gateway-spring.yaml": "spring: {}\n", "logging.yml": "logging: {}\n"}
+        self.assertEqual(configuration.resource_server_audiences(templates),
+                         {"ai": ["github-api", "github-ai"], "mcp": ["github-mcp"]})
+
+    def test_user_tts_route_callers_are_the_registry_plus_dev_tools(self):
+        def routes(policy):
+            return policy["fleet"]["security"]["http"]["routes"]
+        for message, mutate in (
+                ("callers 应为", lambda policy: routes(policy)["user-tts"]["callers"].remove("dev-tools")),
+                ("callers 应为", lambda policy: routes(policy)["user-tts"]["callers"].remove("rag")),
+                ("callers 应为", lambda policy: routes(policy)["user-tts"]["callers"].append("gateway")),
+                ("callers 应为", lambda policy: routes(policy)["user-tts"]["callers"].append("ai")),
+                ("只给 user", lambda policy: routes(policy)["user-tts"].update(service="ai")),
+                ("只给 user", lambda policy: routes(policy)["user-tts"].update(paths=["/internal/**"])),
+                ("user-tts 缺失", lambda policy: routes(policy).pop("user-tts"))):
+            policy = copy.deepcopy(self.policy)
+            mutate(policy)
+            with self.subTest(message=message), self.assertRaisesRegex(AssertionError, message):
+                self.check(policy=policy)
+
+    def test_user_permit_paths_keep_the_defaults_and_add_tts(self):
+        # 缺省四项照 utils 的 FleetOAuth2Properties：Spring Boot 绑定列表时整体替换，所以 user 要连同缺省项写全
+        java = re.search(r"permitPaths = new ArrayList<>\(List\.of\(([^)]*)\)\)", OAUTH2_PROPERTIES.read_text())
+        defaults = re.findall(r'"([^"]+)"', java[1])
+        self.assertEqual(list(configuration.DEFAULT_PERMIT_PATHS), defaults)
+
+        def user(paths):
+            return {"fleet": {"security": {"oauth2": {"permit-paths": paths}}}}
+        configuration.check_user_permit_paths(user(defaults + ["/internal/tts/**"]))
+        configuration.check_user_permit_paths(user(",".join(["/internal/tts/**"] + defaults)))
+        for paths in (defaults, defaults[1:] + ["/internal/tts/**"], defaults + ["/internal/tts/**", "/api/**"],
+                      defaults + ["/internal/tts/**", "/error"], None):
+            with self.subTest(paths=paths), self.assertRaisesRegex(AssertionError, "permit-paths"):
+                configuration.check_user_permit_paths(user(paths))
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 # 配置分类：安全与可观测性
 # dataId：fleet-security-policy.yaml | group：FLEET_SECURITY | namespace：github-dev
-# 用途：服务间调用与内部 HTTP 的安全模式、信任域与调用方白名单。
+# 用途：服务间调用、内部 HTTP 与用户上下文的安全模式、信任域与调用方白名单。
 # 导入服务：ai、ai-agent、ai-memory、gateway、mcp、message、rag、report、user。
 # 维护：唯一的跨分组特例，服务账号只读、只由维护者账号发布，受它约束的服务改不了它；不放凭据。
 
@@ -10,19 +10,34 @@ fleet:
   security:
     # 信任域：证书 SPIFFE ID 的主机部分（spiffe://<信任域>/<服务名>），与 OpenBao 的签发角色一致；服务间 RPC 与内部 HTTP 共用（utils 2.2.0 起读它）。
     trust-domain: github-dev
+    # 用户上下文（utils 2.2.5 起读它）：要求用户上下文的接口由调用方带 user 签发的事务令牌，说明见 utils 的 docs/ai-coding/AUTH_SPEC.md「用户上下文令牌」。
+    user-context:
+      # 模式：off（照旧按用户 ID 取业务上下文，不申请、不带、不验事务令牌）、permissive（凭事务令牌，不符只记“本该拒绝”）、strict（拒绝）。
+      # 三档运行中可互换、实时生效；不是 off 时 rpc.mode 与 http.mode 都必须是 strict。off 必须加引号，否则 YAML 读成布尔值。
+      mode: "off"
     # 服务间调用（Dubbo Triple 加双向 TLS），说明见 utils 的 docs/ai-coding/AUTH_SPEC.md「服务身份」。
     rpc:
       # 安全模式：off（明文，不建身份来源）、permissive（走双向 TLS，只记“本该拒绝”）、strict（拒绝）。
       # 从 off 打开要重启服务；运行中 permissive 与 strict 可互换，改成 off 只降到 permissive。off 必须加引号，否则 YAML 读成布尔值。
       mode: "strict"
-      # 旧键：utils 2.1.x 的服务读它，值同上面的 fleet.security.trust-domain；全部服务升到 2.2.0 后删（第二期计划任务 15）。
-      trust-domain: github-dev
       # 接口白名单：键用方括号写接口全名；表里没有的接口，提供方拒绝所有调用方，消费方拒绝发起调用。
       # 新增或改名 Dubbo 接口要同时登记到这里（utils docs/ai-coding/RPC_API_CODING_SPEC.md「服务身份与接口登记」）。
+      # 要求用户上下文的接口标 user-context: required；scope 不写就是 fleet.rpc，只取业务上下文的接口写 fleet.context；
+      # 可选 methods.<方法名>.authority：令牌用户在令牌租户里要有这个权限码。
       services:
-        # 业务上下文查询：各资源服务器认证时调用 user。
-        "[com.kellen.security.oauth2.SecurityContextRpcService]":
+        # 凭事务令牌取签名的业务上下文：各资源服务器认证时调用 user。
+        "[com.kellen.security.oauth2.UserContextRpcService]":
           # 提供方服务名：消费方要求服务端证书的身份是它。
+          provider: user
+          # 允许的调用方服务名。
+          callers: [ai, ai-agent, ai-memory, mcp, message, rag, report]
+          # 要求用户上下文。
+          user-context: required
+          # 令牌范围：只取本服务自己的业务上下文。
+          scope: fleet.context
+        # 按用户 ID 取业务上下文（旧接口，用户上下文模式 off 时用）；第三期计划任务 18 第 5 步删。
+        "[com.kellen.security.oauth2.SecurityContextRpcService]":
+          # 提供方服务名。
           provider: user
           # 允许的调用方服务名。
           callers: [ai, ai-agent, ai-memory, mcp, message, rag, report]
@@ -32,23 +47,29 @@ fleet:
           provider: user
           # 允许的调用方服务名。
           callers: [message]
+          # 要求用户上下文：按调用用户的数据范围查。
+          user-context: required
         # 检索：ai 调 rag。
         "[com.kellen.rpc.rag.RagRetrievalRpcService]":
           # 提供方服务名。
           provider: rag
           # 允许的调用方服务名。
           callers: [ai]
+          # 要求用户上下文：租户取自令牌。
+          user-context: required
         # 记忆检索：ai-agent 调 ai-memory。
         "[com.kellen.rpc.memory.MemoryRetrievalRpcService]":
           # 提供方服务名。
           provider: ai-memory
           # 允许的调用方服务名。
           callers: [ai-agent]
+          # 要求用户上下文：记下真实用户，租户取自令牌。
+          user-context: required
     # 内部 HTTP（各服务 HTTPS 端口加客户端证书），说明见 utils 的 docs/ai-coding/AUTH_SPEC.md「内部 HTTP mTLS」。
     http:
       # 安全模式：off（明文）、permissive（HTTPS，客户端证书可选，没证书或不在白名单只记“本该拒绝”）、strict（拒绝）。
       # 从 off 打开要重启服务，调用方同时改用 HTTPS；运行中 permissive 与 strict 可互换，改成 off 只降到 permissive。off 必须加引号。
-      mode: "off"
+      mode: "strict"
       # 管理路由（Actuator 端点与独立管理端口上的全部请求）允许的调用方；运维令牌 actuatorReq 照旧。
       management-callers: [prometheus, dev-tools]
       # 其余业务接口允许的调用方（浏览器经网关进来）；访问令牌照旧。
@@ -63,3 +84,11 @@ fleet:
           paths: ["/api/agents/**"]
           # 允许的调用方服务名。
           callers: [gateway, ai, dev-tools]
+        # user 的令牌服务：签发事务令牌与公钥集合，这两个端点不要访问令牌，只给登记的申请方与 dev-tools。
+        user-tts:
+          # 提供方服务名。
+          service: user
+          # 路径模式（Spring PathPattern 写法）。
+          paths: ["/internal/tts/**"]
+          # 允许的调用方服务名：user-spring.yaml 的 fleet.security.tts.requesters 加 dev-tools（verify_configuration.py 核对）。
+          callers: [ai, ai-agent, ai-memory, mcp, message, rag, report, dev-tools]

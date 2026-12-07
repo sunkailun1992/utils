@@ -117,6 +117,8 @@ RETIRED_KEYS = {
     "mcp-spring.yaml": ("mcp.oauth",),
     "rag-spring.yaml": ("rag.engine.api-key",),
     "user-spring.yaml": ("oauth",),
+    # 第二期起各服务读共用的 fleet.security.trust-domain；rpc 下的旧键已从 Nacos 删掉（第三期计划取舍 18）。
+    "fleet-security-policy.yaml": ("fleet.security.rpc.trust-domain",),
 }
 
 
@@ -207,40 +209,160 @@ def check_storage_credential_scope(config, catalog, retired):
 
 TRUST_DOMAIN = re.compile(r"[a-z0-9._-]+")
 SERVICE_NAME = re.compile(r"[A-Za-z0-9._-]+")
-HTTP_MODES = ("off", "permissive", "strict")
+MODES = ("off", "permissive", "strict")
 RESERVED_HTTP_ROUTES = ("management", "default")
+# 用户上下文（第三期）：策略表一行标 user-context: required 才要求事务令牌；scope 不写就是 fleet.rpc（它包含 fleet.context）。
+USER_CONTEXT_REQUIRED = "required"
+SCOPE_RPC = "fleet.rpc"
+SCOPE_CONTEXT = "fleet.context"
+TXN_SCOPES = (SCOPE_RPC, SCOPE_CONTEXT)
+# user 的令牌服务：两个端点在 /internal/tts/** 下，策略表 HTTP 部分的 user-tts 路由只给登记的申请方与 dev-tools。
+TTS_ROUTE = "user-tts"
+TTS_PATHS = ["/internal/tts/**"]
+TTS_EXTRA_CALLERS = ("dev-tools",)
+# utils FleetOAuth2Properties 的缺省放行路径：Spring Boot 绑定列表时整体替换，服务追加时要连同这四项写全。
+DEFAULT_PERMIT_PATHS = ("/actuator/health/**", "/v3/api-docs/**", "/swagger-ui/**", "/error")
+
+
+def dig(value, *path):
+    for part in path:
+        value = value.get(part) if isinstance(value, dict) else None
+    return value
 
 
 def check_fleet_security_policy(policy):
-    """服务身份策略：共用信任域；内部 HTTP 部分的模式、调用方（能与信任域构成合法 SPIFFE ID）、路由名唯一且不占保留名、路径模式。
+    """服务身份与用户上下文策略：共用信任域；RPC、内部 HTTP 与用户上下文的模式；RPC 部分的提供方与调用方、内部 HTTP 部分的调用方
+    （都要能与信任域构成合法 SPIFFE ID）；RPC 每行的用户上下文三列；HTTP 路由名唯一且不占保留名、路径模式。用户上下文模式不是 off 时，
+    RPC 与 HTTP 的模式都必须是 strict。
 
-    与 utils 运行时的校验同一口径（HttpSecurityPolicy#validate、SpiffeId）；重复的路由名在解析 YAML 时已被拒绝。
+    与 utils 运行时的校验同一口径（RpcSecurityPolicySource、HttpSecurityPolicy#validate、UserContextModes、SpiffeId）；
+    重复的路由名在解析 YAML 时已被拒绝。
     """
     security = policy["fleet"]["security"]
     trust_domain = security.get("trust-domain")
     assert isinstance(trust_domain, str) and TRUST_DOMAIN.fullmatch(trust_domain), "fleet.security.trust-domain 缺失或不合法"
-    http = security.get("http")
-    if http is None:
-        return
-    mode = http.get("mode")
-    assert isinstance(mode, str) and mode in HTTP_MODES, \
-        f"fleet.security.http.mode 必须是带引号的 {'/'.join(HTTP_MODES)}：{mode!r}"
+
+    def mode_of(part):
+        section = security.get(part)
+        if section is None:
+            return None
+        mode = section.get("mode")
+        assert isinstance(mode, str) and mode in MODES, \
+            f"fleet.security.{part}.mode 必须是带引号的 {'/'.join(MODES)}：{mode!r}"
+        return mode
 
     def service(name, where):
         assert isinstance(name, str) and SERVICE_NAME.fullmatch(name) and name not in (".", ".."), \
-            f"fleet.security.http.{where} 不是合法的服务身份：{name!r}"
+            f"fleet.security.{where} 不是合法的服务身份：{name!r}"
 
+    rpc_mode, http_mode, user_context_mode = mode_of("rpc"), mode_of("http"), mode_of("user-context")
+    # 同 UserContextModes：不是 off 时同一次配置快照里 RPC 与 HTTP 都必须是 strict（模板只能核对配置的模式，实际模式另受启动模式约束）
+    assert user_context_mode in (None, "off") or rpc_mode == http_mode == "strict", \
+        f"fleet.security.user-context.mode 是 {user_context_mode} 时，rpc.mode 与 http.mode 都必须是 strict"
+    for name, rule in (dig(security, "rpc", "services") or {}).items():
+        where = f"rpc.services.{name}"
+        service(rule.get("provider"), f"{where}.provider")
+        for caller in rule.get("callers") or []:
+            service(caller, f"{where}.callers")
+        check_user_context_columns(where, rule)
+    http = security.get("http")
+    if http is None:
+        return
     for key in ("management-callers", "default-callers"):
         for caller in http.get(key, []):
-            service(caller, key)
+            service(caller, f"http.{key}")
     for name, route in (http.get("routes") or {}).items():
         assert name not in RESERVED_HTTP_ROUTES, f"fleet.security.http.routes.{name} 占用了保留的路由名 {name}"
-        service(route.get("service"), f"routes.{name}.service")
+        service(route.get("service"), f"http.routes.{name}.service")
         paths = route.get("paths") or []
         assert paths and all(isinstance(path, str) and path.startswith("/") for path in paths), \
             f"fleet.security.http.routes.{name}.paths 必须是非空的、以 / 开头的路径模式"
         for caller in route.get("callers", []):
-            service(caller, f"routes.{name}.callers")
+            service(caller, f"http.routes.{name}.callers")
+
+
+def check_user_context_columns(where, rule):
+    """策略表一行的用户上下文三列（同 RpcSecurityPolicySource#validateUserContext）：user-context 只认 required，拼错的值不能悄悄
+    变成“不要求”；scope 与 methods 只在 required 的行有意义；scope 只许两种范围；列出的方法都要有权限码。"""
+    user_context = rule.get("user-context")
+    blank = user_context is None or (isinstance(user_context, str) and not user_context.strip())
+    assert blank or user_context == USER_CONTEXT_REQUIRED, \
+        f"fleet.security.{where}.user-context 只认 {USER_CONTEXT_REQUIRED}：{user_context!r}"
+    if blank:
+        assert rule.get("scope") is None and not rule.get("methods"), \
+            f"fleet.security.{where} 写了 scope 或 methods，但没有标 user-context: {USER_CONTEXT_REQUIRED}"
+        return
+    scope = rule.get("scope")
+    assert scope is None or scope in TXN_SCOPES, f"fleet.security.{where}.scope 只许 {' 或 '.join(TXN_SCOPES)}：{scope!r}"
+    for method, method_rule in (rule.get("methods") or {}).items():
+        authority = method_rule.get("authority") if isinstance(method_rule, dict) else None
+        assert isinstance(method, str) and method.strip() and isinstance(authority, str) and authority.strip(), \
+            f"fleet.security.{where}.methods 里的 {method!r} 缺少 authority"
+
+
+def requester_scopes(policy):
+    """按策略表推出每个申请方要的范围（第三期计划取舍 7）：是某个要求用户上下文、范围 fleet.rpc 的接口的调用方就要 fleet.rpc，
+    只调 fleet.context 接口的要 fleet.context。"""
+    scopes = {}
+    for rule in (dig(policy, "fleet", "security", "rpc", "services") or {}).values():
+        if rule.get("user-context") != USER_CONTEXT_REQUIRED:
+            continue
+        scope = rule.get("scope") or SCOPE_RPC
+        for caller in rule.get("callers") or []:
+            if scope == SCOPE_RPC or caller not in scopes:
+                scopes[caller] = scope
+    return scopes
+
+
+def resource_server_audiences(templates):
+    """各服务 <服务>-spring.yaml 里资源服务器认的访问令牌受众：服务名 → 受众列表；没配受众的服务不在里面。"""
+    found = {}
+    for data_id, text in sorted(templates.items()):
+        if not data_id.endswith("-spring.yaml"):
+            continue
+        audiences = dig(yaml_json(text), "spring", "security", "oauth2", "resourceserver", "jwt", "audiences")
+        if isinstance(audiences, str):
+            audiences = [audience.strip() for audience in audiences.split(",") if audience.strip()]
+        if audiences:
+            found[data_id.removesuffix("-spring.yaml")] = list(audiences)
+    return found
+
+
+def check_tts_registry(policy, tts, audiences):
+    """user 令牌服务的调用方登记表（user-spring.yaml 的 fleet.security.tts.requesters）：登记的服务与范围恰好等于策略表推出的
+    （少了申请不到，多了是多给）；登记的受众都在该服务资源服务器认的受众里（设计稿“实施时逐个核对”）；策略表 HTTP 部分的 user-tts
+    路由只给 user 的 /internal/tts/**，调用方是登记的服务加 dev-tools。"""
+    requesters = (tts or {}).get("requesters") or {}
+    expected = requester_scopes(policy)
+    missing = sorted(expected.keys() - requesters.keys())
+    extra = sorted(requesters.keys() - expected.keys())
+    assert not missing, f"fleet.security.tts.requesters 没有登记要申请事务令牌的服务：{', '.join(missing)}"
+    assert not extra, f"fleet.security.tts.requesters 多登记了不调用要求用户上下文的接口的服务：{', '.join(extra)}"
+    for name, entry in sorted(requesters.items()):
+        scopes = entry.get("scopes")
+        assert scopes == [expected[name]], \
+            f"fleet.security.tts.requesters.{name}.scopes 应为 [{expected[name]}]（按策略表推出）：{scopes!r}"
+        registered = entry.get("audiences") or []
+        assert registered and set(registered) <= set(audiences.get(name, [])), \
+            f"fleet.security.tts.requesters.{name}.audiences 不在 {name}-spring.yaml 资源服务器认的受众里：{registered!r}"
+    route = dig(policy, "fleet", "security", "http", "routes", TTS_ROUTE)
+    assert route, f"fleet.security.http.routes.{TTS_ROUTE} 缺失"
+    assert route.get("service") == "user" and route.get("paths") == TTS_PATHS, \
+        f"fleet.security.http.routes.{TTS_ROUTE} 只给 user 的 {', '.join(TTS_PATHS)}"
+    callers = route.get("callers") or []
+    assert len(callers) == len(set(callers)) and set(callers) == set(requesters) | set(TTS_EXTRA_CALLERS), \
+        f"fleet.security.http.routes.{TTS_ROUTE}.callers 应为登记的服务加 {', '.join(TTS_EXTRA_CALLERS)}：{callers!r}"
+
+
+def check_user_permit_paths(user):
+    """user 的资源服务器放行路径（第三期计划取舍 21）：缺省四项写全，再加令牌服务的 /internal/tts/**，不多放别的路径。
+    令牌端点与公钥集合不要访问令牌，靠策略表的 user-tts 路由（mTLS）与端点自己的调用方认证保护。"""
+    paths = dig(user, "fleet", "security", "oauth2", "permit-paths")
+    if isinstance(paths, str):
+        paths = [path.strip() for path in paths.split(",")]
+    expected = [*DEFAULT_PERMIT_PATHS, *TTS_PATHS]
+    assert isinstance(paths, list) and sorted(paths) == sorted(expected), \
+        f"user-spring.yaml 的 fleet.security.oauth2.permit-paths 应为缺省四项加 {', '.join(TTS_PATHS)}：{paths!r}"
 
 
 def check_parameter_comments(source):
@@ -759,7 +881,11 @@ def check():
                                    json.loads((CONFIG.parent / "retired-dataids.json").read_text()))
     check_retired_keys(templates)
     check_resource_server_audiences(templates)
-    check_fleet_security_policy(yaml_json((NACOS / "FLEET_SECURITY" / "fleet-security-policy.yaml").read_text()))
+    policy = yaml_json((NACOS / "FLEET_SECURITY" / "fleet-security-policy.yaml").read_text())
+    check_fleet_security_policy(policy)
+    user = yaml_json((CONFIG / "user-spring.yaml").read_text())
+    check_tts_registry(policy, dig(user, "fleet", "security", "tts"), resource_server_audiences(templates))
+    check_user_permit_paths(user)
     auth = yaml_json((CONFIG / "security-auth.yaml").read_text())
     assert auth["tenant"]["ignore-without-tenant"] is False
     inventory = migration_inventory(ROOT)

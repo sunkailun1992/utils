@@ -6,7 +6,7 @@
 
 ## 当前定位
 
-- 发布坐标：`com:utils:2.2.4`（服务身份核心另发 `com:fleet-identity:1.0.2`，utils 以 api 引入）
+- 发布坐标：`com:utils:2.2.5`（服务身份核心另发 `com:fleet-identity:1.0.3`，utils 以 api 引入）
 - Java 版本：`21`
 - Gradle：`9.9.1`（wrapper 校验官方分发 SHA-256）
 - Spring Boot：`4.0.9`
@@ -64,7 +64,7 @@
 ## 管理端点与私有文件存储
 
 - `ActuatorSecurityConfig` 为已暴露的 Actuator 端点建立独立安全链，与是否接入资源服务器无关。health 及探针保持公开；其它端点需要 `actuatorReq` 请求头匹配运行时 `security.actuator.token`，配置缺失时拒绝访问。令牌每次请求重新读取，轮换无需重启。旧 MVC `ActuatorInterceptor` 已停用，不能再注册为保护措施。
-- 身份由 NAS 上的 Keycloak 签发：配了 `spring.security.oauth2.resourceserver.jwt.issuer-uri` 的服务自动成为 OAuth2 资源服务器（只收 RS256、校验签发方与受众，Keycloak 不可达时启动不受影响、受保护接口返回 401），业务上下文经 `SecurityContextRpcService` 按请求取自 user 服务并缓存；出站服务间调用用客户端凭证或 RFC 8693 令牌交换。自签 JWT（jjwt、`JwtUtils`）、网关透传身份头已删除。接入方式见 [认证规范](docs/ai-coding/AUTH_SPEC.md)。
+- 身份由 NAS 上的 Keycloak 签发：配了 `spring.security.oauth2.resourceserver.jwt.issuer-uri` 的服务自动成为 OAuth2 资源服务器（只收 RS256、校验签发方与受众，Keycloak 不可达时启动不受影响、受保护接口返回 401），业务上下文经 `SecurityContextRpcService` 按请求取自 user 服务并缓存（2.2.5 起用户上下文模式不是 off 时，改为凭 user 签发的事务令牌经 `UserContextRpcService` 取 user 签名的业务上下文，Dubbo 提供方也按事务令牌得知用户）；出站服务间调用用客户端凭证或 RFC 8693 令牌交换。自签 JWT（jjwt、`JwtUtils`）、网关透传身份头已删除。接入方式见 [认证规范](docs/ai-coding/AUTH_SPEC.md)。
 - MVC 租户上下文只取认证上下文：活动租户由 `X-Tenant-Id` 在用户所属租户里选择（user 服务校验归属），`tenantId`、`tenant-id` 等其它 HTTP 头不认；已认证但无租户的请求返回 403，匿名请求不带租户上下文。`tenant.ignore-without-tenant=false` 防止 SQL 层缺上下文时跳过租户条件；Dubbo/MQ 的既有租户头契约保留。
 - 文件存储统一入口是 `com.kellen.storage.PrivateObjectStorageService`，使用 X File Storage `2.3.0` 管理 OSS / MinIO / 腾讯 COS 平台与客户端。`1.6.3` 补充 COS 原生 POST 表单签名，固定官方 SDK `com.qcloud:cos_api:5.6.283`，保留原方法与构造器。MinIO SDK 固定 `8.6.0`，也用于兼容 S3 的平台。
 - 静态配置使用官方 `dromara.x-file-storage.default-platform`、`minio[]`、`aliyun-oss[]` 或 `tencent-cos[]`。MinIO/OSS 使用 `end-point`、`access-key/secret-key`，COS 使用 `region`、`secret-id/secret-key`；平台项有稳定 `platform` 和私有 `bucket-name`。Spring 配置另有 `enable-storage`，core Builder 不使用该字段；`base-path` 必须为空，由业务 `baseDir` 形成对象键。凭据仅在服务端注入，不进入源码、日志或管理元数据响应。AI 的 DB 加密配置、权限和动态句柄管理属于 AI 业务控制面，不放进公共包。
@@ -269,3 +269,12 @@ AI 或新接手开发者按下面顺序阅读，不要只根据类名推断行�
 `2.2.4` 修服务身份证书续期失败（2026-12-04 各服务证书到期）：腾讯 COS SDK（cos_api 5.6.283）依赖已停更的 `bcprov-jdk15on` 1.70，它与 `bcprov/bcutil-jdk18on` 1.85 同包同类、坐标不同，Gradle 不当冲突处理；在 IDEA 与 Spring Boot 胖包的类路径里排在 bcutil 前面时，旧的 `MiscObjectIdentifiers` 遮住新版，`JcaContentSignerBuilder` 初始化失败，续期生成 CSR 一直报 `NoClassDefFoundError`（启动时不生成 CSR，所以服务照常起来，要到续期才暴露）。cos_api 的依赖改为排除 `bcprov-jdk15on`，统一用 jdk18on；POM 带排除，消费方的运行时类路径随之干净。新增 `BouncyCastleClasspathTest`：运行时类路径不得出现 `*-jdk15on` 的 BouncyCastle，且能生成续期用的 CSR。`fleet-identity` 仍是 1.0.2。
 
 消费方只需升级版本，IDEA 里要重新加载 Gradle 才会去掉旧包。回滚：退回 2.2.3（续期会再失败）。
+
+`2.2.5`（`fleet-identity` 1.0.3）是服务身份第三期：用户上下文令牌。公共 API 只增不改（枚举加了一个值，见下），开关缺省 off，off 时行为不变：
+- Dubbo 提供方凭 user 签发的事务令牌（`txntoken+jwt`，ES256，寿命 300 秒）知道“替哪个用户、在哪个租户办事”。策略表里标了 `user-context: required` 的接口，消费方过滤器 `TxnTokenConsumerFilter` 带上本请求的令牌；提供方过滤器 `TxnTokenProviderFilter` 验证后核对范围、租户与方法权限码，再写入 `UserContextHolder` 与 `TenantContextHolder`。新包 `com.kellen.security.txn`。
+- 资源服务器给每个外部请求开一个会话，第一次用到才向 user 的令牌服务申请，一个请求至多一张。业务上下文凭令牌经新契约 `UserContextRpcService#current()` 取 user 签名的形式，缓存只存签名的形式、读出时验签。信任域内的调用方转来的 `Txn-Token` 头，与访问令牌逐项核对后沿用。
+- 模式 `fleet.security.user-context.mode`（off、permissive、strict，经 Nacos 实时互切）；不是 off 时 RPC 与 HTTP 的模式都必须是 strict。新指标 `fleet.user.context.decisions`、`fleet.txn.token.acquisitions`、`fleet.txn.jwks.fetches`。
+- `fleet-identity` 1.0.3：OpenBao Transit 签名客户端（`TransitOperations`、`OpenBaoTransit`；证书认证登录、换证后重新登录；签名计 `fleet.identity.transit.sign`）与测试夹具 `FakeTransit`。utils 的测试夹具加 `TestTxnTokens`。
+- ops：Nacos 策略表模板加用户上下文一节与路由 `user-tts`，`http.mode` 改成与运行中一致的 strict，删掉已退役的 `rpc.trust-domain`；user 模板加令牌服务登记表与 `/internal/tts/**` 放行路径；`verify_configuration.py` 核对登记表、受众与路由一致；告警加 `FleetTransitSignFailures`。
+
+消费方升级版本即可。注意三点：`SecurityContextResult.Status` 新加 `TXN_TOKEN_REJECTED`（403“事务令牌无效”），对它写了穷举 `switch` 的代码要补分支；服务自己提供业务上下文来源时，bean 名要用 `securityContextSource`；不是 user 的资源服务器会自动多一个 `UserContextRpcService` 的 Dubbo 引用（启动时不初始化）。开关怎么切见 [认证规范](docs/ai-coding/AUTH_SPEC.md)「用户上下文令牌」。回滚：开关改回 off，或退回 2.2.4。
