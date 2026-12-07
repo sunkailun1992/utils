@@ -4,7 +4,10 @@ import com.kellen.security.identity.SpiffeId;
 import com.kellen.security.rpc.ServerExpectation.AnyInTrustDomain;
 import com.kellen.security.rpc.ServerExpectation.Exact;
 import com.kellen.security.rpc.ServerExpectation.NotInPolicy;
+import com.kellen.security.txn.TxnTokens;
 
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Optional;
 import java.util.function.Supplier;
 
@@ -108,6 +111,46 @@ public class RpcAccessPolicy {
     }
 
     /**
+     * 提供方与消费方按它决定要不要事务令牌（设计第三期“策略表”）。
+     *
+     * @param interfaceName 接口全名
+     * @return 标了 {@code user-context: required} 的行的规则（{@code scope} 不写是 {@code fleet.rpc}）；其余（含框架自带接口、
+     * 表里没有的接口）为空
+     */
+    public Optional<UserContextRule> userContextRule(String interfaceName) {
+        if (isFrameworkInterface(interfaceName)) {
+            return Optional.empty();
+        }
+        RpcSecurityProperties.ServiceRule rule = properties.get().getServices().get(interfaceName);
+        if (rule == null || !rule.userContextRequired()) {
+            return Optional.empty();
+        }
+        Map<String, String> authorities = new LinkedHashMap<>();
+        rule.getMethods().forEach((method, methodRule) -> authorities.put(method, methodRule.getAuthority()));
+        return Optional.of(new UserContextRule(scopeOf(rule), authorities));
+    }
+
+    /**
+     * 申请事务令牌时要的范围，由策略表推出（计划取舍 7）。
+     *
+     * @param service 申请方服务名
+     * @return 它是某个 {@code required} 且 {@code fleet.rpc} 的行的调用方时为 {@code fleet.rpc}；只是 {@code fleet.context} 行的调用方时为
+     * {@code fleet.context}；都不是为空（不申请）
+     */
+    public Optional<String> requesterScope(String service) {
+        boolean context = false;
+        for (RpcSecurityProperties.ServiceRule rule : properties.get().getServices().values()) {
+            if (rule.userContextRequired() && rule.getCallers().contains(service)) {
+                if (TxnTokens.SCOPE_RPC.equals(scopeOf(rule))) {
+                    return Optional.of(TxnTokens.SCOPE_RPC);
+                }
+                context = true;
+            }
+        }
+        return context ? Optional.of(TxnTokens.SCOPE_CONTEXT) : Optional.empty();
+    }
+
+    /**
      * Dubbo 框架自带的接口（应用级服务发现的元数据服务等）不进策略表。
      *
      * @param interfaceName 接口全名
@@ -123,6 +166,10 @@ public class RpcAccessPolicy {
             throw new IllegalStateException("fleet.security.trust-domain 未配置");
         }
         return trustDomain;
+    }
+
+    private static String scopeOf(RpcSecurityProperties.ServiceRule rule) {
+        return rule.getScope() == null ? TxnTokens.SCOPE_RPC : rule.getScope();
     }
 
     private static String serviceName(SpiffeId id) {

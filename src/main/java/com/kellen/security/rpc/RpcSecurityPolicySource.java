@@ -1,6 +1,7 @@
 package com.kellen.security.rpc;
 
 import com.kellen.security.identity.SpiffeId;
+import com.kellen.security.txn.TxnTokens;
 import io.micrometer.core.instrument.Metrics;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -88,6 +89,35 @@ public final class RpcSecurityPolicySource implements Supplier<RpcSecurityProper
             }
             requireServiceIdentity(trustDomain, rule.getProvider(), name + " 的 provider");
             rule.getCallers().forEach(caller -> requireServiceIdentity(trustDomain, caller, name + " 的 callers"));
+            validateUserContext(name, rule);
+        });
+    }
+
+    /**
+     * 用户上下文三列（设计第三期“策略表”）：{@code user-context} 只认 {@code required}，拼错的值不能悄悄变成“不要求”；{@code scope} 与
+     * {@code methods} 只在 {@code required} 的行有意义（写在别的行多半是漏了 {@code required}）；{@code scope} 只许两种范围；
+     * 列出的方法都要有权限码。报错不带配置值。
+     */
+    private static void validateUserContext(String name, RpcSecurityProperties.ServiceRule rule) {
+        String userContext = rule.getUserContext();
+        if (userContext != null && !userContext.isBlank() && !rule.userContextRequired()) {
+            throw new IllegalArgumentException(name + " 的 user-context 只认 " + RpcSecurityProperties.ServiceRule.REQUIRED);
+        }
+        if (!rule.userContextRequired()) {
+            if (rule.getScope() != null || !rule.getMethods().isEmpty()) {
+                throw new IllegalArgumentException(name + " 写了 scope 或 methods，但没有标 user-context: required");
+            }
+            return;
+        }
+        if (rule.getScope() != null && !TxnTokens.SCOPE_RPC.equals(rule.getScope())
+                && !TxnTokens.SCOPE_CONTEXT.equals(rule.getScope())) {
+            throw new IllegalArgumentException(name + " 的 scope 只许 " + TxnTokens.SCOPE_RPC + " 或 " + TxnTokens.SCOPE_CONTEXT);
+        }
+        rule.getMethods().forEach((method, methodRule) -> {
+            if (method == null || method.isBlank() || methodRule == null || methodRule.getAuthority() == null
+                    || methodRule.getAuthority().isBlank()) {
+                throw new IllegalArgumentException(name + " 的 methods 里有方法缺少 authority");
+            }
         });
     }
 
@@ -108,6 +138,17 @@ public final class RpcSecurityPolicySource implements Supplier<RpcSecurityProper
             RpcSecurityProperties.ServiceRule copied = new RpcSecurityProperties.ServiceRule();
             copied.setProvider(rule.getProvider());
             copied.setCallers(rule.getCallers() == null ? List.of() : List.copyOf(rule.getCallers()));
+            copied.setUserContext(rule.getUserContext());
+            copied.setScope(rule.getScope());
+            Map<String, RpcSecurityProperties.MethodRule> methods = new LinkedHashMap<>();
+            if (rule.getMethods() != null) {
+                rule.getMethods().forEach((method, methodRule) -> {
+                    RpcSecurityProperties.MethodRule copiedMethod = new RpcSecurityProperties.MethodRule();
+                    copiedMethod.setAuthority(methodRule == null ? null : methodRule.getAuthority());
+                    methods.put(method, copiedMethod);
+                });
+            }
+            copied.setMethods(methods);
             services.put(name, copied);
         });
         copy.setServices(services);

@@ -51,6 +51,11 @@ public class RpcSecurityProperties {
     public static class ServiceRule {
 
         /**
+         * {@link #userContext} 唯一认得的值。
+         */
+        public static final String REQUIRED = "required";
+
+        /**
          * 期望的提供方服务名（{@code spring.application.name}）。
          */
         private String provider;
@@ -59,5 +64,43 @@ public class RpcSecurityProperties {
          * 允许调用的服务名。
          */
         private List<String> callers = List.of();
+
+        /**
+         * 用户上下文要求（设计第三期）：只认 {@value #REQUIRED}，写了别的值这次刷新失败；不写就是不要求。
+         */
+        private String userContext;
+
+        /**
+         * 调用这个接口要带的事务令牌范围，只在 {@value #REQUIRED} 的行写：不写就是 {@code fleet.rpc}，只许 {@code fleet.rpc} 与
+         * {@code fleet.context}，写了别的值这次刷新失败。
+         */
+        private String scope;
+
+        /**
+         * 方法名到方法规则（可选），只在 {@value #REQUIRED} 的行写。
+         */
+        private Map<String, MethodRule> methods = new LinkedHashMap<>();
+
+        /**
+         * 这一行是否要求用户上下文。
+         *
+         * @return 是否标了 {@code user-context: required}
+         */
+        public boolean userContextRequired() {
+            return REQUIRED.equals(userContext);
+        }
+    }
+
+    /**
+     * 一个方法的规则。
+     */
+    @Getter
+    @Setter
+    public static class MethodRule {
+
+        /**
+         * 调用这个方法时用户必须有的权限码。
+         */
+        private String authority;
     }
 }
