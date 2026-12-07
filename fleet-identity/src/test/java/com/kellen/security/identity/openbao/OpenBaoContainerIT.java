@@ -2,11 +2,18 @@ package com.kellen.security.identity.openbao;
 
 import com.kellen.security.identity.CertificateAuthorityException;
 import com.kellen.security.identity.CertificateSigningRequests;
+import com.kellen.security.identity.FakeIdentitySource;
+import com.kellen.security.identity.IdentityProperties;
 import com.kellen.security.identity.IdentityFileStore;
 import com.kellen.security.identity.SpiffeId;
 import com.kellen.security.identity.TestPki;
 import com.kellen.security.identity.WorkloadIdentity;
 import com.kellen.security.identity.WorkloadIdentityValidator;
+import com.nimbusds.jose.JWSAlgorithm;
+import com.nimbusds.jose.JWSHeader;
+import com.nimbusds.jose.crypto.ECDSAVerifier;
+import com.nimbusds.jose.util.Base64URL;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -15,6 +22,8 @@ import org.springframework.http.client.HttpComponentsClientHttpRequestFactory;
 import org.springframework.vault.VaultException;
 import org.springframework.vault.authentication.AppRoleAuthentication;
 import org.springframework.vault.authentication.AppRoleAuthenticationOptions;
+import org.springframework.vault.authentication.ClientCertificateAuthentication;
+import org.springframework.vault.authentication.ClientCertificateAuthenticationOptions;
 import org.springframework.vault.client.VaultClients;
 import org.springframework.vault.client.VaultEndpoint;
 import org.springframework.vault.core.VaultTemplate;
@@ -37,6 +46,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.KeyPair;
+import java.security.interfaces.ECPublicKey;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -53,6 +63,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  *
  * <p>镜像按摘要锁定，Task 13 的部署用同一个。容器以非开发模式启动：内存存储、TLS 监听（证书是 TestPki 签的
  * {@code spiffe://github-dev/openbao}），测试里初始化、解封，再按设计配好角色、认证与策略。
+ *
+ * <p>第三期加 Transit：钥 {@code fleet-txn-token} 为 {@code ecdsa-p256}、不可导出；证书认证角色 {@code user-tts} 的策略只能用这把钥签名
+ * 与读公钥（计划取舍 3、4）。{@code rotate} 是否适用于 {@code ecdsa-p256}、读各版本公钥是否要求可导出，由这里的用例实测。
  */
 @Tag("openbao")
 @Testcontainers(disabledWithoutDocker = true)
@@ -91,6 +104,8 @@ class OpenBaoContainerIT {
 
     static String userSecretId;
 
+    static VaultTemplate admin;
+
     @TempDir
     Path root;
 
@@ -103,7 +118,7 @@ class OpenBaoContainerIT {
         VaultInitializationResponse init = anonymous.opsForSys().initialize(VaultInitializationRequest.create(1, 1));
         anonymous.opsForSys().unseal(init.getKeys().get(0));
         VaultToken rootToken = init.getRootToken();
-        VaultTemplate admin = new VaultTemplate(endpoint, factory, () -> rootToken);
+        admin = new VaultTemplate(endpoint, factory, () -> rootToken);
 
         admin.opsForSys().mount("pki", VaultMount.builder().type("pki").config(Map.of("max_lease_ttl", "87600h")).build());
         admin.write("pki/config/ca", Map.of("pem_bundle", new String(PKI.intermediatePemBundle(), StandardCharsets.US_ASCII)));
@@ -131,6 +146,75 @@ class OpenBaoContainerIT {
         userRoleId = String.valueOf(admin.read("auth/approle/role/user/role-id").getRequiredData().get("role_id"));
         userSecretId = String.valueOf(admin.write("auth/approle/role/user/secret-id", Map.of())
                 .getRequiredData().get("secret_id"));
+
+        admin.opsForSys().mount("transit", VaultMount.create("transit"));
+        admin.write("transit/keys/fleet-txn-token", Map.of("type", "ecdsa-p256"));
+        admin.write("transit/keys/other-key", Map.of("type", "ecdsa-p256"));
+        admin.opsForSys().createOrUpdatePolicy("user-tts", Policy.of(
+                Policy.Rule.builder().path("transit/sign/fleet-txn-token").capabilities("update").build(),
+                Policy.Rule.builder().path("transit/keys/fleet-txn-token").capabilities("read").build()));
+        admin.write("auth/cert/certs/user-tts", Map.of("certificate", pem(List.of(PKI.root())),
+                "allowed_uri_sans", "spiffe://github-dev/user", "token_policies", "user-tts",
+                "token_ttl", "15m", "token_max_ttl", "1h"));
+    }
+
+    @Test
+    void transitJwsSignatureIsRawEs256ThatNimbusVerifies() throws Exception {
+        byte[] input = "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ0In0".getBytes(StandardCharsets.US_ASCII);
+        try (OpenBaoTransit transit = userTts()) {
+            byte[] signature = transit.signJws("fleet-txn-token", 1, input);
+
+            assertThat(signature).hasSize(64);
+            ECPublicKey v1 = transit.readKey("fleet-txn-token").versions().get(1).publicKey();
+            assertThat(new ECDSAVerifier(v1).verify(new JWSHeader(JWSAlgorithm.ES256), input, Base64URL.encode(signature))).isTrue();
+        }
+    }
+
+    @Test
+    void rotateWorksForEcdsaP256AndReadKeyListsEveryVersionWithoutExportable() throws Exception {
+        admin.write("transit/keys/fleet-txn-token/rotate", null);
+        byte[] input = "eyJhbGciOiJFUzI1NiJ9.eyJ2IjoyfQ".getBytes(StandardCharsets.US_ASCII);
+
+        try (OpenBaoTransit transit = userTts()) {
+            TransitKey key = transit.readKey("fleet-txn-token");
+
+            assertThat(key.latestVersion()).isEqualTo(2);
+            assertThat(key.versions()).containsOnlyKeys(1, 2);
+            assertThat(key.versions().values()).allSatisfy(version -> {
+                assertThat(version.publicKey()).isNotNull();
+                assertThat(version.createdAt()).isNotNull();
+            });
+            assertThat(key.versions().get(2).createdAt()).isAfterOrEqualTo(key.versions().get(1).createdAt());
+            byte[] signature = transit.signJws("fleet-txn-token", 2, input);
+            assertThat(new ECDSAVerifier(key.versions().get(2).publicKey())
+                    .verify(new JWSHeader(JWSAlgorithm.ES256), input, Base64URL.encode(signature))).isTrue();
+        }
+        assertThat(admin.read("transit/keys/fleet-txn-token").getRequiredData().get("exportable")).isEqualTo(false);
+    }
+
+    @Test
+    void userTtsPolicyOnlySignsAndReadsItsOwnKey() throws Exception {
+        byte[] input = "e30.e30".getBytes(StandardCharsets.US_ASCII);
+        try (OpenBaoTransit transit = userTts()) {
+            assertThatThrownBy(() -> transit.signJws("other-key", 1, input))
+                    .isInstanceOf(TransitUnavailableException.class).hasMessageContaining("403");
+            assertThatThrownBy(() -> transit.readKey("other-key"))
+                    .isInstanceOf(TransitUnavailableException.class).hasMessageContaining("403");
+        }
+
+        WorkloadIdentity user = new FakeIdentitySource(PKI, "user").current();
+        HttpComponentsClientHttpRequestFactory factory = OpenBaoTlsClients.forCertificateLogin(settings, user);
+        try {
+            VaultEndpoint endpoint = VaultEndpoint.from(settings.uri());
+            VaultToken token = new ClientCertificateAuthentication(ClientCertificateAuthenticationOptions.builder()
+                    .role("user-tts").build(), VaultClients.createRestTemplate(endpoint, factory)).login();
+            VaultTemplate tts = new VaultTemplate(endpoint, factory, () -> token);
+
+            assertThatThrownBy(() -> tts.write("transit/keys/fleet-txn-token/rotate", null))
+                    .isInstanceOf(VaultException.class).hasMessageContaining("403");
+        } finally {
+            factory.destroy();
+        }
     }
 
     @Test
@@ -217,6 +301,13 @@ class OpenBaoContainerIT {
         } catch (java.security.GeneralSecurityException e) {
             throw new IllegalStateException(e);
         }
+    }
+
+    /** 经公开入口以 user 的证书登录 {@code user-tts}：服务器身份取缺省的 {@code spiffe://github-dev/openbao}，Transit 挂载点取缺省值。 */
+    private static OpenBaoTransit userTts() {
+        IdentityProperties properties = new IdentityProperties();
+        properties.getOpenbao().setUri(settings.uri());
+        return OpenBaoTransit.login(properties, new FakeIdentitySource(PKI, "user"), "user-tts", new SimpleMeterRegistry());
     }
 
     private static OpenBaoSettings settings(SpiffeId serverIdentity) {

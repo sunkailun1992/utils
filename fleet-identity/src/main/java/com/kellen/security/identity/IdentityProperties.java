@@ -57,6 +57,9 @@ public class IdentityProperties {
         /** AppRole 挂载点。 */
         private String appRoleMount = "approle";
 
+        /** Transit 挂载点（第三期：user 用其中的 {@code fleet-txn-token} 签事务令牌）。 */
+        private String transitMount = "transit";
+
         /** OpenBao 服务器证书里的身份；不填为 {@code spiffe://<信任域>/openbao}。 */
         private String serverIdentity;
 

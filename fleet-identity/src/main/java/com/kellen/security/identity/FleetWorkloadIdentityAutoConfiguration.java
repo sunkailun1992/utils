@@ -108,10 +108,7 @@ public class FleetWorkloadIdentityAutoConfiguration {
             validator.validatePermissions(store);
 
             SpiffeId self = SpiffeId.forService(trustDomain, serviceName);
-            SpiffeId serverIdentity = openBao.getServerIdentity() == null || openBao.getServerIdentity().isBlank()
-                    ? SpiffeId.forService(trustDomain, "openbao") : SpiffeId.parse(openBao.getServerIdentity());
-            OpenBaoSettings settings = new OpenBaoSettings(openBao.getUri(), openBao.getPkiMount(), openBao.getCertAuthMount(),
-                    openBao.getAppRoleMount(), serverIdentity, openBao.getConnectTimeout(), openBao.getReadTimeout());
+            OpenBaoSettings settings = OpenBaoSettings.from(openBao, trustDomain);
             CertificateAuthorityClient authority = new OpenBaoCertificateAuthorityClient(settings, store, self,
                     serviceName + "." + trustDomain + ".internal", serviceName, bundleSha256);
 

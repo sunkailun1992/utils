@@ -10,7 +10,7 @@ plugins {
 }
 
 group = 'com'
-version = '1.0.2'
+version = '1.0.3'
 description = 'Workload identity for the personal Java fleet: SPIFFE X.509 certificates issued by OpenBao and renewed in process, without Dubbo or Servlet'
 
 repositories {
@@ -84,6 +84,9 @@ dependencies {
     // 真实 OpenBao 的容器测试（OpenBaoContainerIT），本机没有 Docker 时跳过，CI 必跑。
     testImplementation 'org.testcontainers:testcontainers-junit-jupiter'
     testImplementation 'org.testcontainers:testcontainers'
+    // 容器测试用 Nimbus 核对 Transit 签出的 ES256 签名（消费方就是这样验的）。只在测试类路径，不进发布的 POM；
+    // 版本与根项目经 Spring Security 解析到的一致（Spring Boot 的 BOM 不管它）。
+    testImplementation 'com.nimbusds:nimbus-jose-jwt:10.4'
     // reactor-netty 客户端：核对 Netty 客户端上下文（网关与 WebClient 的出站）。
     testImplementation 'io.projectreactor.netty:reactor-netty-http'
     testImplementation 'org.springframework.cloud:spring-cloud-context'

@@ -1,5 +1,6 @@
 package com.kellen.security.identity.openbao;
 
+import com.kellen.security.identity.IdentityProperties;
 import com.kellen.security.identity.SpiffeId;
 
 import java.net.URI;
@@ -18,4 +19,18 @@ import java.time.Duration;
  */
 public record OpenBaoSettings(URI uri, String pkiMount, String certAuthMount, String appRoleMount, SpiffeId serverIdentity,
                               Duration connectTimeout, Duration readTimeout) {
+
+    /**
+     * 由服务身份配置组装连接参数：服务器身份不填时取 {@code spiffe://<信任域>/openbao}。地址是否已配、是否 https 由调用方先核对。
+     *
+     * @param openBao     {@code fleet.security.identity.openbao}
+     * @param trustDomain 信任域
+     * @return 连接参数
+     */
+    public static OpenBaoSettings from(IdentityProperties.OpenBao openBao, String trustDomain) {
+        SpiffeId serverIdentity = openBao.getServerIdentity() == null || openBao.getServerIdentity().isBlank()
+                ? SpiffeId.forService(trustDomain, "openbao") : SpiffeId.parse(openBao.getServerIdentity());
+        return new OpenBaoSettings(openBao.getUri(), openBao.getPkiMount(), openBao.getCertAuthMount(), openBao.getAppRoleMount(),
+                serverIdentity, openBao.getConnectTimeout(), openBao.getReadTimeout());
+    }
 }
