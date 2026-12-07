@@ -92,6 +92,12 @@ public final class TxnTokens {
     /** 签发事务令牌、发布公钥集合的服务。 */
     static final String TOKEN_SERVICE = "user";
 
+    /**
+     * 调 user 的令牌端点与公钥集合，每次调用的总时限（与内部 HTTP 客户端的连接超时相同）：签一张令牌要多一次到 OpenBao 的来回，
+     * user 或 OpenBao 卡住时，到时限按暂不可用处理，请求线程不再一直等（设计：OpenBao 不可用时签不出新令牌，外部请求失败并告警）。
+     */
+    static final Duration SERVICE_TIMEOUT = Duration.ofSeconds(5);
+
     private TxnTokens() {
     }
 

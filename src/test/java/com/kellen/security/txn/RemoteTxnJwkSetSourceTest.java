@@ -20,6 +20,7 @@ import io.micrometer.core.instrument.Metrics;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import mockwebserver3.MockResponse;
 import mockwebserver3.MockWebServer;
+import mockwebserver3.SocketEffect;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -34,6 +35,7 @@ import org.springframework.cloud.loadbalancer.config.BlockingLoadBalancerClientA
 
 import java.net.InetAddress;
 import java.security.SecureRandom;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -43,6 +45,7 @@ import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 /**
  * 远端公钥集合（计划取舍 9）：经内部 HTTP 客户端从 user 的固定路径取，不看灰度，始终取稳定 user（公钥缓存是全局的，
@@ -147,6 +150,22 @@ class RemoteTxnJwkSetSourceTest {
             assertThat(context.getBean(TxnTokenVerifier.class).verify(tokens.mint(c -> {
             })).userId()).isEqualTo("u1");
             assertThat(stable.getRequestCount()).isZero();
+        });
+    }
+
+    /** user 收下请求却一直不应答：到时限按取不到失败（交给 Nimbus 的缓存与限频层），不让验证线程一直等。 */
+    @Test
+    void aStalledUserFailsWithinTheTimeout() throws Exception {
+        stable = server(new MockResponse.Builder().onResponseStart(SocketEffect.Stall.INSTANCE).build());
+        canary = server(jwks());
+
+        runner().run(context -> {
+            RemoteTxnJwkSetSource source = new RemoteTxnJwkSetSource(context.getBean(FleetInternalHttp.class));
+
+            assertTimeoutPreemptively(Duration.ofSeconds(10), () -> assertThatThrownBy(
+                    () -> source.getJWKSet(JWKSetCacheRefreshEvaluator.noRefresh(), System.currentTimeMillis(), null))
+                    .isInstanceOf(KeySourceException.class));
+            assertThat(fetches("failure")).isEqualTo(1.0);
         });
     }
 

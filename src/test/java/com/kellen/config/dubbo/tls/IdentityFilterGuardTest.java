@@ -16,6 +16,7 @@ import static com.kellen.security.rpc.RpcSecurityMode.OFF;
 import static com.kellen.security.rpc.RpcSecurityMode.PERMISSIVE;
 import static com.kellen.security.rpc.RpcSecurityMode.STRICT;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * 守卫把没写协议的引用限定为 Triple 协议族（{@code tri}、{@code grpc}）：只有它们在建流前核对服务端证书。提供方同时导出别的协议
@@ -65,6 +66,28 @@ class IdentityFilterGuardTest {
         assertThat(explicit.getProtocol()).isEqualTo("dubbo");
         assertThat(internal.getProtocol()).isNull();
         assertThat(offReference.getProtocol()).isNull();
+    }
+
+    /**
+     * 事务令牌的过滤器（设计第三期）同身份过滤器一样不能被配置去掉：启动模式不是 off 时去掉了就拒绝引用；去掉全部默认的再列回时，
+     * 要把它一起列回。
+     */
+    @Test
+    void excludingTheTxnFiltersFailsStartup() {
+        ApplicationModel application = framework.newApplication();
+        install(application, STRICT);
+        ReferenceConfig<RetryProbeService> withoutConsumer = reference(application, null);
+        withoutConsumer.setFilter("-kellenTxnTokenConsumer");
+        ReferenceConfig<RetryProbeService> identityOnly = reference(application, null);
+        identityOnly.setFilter("-default,kellenServerExpectation");
+        ReferenceConfig<RetryProbeService> listedBack = reference(application, null);
+        listedBack.setFilter("-default,kellenServerExpectation,kellenTxnTokenConsumer");
+
+        assertThatThrownBy(() -> guard.postProcessReferConfig(withoutConsumer)).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("kellenTxnTokenConsumer");
+        assertThatThrownBy(() -> guard.postProcessReferConfig(identityOnly)).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("kellenTxnTokenConsumer");
+        guard.postProcessReferConfig(listedBack);
     }
 
     private ReferenceConfig<RetryProbeService> reference(ApplicationModel application, String protocol) {

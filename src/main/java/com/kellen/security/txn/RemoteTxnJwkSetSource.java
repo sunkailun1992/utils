@@ -18,7 +18,8 @@ import java.text.ParseException;
  * 从 user 取事务令牌的公钥集合（计划取舍 9）：经内部 HTTP 客户端（mTLS）{@code GET} {@value TxnTokens#JWKS_PATH}。
  *
  * <p>不看灰度，始终取稳定 user：公钥缓存是全局的，不能随触发它的那个请求走灰度，所以在 {@code CanaryContext.callWith(null, …)} 里取。
- * 每次取按 {@code fleet.txn.jwks.fetches{result}} 计数；失败以 {@link JWKSetUnavailableException} 交给 Nimbus 的缓存与限频层。
+ * 每次取的总时限是 5 秒（{@code TxnTokens#SERVICE_TIMEOUT}）。每次取按 {@code fleet.txn.jwks.fetches{result}} 计数；失败（含超时）以
+ * {@link JWKSetUnavailableException} 交给 Nimbus 的缓存与限频层。
  * 缓存、提前刷新与重取限频由 {@link TxnJwkSources#remote} 加在外面，这里每次调用都真的去取。</p>
  */
 public final class RemoteTxnJwkSetSource implements JWKSetSource<SecurityContext> {
@@ -37,7 +38,7 @@ public final class RemoteTxnJwkSetSource implements JWKSetSource<SecurityContext
      * @param http 内部 HTTP 客户端
      */
     public RemoteTxnJwkSetSource(FleetInternalHttp http) {
-        this.client = http.restClient(TxnTokens.TOKEN_SERVICE).build();
+        this.client = http.restClient(TxnTokens.TOKEN_SERVICE, TxnTokens.SERVICE_TIMEOUT).build();
     }
 
     /**

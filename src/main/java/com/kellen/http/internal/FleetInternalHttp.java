@@ -129,9 +129,25 @@ public class FleetInternalHttp implements AutoCloseable {
      * @return 调用这个服务的 RestClient 构造器
      */
     public RestClient.Builder restClient(String service) {
+        return restClient(service, null);
+    }
+
+    /**
+     * 同 {@link #restClient(String)}，另给每次调用一个总时限：从发出请求到读完应答（关掉应答正文）超过它，就断开并抛
+     * {@code ResourceAccessException}（原因是 {@link java.net.http.HttpTimeoutException}）。连接超时 5 秒照旧。
+     *
+     * @param service 目标服务名（{@code spring.application.name}）
+     * @param timeout 每次调用的总时限；为空时不限，与 {@link #restClient(String)} 相同
+     * @return 调用这个服务的 RestClient 构造器
+     */
+    public RestClient.Builder restClient(String service, Duration timeout) {
+        JdkClientHttpRequestFactory requestFactory = new JdkClientHttpRequestFactory(client(service));
+        if (timeout != null) {
+            requestFactory.setReadTimeout(timeout);
+        }
         return RestClient.builder()
                 .baseUrl(baseUrl(service))
-                .requestFactory(new JdkClientHttpRequestFactory(client(service)))
+                .requestFactory(requestFactory)
                 .requestInterceptor(canaryInterceptor(service))
                 .requestInterceptor(new LoadBalancerInterceptor(loadBalancer, new LoadBalancerRequestFactory(loadBalancer,
                         identity == null ? List.of() : List.of(requireTlsBlocking(service)))))

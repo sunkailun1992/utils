@@ -3,6 +3,8 @@ package com.kellen.security.txn;
 import com.kellen.http.internal.FleetInternalHttp;
 import com.kellen.http.internal.FleetInternalHttpAutoConfiguration;
 import com.kellen.security.identity.FleetWorkloadIdentityAutoConfiguration;
+import com.kellen.security.rpc.FleetRpcSecurityPolicyAutoConfiguration;
+import com.kellen.security.rpc.RpcAccessPolicy;
 import com.nimbusds.jose.jwk.source.JWKSource;
 import com.nimbusds.jose.proc.SecurityContext;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -19,9 +21,9 @@ import java.time.Clock;
  * 事务令牌的验证与签名业务上下文的编解码，配了信任域（{@value FleetWorkloadIdentityAutoConfiguration#TRUST_DOMAIN}）才生效。
  *
  * <p>公钥集合 {@value #JWK_SOURCE} 缺省经内部 HTTP 客户端从 user 取；user 自己提供同名的本地 bean（直接取发布中的公钥集合，不走网络）
- * 时远端的不再创建。</p>
+ * 时远端的不再创建。有内部 HTTP 客户端与策略表时，另注册向 user 申请事务令牌的客户端（{@link HttpTxnTokenServiceClient}）。</p>
  */
-@AutoConfiguration(after = FleetInternalHttpAutoConfiguration.class)
+@AutoConfiguration(after = {FleetInternalHttpAutoConfiguration.class, FleetRpcSecurityPolicyAutoConfiguration.class})
 @ConditionalOnProperty(FleetWorkloadIdentityAutoConfiguration.TRUST_DOMAIN)
 public class FleetTxnTokenAutoConfiguration {
 
@@ -67,6 +69,22 @@ public class FleetTxnTokenAutoConfiguration {
     @ConditionalOnBean(name = JWK_SOURCE)
     public SignedContextCodec signedContextCodec(@Qualifier(JWK_SOURCE) JWKSource<SecurityContext> keys, Environment environment) {
         return new SignedContextCodec(keys, trustDomain(environment), Clock.systemUTC());
+    }
+
+    /**
+     * 向 user 的令牌服务申请事务令牌的客户端：{@code client_id} 是本服务名，{@code audience} 是信任域，范围由策略表推出。
+     *
+     * @param http        内部 HTTP 客户端
+     * @param policy      策略表
+     * @param environment 环境
+     * @return 令牌服务客户端
+     */
+    @Bean
+    @ConditionalOnMissingBean
+    @ConditionalOnBean({FleetInternalHttp.class, RpcAccessPolicy.class})
+    public TxnTokenServiceClient txnTokenServiceClient(FleetInternalHttp http, RpcAccessPolicy policy, Environment environment) {
+        return new HttpTxnTokenServiceClient(http, environment.getRequiredProperty("spring.application.name"), trustDomain(environment),
+                policy);
     }
 
     private static String trustDomain(Environment environment) {
