@@ -18,12 +18,14 @@ import org.apache.dubbo.rpc.model.FrameworkModel;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.net.BindException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.IntSupplier;
 
 /**
  * 不经 Spring 起 Triple 加 TLS 的测试支架（做法同 ConsumerRetryTripleIntegrationTest 与实测代码）：每个“服务”一个
@@ -31,11 +33,15 @@ import java.util.Map;
  * 结束时统一销毁。
  *
  * <p>每次导出取一个空闲端口：端口填 -1 时 Dubbo 按协议名在整个进程里只取一次随机端口（ServiceConfig 的静态表），服务端
- * 又按地址全进程共用（PortUnificationExchanger），同一用例里第二个应用的提供方会挤进第一个应用的服务端。</p>
+ * 又按地址全进程共用（PortUnificationExchanger），同一用例里第二个应用的提供方会挤进第一个应用的服务端。取空闲端口与 Dubbo
+ * 绑定之间有空档，端口可能被别的连接或服务拿去（Address already in use）：这时换一个端口重新导出，至多 {@value #EXPORT_ATTEMPTS} 次。</p>
  */
 final class TlsDubboHarness implements AutoCloseable {
 
     static final String SERVICE = RetryProbeService.class.getName();
+
+    /** 一次导出最多试几个端口（含第一个）。 */
+    static final int EXPORT_ATTEMPTS = 5;
 
     final TestPki pki = TestPki.create("github-dev");
 
@@ -46,6 +52,9 @@ final class TlsDubboHarness implements AutoCloseable {
     private final List<ServiceConfig<?>> services = new ArrayList<>();
 
     private final List<ReferenceConfig<?>> references = new ArrayList<>();
+
+    /** 每次导出取端口的来源，测试支架自己的用例可以换掉。 */
+    IntSupplier ports = TlsDubboHarness::freePort;
 
     TlsDubboHarness(RpcSecurityMode mode, Map<String, RpcSecurityProperties.ServiceRule> rules) {
         policy.setMode(mode);
@@ -109,28 +118,48 @@ final class TlsDubboHarness implements AutoCloseable {
     }
 
     /**
-     * 导出一个接口，可指定服务上的 filter 配置。
+     * 导出一个接口，可指定服务上的 filter 配置。端口在取到之后被占用时换一个端口、在新模块里重新导出，至多
+     * {@value #EXPORT_ATTEMPTS} 次；别的失败照抛。没导出成功的那份留到 {@link #close()} 随框架一起销毁。
      *
      * @param tag    灰度标签（{@code dubbo.tag}），没有就传 {@code null}
      * @param filter 服务上的 filter 配置，没有就传 {@code null}
      */
     <T> ServiceConfig<T> export(ApplicationModel application, Class<T> type, T implementation, String tag, String filter) {
-        ServiceConfig<T> service = new ServiceConfig<>(application.newModule());
-        service.setInterface(type);
-        service.setRef(implementation);
-        service.setRegistry(new RegistryConfig(RegistryConfig.NO_AVAILABLE));
-        if (tag != null) {
-            service.setTag(tag);
+        for (int attempt = 1; ; attempt++) {
+            ServiceConfig<T> service = new ServiceConfig<>(application.newModule());
+            service.setInterface(type);
+            service.setRef(implementation);
+            service.setRegistry(new RegistryConfig(RegistryConfig.NO_AVAILABLE));
+            if (tag != null) {
+                service.setTag(tag);
+            }
+            if (filter != null) {
+                service.setFilter(filter);
+            }
+            ProtocolConfig protocol = new ProtocolConfig("tri", ports.getAsInt());
+            protocol.setHost(InetAddress.getLoopbackAddress().getHostAddress());
+            service.setProtocol(protocol);
+            try {
+                service.export();
+            } catch (RuntimeException e) {
+                if (attempt < EXPORT_ATTEMPTS && portTaken(e)) {
+                    continue;
+                }
+                throw e;
+            }
+            services.add(service);
+            return service;
         }
-        if (filter != null) {
-            service.setFilter(filter);
+    }
+
+    /** 导出失败是不是因为端口已被占用：Netty 绑定失败的 {@link BindException} 在 Dubbo 的 RemotingException 下面。 */
+    private static boolean portTaken(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof BindException) {
+                return true;
+            }
         }
-        ProtocolConfig protocol = new ProtocolConfig("tri", freePort());
-        protocol.setHost(InetAddress.getLoopbackAddress().getHostAddress());
-        service.setProtocol(protocol);
-        service.export();
-        services.add(service);
-        return service;
+        return false;
     }
 
     RetryProbeService refer(ApplicationModel application, ServiceConfig<RetryProbeService> provider) {
