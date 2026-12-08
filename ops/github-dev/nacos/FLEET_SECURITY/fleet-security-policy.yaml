@@ -14,7 +14,7 @@ fleet:
     user-context:
       # 模式：off（照旧按用户 ID 取业务上下文，不申请、不带、不验事务令牌）、permissive（凭事务令牌，不符只记“本该拒绝”）、strict（拒绝）。
       # 三档运行中可互换、实时生效；不是 off 时 rpc.mode 与 http.mode 都必须是 strict。off 必须加引号，否则 YAML 读成布尔值。
-      mode: "permissive"
+      mode: "strict"
     # 服务间调用（Dubbo Triple 加双向 TLS），说明见 utils 的 docs/ai-coding/AUTH_SPEC.md「服务身份」。
     rpc:
       # 安全模式：off（明文，不建身份来源）、permissive（走双向 TLS，只记“本该拒绝”）、strict（拒绝）。
