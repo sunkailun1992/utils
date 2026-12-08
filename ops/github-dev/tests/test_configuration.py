@@ -425,8 +425,8 @@ class NacosOrganizationTests(unittest.TestCase):
             # 凭事务令牌取签名的业务上下文（第三期）：只要 fleet.context
             "[com.kellen.security.oauth2.UserContextRpcService]": {
                 "provider": "user", "callers": everyone, "user-context": "required", "scope": "fleet.context"},
-            # 旧接口：第三期计划任务 18 第 5 步删
-            "[com.kellen.security.oauth2.SecurityContextRpcService]": {"provider": "user", "callers": everyone},
+            # 旧接口 SecurityContextRpcService（resolve）第三期计划任务 18 第 5 步已删：不登记就不可达；
+            # 回到用户上下文模式 off 之前先把它加回（off 走的就是它，见 AUTH_SPEC「回滚」）
             "[com.kellen.rpc.user.UserRpcService]": {"provider": "user", "callers": ["message"], "user-context": "required"},
             "[com.kellen.rpc.rag.RagRetrievalRpcService]": {"provider": "rag", "callers": ["ai"], "user-context": "required"},
             "[com.kellen.rpc.memory.MemoryRetrievalRpcService]": {

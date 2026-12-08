@@ -30,7 +30,7 @@
 - 依据：RFC 9700 §2.3（访问令牌限定受众与最小权限）与 §4.9.3（不得明文转发访问令牌）；Envoy `jwt_authn` 的 `forward`、Istio `RequestAuthentication` 的 `forwardOriginalToken` 默认都是 false，验过的令牌默认不往后传。
 - 提供方要知道是哪个用户：
   - 接口在策略表里标 `user-context: required`（2.2.5 起，见「要求用户上下文的接口」）。用户上下文模式不是 off 时，提供方过滤器按调用带来的事务令牌建立用户上下文，业务代码读 `UserContextHolder` 与 `TenantContextHolder`，不信接口参数里的用户与租户。
-  - 没标的接口、off 模式下：接口参数显式带 `userId`，用 `SecurityContextRpcService.resolve(userId, tenantId)` 取业务上下文。
+  - 没标的接口：提供方拿不到用户上下文，要按用户办事就给接口标上 `user-context: required`。旧的 `SecurityContextRpcService.resolve(userId, tenantId)` 只在用户上下文模式 off 时供资源服务器认证用；2026-12-08 起策略表不再登记它（服务身份第三期任务 18 第 5 步），远程调用一律拒绝，2.2.6 之后的发版从代码里删除。
   - 要以用户身份调别的服务的 HTTP 接口，走 RFC 8693 令牌交换（见 `AUTH_SPEC.md`「服务间调用」）。
   - 不要把访问令牌放进接口参数或附件绕过这条规则。事务令牌只由 utils 的过滤器经附件 `txn-token` 传递，业务代码不读不写这个附件。
 - 不提供按服务重新打开的开关。提供方要按方法要求权限码，在策略表这一行写 `methods.<方法名>.authority`（见「要求用户上下文的接口」）。utils 透传的横切上下文见上节，不含认证对象。

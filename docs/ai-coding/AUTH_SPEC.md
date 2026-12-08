@@ -163,7 +163,7 @@ fleet:
   - 申请看 `fleet.txn.token.acquisitions{result}`：`issued`、`denied`（令牌服务回 400、401：多半是登记表或路由 `user-tts` 漏了这个服务，或受众不对）、`unavailable`。公钥集合看 `fleet.txn.jwks.fetches{result}`。user 一侧看 `fleet.tts.tokens{requester, result, reason}`、`fleet.tts.signing.key.active.version` 与 `fleet.identity.transit.sign{result}`（失败触发告警 `FleetTransitSignFailures`）。
   - 启动失败“用户上下文模式不能采纳”：Nacos 里 `rpc.mode` 或 `http.mode` 不是 strict，或者这个 JVM 启动时某条链路是 off。
   - 提供方把所有调用都记成 `context_unavailable`：查服务自己的业务上下文来源是不是用了 bean 名 `securityContextSource`。
-- 回滚：Nacos 把 `user-context.mode` 改回上一档，实时生效；或者各服务退回上一版本，Transit 钥与 OpenBao 策略留着，不影响旧版本。策略表删掉旧的 `SecurityContextRpcService` 那一行之后，要回到 `off` 得先把它加回。
+- 回滚：Nacos 把 `user-context.mode` 改回上一档，实时生效；或者各服务退回上一版本，Transit 钥与 OpenBao 策略留着，不影响旧版本。旧的 `SecurityContextRpcService` 那一行 2026-12-08 已从策略表删掉（第三期任务 18 第 5 步），要回到 `off` 得先把它加回：`off` 下资源服务器认证走的就是它。
 - 已知边界：
   - 事务令牌是持有者令牌，5 分钟寿命内可被重放。它只在内部 mTLS 连接与本请求的内存里流转；只有 `fleet.context` 的令牌另限定只能由申请方自己用。
   - 每签一张事务令牌都要调一次 OpenBao Transit（签名的业务上下文也是；资源服务器缓存签名的形式，减少调用）。

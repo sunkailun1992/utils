@@ -35,12 +35,6 @@ fleet:
           user-context: required
           # 令牌范围：只取本服务自己的业务上下文。
           scope: fleet.context
-        # 按用户 ID 取业务上下文（旧接口，用户上下文模式 off 时用）；第三期计划任务 18 第 5 步删。
-        "[com.kellen.security.oauth2.SecurityContextRpcService]":
-          # 提供方服务名。
-          provider: user
-          # 允许的调用方服务名。
-          callers: [ai, ai-agent, ai-memory, mcp, message, rag, report]
         # 用户查询：message 的用户接口调试页调用。
         "[com.kellen.rpc.user.UserRpcService]":
           # 提供方服务名。

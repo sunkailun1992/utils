@@ -28,7 +28,7 @@
 核心类：
 
 - `com.kellen.security.oauth2.FleetResourceServerAutoConfiguration`：OAuth2 资源服务器自动配置（配了 issuer-uri 的服务自动接入），配置前缀 `fleet.security.oauth2`（`FleetOAuth2Properties`），详见 [认证规范](AUTH_SPEC.md)。
-- `com.kellen.security.oauth2.SecurityContextRpcService` / `SecurityContextResult`：按 `user_id` 加载业务上下文的 Dubbo 契约，由 user 服务提供。
+- `com.kellen.security.oauth2.SecurityContextRpcService` / `SecurityContextResult`：按 `user_id` 加载业务上下文的 Dubbo 契约，由 user 服务提供。只在用户上下文模式 off 时由资源服务器调用；2026-12-08 起策略表不再登记，远程调用被拒，2.2.6 之后的发版删除。
 - `com.kellen.security.oauth2.UserContextRpcService` / `SignedSecurityContext`（2.2.5 起）：凭事务令牌取 user 签名的业务上下文的 Dubbo 契约，`current()` 不带参数，用户与租户取自令牌，由 user 服务提供。`SecurityContextSource` 是资源服务器取业务上下文的来源，缺省 bean 名 `securityContextSource`：用户上下文模式 off 时交给 `ResolveSecurityContextSource`，否则用 `com.kellen.security.txn.TxnSecurityContextSource`。
 - `com.kellen.security.oauth2.SecurityUserCache`：业务上下文两级缓存（Caffeine → Redis），按灰度或稳定路由（2.1.2 起）与用户版本分键，user 服务改动用户后调用 `bumpVersion`。
 - `com.kellen.security.oauth2.FleetAuthenticationToken` / `MachineAuthenticationToken`：用户令牌与机器令牌的认证结果。
