@@ -181,7 +181,7 @@ fleet:
 ## 禁止事项
 
 - 不自签令牌，不信任任何 HTTP 头传来的身份、角色、权限或租户。唯一的例外是 user 的令牌服务：它用 OpenBao Transit 里不可导出的钥签事务令牌与业务上下文。`Txn-Token` 头验签并与访问令牌逐项核对后才用，网关剥掉外部请求带的这个头（见「用户上下文令牌」）。
-- 事务令牌只在本请求的内存里，不进 Redis、日志（只记 `txn`）、Nacos、Git，也不放进接口参数；访问令牌只发给令牌端点，不进任何 Dubbo 附件。
+- 事务令牌只在本请求的内存里，不进 Redis、日志（只记 `txn`）、Nacos、Git，也不放进接口参数；访问令牌只发给令牌端点，不进任何 Dubbo 附件。Dubbo 默认开启的简单采样会把慢调用的全部附件写进 WARN，utils 2.2.6 起在 Dubbo 建框架模型时关掉它（`DubboProfilerInitializer`，见 `RPC_API_CODING_SPEC.md`「慢调用的附件不进日志」）。
 - 不为任何客户端开直接授权（密码模式，RFC 9700 要求不再使用）或隐式模式；测试也走授权码 + PKCE。
 - 不把令牌、客户端密钥写进日志、URL 查询串、异常信息、Git、Wiki 或 Nacos 明文。
 - 不在没有令牌时调用下游，不把 `jws-algorithms` 放宽到 RS256 以外，不给出站 provider 配 issuer-uri。

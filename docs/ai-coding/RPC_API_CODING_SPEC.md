@@ -36,6 +36,12 @@
 - 不提供按服务重新打开的开关。提供方要按方法要求权限码，在策略表这一行写 `methods.<方法名>.authority`（见「要求用户上下文的接口」）。utils 透传的横切上下文见上节，不含认证对象。
 - 提供方如何核验调用方的服务身份见「服务身份与接口登记」，用户上下文的核验见「要求用户上下文的接口」。
 
+## 慢调用的附件不进日志（2.2.6 起）
+
+- Dubbo 3.3.7 默认开启简单采样（官方文档叫“请求耗时采样”）：调用用时超过超时的 75% 时，消费端 `InvocationUtil`（日志器 `InvokerInvocationHandler`）与提供方 `ProfilerServerFilter` 把调用的全部附件原样写进 WARN，事务令牌、灰度授权、租户都在里面。utils 的 Dubbo `ScopeModelInitializer` 扩展 `DubboProfilerInitializer` 在 Dubbo 建框架模型时关掉它，先于导出服务和第一次调用；详细采样随之失效。调用、超时与重试照旧。
+- 不要在业务代码里调 `ProfilerSwitch.enableSimpleProfiler()`，也不要为它打开 QoS（服务群的 `dubbo.application.qos-enable` 为 false）。慢调用看链路追踪与指标。
+- 依据：设计稿第三期“事务令牌只放在本请求的内存里，不进 Redis，不进日志”（验收第 10 条）；Dubbo 3.3.7 源码里整段打印附件的只有上面两处，都以 `ProfilerSwitch.isEnableSimpleProfiler()` 为前提，`RpcInvocation#toString` 不含附件。服务身份第三期任务 18 在 permissive 下实测到一次：切换后第一次调用连同第一次申请令牌用时超过阈值，令牌进了 message 的日志。
+
 ## 服务身份与接口登记（2.1.3 起）
 
 - 新增或改名 Dubbo 接口，必须同时在 Nacos 的策略表登记提供方与调用方，否则严格模式下两边都拒绝（宽松模式记“本该拒绝”）。键用方括号写接口全名：`fleet.security.rpc.services.[com.kellen.rpc.user.UserRpcService].provider=user`，`callers` 列调用方服务名。
