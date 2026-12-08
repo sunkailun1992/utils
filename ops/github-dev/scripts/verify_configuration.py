@@ -24,6 +24,8 @@ LOCAL_CANARY_RPC_SOURCES = {
         "[com.kellen.rpc.user.UserRpcService]": ["message"],
         # 各服务的资源服务器向 user 取业务上下文（第5阶段起替代旧的令牌校验 RPC）。
         "[com.kellen.security.oauth2.SecurityContextRpcService]": ["ai", "ai-agent", "ai-memory", "mcp", "message", "rag", "report"],
+        # 凭事务令牌取签名的业务上下文（第三期），调用方同上。
+        "[com.kellen.security.oauth2.UserContextRpcService]": ["ai", "ai-agent", "ai-memory", "mcp", "message", "rag", "report"],
     },
 }
 

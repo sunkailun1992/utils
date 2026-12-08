@@ -168,6 +168,8 @@ fleet:
   - 事务令牌是持有者令牌，5 分钟寿命内可被重放。它只在内部 mTLS 连接与本请求的内存里流转；只有 `fleet.context` 的令牌另限定只能由申请方自己用。
   - 每签一张事务令牌都要调一次 OpenBao Transit（签名的业务上下文也是；资源服务器缓存签名的形式，减少调用）。
   - OpenBao 是单节点，不可达时签不出新令牌：strict 下新的外部请求回 503，permissive 下退回 `resolve`；告警 `FleetTransitSignFailures`。
+  - OpenBao 不可达时，user 自己的请求也签不出业务上下文（缓存里没到期的签名副本照用）：strict 回 503，permissive 退回不签名的本地计算。
+  - OpenBao 不可达超过 60 秒（user 读钥的间隔）后，user 不再沿用旧的读钥结果：它的公钥集合端点回 503，它自己作为提供方验事务令牌也失败（原因 `keys_unavailable`；strict 下 message 调 `UserRpcService` 回技术故障）。别的服务在各自缓存的公钥集合（5 分钟）到期前照常验签。
   - Transit 钥每周自动轮换（`auto_rotate_period` 为 7 天），版本每周加一。不提高 `min_decryption_version`、不 `trim`，读钥接口的响应随之变长。新版本先发布进公钥集合，满 `publish-lead`（10 分钟）才用来签名。
 
 ## Keycloak 侧约定
