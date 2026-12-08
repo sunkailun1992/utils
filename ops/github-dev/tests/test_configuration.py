@@ -414,7 +414,7 @@ class NacosOrganizationTests(unittest.TestCase):
         self.assertEqual(security["trust-domain"], "github-dev")
         # 用户上下文模式（第三期，utils 2.2.5 起读它）：上线时逐档改（off → permissive → strict，第三期计划任务 18），模板与这里一起改；
         # 写成带引号的字符串，否则 off 在 YAML 1.1 里读成布尔值、绑不到枚举
-        self.assertEqual(security["user-context"], {"mode": "off"})
+        self.assertEqual(security["user-context"], {"mode": "permissive"})
         rpc = security["rpc"]
         # 模板里的 mode 就是当前发布阶段，改阶段时模板与这里一起改
         self.assertEqual(rpc["mode"], "strict")
