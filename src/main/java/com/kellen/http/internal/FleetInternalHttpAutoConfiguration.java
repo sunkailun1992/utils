@@ -47,6 +47,16 @@ public class FleetInternalHttpAutoConfiguration {
     }
 
     /**
+     * @param environment 环境（每次读当前的灰度配置与签名钥）
+     * @return 本实例所在的灰度泳道（给没有外部请求可跟的内部调用定目标，如取事务令牌的公钥集合）
+     */
+    @Bean
+    @ConditionalOnMissingBean
+    public InstanceCanaryLane instanceCanaryLane(Environment environment) {
+        return new InstanceCanaryLane(environment, Clock.systemUTC());
+    }
+
+    /**
      * @param canary        灰度目标
      * @param loadBalancers 响应式 LoadBalancer
      * @param loadBalancer  阻塞式 LoadBalancer

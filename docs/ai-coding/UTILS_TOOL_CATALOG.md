@@ -46,7 +46,7 @@
 - `com.kellen.security.rpc`：服务间调用的安全策略。`RpcSecurityProperties`（配置前缀 `fleet.security.rpc`：模式、策略表；信任域 2.2.0 起取共用的 `fleet.security.trust-domain`）、`RpcAccessPolicy`（2.2.5 起另给出接口的 `UserContextRule` 与申请方要的范围 `requesterScope`）、`RpcCallerContext`（提供方读调用方身份）。
 - `com.kellen.config.dubbo.tls`：Dubbo mTLS 接入。`FleetCertProvider`（证书 SPI）、`ServiceIdentityFilter`（提供方放行调用方）、`ServerExpectationFilter` 与 `ServerIdentityClientStreamFactory`（消费方核对服务端），`patch` 子包是四处过渡补丁（各有删除条件与守护测试）。2.2.5 起另有事务令牌的两个过滤器：`TxnTokenConsumerFilter`（消费方给要求用户上下文的接口带上本请求的令牌）、`TxnTokenProviderFilter`（`kellenTxnTokenProvider`，提供方验令牌、核对范围、租户与方法权限码后建立用户上下文）。
 - `com.kellen.security.txn`（2.2.5 起）：用户上下文令牌。
-  - 令牌与验证：`TxnTokens`（声明名、类型、头与附件名、端点路径）、`TxnTokenVerifier` 与 `VerifiedTxnToken`、`TxnJwkSources` / `RemoteTxnJwkSetSource`（从稳定的 user 取公钥集合）、`SignedContextCodec`（签名的业务上下文）。
+  - 令牌与验证：`TxnTokens`（声明名、类型、头与附件名、端点路径）、`TxnTokenVerifier` 与 `VerifiedTxnToken`、`TxnJwkSources` / `RemoteTxnJwkSetSource`（按本实例所在的泳道从 user 取公钥集合）、`SignedContextCodec`（签名的业务上下文）。
   - 申请方：`TxnTokenSession`（每个外部请求一张、用到才申请）、`TxnTokenSessions`（资源服务器开会话、核对入站 `Txn-Token` 头）、`TxnTokenBinding`（会话绑在处理请求的线程上）、`HttpTxnTokenServiceClient`（向 user 的令牌服务申请）、`TxnSecurityContextSource`（凭令牌取业务上下文）。
   - 提供方与模式：`TxnTokenContext`（读本次调用验过的令牌）、`UserContextModes`（`fleet.security.user-context.mode`）、`UserContextGuard`（业务核对按模式处置）、`UserContextDecisions`（`fleet.user.context.decisions`）。
   - 自动配置：`FleetUserContextAutoConfiguration`（总是注册）、`FleetTxnTokenAutoConfiguration`（配了信任域才生效）。详见 [认证规范](AUTH_SPEC.md)「用户上下文令牌」。
@@ -56,7 +56,7 @@
 - 身份只来自 Keycloak 访问令牌（Dubbo 提供方经 user 按访问令牌签发的事务令牌得知用户，2.2.5 起）；自签 JWT（jjwt、`JwtUtils`）与旧 Redis token 用户模式已在第5阶段删除。
 - 密钥、token、签名串不得写入普通业务日志。
 
-- `com.kellen.http.internal`（2.2.0 起）：`FleetInternalHttp`（服务之间的内部 HTTP 客户端：`webClient(服务)`、`restClient(服务)`，经 Nacos 加 Spring Cloud LoadBalancer 选实例、灰度不回落、mTLS 按目标服务核对身份）、`CanaryTargetResolver`。
+- `com.kellen.http.internal`（2.2.0 起）：`FleetInternalHttp`（服务之间的内部 HTTP 客户端：`webClient(服务)`、`restClient(服务)`，经 Nacos 加 Spring Cloud LoadBalancer 选实例、灰度不回落、mTLS 按目标服务核对身份）、`CanaryTargetResolver`、`InstanceCanaryLane`（本实例所在的灰度泳道，给没有外部请求可跟的内部调用定目标；2.2.6 起）。
 
 ## 三、租户、数据源与 MyBatis-Plus
 
