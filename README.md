@@ -6,7 +6,7 @@
 
 ## 当前定位
 
-- 发布坐标：`com:utils:2.2.5`（服务身份核心另发 `com:fleet-identity:1.0.3`，utils 以 api 引入）
+- 发布坐标：`com:utils:2.2.6`（服务身份核心另发 `com:fleet-identity:1.0.3`，utils 以 api 引入）
 - Java 版本：`21`
 - Gradle：`9.9.1`（wrapper 校验官方分发 SHA-256）
 - Spring Boot：`4.0.9`
@@ -278,3 +278,11 @@ AI 或新接手开发者按下面顺序阅读，不要只根据类名推断行�
 - ops：Nacos 策略表模板加用户上下文一节与路由 `user-tts`，`http.mode` 改成与运行中一致的 strict，删掉已退役的 `rpc.trust-domain`；user 模板加令牌服务登记表与 `/internal/tts/**` 放行路径；`verify_configuration.py` 核对登记表、受众与路由一致；告警加 `FleetTransitSignFailures`。
 
 消费方升级版本即可。注意三点：`SecurityContextResult.Status` 新加 `TXN_TOKEN_REJECTED`（403“事务令牌无效”），对它写了穷举 `switch` 的代码要补分支；服务自己提供业务上下文来源时，bean 名要用 `securityContextSource`；不是 user 的资源服务器会自动多一个 `UserContextRpcService` 的 Dubbo 引用（启动时不初始化）。开关怎么切见 [认证规范](docs/ai-coding/AUTH_SPEC.md)「用户上下文令牌」。回滚：开关改回 off，或退回 2.2.4。
+
+`2.2.6` 是服务身份第三期的终审修复，只发 utils（`fleet-identity` 仍是 1.0.3）。公共 API 只增不改（`TxnTokenSession#inboundTenant()`）：
+- 取不到事务令牌的公钥集合时报暂不可用。Nimbus 的限频也挡缓存为空或到期时的阻塞加载，user 不可用期间每 30 秒只有前两次真的去取；限频挡下时若最近一次取是失败的，验证报 `keys_unavailable`（strict 回 503），不再记成 `unknown_key`。`SignedContextCodec` 的 `verify` 与 `decode` 遇到它抛 `TxnTokenRejectedException`，不再当成验不过；`SecurityUserCache` 按暂不可用处理，Redis 里的签名副本不删、也不重新取。
+- 资源服务器沿用入站事务令牌、请求又没带租户头时，按令牌里的租户取业务上下文，不再落到缺省租户的 `_` 键。
+- ops：`verify_configuration.py` 加门禁，用户上下文模式不是 strict（且 RPC 不是 off）时策略表必须有旧接口 `SecurityContextRpcService`（provider user）；告警加 `FleetTxnTokenIssuanceUnavailable`（令牌端点签不出事务令牌，故障持续期间一直触发）；认证规范写明 permissive 回退与回滚的前提。
+- 测试：`UserContextRpcService#current()` 经真实 Triple 加 mTLS 的集成测试（tlsTest）。
+
+消费方升级版本即可；自己调 `SignedContextCodec` 的 `verify`、`decode` 的代码，要把 `keys_unavailable` 当技术故障处理（各服务目前都不直接调）。回滚：退回 2.2.5。

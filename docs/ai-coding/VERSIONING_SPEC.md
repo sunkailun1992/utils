@@ -50,6 +50,7 @@ version = '1.5.2'
 - 2.2.3：`com:utils:2.2.3`；`fleet-identity` 仍是 1.0.2，`fleet-observability` 仍是 0.1.5，`traffic-canary` 仍是 0.1.1。
 - 2.2.4：`com:utils:2.2.4`；`fleet-identity` 仍是 1.0.2，`fleet-observability` 仍是 0.1.5，`traffic-canary` 仍是 0.1.1。
 - 2.2.5：`com:fleet-identity:1.0.3`、`com:utils:2.2.5`；`fleet-observability` 仍是 0.1.5，`traffic-canary` 仍是 0.1.1。两个都要发：`./gradlew :fleet-identity:publish :publish`。
+- 2.2.6：`com:utils:2.2.6`；`fleet-identity` 仍是 1.0.3，`fleet-observability` 仍是 0.1.5，`traffic-canary` 仍是 0.1.1。只发 utils：`./gradlew :publish`。
 
 ## 交付检查
 
