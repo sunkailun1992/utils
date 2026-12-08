@@ -218,6 +218,8 @@ USER_CONTEXT_REQUIRED = "required"
 SCOPE_RPC = "fleet.rpc"
 SCOPE_CONTEXT = "fleet.context"
 TXN_SCOPES = (SCOPE_RPC, SCOPE_CONTEXT)
+# 旧的业务上下文接口（resolve）：用户上下文模式不是 strict 时资源服务器还要调它，策略表必须留着这一行（终审 Important 3）。
+RESOLVE_INTERFACE = "[com.kellen.security.oauth2.SecurityContextRpcService]"
 # user 的令牌服务：两个端点在 /internal/tts/** 下，策略表 HTTP 部分的 user-tts 路由只给登记的申请方与 dev-tools。
 TTS_ROUTE = "user-tts"
 TTS_PATHS = ["/internal/tts/**"]
@@ -235,7 +237,7 @@ def dig(value, *path):
 def check_fleet_security_policy(policy):
     """服务身份与用户上下文策略：共用信任域；RPC、内部 HTTP 与用户上下文的模式；RPC 部分的提供方与调用方、内部 HTTP 部分的调用方
     （都要能与信任域构成合法 SPIFFE ID）；RPC 每行的用户上下文三列；HTTP 路由名唯一且不占保留名、路径模式。用户上下文模式不是 off 时，
-    RPC 与 HTTP 的模式都必须是 strict。
+    RPC 与 HTTP 的模式都必须是 strict；不是 strict 时（没有这一节按 off），RPC 白名单里必须有旧接口 SecurityContextRpcService 那一行。
 
     与 utils 运行时的校验同一口径（RpcSecurityPolicySource、HttpSecurityPolicy#validate、UserContextModes、SpiffeId）；
     重复的路由名在解析 YAML 时已被拒绝。
@@ -261,6 +263,13 @@ def check_fleet_security_policy(policy):
     # 同 UserContextModes：不是 off 时同一次配置快照里 RPC 与 HTTP 都必须是 strict（模板只能核对配置的模式，实际模式另受启动模式约束）
     assert user_context_mode in (None, "off") or rpc_mode == http_mode == "strict", \
         f"fleet.security.user-context.mode 是 {user_context_mode} 时，rpc.mode 与 http.mode 都必须是 strict"
+    # off 下资源服务器认证走旧接口 resolve，permissive 的技术故障也退回它；表里没有的接口消费方直接拒绝发起，所以不是 strict 时
+    # 这一行必须在（第三期任务 18 第 5 步在 strict 下删掉了它）。RPC 是 off 时没有接口白名单，不核
+    if user_context_mode != "strict" and rpc_mode not in (None, "off"):
+        resolve = (dig(security, "rpc", "services") or {}).get(RESOLVE_INTERFACE)
+        assert isinstance(resolve, dict) and resolve.get("provider") == "user", \
+            f"fleet.security.user-context.mode 是 {user_context_mode or "off（没写）"} 时，rpc.services 必须有 " \
+            f"{RESOLVE_INTERFACE}（provider: user）：off 下资源服务器认证走它，permissive 的技术故障也退回它"
     for name, rule in (dig(security, "rpc", "services") or {}).items():
         where = f"rpc.services.{name}"
         service(rule.get("provider"), f"{where}.provider")

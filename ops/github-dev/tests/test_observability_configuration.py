@@ -18,6 +18,18 @@ class ObservabilityConfigurationTests(unittest.TestCase):
         self.assertEqual(rule['labels'], {'severity': 'warning'})
         self.assertTrue(rule['annotations']['summary'].strip())
 
+    def test_txn_token_issuance_unavailable_alert_is_defined(self):
+        # 终审 Important 2：FleetTransitSignFailures 只看签名这一步；签发先读钥（缓存 60 秒、失败不沿用），OpenBao 不可达 60 秒后每次
+        # 都死在读钥，签名失败计数不再增长、告警 5 分钟后自行恢复。令牌端点的 fleet.tts.tokens{result="unavailable"} 读钥、签名失败与
+        # 签发方公钥取不到都计，故障持续、请求不断时一直触发
+        rules = {rule['alert']: rule for group in yaml_json((ROOT / 'observability/alerts.yaml').read_text())['groups']
+                 for rule in group['rules']}
+        rule = rules['FleetTxnTokenIssuanceUnavailable']
+        self.assertEqual(rule['expr'], 'sum by (reason) (increase(fleet_tts_tokens_total{result="unavailable"}[5m])) > 0')
+        self.assertEqual(rule['labels'], {'severity': 'warning'})
+        self.assertNotIn('for', rule)
+        self.assertTrue(rule['annotations']['summary'].strip())
+
     def test_retired_monitoring_has_no_template_or_active_catalog_entry(self):
         active = {row['dataId'] for row in json.loads((ROOT / 'nacos/catalog.json').read_text())['entries']}
         retired = {row['dataId'] for row in json.loads((ROOT / 'nacos/retired-dataids.json').read_text())['retired']}

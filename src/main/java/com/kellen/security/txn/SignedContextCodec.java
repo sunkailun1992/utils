@@ -89,12 +89,13 @@ public final class SignedContextCodec {
     }
 
     /**
-     * 核对并取出业务上下文；任何一项不对都返回空，不抛出。
+     * 核对并取出业务上下文；任何一项不对都返回空。取不到公钥集合是技术故障，不是副本不对：抛出，不返回空。
      *
      * @param jws                  紧凑序列化的 JWS
      * @param expectedUserId       期望的用户 ID
      * @param expectedTenantOrNull 期望的租户 ID；为空时不核租户
      * @return 签名、{@code typ}、{@code iss}、{@code aud}、有效期（各留 60 秒偏差）、用户（与租户）都对时为业务上下文，否则为空
+     * @throws TxnTokenRejectedException 取不到公钥集合（{@code keys_unavailable}）
      */
     public Optional<SecurityUser> decode(String jws, String expectedUserId, String expectedTenantOrNull) {
         return verify(jws, expectedUserId, expectedTenantOrNull).map(Verified::user);
@@ -107,6 +108,7 @@ public final class SignedContextCodec {
      * @param expectedUserId       期望的用户 ID
      * @param expectedTenantOrNull 期望的租户 ID；为空时不核租户
      * @return 各项都对时为业务上下文与它可用到的最后一刻，否则为空
+     * @throws TxnTokenRejectedException 取不到公钥集合（{@code keys_unavailable}）：调用方按暂不可用处理，不能当成副本不对（终审 Important 5）
      */
     public Optional<Verified> verify(String jws, String expectedUserId, String expectedTenantOrNull) {
         if (expectedUserId == null) {
@@ -129,6 +131,9 @@ public final class SignedContextCodec {
                     .filter(user -> expectedUserId.equals(user.getUserId()) && Objects.equals(tenantId, user.getTenantId()))
                     .map(user -> new Verified(user, usableUntil));
         } catch (TxnTokenRejectedException e) {
+            if (TxnTokenRejectedException.KEYS_UNAVAILABLE.equals(e.reason())) {
+                throw e;
+            }
             return Optional.empty();
         }
     }

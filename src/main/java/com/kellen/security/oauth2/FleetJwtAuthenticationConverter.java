@@ -119,9 +119,11 @@ public class FleetJwtAuthenticationConverter implements Converter<Jwt, AbstractA
             return new FleetAuthenticationToken(jwt, SecurityContextResult.of(SecurityContextResult.Status.TXN_TOKEN_REJECTED), List.of(),
                     userId);
         }
+        // 沿用入站令牌而没带租户头：按令牌里的租户取，不落到缺省租户的 `_` 键（终审 Important 6）
+        String contextTenant = tenantId != null ? tenantId : session.inboundTenant().orElse(null);
         SecurityContextResult result;
         try {
-            result = contextSource.load(userId, tenantId, session);
+            result = contextSource.load(userId, contextTenant, session);
         } catch (FleetSecurityContextUnavailableException e) {
             if (modes != null && modes.current() != SecurityMode.OFF) {
                 UserContextDecisions.recordUnavailable(CONTEXT_UNAVAILABLE, session.txn().orElse(null),

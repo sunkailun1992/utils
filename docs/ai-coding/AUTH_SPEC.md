@@ -148,26 +148,26 @@ fleet:
   | 模式 | 资源服务器 | Dubbo 消费方 | Dubbo 提供方 |
   |---|---|---|---|
   | `off` | 照旧用 `resolve` 取业务上下文，不申请事务令牌 | 不带 `txn-token` | 不读不验，附件照样删掉 |
-  | `permissive` | 凭事务令牌取签名的业务上下文；技术故障退回 `resolve` 并记 `would_reject`；令牌服务明确拒绝照常回 403 | 要求用户上下文的接口带 `txn-token`；拿不到照常调用，记 `would_reject` | 带了就验，验过就建立用户上下文；没带或验不过记 `would_reject`，不建用户上下文，照常执行 |
+  | `permissive` | 凭事务令牌取签名的业务上下文；技术故障退回 `resolve` 并记 `would_reject`（要策略表有旧接口那一行，见「回滚」）；令牌服务明确拒绝照常回 403 | 要求用户上下文的接口带 `txn-token`；拿不到照常调用，记 `would_reject` | 带了就验，验过就建立用户上下文；没带或验不过记 `would_reject`，不建用户上下文，照常执行 |
   | `strict` | 同上，但技术故障不退回，回 503 | 拿不到令牌就不发请求 | 没带、验不过、租户不符、权限码缺失都拒绝 |
 
 - 判定：
   - 资源服务器（`TxnTokenSessions`，认证转换器在取业务上下文之前调用）：本服务是申请方才开会话。请求带 `Txn-Token` 头（网关剥掉外部请求的这个头，只有信任域内的调用方能带）时，验签并核对：范围含 `fleet.rpc`、`sub` 等于访问令牌的 `user_id`、`tctx.idp_sub` 等于访问令牌的 `sub`、有租户头时租户头等于 `tctx.tenant_id`。都通过就沿用这张，不再申请。不通过时 strict 回 403“事务令牌无效”（`SecurityContextResult.Status.TXN_TOKEN_REJECTED`），permissive 记 `would_reject` 后自己申请。同一请求带了不止一个这种头、或头是空白，按 `malformed`；公钥集合暂不可用是技术故障，strict 回 503。
-  - 业务上下文（缺省来源 `TxnSecurityContextSource`）：凭令牌调 `UserContextRpcService#current()`，user 用同一把 Transit 钥签结果（`typ` 为 `fleet-ctx+jwt`，寿命 5 分钟，与事务令牌互不接受）。缓存只存签名的形式（Redis 前缀 `fleet:security:sctx:`；版本键与旧格式共用，`bumpVersion` 一起作废），读出时验签；Redis 不可用或副本验不过就重新取，不当成用户被拒。不带租户头的请求缓存键尾是 `_`，读出只核用户。令牌服务明确拒绝（停用、租户不可访问等）时，两档都按原有的 403 文案返回，不退回。
+  - 业务上下文（缺省来源 `TxnSecurityContextSource`）：凭令牌调 `UserContextRpcService#current()`，user 用同一把 Transit 钥签结果（`typ` 为 `fleet-ctx+jwt`，寿命 5 分钟，与事务令牌互不接受）。缓存只存签名的形式（Redis 前缀 `fleet:security:sctx:`；版本键与旧格式共用，`bumpVersion` 一起作废），读出时验签；Redis 不可用或副本验不过就重新取，不当成用户被拒；取不到公钥集合是技术故障，回 503，副本不删也不重新取。不带租户头的请求缓存键尾是 `_`，读出只核用户；沿用入站事务令牌而没带租户头时，按令牌里的租户取。令牌服务明确拒绝（停用、租户不可访问等）时，两档都按原有的 403 文案返回，不退回。
   - Dubbo 消费方（`TxnTokenConsumerFilter`）：先删掉调用上残留的 `txn-token` 附件（不分大小写）；接口标了 `required` 才写附件、才触发申请。拿不到时记 `missing_token`（线程上没有会话，例如定时任务、消息消费里的调用）或 `acquisition_failed`。
   - Dubbo 提供方（`TxnTokenProviderFilter`，过滤器名 `kellenTxnTokenProvider`）：读出附件后从调用与服务端附件里删掉，业务代码读不到令牌，也不往下游转。接口标了 `required` 才核对，依次是：带了令牌（`missing_token`）；验签；范围满足这一行（`insufficient_scope`）；只有 `fleet.context` 的令牌只能由申请方自己用（`req_wl` 须等于直接调用方，否则 `requester_mismatch`）；附件写入的租户与令牌一致（`tenant_mismatch`）；按令牌的用户与租户取业务上下文（`context_denied`、`context_unavailable`）；方法要求的权限码（`missing_authority`）。都通过就绑定 `TxnTokenContext`、写 `UserContextHolder`，`TenantContextHolder` 写令牌租户，调用结束恢复原值。strict 下不通过抛 `RpcException`（`FORBIDDEN_EXCEPTION`），业务方法不执行。
   - 业务核对：业务代码按令牌再核参数（例如 user 的 `getUserById` 核参数租户等于令牌租户）用 `UserContextGuard#check`：off 不做，permissive 记 `would_reject` 后照常往下，strict 抛 `UserContextRejectedException`。
-  - 验证（`TxnTokenVerifier`）逐项核对，原因码依次是 `malformed`、`bad_type`、`bad_algorithm`、`unknown_key`（不认识的 `kid` 先重取一次公钥集合，重取有频率上限）、`keys_unavailable`、`bad_signature`、`wrong_issuer`、`wrong_audience`、`expired`、`issued_in_future`（各留 60 秒偏差）、`missing_claim`。公钥集合经内部 HTTP 客户端按本实例所在的泳道从 user 取，不看请求的灰度：稳定实例取稳定 user；灰度泳道实例（灰度开启且配了 `traffic.governance.canary.http-tag`，本机 dev 的各服务都是）由 `InstanceCanaryLane` 签一张发给自己的短时授权，取 `user-canary-<标签>`，选不到不回落（2.2.6 起；2.2.5 固定取稳定 user，本机只有灰度实例时取不到）。
+  - 验证（`TxnTokenVerifier`）逐项核对，原因码依次是 `malformed`、`bad_type`、`bad_algorithm`、`unknown_key`（不认识的 `kid` 先重取一次公钥集合，重取有频率上限；限频期内最近一次取是失败的，报 `keys_unavailable`）、`keys_unavailable`、`bad_signature`、`wrong_issuer`、`wrong_audience`、`expired`、`issued_in_future`（各留 60 秒偏差）、`missing_claim`。公钥集合经内部 HTTP 客户端按本实例所在的泳道从 user 取，不看请求的灰度：稳定实例取稳定 user；灰度泳道实例（灰度开启且配了 `traffic.governance.canary.http-tag`，本机 dev 的各服务都是）由 `InstanceCanaryLane` 签一张发给自己的短时授权，取 `user-canary-<标签>`，选不到不回落（2.2.6 起；2.2.5 固定取稳定 user，本机只有灰度实例时取不到）。
 - 排查：
   - 判定看 `fleet.user.context.decisions{link, side, service, result, reason}`：`side` 是 `resource-server`、`consumer` 或 `provider`，`result` 是 `allowed`、`rejected` 或 `would_reject`（消费方放行不计）。拒绝与“本该拒绝”各记一条 WARN（接口、直接调用方、原因与 `txn`，不记令牌）；资源服务器在认证阶段拿不到令牌或业务上下文（strict 回 503）记一条 ERROR，带起因的类名。
-  - 申请看 `fleet.txn.token.acquisitions{result}`：`issued`、`denied`（令牌服务回 400、401：多半是登记表或路由 `user-tts` 漏了这个服务，或受众不对）、`unavailable`。公钥集合看 `fleet.txn.jwks.fetches{result}`。user 一侧看 `fleet.tts.tokens{requester, result, reason}`、`fleet.tts.signing.key.active.version` 与 `fleet.identity.transit.sign{result}`（失败触发告警 `FleetTransitSignFailures`）。
+  - 申请看 `fleet.txn.token.acquisitions{result}`：`issued`、`denied`（令牌服务回 400、401：多半是登记表或路由 `user-tts` 漏了这个服务，或受众不对）、`unavailable`。公钥集合看 `fleet.txn.jwks.fetches{result}`。user 一侧看 `fleet.tts.tokens{requester, result, reason}`、`fleet.tts.signing.key.active.version` 与 `fleet.identity.transit.sign{result}`（失败触发告警 `FleetTransitSignFailures`）。`FleetTransitSignFailures` 只看签名这一步：签发先读钥（缓存 60 秒，失败不沿用），OpenBao 不可达 60 秒后都死在读钥、它不再增长；故障期间一直在的是告警 `FleetTxnTokenIssuanceUnavailable`（`fleet.tts.tokens{result="unavailable"}`，读钥、签名失败与签发方公钥取不到都计，原因见 `reason`）。
   - 启动失败“用户上下文模式不能采纳”：Nacos 里 `rpc.mode` 或 `http.mode` 不是 strict，或者这个 JVM 启动时某条链路是 off。
   - 提供方把所有调用都记成 `context_unavailable`：查服务自己的业务上下文来源是不是用了 bean 名 `securityContextSource`。
-- 回滚：Nacos 把 `user-context.mode` 改回上一档，实时生效；或者各服务退回上一版本，Transit 钥与 OpenBao 策略留着，不影响旧版本。旧的 `SecurityContextRpcService` 那一行 2026-12-08 已从策略表删掉（第三期任务 18 第 5 步），要回到 `off` 得先把它加回：`off` 下资源服务器认证走的就是它。
+- 回滚：Nacos 把 `user-context.mode` 改回上一档，实时生效；或者各服务退回上一版本，Transit 钥与 OpenBao 策略留着，不影响旧版本。旧的 `SecurityContextRpcService` 那一行 2026-12-08 已从策略表删掉（第三期任务 18 第 5 步），要回到 `permissive` 或 `off` 得先把它加回：`off` 下资源服务器认证走的就是它，`permissive` 的技术故障也退回它，而表里没有的接口消费方直接拒绝发起（不加回时 `permissive` 遇到技术故障和 `strict` 一样回 503）。改回时模板与 Nacos 一起改，`verify_configuration.py` 核对模式不是 `strict` 时有这一行。
 - 已知边界：
   - 事务令牌是持有者令牌，5 分钟寿命内可被重放。它只在内部 mTLS 连接与本请求的内存里流转；只有 `fleet.context` 的令牌另限定只能由申请方自己用。
   - 每签一张事务令牌都要调一次 OpenBao Transit（签名的业务上下文也是；资源服务器缓存签名的形式，减少调用）。
-  - OpenBao 是单节点，不可达时签不出新令牌：strict 下新的外部请求回 503，permissive 下退回 `resolve`；告警 `FleetTransitSignFailures`。
+  - OpenBao 是单节点，不可达时签不出新令牌：strict 下新的外部请求回 503；切 `permissive` 能退回 `resolve`，但要先把旧接口那一行加回策略表（见「回滚」）；告警 `FleetTxnTokenIssuanceUnavailable`。
   - OpenBao 不可达时，user 自己的请求也签不出业务上下文（缓存里没到期的签名副本照用）：strict 回 503，permissive 退回不签名的本地计算。
   - OpenBao 不可达超过 60 秒（user 读钥的间隔）后，user 不再沿用旧的读钥结果：它的公钥集合端点回 503，它自己作为提供方验事务令牌也失败（原因 `keys_unavailable`；strict 下 message 调 `UserRpcService` 回技术故障）。别的服务在各自缓存的公钥集合（5 分钟）到期前照常验签。
   - Transit 钥每周自动轮换（`auto_rotate_period` 为 7 天），版本每周加一。不提高 `min_decryption_version`、不 `trim`，读钥接口的响应随之变长。新版本先发布进公钥集合，满 `publish-lead`（10 分钟）才用来签名。

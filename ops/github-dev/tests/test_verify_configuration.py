@@ -16,6 +16,7 @@ OAUTH2_PROPERTIES = (Path(__file__).resolve().parents[3]
 CONTEXT = "[com.kellen.security.oauth2.UserContextRpcService]"
 RAG = "[com.kellen.rpc.rag.RagRetrievalRpcService]"
 USER_RPC = "[com.kellen.rpc.user.UserRpcService]"
+RESOLVE = "[com.kellen.security.oauth2.SecurityContextRpcService]"
 
 POLICY = """
 fleet:
@@ -40,6 +41,9 @@ fleet:
         "[com.kellen.rpc.user.UserRpcService]":
           provider: user
           callers: [message]
+        "[com.kellen.security.oauth2.SecurityContextRpcService]":
+          provider: user
+          callers: [ai, rag]
     http:
       mode: "strict"
       management-callers: [prometheus, dev-tools]
@@ -184,6 +188,33 @@ class FleetSecurityPolicyTests(unittest.TestCase):
             policy["fleet"]["security"]["user-context"]["mode"] = bad
             with self.subTest(bad=bad), self.assertRaisesRegex(AssertionError, r"user-context\.mode 必须是带引号"):
                 configuration.check_fleet_security_policy(policy)
+
+    def test_below_strict_the_resolve_row_must_stay(self):
+        """用户上下文模式不是 strict（off、permissive，没有这一节按 off）时，策略表必须有旧接口 SecurityContextRpcService 那一行：
+        off 下资源服务器认证走它，permissive 的技术故障也退回它，表里没有的接口消费方直接拒绝发起（终审 Important 3）。"""
+        for mode in ("off", "permissive", None):
+            policy = self.policy()
+            security = policy["fleet"]["security"]
+            if mode is None:
+                del security["user-context"]
+            else:
+                security["user-context"]["mode"] = mode
+            configuration.check_fleet_security_policy(policy)
+            security["rpc"]["services"][RESOLVE]["provider"] = "rag"
+            with self.subTest(mode=mode, row="提供方不是 user"), self.assertRaisesRegex(AssertionError, "SecurityContextRpcService"):
+                configuration.check_fleet_security_policy(policy)
+            del security["rpc"]["services"][RESOLVE]
+            with self.subTest(mode=mode, row="没有这一行"), self.assertRaisesRegex(AssertionError, "SecurityContextRpcService"):
+                configuration.check_fleet_security_policy(policy)
+        # strict 不再用它（第三期任务 18 第 5 步已从模板删掉），RPC 是 off 时也没有接口白名单
+        policy = self.policy()
+        policy["fleet"]["security"]["user-context"]["mode"] = "strict"
+        del policy["fleet"]["security"]["rpc"]["services"][RESOLVE]
+        configuration.check_fleet_security_policy(policy)
+        policy = self.policy()
+        policy["fleet"]["security"]["rpc"]["mode"] = "off"
+        del policy["fleet"]["security"]["rpc"]["services"][RESOLVE]
+        configuration.check_fleet_security_policy(policy)
 
 
 class TxnTokenServiceRegistryTests(unittest.TestCase):

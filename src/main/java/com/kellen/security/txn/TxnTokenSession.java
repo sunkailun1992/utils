@@ -131,6 +131,15 @@ public final class TxnTokenSession {
     }
 
     /**
+     * 沿用的入站令牌里的租户：请求没带租户头时，业务上下文按它取（终审 Important 6）。
+     *
+     * @return 沿用入站令牌的会话为令牌的租户（令牌没带时为空）；其他会话为空
+     */
+    public Optional<String> inboundTenant() {
+        return inbound == null ? Optional.empty() : Optional.ofNullable(inbound.tenantId());
+    }
+
+    /**
      * 本请求的事务 ID，供日志用：只解析、不验签；还没申请、申请失败或解析不了时为空。
      *
      * @return 事务 ID

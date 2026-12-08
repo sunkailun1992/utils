@@ -9,7 +9,7 @@ import com.nimbusds.jose.jwk.JWKSet;
 import com.nimbusds.jose.jwk.source.JWKSetCacheRefreshEvaluator;
 import com.nimbusds.jose.jwk.source.JWKSetSource;
 import com.nimbusds.jose.jwk.source.JWKSource;
-import com.nimbusds.jose.jwk.source.JWKSourceBuilder;
+import com.nimbusds.jose.jwk.source.JWKSetUnavailableException;
 import com.nimbusds.jose.proc.SecurityContext;
 import com.nimbusds.jose.util.Base64URL;
 import org.junit.jupiter.api.Test;
@@ -138,7 +138,7 @@ class TxnTokenVerifierTest {
     void anUnknownKidTriggersOneRefetch() throws IOException {
         TestTxnTokens tokens = new TestTxnTokens(CLOCK);
         CountingSource remote = new CountingSource(tokens);
-        JWKSource<SecurityContext> keys = JWKSourceBuilder.create(remote).build();
+        JWKSource<SecurityContext> keys = TxnJwkSources.cached(remote);
         try {
             TxnTokenVerifier verifier = new TxnTokenVerifier(keys, "github-dev", CLOCK);
             verifier.verify(tokens.mint(c -> {
@@ -162,7 +162,7 @@ class TxnTokenVerifierTest {
     void unknownKidRefetchesAreRateLimited() throws IOException {
         TestTxnTokens tokens = new TestTxnTokens(CLOCK);
         CountingSource remote = new CountingSource(tokens);
-        JWKSource<SecurityContext> keys = JWKSourceBuilder.create(remote).build();
+        JWKSource<SecurityContext> keys = TxnJwkSources.cached(remote);
         try {
             TxnTokenVerifier verifier = new TxnTokenVerifier(keys, "github-dev", CLOCK);
             verifier.verify(tokens.mint(c -> {
@@ -189,6 +189,37 @@ class TxnTokenVerifierTest {
 
         assertThatThrownBy(() -> new TxnTokenVerifier(broken, "github-dev", CLOCK).verify(TOKENS.mint(c -> {
         }))).isInstanceOf(TxnTokenRejectedException.class).extracting("reason").isEqualTo("keys_unavailable");
+    }
+
+    /**
+     * 公钥集合一直取不到（user 不可用）：限频层 30 秒内只放两次真的去取，其余请求也要报 {@code keys_unavailable}，不能当成不认识的钥
+     * （终审 Important 5：否则 strict 下回 403 而不是 503，{@code unknown_key} 也会误报）。
+     */
+    @Test
+    void aKeySourceThatKeepsFailingStaysKeysUnavailableUnderTheRateLimit() throws IOException {
+        AtomicInteger fetches = new AtomicInteger();
+        JWKSource<SecurityContext> keys = TxnJwkSources.cached(new JWKSetSource<>() {
+            @Override
+            public JWKSet getJWKSet(JWKSetCacheRefreshEvaluator refreshEvaluator, long currentTime, SecurityContext context)
+                    throws KeySourceException {
+                fetches.incrementAndGet();
+                throw new JWKSetUnavailableException("connection refused");
+            }
+
+            @Override
+            public void close() {
+            }
+        });
+        try {
+            TxnTokenVerifier verifier = new TxnTokenVerifier(keys, "github-dev", CLOCK);
+            for (int attempt = 1; attempt <= 4; attempt++) {
+                assertThatThrownBy(() -> verifier.verify(TOKENS.mint(c -> {
+                }))).as("第 %d 次", attempt).extracting("reason").isEqualTo("keys_unavailable");
+            }
+            assertThat(fetches).as("限频照旧：30 秒内只真的取两次").hasValue(2);
+        } finally {
+            ((Closeable) keys).close();
+        }
     }
 
     @Test

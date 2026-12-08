@@ -5,6 +5,7 @@ import com.kellen.security.identity.MutableClock;
 import com.kellen.security.txn.SignedContextCodec;
 import com.kellen.security.txn.test.TestTxnTokens;
 import com.nimbusds.jose.JWSObject;
+import com.nimbusds.jose.KeySourceException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.data.redis.RedisConnectionFailureException;
@@ -259,6 +260,24 @@ class SecurityUserCacheSignedTest {
         clock.advance(Duration.ofSeconds(1));
         cache.getSigned("u1", "t1", STABLE, loader(user("u1", "t1")));
         assertThat(loads).hasValue(2);
+    }
+
+    /**
+     * 取不到公钥集合（user 的公钥接口不可用）是技术故障，不是副本不对：抛暂不可用，Redis 里的副本不删、也不重新加载
+     * （终审 Important 5）。
+     */
+    @Test
+    void keysUnavailableKeepsTheRedisCopyAndFailsAsUnavailable() {
+        redisData.put(KEY_U1_T1, sign(user("u1", "t1")));
+        SignedContextCodec blind = new SignedContextCodec((selector, context) -> {
+            throw new KeySourceException("connection refused");
+        }, TestTxnTokens.TRUST_DOMAIN, clock);
+        SecurityUserCache cache = new SecurityUserCache(redis, Duration.ofSeconds(30), Duration.ofMinutes(5), 10_000, ticker, blind);
+
+        assertThatThrownBy(() -> cache.getSigned("u1", "t1", STABLE, loader(user("u1", "t1"))))
+                .isInstanceOf(FleetSecurityContextUnavailableException.class);
+        assertThat(redisData).containsKey(KEY_U1_T1);
+        assertThat(loads).hasValue(0);
     }
 
     /**

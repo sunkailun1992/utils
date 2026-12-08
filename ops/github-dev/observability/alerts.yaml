@@ -55,3 +55,9 @@ groups:
           severity: warning
         annotations:
           summary: "user签事务令牌时OpenBao Transit签名失败，外部请求取不到事务令牌"
+      - alert: FleetTxnTokenIssuanceUnavailable
+        expr: sum by (reason) (increase(fleet_tts_tokens_total{result="unavailable"}[5m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "user的令牌端点签不出事务令牌（OpenBao Transit读钥或签名失败、签发方公钥取不到），外部请求失败；故障持续期间一直触发"

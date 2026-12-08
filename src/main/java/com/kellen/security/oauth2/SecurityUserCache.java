@@ -4,6 +4,7 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.Ticker;
 import com.kellen.security.txn.SignedContextCodec;
+import com.kellen.security.txn.TxnTokenRejectedException;
 import com.kellen.utils.json.JsonUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -182,7 +183,8 @@ public class SecurityUserCache {
      * @param route    路由段，取 {@link #route(String)} 的结果，不能为 null
      * @param loader   缓存未命中时的加载器（凭事务令牌向 user 取），须与选路由时处在同一份灰度上下文里
      * @return 结果与 user 给的原样；结果为 {@code OK} 时用户取自验过的签名
-     * @throws FleetSecurityContextUnavailableException 加载器给出的签名业务上下文验不过
+     * @throws FleetSecurityContextUnavailableException 加载器给出的签名业务上下文验不过，或取不到公钥集合（这时 Redis 里的副本不删、
+     *                                                  也不重新加载）
      * @throws IllegalStateException                    构造时没有给核对器
      */
     public SignedContextResult getSigned(String userId, String tenantId, String route, Supplier<SignedSecurityContext> loader) {
@@ -203,7 +205,7 @@ public class SecurityUserCache {
         if (redisKey != null) {
             String shared = readRedis(redisKey);
             if (shared != null) {
-                Optional<SignedContextCodec.Verified> verified = codec.verify(shared, userId, expectedTenant);
+                Optional<SignedContextCodec.Verified> verified = verify(shared, userId, expectedTenant);
                 if (verified.isPresent()) {
                     return remember(localKey, SignedSecurityContext.ok(shared), verified.get());
                 }
@@ -215,7 +217,7 @@ public class SecurityUserCache {
         if (loaded.getStatus() != SecurityContextResult.Status.OK) {
             return new SignedContextResult(SecurityContextResult.of(loaded.getStatus()), loaded);
         }
-        SignedContextCodec.Verified verified = codec.verify(loaded.getJws(), userId, expectedTenant).orElseThrow(() -> {
+        SignedContextCodec.Verified verified = verify(loaded.getJws(), userId, expectedTenant).orElseThrow(() -> {
             log.warn("user 返回的签名业务上下文核对不通过（签名、有效期、用户或租户不对），按暂不可用处理");
             return new FleetSecurityContextUnavailableException("user 返回的签名业务上下文核对不通过", null);
         });
@@ -224,6 +226,17 @@ public class SecurityUserCache {
             writeRedis(redisKey, loaded::getJws);
         }
         return result;
+    }
+
+    /**
+     * 核对签名业务上下文；取不到公钥集合时按暂不可用抛出：副本本身没问题，不删也不重新加载（终审 Important 5）。
+     */
+    private Optional<SignedContextCodec.Verified> verify(String jws, String userId, String expectedTenant) {
+        try {
+            return codec.verify(jws, userId, expectedTenant);
+        } catch (TxnTokenRejectedException e) {
+            throw new FleetSecurityContextUnavailableException("取不到 user 的公钥集合，签名业务上下文暂时核对不了", e);
+        }
     }
 
     /**

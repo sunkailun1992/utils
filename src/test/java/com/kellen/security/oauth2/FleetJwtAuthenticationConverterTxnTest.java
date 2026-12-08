@@ -479,6 +479,30 @@ class FleetJwtAuthenticationConverterTxnTest {
     /**
      * 本服务不是申请方（策略表里不是任何 required 行的调用方，如 user）：会话总是拿不到令牌，入站头不看、不计数。
      */
+    /**
+     * 沿用入站令牌而请求没带租户头：业务上下文按令牌里的租户取，不按缺省租户（{@code _} 键）取（终审 Important 6）。否则令牌租户
+     * 不是缺省租户时，会把它的上下文写进各服务共用的 {@code _} 键，或读到缺省租户的上下文、被下游按 tenant_mismatch 拒绝。
+     */
+    @Test
+    void aReusedInboundTokenWithoutATenantHeaderLoadsTheTokensTenant() {
+        request.addHeader(TxnTokens.HTTP_HEADER, tokens.mint(claims -> claims.claim(TxnTokens.TRANSACTION_CONTEXT,
+                Map.of(TxnTokens.TENANT_ID, "t2", TxnTokens.IDP_SUBJECT, "kc-1"))));
+        List<String> tenants = new ArrayList<>();
+        SecurityContextSource local = (userId, tenantId, session) -> {
+            tenants.add(tenantId);
+            return SecurityContextResult.ok(user("t2"));
+        };
+        UserContextModes modes = modes("strict");
+        FleetJwtAuthenticationConverter converter = new FleetJwtAuthenticationConverter(new FleetOAuth2Properties(), local,
+                new TxnTokenSessions(modes, verifier(tokens.jwkSource()), client, policy(), "ai"), modes);
+
+        FleetAuthenticationToken token = fleet(converter.convert(jwt()));
+
+        assertThat(token.isActive()).isTrue();
+        assertThat(token.txnSession().orElseThrow().acquired()).as("沿用入站令牌，不申请").isFalse();
+        assertThat(tenants).containsExactly("t2");
+    }
+
     @Test
     void nonRequestersOpenNoSessionAndIgnoreTheHeader() {
         request.addHeader(TxnTokens.HTTP_HEADER, tokens.mint(claims -> claims.subject("u2")));

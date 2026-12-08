@@ -126,7 +126,8 @@ final class Es256Jws {
         try {
             candidates = keys.get(new JWKSelector(JWKMatcher.forJWSHeader(jwsHeader)), null);
         } catch (RateLimitReachedException e) {
-            // 30 秒内已经重取过（OIDC Core 第 10.1.1 节的重取频率限制）：这个 kid 就是不认识
+            // 30 秒内已经重取过（OIDC Core 第 10.1.1 节的重取频率限制）且那次取到了：这个 kid 就是不认识
+            // （那次没取到时 TxnJwkSources 改抛 JWKSetUnavailableException，走下面的 keys_unavailable）
             throw new TxnTokenRejectedException(UNKNOWN_KEY);
         } catch (KeySourceException e) {
             throw new TxnTokenRejectedException(KEYS_UNAVAILABLE, e);

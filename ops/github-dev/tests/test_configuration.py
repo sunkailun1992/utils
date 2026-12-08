@@ -426,7 +426,8 @@ class NacosOrganizationTests(unittest.TestCase):
             "[com.kellen.security.oauth2.UserContextRpcService]": {
                 "provider": "user", "callers": everyone, "user-context": "required", "scope": "fleet.context"},
             # 旧接口 SecurityContextRpcService（resolve）第三期计划任务 18 第 5 步已删：不登记就不可达；
-            # 回到用户上下文模式 off 之前先把它加回（off 走的就是它，见 AUTH_SPEC「回滚」）
+            # 回到用户上下文模式 permissive 或 off 之前先把它加回（off 走的就是它，permissive 的技术故障也退回它，见 AUTH_SPEC「回滚」；
+            # verify_configuration 核对模式不是 strict 时有这一行）
             "[com.kellen.rpc.user.UserRpcService]": {"provider": "user", "callers": ["message"], "user-context": "required"},
             "[com.kellen.rpc.rag.RagRetrievalRpcService]": {"provider": "rag", "callers": ["ai"], "user-context": "required"},
             "[com.kellen.rpc.memory.MemoryRetrievalRpcService]": {
