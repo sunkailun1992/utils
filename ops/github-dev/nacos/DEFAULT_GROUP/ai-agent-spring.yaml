@@ -46,10 +46,8 @@ spring:
         api-key: ${GITHUB_GOOGLE_API_KEY}
         # 聊天模型参数。
         chat:
-          # 默认请求选项。
-          options:
-            # Google 原生模型 ID；沿用旧共享模板占位符和默认值，代理接入须验证原生路由可识别。
-            model: ${GITHUB_GOOGLE_CHAT_MODEL:gemini-3.1-flash-lite}
+          # Google 原生模型 ID；沿用旧共享模板占位符和默认值，代理接入须验证原生路由可识别。
+          model: ${GITHUB_GOOGLE_CHAT_MODEL:gemini-3.1-flash-lite}
   # Spring Security；第5阶段起由 utils 2.0.0 的 OAuth2 资源服务器读取，还在用旧版 utils 的服务没有对应依赖，不读这些键。
   security:
     # OAuth2 相关配置。

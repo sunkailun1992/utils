@@ -197,7 +197,8 @@ def check_model_credential_scope(config, catalog, retired):
     agent = yaml_json(config["ai-agent-spring.yaml"])
     google = agent["spring"]["ai"]["google"]["genai"]
     assert google["api-key"] == "${GITHUB_GOOGLE_API_KEY}", "Agent Google 凭据须由本服务私有占位符提供"
-    assert google["chat"]["options"]["model"] == "${GITHUB_GOOGLE_CHAT_MODEL:gemini-3.1-flash-lite}", "Agent Google 模型占位符或默认值改变"
+    assert google["chat"]["model"] == "${GITHUB_GOOGLE_CHAT_MODEL:gemini-3.1-flash-lite}", "Agent Google 模型占位符或默认值改变"
+    assert "options" not in google["chat"], "Spring AI 2.0 弃用 chat.options.*，改用 chat.model"
     assert agent["ai"]["agent"]["google"]["base-url"] == "${GITHUB_GOOGLE_BASE_URL:}", "Agent Google 原生基址必须可选且默认空值"
 
 
