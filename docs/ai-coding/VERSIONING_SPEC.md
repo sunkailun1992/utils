@@ -42,7 +42,7 @@ version = '1.5.2'
 
 ## 子制品
 
-- `fleet-observability`、`traffic-canary`、`fleet-identity`（2.2.0 起）是独立坐标的子制品，各有自己的 `version`；改了哪个子制品的生产代码就提升它自己的版本，utils 的 POM 依赖它的新版本。
+- `fleet-observability`、`traffic-canary`、`fleet-identity`（2.2.0 起）是独立坐标的子制品，各有自己的 `version`；改了哪个子制品的生产代码就提升它自己的版本，utils 的 POM 依赖它的新版本。子制品的代码没变、但发布 POM 里的依赖版本随根项目的 BOM 变了，也要提升该子制品的版本。
 - 发布按制品分别执行：根项目 `./gradlew :publish` 只发 utils，改了的子制品各自 `./gradlew :<子项目>:publish`；版本没变的子制品不要再发（私服回 409）。发布前后都用私有工具 `maven-probe.py` 与 `maven-readback.py` 逐个核对。
 - 2.2.0 的跨制品改动：`com:fleet-identity:1.0.0`（新）、`com:fleet-observability:0.1.5`、`com:utils:2.2.0`；`traffic-canary` 没变，仍是 0.1.1。
 - 2.2.1：`com:fleet-identity:1.0.1`、`com:utils:2.2.1`；`fleet-observability` 仍是 0.1.5，`traffic-canary` 仍是 0.1.1。
@@ -51,6 +51,7 @@ version = '1.5.2'
 - 2.2.4：`com:utils:2.2.4`；`fleet-identity` 仍是 1.0.2，`fleet-observability` 仍是 0.1.5，`traffic-canary` 仍是 0.1.1。
 - 2.2.5：`com:fleet-identity:1.0.3`、`com:utils:2.2.5`；`fleet-observability` 仍是 0.1.5，`traffic-canary` 仍是 0.1.1。两个都要发：`./gradlew :fleet-identity:publish :publish`。
 - 2.2.6：`com:utils:2.2.6`；`fleet-identity` 仍是 1.0.3，`fleet-observability` 仍是 0.1.5，`traffic-canary` 仍是 0.1.1。只发 utils：`./gradlew :publish`。
+- 2.3.0：`com:fleet-identity:1.1.0`、`com:utils:2.3.0`；`fleet-observability` 仍是 0.1.5，`traffic-canary` 仍是 0.1.1。两个都要发：`./gradlew :fleet-identity:publish :publish`。
 
 ## 交付检查
 

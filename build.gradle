@@ -14,7 +14,7 @@ plugins {
 group = 'com'
 
 // 设置 Maven version，必须保持与消费者项目依赖版本一致。
-version = '2.2.6'
+version = '2.3.0'
 
 // 设置项目描述，便于发布后的元数据识别。
 description = 'utils'
@@ -32,9 +32,9 @@ ext {
     // Java 源码和字节码版本。
     javaReleaseVersion = 21
     // Spring Boot 版本，对齐当前微服务统一 Boot 4 运行时。
-    springBootVersion = '4.0.9'
+    springBootVersion = '4.1.3'
     // Spring Cloud 版本，用于 Cloud 生态组件版本管理。
-    springCloudVersion = '2025.1.4'
+    springCloudVersion = '2025.1.5'
     // Spring Cloud Alibaba 版本，用于 Nacos、Seata Alibaba 适配组件版本管理。
     springCloudAlibabaVersion = '2025.1.0.0'
     // Nacos Client 版本，显式对齐当前 Nacos 3.3.0 服务端。

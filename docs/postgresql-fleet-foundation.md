@@ -4,7 +4,7 @@
 
 ## 配置合同
 
-- JDBC 驱动由固定 Spring Boot 4.0.9 BOM 管理为 `org.postgresql:postgresql:42.7.14`，不再公开传递 MySQL 驱动。
+- JDBC 驱动由固定 Spring Boot 4.1.3 BOM 管理为 `org.postgresql:postgresql:42.7.14`，不再公开传递 MySQL 驱动。
 - 数据源用 dynamic-datasource 原生配置。各服务 `application.yml` 的 `spring.datasource.dynamic` 块固定 `primary: master`、`strict: true`、Druid 连接池参数与 `seata`、`seata-mode: AT`；Nacos 的 `{service}-spring.yaml` 只放 `spring.datasource.dynamic.datasource.master/gray` 的 `url`、`username`、`password`、`driver-class-name`。驱动必须为 `org.postgresql.Driver`，URL 必须使用 `jdbc:postgresql:`，且不带 `connectTimeout`、`socketTimeout`（见[超时单位说明](postgresql-druid-timeouts.md)）。
 - `master`、`gray` 路由别名保持；两者都连接 PG，同库部署时 gray 引用 master 的同一组参数。业务请求不能选择任意连接地址。
 - 连接预算为 master 最大 4、gray 最大 2，每池 `initial-size`、`min-idle` 均为 1，借出等待 3000 毫秒，七服务缺省初始化共 14 连接；借出前 `SELECT 1` 校验、空闲检测 30 秒、保活 60 秒（须大于检测间隔）。调度池如后续启用仍须独立限额，不使用业务 AT 连接池。

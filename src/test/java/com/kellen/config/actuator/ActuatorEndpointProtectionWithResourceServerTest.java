@@ -5,7 +5,8 @@ import com.kellen.security.oauth2.SecurityContextRpcService;
 import com.kellen.security.oauth2.SecurityContextResult;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.autoconfigure.ImportAutoConfiguration;
-import org.springframework.boot.security.oauth2.server.resource.autoconfigure.servlet.OAuth2ResourceServerAutoConfiguration;
+import org.springframework.boot.security.oauth2.server.resource.autoconfigure.OAuth2ResourceServerAutoConfiguration;
+import org.springframework.boot.security.oauth2.server.resource.autoconfigure.web.OAuth2ResourceServerWebSecurityAutoConfiguration;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -61,7 +62,7 @@ class ActuatorEndpointProtectionWithResourceServerTest extends ActuatorProtectio
     }
 
     @Configuration(proxyBeanMethods = false)
-    @ImportAutoConfiguration({FleetResourceServerAutoConfiguration.class, OAuth2ResourceServerAutoConfiguration.class})
+    @ImportAutoConfiguration({FleetResourceServerAutoConfiguration.class, OAuth2ResourceServerAutoConfiguration.class, OAuth2ResourceServerWebSecurityAutoConfiguration.class})
     static class ResourceServer {
 
         /**

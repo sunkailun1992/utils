@@ -11,7 +11,7 @@ import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * rocketmq-spring 2.3.6 在 Spring Boot 4.0.9 上的装配：没配地址时不建生产者，配了才有 {@link RocketMQTemplate}；客户端锁 5.5.1。
+ * rocketmq-spring 2.3.6 在 Spring Boot 4.1.3 上的装配：没配地址时不建生产者，配了才有 {@link RocketMQTemplate}；客户端锁 5.5.1。
  */
 class RocketMqAutoConfigurationTest {
 

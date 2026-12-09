@@ -6,11 +6,11 @@
 
 ## 当前定位
 
-- 发布坐标：`com:utils:2.2.6`（服务身份核心另发 `com:fleet-identity:1.0.3`，utils 以 api 引入）
+- 发布坐标：`com:utils:2.3.0`（服务身份核心另发 `com:fleet-identity:1.1.0`，utils 以 api 引入）
 - Java 版本：`21`
 - Gradle：`9.9.1`（wrapper 校验官方分发 SHA-256）
-- Spring Boot：`4.0.9`
-- Spring Cloud：`2025.1.4`
+- Spring Boot：`4.1.3`
+- Spring Cloud：`2025.1.5`
 - Spring Cloud Alibaba：`2025.1.0.0`
 - Nacos Client / Server：`3.3.0`
 - Seata Server：`2.7.0`
@@ -286,3 +286,10 @@ AI 或新接手开发者按下面顺序阅读，不要只根据类名推断行�
 - 测试：`UserContextRpcService#current()` 经真实 Triple 加 mTLS 的集成测试（tlsTest）。
 
 消费方升级版本即可；自己调 `SignedContextCodec` 的 `verify`、`decode` 的代码，要把 `keys_unavailable` 当技术故障处理（各服务目前都不直接调）。回滚：退回 2.2.5。
+
+`2.3.0`（`fleet-identity` 1.1.0）升 Spring Boot 4.1.3、Spring Cloud 2025.1.5（原为 4.0.9、2025.1.4；4.0.x 的免费支持 2026-12-31 结束）。公共 API 不变：
+- Boot 4.1 把 OAuth2 资源服务器的自动配置拆成解码器（`OAuth2ResourceServerAutoConfiguration`）与过滤器链（`web.OAuth2ResourceServerWebSecurityAutoConfiguration`）两个类，Fleet 排在两者之前；解码器定制器改用新包的 `JwkSetUriJwtDecoderBuilderCustomizer`（`servlet` 包的旧接口 4.1 标了将删除）。过滤器链与解码器仍只来自 Fleet，行为不变，新测试 `FleetResourceServerBootSplitTest` 守着这一点。
+- Seata、Dubbo 的环境后处理器还登记在 Boot 的旧键下，4.1 照常执行，新测试 `LegacyEnvironmentPostProcessorKeyTest` 守着；4.2 起不再读旧键，所以暂不升 4.2。
+- `fleet-identity` 1.1.0 只为发布 POM 换基线：它导入的 Boot、Spring Cloud BOM 随根项目变了，class 与 1.0.3 相同。`fleet-observability` 0.1.5、`traffic-canary` 0.1.1 的 jar 与 POM 都没变，不重发。
+
+还在 Boot 4.0 的服务不能用 2.3.0：新的 class 引用了 4.1 才有的类。消费方把 Boot 升到 4.1.3、Spring Cloud 升到 2025.1.5，写了 `fleetIdentityVersion` 的改为 1.1.0；测试里引用旧类 `servlet.OAuth2ResourceServerAutoConfiguration` 的同样一换二。回滚：服务与 utils 一起退回 Boot 4.0.9、utils 2.2.6。

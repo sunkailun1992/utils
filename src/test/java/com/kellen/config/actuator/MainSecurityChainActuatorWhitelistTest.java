@@ -6,7 +6,8 @@ import com.kellen.security.oauth2.SecurityContextRpcService;
 import com.kellen.security.oauth2.SecurityContextResult;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.autoconfigure.ImportAutoConfiguration;
-import org.springframework.boot.security.oauth2.server.resource.autoconfigure.servlet.OAuth2ResourceServerAutoConfiguration;
+import org.springframework.boot.security.oauth2.server.resource.autoconfigure.OAuth2ResourceServerAutoConfiguration;
+import org.springframework.boot.security.oauth2.server.resource.autoconfigure.web.OAuth2ResourceServerWebSecurityAutoConfiguration;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.ComponentScan;
@@ -43,7 +44,7 @@ class MainSecurityChainActuatorWhitelistTest extends ActuatorProtectionTestSuppo
 
     @Configuration(proxyBeanMethods = false)
     @Import(ActuatorInfrastructureTestConfiguration.class)
-    @ImportAutoConfiguration({FleetResourceServerAutoConfiguration.class, OAuth2ResourceServerAutoConfiguration.class})
+    @ImportAutoConfiguration({FleetResourceServerAutoConfiguration.class, OAuth2ResourceServerAutoConfiguration.class, OAuth2ResourceServerWebSecurityAutoConfiguration.class})
     @ComponentScan(
             basePackages = {"com.kellen.config.web", "com.kellen.security.config"},
             excludeFilters = @ComponentScan.Filter(type = FilterType.ASSIGNABLE_TYPE, classes = ActuatorSecurityConfig.class)
