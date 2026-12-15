@@ -46,6 +46,7 @@ import org.springframework.boot.security.oauth2.server.resource.autoconfigure.we
 import org.springframework.boot.servlet.autoconfigure.actuate.web.ServletManagementContextAutoConfiguration;
 import org.springframework.boot.tomcat.autoconfigure.actuate.web.server.TomcatServletManagementContextAutoConfiguration;
 import org.springframework.boot.tomcat.autoconfigure.servlet.TomcatServletWebServerAutoConfiguration;
+import org.springframework.boot.web.server.PortInUseException;
 import org.springframework.boot.web.server.context.WebServerApplicationContext;
 import org.springframework.boot.webmvc.autoconfigure.DispatcherServletAutoConfiguration;
 import org.springframework.boot.webmvc.autoconfigure.WebMvcAutoConfiguration;
@@ -68,11 +69,15 @@ import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSession;
 import javax.net.ssl.TrustManager;
 import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import java.net.StandardProtocolFamily;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.channels.ServerSocketChannel;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -97,6 +102,12 @@ class HttpPeerIdentityTlsTest {
     private static final FakeIssuer KEYCLOAK = FakeIssuer.start();
 
     private static final String ACTUATOR_TOKEN = "unit-test-actuator-token";
+
+    /**
+     * 服务端（主端口与独立管理端口）只绑这个地址，客户端也连它。不绑通配地址：macOS 上通配地址（IPv6 双栈）能与别的进程只在
+     * 127.0.0.1 上的监听共用同一端口号，端口 0 也会被分到这样的端口，连 127.0.0.1 的请求进了那个进程。
+     */
+    private static final String HOST = "127.0.0.1";
 
     private final SimpleMeterRegistry registry = new SimpleMeterRegistry();
 
@@ -168,13 +179,13 @@ class HttpPeerIdentityTlsTest {
     void managementRouteOnASeparatePortOnlyAcceptsManagementCallers() throws Exception {
         int managementPort = freePort();
         start("strict", "management.server.port=" + managementPort);
-        String health = "https://localhost:" + managementPort + "/actuator/health";
+        String health = "https://" + HOST + ":" + managementPort + "/actuator/health";
 
         assertThat(get(clientCert("gateway"), URI.create(health)).status()).isEqualTo(403);
         assertThat(get(clientCert("prometheus"), URI.create(health)).status()).isEqualTo(200);
-        assertThat(get(clientCert("prometheus"), URI.create("https://localhost:" + managementPort + "/not-an-endpoint")).status())
+        assertThat(get(clientCert("prometheus"), URI.create("https://" + HOST + ":" + managementPort + "/not-an-endpoint")).status())
                 .as("独立管理端口上的非端点路径也按管理路由核对：prometheus 过了身份这一层，落到资源服务器链再要访问令牌").isEqualTo(401);
-        assertThat(get(clientCert("gateway"), URI.create("https://localhost:" + managementPort + "/not-an-endpoint")).status())
+        assertThat(get(clientCert("gateway"), URI.create("https://" + HOST + ":" + managementPort + "/not-an-endpoint")).status())
                 .isEqualTo(403);
     }
 
@@ -221,6 +232,19 @@ class HttpPeerIdentityTlsTest {
         assertThat(context.isActive()).isTrue();
     }
 
+    @Test
+    void doesNotStartBesideAnotherProcessListeningOnItsLoopbackPort() throws Exception {
+        // 2026-12-15 本机构建偶发 PKIX 失败的局面：别的进程只在 127.0.0.1 上监听同一端口号。通配地址（IPv6 双栈）在 macOS 上
+        // 照样绑得上，客户端连 127.0.0.1 进了那个进程；绑回环地址时内核拒绝，启动直接报端口占用。
+        try (ServerSocketChannel other = listenOnLoopbackLikeAnotherProcess()) {
+            int taken = ((InetSocketAddress) other.getLocalAddress()).getPort();
+
+            assertThatThrownBy(() -> start("permissive", "server.port=" + taken))
+                    .satisfies(thrown -> assertThat(causeOf(thrown, PortInUseException.class))
+                            .hasValueSatisfying(clash -> assertThat(clash.getPort()).isEqualTo(taken)));
+        }
+    }
+
     private void start(String mode, String... extra) {
         start(new Class<?>[0], mode, extra);
     }
@@ -236,6 +260,7 @@ class HttpPeerIdentityTlsTest {
                 .registerSingleton("workloadIdentitySource", new FakeIdentitySource(PKI, "user")));
         Map<String, Object> defaults = new LinkedHashMap<>();
         defaults.put("server.port", "0");
+        defaults.put("server.address", HOST);
         defaults.put("spring.application.name", "user");
         defaults.put("management.endpoints.web.exposure.include", "health,env");
         defaults.put("security.actuator.token", ACTUATOR_TOKEN);
@@ -248,18 +273,22 @@ class HttpPeerIdentityTlsTest {
         defaults.put("fleet.security.http.management-callers[1]", "dev-tools");
         defaults.put("fleet.security.http.default-callers[0]", "gateway");
         defaults.put("fleet.security.http.default-callers[1]", "dev-tools");
-        application.setDefaultProperties(defaults);
         List<String> args = new ArrayList<>();
         args.add("--fleet.security.http.mode=" + mode);
         for (String property : extra) {
             args.add("--" + property);
+            if (property.startsWith("management.server.port=")) {
+                // 独立管理端口也只绑回环地址。只在给了独立管理端口时设：管理端口与主端口相同时 Spring Boot 不许设管理地址。
+                defaults.put("management.server.address", HOST);
+            }
         }
+        application.setDefaultProperties(defaults);
         context = application.run(args.toArray(String[]::new));
     }
 
     private Response get(SSLContext tls, String path, String... headers) throws Exception {
         int port = ((WebServerApplicationContext) context).getWebServer().getPort();
-        return get(tls, URI.create("https://localhost:" + port + path), headers);
+        return get(tls, URI.create("https://" + HOST + ":" + port + path), headers);
     }
 
     private static Response get(SSLContext tls, URI uri, String... headers) throws Exception {
@@ -289,8 +318,30 @@ class HttpPeerIdentityTlsTest {
         return tls;
     }
 
+    /** 像本机别的进程那样只在 IPv4 回环地址上监听（IPv4 套接字，不是 JDK 缺省的 IPv6 双栈），端口由内核分配；调用方负责关闭。 */
+    private static ServerSocketChannel listenOnLoopbackLikeAnotherProcess() throws IOException {
+        ServerSocketChannel channel = ServerSocketChannel.open(StandardProtocolFamily.INET);
+        try {
+            return channel.bind(new InetSocketAddress(HOST, 0));
+        } catch (IOException | RuntimeException e) {
+            channel.close();
+            throw e;
+        }
+    }
+
+    /** {@code thrown} 自己或它的某一层原因里第一个 {@code type} 类型的异常。 */
+    private static <T extends Throwable> Optional<T> causeOf(Throwable thrown, Class<T> type) {
+        for (Throwable cause = thrown; cause != null; cause = cause.getCause()) {
+            if (type.isInstance(cause)) {
+                return Optional.of(type.cast(cause));
+            }
+        }
+        return Optional.empty();
+    }
+
+    /** 先取一个空闲端口给独立管理端口：在 {@link #HOST} 上取，与管理端口绑定的地址一致。 */
     private static int freePort() throws IOException {
-        try (ServerSocket socket = new ServerSocket(0)) {
+        try (ServerSocket socket = new ServerSocket(0, 1, InetAddress.getByName(HOST))) {
             return socket.getLocalPort();
         }
     }

@@ -36,7 +36,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 @SpringBootTest(classes = TenantHttpIsolationTest.Config.class,
         webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
-        properties = {"spring.config.name=tenant-http-isolated", "tenant.enabled=true", "tenant.ignore-without-tenant=false",
+        // 只绑回环地址：通配地址在 macOS 上能与别的进程只在 127.0.0.1 上的监听共用端口号，请求会进那个进程（见 TESTING_SPEC）
+        properties = {"server.address=127.0.0.1",
+                "spring.config.name=tenant-http-isolated", "tenant.enabled=true", "tenant.ignore-without-tenant=false",
                 "spring.security.oauth2.resourceserver.jwt.audiences=github-api",
                 "fleet.security.oauth2.context-cache-ttl=0s",
                 "fleet.security.oauth2.permit-paths=/auth/sessions,/error"})

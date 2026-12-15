@@ -244,8 +244,9 @@ class FleetWorkloadIdentityAutoConfigurationTest {
                 List.of(pki.root()));
     }
 
+    /** 在要连的 127.0.0.1 上取：通配地址取到的端口号在 macOS 上可能正被别的进程在 127.0.0.1 上监听，连过去不是“没人监听”。 */
     private static int closedPort() throws IOException {
-        try (ServerSocket socket = new ServerSocket(0)) {
+        try (ServerSocket socket = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
             return socket.getLocalPort();
         }
     }

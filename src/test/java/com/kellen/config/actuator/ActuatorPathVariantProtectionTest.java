@@ -30,6 +30,8 @@ import static org.assertj.core.api.Assertions.assertThat;
         classes = {ActuatorProtectionTestApplication.class, ActuatorPathVariantProtectionTest.EmbeddedServerConfiguration.class},
         webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
         properties = {
+                // 只绑回环地址：通配地址在 macOS 上能与别的进程只在 127.0.0.1 上的监听共用端口号，请求会进那个进程（见 TESTING_SPEC）
+                "server.address=127.0.0.1",
                 "management.endpoints.web.exposure.include=*",
                 "security.actuator.token=" + ActuatorProtectionTestSupport.TEST_TOKEN
         }

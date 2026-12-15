@@ -220,8 +220,12 @@ final class TlsDubboHarness implements AutoCloseable {
         return NetUtils.getLocalHost();
     }
 
+    /**
+     * 在消费方要连的回环地址上取端口。Dubbo 把 127.* 当作任意地址、绑在通配地址上，绑不到回环；通配地址取到的端口号在 macOS 上
+     * 可能正被别的进程在 127.0.0.1 上监听，消费方连过去进了那个进程。在回环地址上取，内核不会分到这样的端口。
+     */
     static int freePort() {
-        try (ServerSocket socket = new ServerSocket(0)) {
+        try (ServerSocket socket = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
             return socket.getLocalPort();
         } catch (IOException e) {
             throw new UncheckedIOException(e);
