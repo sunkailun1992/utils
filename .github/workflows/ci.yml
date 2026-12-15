@@ -43,10 +43,6 @@ jobs:
       - name: TLS integration tests
         run: ./gradlew tlsTest
 
-      # 临时（跳过演示，演示完撤掉）：停掉运行机的 Docker，容器测试应整类跳过，由下面的汇总检查判失败。
-      - name: Stop Docker (skip demo)
-        run: sudo systemctl stop docker.socket docker
-
       # 容器集成测试（src/integrationTest 里的 *IT，连 Testcontainers 起的中间件）：CI 里必须实际运行。
       - name: Integration tests
         run: ./gradlew integrationTest
