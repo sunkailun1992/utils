@@ -1,6 +1,6 @@
 # fleet-test-support
 
-个人 Java fleet 的容器集成测试支撑制品：`com:fleet-test-support:1.0.1`。只放进测试类路径（各仓库的 `integrationTest` 套件），不进服务的运行时依赖。
+个人 Java fleet 的容器集成测试支撑制品：`com:fleet-test-support:1.0.2`。只放进测试类路径（各仓库的 `integrationTest` 套件），不进服务的运行时依赖。
 
 用到中间件的测试一律是 `src/integrationTest` 里以 `IT` 结尾的容器测试：由本制品在测试 JVM 里起临时容器，只在 CI 上实际跑；本机没有 Docker 时整类跳过（`@Testcontainers(disabledWithoutDocker = true)`），CI 的汇总检查不许跳过，也不许拿旧报告顶替（套件设了 `outputs.upToDateWhen { false }`，每次都实际跑，不从构建缓存回放）。不再有连 NAS 的环境变量开关，也不需要测试凭据。
 
@@ -11,7 +11,7 @@ testing {
     suites {
         integrationTest(JvmTestSuite) {
             dependencies {
-                implementation "com:fleet-test-support:1.0.1"
+                implementation "com:fleet-test-support:1.0.2"
             }
         }
     }

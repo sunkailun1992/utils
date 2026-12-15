@@ -3,6 +3,8 @@ package com.kellen.test.containers;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
 import org.testcontainers.containers.wait.strategy.Wait;
+import org.testcontainers.containers.wait.strategy.WaitAllStrategy;
+import org.testcontainers.containers.wait.strategy.WaitStrategy;
 import org.testcontainers.images.builder.Transferable;
 import org.testcontainers.utility.DockerImageName;
 
@@ -28,6 +30,9 @@ public final class SharedRocketMq {
     private static final String BROKER_CONFIG = "/home/rocketmq/broker-it.conf";
     private static final Duration STARTUP_TIMEOUT = Duration.ofSeconds(120);
     private static final String BOOT_SUCCESS = ".*boot success.*";
+    /** broker 登记到 namesrv 成功时写的那一句，只进它自己的日志文件，不进容器标准输出。 */
+    private static final String REGISTERED = "Registering current broker to name server completed";
+    private static final String BROKER_LOG = "/home/rocketmq/logs/rocketmqlogs/broker.log";
     /** broker 还要占用监听端口加一（主从同步）与减二（VIP 通道），所以监听端口两头都留出余量。 */
     private static final int LOWEST_LISTEN_PORT = 1_026;
     private static final int HIGHEST_LISTEN_PORT = 65_000;
@@ -112,7 +117,18 @@ public final class SharedRocketMq {
                 .withEnv("HEAP_OPTS", "-Xms512m -Xmx512m -Xmn256m -XX:MaxDirectMemorySize=512m")
                 .withCopyToContainer(Transferable.of(brokerConfig(listenPort, accessKey, secretKey)), BROKER_CONFIG)
                 .withCommand("sh", "mqbroker", "-n", NAMESRV_ALIAS + ":" + NAMESRV_PORT, "-c", BROKER_CONFIG)
-                .waitingFor(Wait.forLogMessage(BOOT_SUCCESS, 1).withStartupTimeout(STARTUP_TIMEOUT));
+                .waitingFor(brokerReady());
+    }
+
+    /**
+     * 启动完成并且已登记到 namesrv 才算就绪。只看 boot success 不够：broker 的客户端异步连接 namesrv，第一次登记时还没连上，
+     * RocketMQ 5.5.0 就直接跳过、照样打印 boot success，10 秒后才再登记；这段时间发消息会报 No route info of this topic。
+     */
+    private static WaitStrategy brokerReady() {
+        return new WaitAllStrategy()
+                .withStrategy(Wait.forLogMessage(BOOT_SUCCESS, 1))
+                .withStrategy(Wait.forSuccessfulCommand("grep -q '" + REGISTERED + "' " + BROKER_LOG))
+                .withStartupTimeout(STARTUP_TIMEOUT);
     }
 
     /**
