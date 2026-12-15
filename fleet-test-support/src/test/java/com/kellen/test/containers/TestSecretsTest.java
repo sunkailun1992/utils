@@ -31,6 +31,20 @@ class TestSecretsTest {
     }
 
     @Test
+    void base64KeyIsStandardBase64WithPadding() {
+        String key = TestSecrets.base64Key(32);
+
+        // Nacos 的令牌密钥只认标准字母表（+ /）并按 4 的倍数补等号；base64url 的 - _ 会让它启动失败。
+        assertThat(key).hasSize(44).matches("[A-Za-z0-9+/]{43}=");
+        assertThat(Base64.getDecoder().decode(key)).hasSize(32);
+        assertThat(TestSecrets.base64Key(32)).isNotEqualTo(key);
+        assertThatThrownBy(() -> TestSecrets.assertAbsent("token.secret.key=" + key))
+                .isInstanceOf(AssertionError.class);
+        // 短于 32 字节（256 位）的 HMAC 密钥不合 RFC 7518 第 3.2 节。
+        assertThatThrownBy(() -> TestSecrets.base64Key(16)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void namesAreBucketSafe() {
         String name = TestSecrets.name("fleet-it-");
 

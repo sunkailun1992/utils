@@ -9,7 +9,8 @@
 `.gradle`、`node_modules` 不扫。
 
 用法：python3 scripts/check-integration-tests.py [仓库根，默认当前目录]
-退出码 0 表示通过，1 表示不通过；每个 IT 类打印一行计数，问题逐行写到 stderr。
+退出码 0 表示通过，1 表示不通过；每个 IT 类打印一行计数与耗时（秒，共用容器的启动算在第一个用到它的类上），
+问题逐行写到 stderr。
 """
 
 import os
@@ -43,16 +44,18 @@ def find_it_sources(root: Path):
 
 
 def read_counts(report_dir: Path, fqcn: str):
-    """把一个 IT 类自己的报告和它嵌套类的报告加总；一份报告都没有时返回 None。"""
+    """把一个 IT 类自己的报告和它嵌套类的报告加总（计数与耗时）；一份报告都没有时返回 None。"""
     reports = [report_dir / f"TEST-{fqcn}.xml"] + sorted(report_dir.glob(f"TEST-{fqcn}$*.xml"))
     reports = [path for path in reports if path.is_file()]
     if not reports:
         return None
     totals = dict.fromkeys(COUNTERS, 0)
+    totals["time"] = 0.0
     for path in reports:
         suite = ET.parse(path).getroot()
         for key in COUNTERS:
             totals[key] += int(suite.get(key, "0"))
+        totals["time"] += float(suite.get("time", "0"))
     return totals
 
 
@@ -68,7 +71,7 @@ def main(root: Path) -> int:
             problems.append(f"{fqcn}: 缺少报告，integrationTest 没有跑这个类")
             continue
         simple_name = fqcn.rsplit(".", 1)[-1]
-        print(f"{simple_name}: " + " ".join(f"{key}={counts[key]}" for key in COUNTERS))
+        print(f"{simple_name}: " + " ".join(f"{key}={counts[key]}" for key in COUNTERS) + f" time={counts['time']:.1f}s")
         if counts["tests"] == 0:
             problems.append(f"{fqcn}: 用例数为 0")
         if counts["skipped"]:

@@ -1,11 +1,42 @@
 package com.kellen.test.containers;
 
+import org.testcontainers.containers.GenericContainer;
+import org.testcontainers.containers.Network;
+import org.testcontainers.containers.wait.strategy.Wait;
+import org.testcontainers.images.builder.Transferable;
+import org.testcontainers.utility.DockerImageName;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.net.ServerSocket;
+import java.time.Duration;
+
 /**
  * 每个 JVM 一份的 RocketMQ：一个 namesrv 加一个 broker，ACL 2.0 开，自动建主题开。
  *
- * <p>第一次调用 {@link #shared()} 时启动，之后各测试类共用；不开 reuse，进程结束由 Ryuk 清理。</p>
+ * <p>第一次调用 {@link #shared()} 时启动，之后各测试类共用；不开 reuse，进程结束由 Ryuk 清理。
+ * 启动失败会记住，后面的调用直接报同一个原因，不再重试（免得每个用例都等一轮超时）。</p>
+ *
+ * <p>客户端先问 namesrv，再按 broker 登记的地址直连 broker。broker 登记的是 {@code brokerIP1:listenPort}，
+ * RocketMQ 没有单独的“对外公布端口”，所以监听端口取宿主上的一个空闲端口，并按同一端口号映射出来，
+ * 登记的 {@code 127.0.0.1:端口} 在宿主上就能直接连上。</p>
  */
 public final class SharedRocketMq {
+
+    private static final String NAMESRV_ALIAS = "namesrv";
+    private static final int NAMESRV_PORT = 9876;
+    private static final String BROKER_CONFIG = "/home/rocketmq/broker-it.conf";
+    private static final Duration STARTUP_TIMEOUT = Duration.ofSeconds(120);
+    private static final String BOOT_SUCCESS = ".*boot success.*";
+    /** broker 还要占用监听端口加一（主从同步）与减二（VIP 通道），所以监听端口两头都留出余量。 */
+    private static final int LOWEST_LISTEN_PORT = 1_026;
+    private static final int HIGHEST_LISTEN_PORT = 65_000;
+    private static final int PORT_ATTEMPTS = 20;
+
+    private static GenericContainer<?> namesrv;
+    private static GenericContainer<?> broker;
+    private static RocketMqConnection connection;
+    private static RuntimeException startFailure;
 
     private SharedRocketMq() {
     }
@@ -16,16 +47,115 @@ public final class SharedRocketMq {
      * @return 连接信息
      */
     public static synchronized RocketMqConnection shared() {
-        throw new UnsupportedOperationException("SharedRocketMq 尚未实现");
+        if (startFailure != null) {
+            throw new IllegalStateException("共用 RocketMQ 在本 JVM 里已经启动失败过，原因见 cause", startFailure);
+        }
+        if (connection == null) {
+            try {
+                connection = start();
+            } catch (RuntimeException e) {
+                startFailure = e;
+                throw e;
+            }
+        }
+        return connection;
     }
 
     /**
-     * namesrv 与 broker 的容器日志，供测试核对里面没有凭据。
+     * namesrv 与 broker 的容器日志，供测试核对里面没有凭据；还没启动就先启动。
      *
      * @return 两个容器的日志
      */
     public static synchronized String logs() {
-        throw new UnsupportedOperationException("SharedRocketMq 尚未实现");
+        shared();
+        return namesrv.getLogs() + broker.getLogs();
+    }
+
+    private static RocketMqConnection start() {
+        String accessKey = TestSecrets.name("rmq-");
+        String secretKey = TestSecrets.password();
+        int listenPort = freeListenPort();
+        DockerImageName image = TestImages.ROCKETMQ.imageName();
+        Network network = Network.newNetwork();
+        GenericContainer<?> nameServer = new GenericContainer<>(image)
+                .withNetwork(network)
+                .withNetworkAliases(NAMESRV_ALIAS)
+                .withEnv("HEAP_OPTS", "-Xms256m -Xmx256m -Xmn128m")
+                .withCommand("sh", "mqnamesrv")
+                .withExposedPorts(NAMESRV_PORT)
+                .waitingFor(Wait.forLogMessage(BOOT_SUCCESS, 1).withStartupTimeout(STARTUP_TIMEOUT));
+        GenericContainer<?> brokerServer = new FixedPortBroker(image, listenPort)
+                .withNetwork(network)
+                .withEnv("HEAP_OPTS", "-Xms512m -Xmx512m -Xmn256m -XX:MaxDirectMemorySize=512m")
+                .withCopyToContainer(Transferable.of(brokerConfig(listenPort, accessKey, secretKey)), BROKER_CONFIG)
+                .withCommand("sh", "mqbroker", "-n", NAMESRV_ALIAS + ":" + NAMESRV_PORT, "-c", BROKER_CONFIG)
+                .waitingFor(Wait.forLogMessage(BOOT_SUCCESS, 1).withStartupTimeout(STARTUP_TIMEOUT));
+        try {
+            nameServer.start();
+            brokerServer.start();
+        } catch (RuntimeException e) {
+            brokerServer.stop();
+            nameServer.stop();
+            network.close();
+            throw e;
+        }
+        namesrv = nameServer;
+        broker = brokerServer;
+        return new RocketMqConnection("127.0.0.1:" + nameServer.getMappedPort(NAMESRV_PORT), accessKey, secretKey);
+    }
+
+    /**
+     * broker 配置：键名与 NAS 上 broker 的 ACL 2.0 配置一致；同一个账号既是初始超级用户，也是 broker 内部调用的凭据。
+     */
+    private static String brokerConfig(int listenPort, String accessKey, String secretKey) {
+        String user = "{\"username\":\"" + accessKey + "\",\"password\":\"" + secretKey + "\"}";
+        String innerClient = "{\"accessKey\":\"" + accessKey + "\",\"secretKey\":\"" + secretKey + "\"}";
+        return String.join("\n",
+                "brokerClusterName=DefaultCluster",
+                "brokerName=broker-a",
+                "brokerId=0",
+                "brokerRole=ASYNC_MASTER",
+                "flushDiskType=ASYNC_FLUSH",
+                "brokerIP1=127.0.0.1",
+                "listenPort=" + listenPort,
+                "autoCreateTopicEnable=true",
+                "autoCreateSubscriptionGroup=true",
+                "authenticationEnabled=true",
+                "authenticationProvider=org.apache.rocketmq.auth.authentication.provider.DefaultAuthenticationProvider",
+                "authenticationMetadataProvider="
+                        + "org.apache.rocketmq.auth.authentication.provider.LocalAuthenticationMetadataProvider",
+                "authorizationEnabled=true",
+                "authorizationProvider=org.apache.rocketmq.auth.authorization.provider.DefaultAuthorizationProvider",
+                "authorizationMetadataProvider="
+                        + "org.apache.rocketmq.auth.authorization.provider.LocalAuthorizationMetadataProvider",
+                "initAuthenticationUser=" + user,
+                "innerClientAuthenticationCredentials=" + innerClient,
+                "");
+    }
+
+    private static int freeListenPort() {
+        for (int attempt = 0; attempt < PORT_ATTEMPTS; attempt++) {
+            int port;
+            try (ServerSocket socket = new ServerSocket(0)) {
+                port = socket.getLocalPort();
+            } catch (IOException e) {
+                throw new UncheckedIOException("取不到宿主上的空闲端口", e);
+            }
+            if (port >= LOWEST_LISTEN_PORT && port <= HIGHEST_LISTEN_PORT) {
+                return port;
+            }
+        }
+        throw new IllegalStateException("连续 " + PORT_ATTEMPTS + " 次取到的空闲端口都不在 "
+                + LOWEST_LISTEN_PORT + "–" + HIGHEST_LISTEN_PORT + " 之间");
+    }
+
+    /** 宿主端口与容器端口同号的 broker：broker 登记的端口就是宿主上的客户端要连的端口。 */
+    private static final class FixedPortBroker extends GenericContainer<FixedPortBroker> {
+
+        FixedPortBroker(DockerImageName image, int listenPort) {
+            super(image);
+            addFixedExposedPort(listenPort, listenPort);
+        }
     }
 
     /**

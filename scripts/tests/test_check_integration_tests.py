@@ -23,10 +23,11 @@ def write(path: Path, text: str = "") -> None:
     path.write_text(text, encoding="utf-8")
 
 
-def report(tests: int, skipped: int = 0, failures: int = 0, errors: int = 0) -> str:
+def report(tests: int, skipped: int = 0, failures: int = 0, errors: int = 0, time: str | None = None) -> str:
+    timing = f' time="{time}"' if time is not None else ""
     return (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
-        f'<testsuite name="x" tests="{tests}" skipped="{skipped}" failures="{failures}" errors="{errors}"/>\n'
+        f'<testsuite name="x" tests="{tests}" skipped="{skipped}" failures="{failures}" errors="{errors}"{timing}/>\n'
     )
 
 
@@ -61,6 +62,20 @@ class CheckIntegrationTestsTest(unittest.TestCase):
 
         self.assertEqual(0, code, err)
         self.assertIn("FooIT: tests=3 skipped=0 failures=0 errors=0", out)
+
+    def test_class_time_is_summed_in_seconds(self):
+        # 容器启动算在第一个用到它的类上：每类打印报告里的总耗时，CI 日志里能看出各中间件的启动成本。
+        self.add_it("", "com.kellen.FooIT")
+        self.add_report("", "com.kellen.FooIT", report(2, time="12.34"))
+        self.add_report("", "com.kellen.FooIT$Inner", report(1, time="0.5"))
+        self.add_it("", "com.kellen.BarIT")
+        self.add_report("", "com.kellen.BarIT", report(1))
+
+        code, out, err = self.run_checker()
+
+        self.assertEqual(0, code, err)
+        self.assertIn("FooIT: tests=3 skipped=0 failures=0 errors=0 time=12.8s", out)
+        self.assertIn("BarIT: tests=1 skipped=0 failures=0 errors=0 time=0.0s", out)
 
     def test_missing_report_fails(self):
         self.add_it("", "com.kellen.FooIT")
