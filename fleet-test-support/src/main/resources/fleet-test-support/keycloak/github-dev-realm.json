@@ -25,7 +25,7 @@
       "enabled": true,
       "publicClient": false,
       "clientAuthenticatorType": "client-secret",
-      "secret": "container-gateway-secret",
+      "secret": "${REALM_GATEWAY_CLIENT_SECRET}",
       "standardFlowEnabled": true,
       "implicitFlowEnabled": false,
       "directAccessGrantsEnabled": false,
@@ -87,7 +87,7 @@
       "enabled": true,
       "publicClient": false,
       "clientAuthenticatorType": "client-secret",
-      "secret": "container-ai-secret",
+      "secret": "${REALM_AI_CLIENT_SECRET}",
       "standardFlowEnabled": false,
       "implicitFlowEnabled": false,
       "directAccessGrantsEnabled": false,
@@ -127,6 +127,30 @@
       ]
     },
     {
+      "clientId": "github-user-admin",
+      "name": "GitHub 用户服务（账号管理）",
+      "enabled": true,
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "${REALM_USER_ADMIN_CLIENT_SECRET}",
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true,
+      "fullScopeAllowed": true,
+      "defaultClientScopes": [
+        "basic",
+        "acr",
+        "profile",
+        "email",
+        "roles",
+        "web-origins",
+        "service_account",
+        "kc-admin-api"
+      ],
+      "optionalClientScopes": []
+    },
+    {
       "clientId": "github-ai-agent",
       "name": "GitHub AI Agent",
       "enabled": true,
@@ -150,10 +174,21 @@
       "credentials": [
         {
           "type": "password",
-          "value": "container-test-password-1",
+          "value": "${REALM_TEST_USER_PASSWORD}",
           "temporary": false
         }
       ]
+    },
+    {
+      "username": "service-account-github-user-admin",
+      "enabled": true,
+      "serviceAccountClientId": "github-user-admin",
+      "clientRoles": {
+        "realm-management": [
+          "manage-users",
+          "view-users"
+        ]
+      }
     }
   ]
 }

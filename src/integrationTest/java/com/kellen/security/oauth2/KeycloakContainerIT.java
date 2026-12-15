@@ -1,43 +1,32 @@
 package com.kellen.security.oauth2;
 
-import dasniko.testcontainers.keycloak.KeycloakContainer;
-import org.slf4j.LoggerFactory;
+import com.kellen.test.containers.SharedKeycloak;
+import com.kellen.test.containers.SharedKeycloak.KeycloakConnection;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
-import org.testcontainers.containers.output.Slf4jLogConsumer;
-import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 /**
- * 对容器里真实 Keycloak 26.8.2 的端到端测试（导入 src/integrationTest/resources/keycloak/github-dev-realm.json；Keycloak 按目录导入时要求文件名为“域名-realm.json”）。
+ * 对容器里真实 Keycloak 26.8.2 的端到端测试（HTTP），用 fleet-test-support 的 {@link SharedKeycloak}。
  *
- * <p>测试域与 utils/ops/github-dev/keycloak/terraform 一致；github-api 作用域的三个映射器（受众 github-api、github-ai 与 user_id）
- * 直接挂在网关客户端上：导入文件里写 clientScopes 会让 Keycloak 不再建内置作用域，签出的令牌声明与正式域相同。口令与密钥只用于容器。</p>
+ * <p>测试域 {@code github-dev} 由 fleet-test-support 的 realm 模板导入，与 utils/ops/github-dev/keycloak/terraform 一致；
+ * github-api 作用域的三个映射器（受众 github-api、github-ai 与 user_id）直接挂在网关客户端上：导入文件里写 clientScopes
+ * 会让 Keycloak 不再建内置作用域，签出的令牌声明与正式域相同。客户端密钥与测试口令每次启动现生成。</p>
  *
- * <p>CI 里运行；本机没有 Docker 时跳过（对 NAS 的同样场景见 {@link KeycloakLiveTest}）。</p>
+ * <p>CI 里运行；本机没有 Docker 时跳过。同样三条走 HTTPS 见 {@link KeycloakTlsContainerIT}。</p>
  */
 @Testcontainers(disabledWithoutDocker = true)
 class KeycloakContainerIT extends KeycloakEndToEndTestSupport {
 
-    /**
-     * 容器输出接到测试日志，CI 失败时随测试报告上传。
-     */
-    @Container
-    static final KeycloakContainer KEYCLOAK = new KeycloakContainer("quay.io/keycloak/keycloak:26.8.2")
-            .withRealmImportFile("/keycloak/github-dev-realm.json")
-            .withLogConsumer(new Slf4jLogConsumer(LoggerFactory.getLogger("keycloak-container")));
-
     @DynamicPropertySource
     static void container(DynamicPropertyRegistry registry) {
-        register(registry, KeycloakContainerIT::issuer, () -> "container-ai-secret");
-    }
-
-    static String issuer() {
-        return KEYCLOAK.getAuthServerUrl() + "/realms/github-dev";
+        register(registry, () -> SharedKeycloak.shared().issuer(), () -> SharedKeycloak.shared().aiClientSecret());
     }
 
     @Override
     protected Account account() {
-        return new Account(issuer(), "fleet-live-test", "container-test-password-1", "live-test-0001", "container-gateway-secret");
+        KeycloakConnection keycloak = SharedKeycloak.shared();
+        return new Account(keycloak.issuer(), keycloak.testUsername(), keycloak.testPassword(), keycloak.testUserId(),
+                keycloak.gatewayClientSecret());
     }
 }

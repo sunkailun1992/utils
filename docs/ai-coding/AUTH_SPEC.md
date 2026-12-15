@@ -192,9 +192,4 @@ fleet:
 - 单元测试：测试夹具 `com.kellen.security.oauth2.test.FakeIssuer`（本机回环随机端口提供 OIDC 发现文档与公钥集、签发 RS256 令牌，2.0.8 起取代 utils 自己的 `TestKeycloak` 与各服务复制的 `FakeIssuer`）配 `MockMvc` 或真实 HTTP，走 Spring Boot 真实的 issuer 发现；业务上下文用 `StubSecurityContextRpcService`。
 - 事务令牌（2.2.5 起）：测试夹具 `com.kellen.security.txn.test.TestTxnTokens` 在测试运行时生成 P-256 钥，按设计的缺省声明签令牌，`rotate()` 加新版本；Transit 用 fleet-identity 测试夹具里的 `com.kellen.security.identity.openbao.FakeTransit`。私钥不提交进仓库。
 - 消费者用测试夹具：`testImplementation "com:utils:${utilsVersion}:test-fixtures"`（Gradle `java-test-fixtures`，utils 不发 `.module`，按分类器依赖），不再在服务里复制签发方替身。
-- CI 集成测试：`KeycloakContainerIT` 用 Testcontainers 起 Keycloak 26.8.2，导入 `src/integrationTest/resources/keycloak/github-dev-realm.json`，验证真实登录、受众拒绝与令牌交换；本机没有 Docker 时跳过。
-- 真库测试：`KeycloakLiveTest` 对 NAS 的 `github-dev` 域跑同样三条，只在设置了 `FLEET_KC_TEST_ISSUER` 时运行。测试用户与私有 env 由本机工具 `~/.config/kellen-github/tools/kc_test_user.py ensure` 建立；运行方法：
-
-```bash
-( set -a; . ~/.config/kellen-github/phase5/fleet-kc-test.env; set +a; ./gradlew test --tests 'com.kellen.security.oauth2.KeycloakLiveTest' -x :fleet-observability:test )
-```
+- CI 集成测试：`KeycloakContainerIT` 与 `KeycloakTlsContainerIT` 用 fleet-test-support 的 `SharedKeycloak` 起 Keycloak 26.8.2，导入 fleet-test-support 里的 realm 模板 `github-dev-realm.json`（三个机密客户端的密钥与测试口令写成 `${REALM_…}` 占位符，容器启动时由环境变量填入本次运行现生成的值），验证真实登录、受众拒绝与令牌交换；`KeycloakTlsContainerIT` 用 `TestPki.issueTlsServer` 现签的证书走 HTTPS 再跑一遍。本机没有 Docker 时跳过；不再连 NAS 上的 `github-dev` 域测试。

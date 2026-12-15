@@ -195,6 +195,29 @@ public final class TestPki {
         return intermediate;
     }
 
+    /**
+     * 给本机 HTTPS 服务（如容器里的 Keycloak）签服务端证书：根 CA 直接签（中间 CA 的名字约束只许本信任域的名字，签不了
+     * {@code localhost} 与 IP），SAN 就是给的 DNS 名与 IP，扩展用途只有服务端认证，有效期与根证书相同（测试结果不随真实时间变化）。
+     * 链里只有叶子证书，客户端以根证书为信任锚。
+     *
+     * @param dnsNames    DNS SAN，第一个也作 CN
+     * @param ipAddresses IP SAN（字面地址），没有 DNS 名时第一个作 CN
+     * @return 证书链（只有叶子）与 PKCS#8 私钥
+     */
+    public IssuedIdentity issueTlsServer(List<String> dnsNames, List<String> ipAddresses) {
+        if (dnsNames.isEmpty() && ipAddresses.isEmpty()) {
+            throw new IllegalArgumentException("服务端证书至少要有一个 DNS 名或 IP");
+        }
+        List<GeneralName> names = new ArrayList<>();
+        dnsNames.forEach(dns -> names.add(new GeneralName(GeneralName.dNSName, dns)));
+        ipAddresses.forEach(ip -> names.add(new GeneralName(GeneralName.iPAddress, ip)));
+        String commonName = dnsNames.isEmpty() ? ipAddresses.getFirst() : dnsNames.getFirst();
+        KeyPair keys = newKeyPair();
+        X509Certificate leaf = sign(new X500Name("CN=" + commonName), keys, root, rootKeys.getPrivate(),
+                CA_NOT_BEFORE, CA_NOT_AFTER, Usage.TLS_SERVER, new GeneralNames(names.toArray(GeneralName[]::new)));
+        return new IssuedIdentity(List.of(leaf), keys.getPrivate(), keys);
+    }
+
     private IssuedIdentity issueWithNames(String commonName, List<String> uris, List<String> dnsNames,
                                           Instant notBefore, Instant notAfter, KeyPair keys) {
         List<GeneralName> names = new ArrayList<>();
@@ -247,7 +270,7 @@ public final class TestPki {
         }
     }
 
-    private enum Usage { ROOT, INTERMEDIATE, LEAF }
+    private enum Usage { ROOT, INTERMEDIATE, LEAF, TLS_SERVER }
 
     private X509Certificate sign(X500Name subject, KeyPair subjectKeys, X509Certificate issuer, PrivateKey issuerKey,
                                  Instant notBefore, Instant notAfter, Usage usage, GeneralNames subjectAltNames) {
@@ -282,6 +305,12 @@ public final class TestPki {
                     if (subjectAltNames != null) {
                         builder.addExtension(Extension.subjectAlternativeName, false, subjectAltNames);
                     }
+                }
+                case TLS_SERVER -> {
+                    builder.addExtension(Extension.basicConstraints, true, new BasicConstraints(false));
+                    builder.addExtension(Extension.keyUsage, true, new KeyUsage(KeyUsage.digitalSignature));
+                    builder.addExtension(Extension.extendedKeyUsage, false, new ExtendedKeyUsage(KeyPurposeId.id_kp_serverAuth));
+                    builder.addExtension(Extension.subjectAlternativeName, false, subjectAltNames);
                 }
             }
             PrivateKey signingKey = issuerKey == null ? subjectKeys.getPrivate() : issuerKey;

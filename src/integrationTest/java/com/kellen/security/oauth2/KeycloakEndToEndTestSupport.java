@@ -54,7 +54,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
- * 对真实 Keycloak 的端到端场景（容器与 NAS 两个子类共用）：网关客户端登录拿用户令牌访问受保护接口；
+ * 对真实 Keycloak 的端到端场景（HTTP 与 HTTPS 两个容器子类共用）：网关客户端登录拿用户令牌访问受保护接口；
  * 受众不对的令牌被拒；ai 用标准令牌交换换出 ai-agent 受众、同一用户的令牌。业务上下文用假的 user 服务提供方。
  */
 @SpringBootTest(
