@@ -88,7 +88,7 @@ testing {
                 implementation('software.amazon.awssdk:s3') {
                     exclude group: 'software.amazon.awssdk', module: 'netty-nio-client'
                 }
-                implementation 'software.amazon.awssdk:apache-client'
+                implementation 'software.amazon.awssdk:apache5-client'
                 implementation "org.dromara.x-file-storage:x-file-storage-core:${rootProject.xFileStorageVersion}"
             }
             targets {
