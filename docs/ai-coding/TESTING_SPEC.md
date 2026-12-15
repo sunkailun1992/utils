@@ -22,7 +22,8 @@
 ## 外部环境
 
 - 单元测试（`test`）不连接真实 Nacos、数据库、Redis、RocketMQ 或对象存储。
-- 用到中间件的测试一律是 `src/integrationTest` 里以 `IT` 结尾的容器测试，由 fleet-test-support 起临时容器，只在 CI 上实际跑；本机没有 Docker 时整类跳过。CI 的汇总检查（`scripts/check-integration-tests.py`）核对每个 `*IT` 类都实际跑了、没有跳过。
+- 用到中间件的测试一律是 `src/integrationTest` 里以 `IT` 结尾的容器测试，由 fleet-test-support 起临时容器，只在 CI 上实际跑；本机没有 Docker 时整类跳过。CI 的汇总检查（`scripts/check-integration-tests.py`）核对每个 `*IT` 类都实际跑了、没有跳过，报告不早于本次检出。`integrationTest` 套件都设 `outputs.upToDateWhen { false }`：本仓库开着构建缓存，不设的话会直接回放上次的结果，一个容器都不起也全绿。
+- 单元测试直接读仓库里的文件（如 `ops/` 下的配置）时，在 `test` 任务里用 `inputs.files(...)` 声明：不声明的话，只改那个文件时测试不会重跑。
 - 不再有连 NAS 的环境变量开关，也不需要测试凭据。
 - 涉及网络、并发、超时的容器测试，合入前在分支上用 `workflow_dispatch` 连跑三次，全绿才合（代替本机连续三轮）。
 - 涉及外部组件时优先 fake、stub、Testcontainers 或专用测试 profile。OpenBao 用 Testcontainers 起真实实例（`OpenBaoContainerIT`，含 Transit 签名后由 Nimbus 验过的用例），本机没有 Docker 时跳过，CI 里跑。

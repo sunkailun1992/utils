@@ -133,6 +133,8 @@ testing {
                     testTask.configure {
                         maxParallelForks = 1
                         shouldRunAfter(tasks.named('test'))
+                        // 每次都实际起容器跑：不判 UP-TO-DATE，也不从构建缓存回放（回放出来的是上次的报告，计数照样全绿）。
+                        outputs.upToDateWhen { false }
                     }
                 }
             }

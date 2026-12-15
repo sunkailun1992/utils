@@ -304,6 +304,9 @@ tasks.named('test') {
     dependsOn ':fleet-identity:test'
     // 使用 JUnit Platform，兼容 JUnit 5 测试；打了 tls 标签的测试只在 tlsTest 里跑。
     useJUnitPlatform { excludeTags 'tls' }
+    // DashboardMetricContractTest 与 StructuredLogPrivacyTest 直接读这两个文件：声明成输入，只改它们时测试也重跑。
+    inputs.files('ops/github-dev/observability/grafana/dashboards/fleet.json', 'ops/github-dev/nacos/DEFAULT_GROUP/logging.yml')
+            .withPropertyName('opsFiles').withPathSensitivity(PathSensitivity.RELATIVE)
 }
 
 // TLS 集成测试单独一个 JVM：关掉 Netty 默认主机名校验的系统属性对整个 JVM 生效，混进普通测试会让结果依赖执行顺序。
@@ -334,6 +337,8 @@ testing {
                         maxParallelForks = 1
                         shouldRunAfter(tasks.named('test'))
                         shouldRunAfter(tlsTest)
+                        // 每次都实际起容器跑：不判 UP-TO-DATE，也不从构建缓存回放（回放出来的是上次的报告，计数照样全绿）。
+                        outputs.upToDateWhen { false }
                     }
                 }
             }

@@ -47,7 +47,7 @@ jobs:
       - name: Integration tests
         run: ./gradlew integrationTest
 
-      # 逐个 IT 类打印计数；缺报告、有跳过（如 Docker 不可用）、零用例或 *IT 放错源码集都判失败。
+      # 逐个 IT 类打印计数；缺报告、旧报告（构建缓存回放）、有跳过（如 Docker 不可用）、零用例、放错源码集或名字不以 IT 结尾都判失败。
       - name: Integration test summary
         run: python3 scripts/check-integration-tests.py
 
