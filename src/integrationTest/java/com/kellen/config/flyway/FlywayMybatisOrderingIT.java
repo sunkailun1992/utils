@@ -1,10 +1,10 @@
 package com.kellen.config.flyway;
 
 import com.baomidou.mybatisplus.autoconfigure.MybatisPlusAutoConfiguration;
+import com.kellen.test.containers.SharedPostgres;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Select;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.mybatis.spring.SqlSessionTemplate;
 import org.mybatis.spring.annotation.MapperScan;
 import org.springframework.beans.factory.InitializingBean;
@@ -14,6 +14,7 @@ import org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -24,15 +25,15 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * 空库首次启动时 Flyway 必须先于 MyBatis 访问数据库：初始化阶段经 Mapper 查询的表只由迁移创建。
- * 只连 {@code fleet_pg_test_} 开头的专用库，在随机独立 schema 里执行，结束后删除该 schema。
+ * 连 CI 里起的共用 PostgreSQL 容器（{@link SharedPostgres}，库名同样以 {@code fleet_pg_test_} 开头），在随机独立 schema 里执行，结束后删除该 schema；本机没有 Docker 时整类跳过。
  */
-@EnabledIfEnvironmentVariable(named = "FLEET_PG_TEST_URL", matches = "jdbc:postgresql:.*")
-class FlywayMybatisOrderingLiveTest {
+@Testcontainers(disabledWithoutDocker = true)
+class FlywayMybatisOrderingIT {
 
     @Test
     void flywayMigratesBeforeMybatisQueriesDuringStartup() throws Exception {
         String schema = "ordering_" + UUID.randomUUID().toString().replace("-", "");
-        String url = System.getenv("FLEET_PG_TEST_URL");
+        String url = SharedPostgres.shared().jdbcUrl();
         String isolatedUrl = url + (url.contains("?") ? "&" : "?") + "currentSchema=" + schema;
         try (Connection connection = connection(url)) {
             connection.createStatement().execute("CREATE SCHEMA " + schema);
@@ -43,8 +44,8 @@ class FlywayMybatisOrderingLiveTest {
                             FlywayAutoConfiguration.class, MybatisPlusAutoConfiguration.class))
                     .withUserConfiguration(ProbeConfiguration.class)
                     .withPropertyValues("spring.datasource.url=" + isolatedUrl,
-                            "spring.datasource.username=" + System.getenv("FLEET_PG_TEST_USERNAME"),
-                            "spring.datasource.password=" + System.getenv("FLEET_PG_TEST_PASSWORD"),
+                            "spring.datasource.username=" + SharedPostgres.shared().username(),
+                            "spring.datasource.password=" + SharedPostgres.shared().password(),
                             "spring.datasource.hikari.maximum-pool-size=2",
                             "spring.flyway.locations=classpath:db/test/ordering")
                     .run(context -> {
@@ -70,11 +71,13 @@ class FlywayMybatisOrderingLiveTest {
     }
 
     private static Connection connection(String url) throws Exception {
+        SharedPostgres.PostgresConnection postgres = SharedPostgres.shared();
         Properties properties = new Properties();
-        properties.setProperty("user", System.getenv("FLEET_PG_TEST_USERNAME"));
-        properties.setProperty("password", System.getenv("FLEET_PG_TEST_PASSWORD"));
-        properties.setProperty("connectTimeout", "3");
-        properties.setProperty("socketTimeout", "10");
+        properties.setProperty("user", postgres.username());
+        properties.setProperty("password", postgres.password());
+        // 只防卡死，不卡快慢：CI 机器忙时语句也要能跑完。
+        properties.setProperty("connectTimeout", "10");
+        properties.setProperty("socketTimeout", "60");
         Connection connection = DriverManager.getConnection(url, properties);
         if (!connection.getCatalog().startsWith("fleet_pg_test_")) {
             connection.close();
@@ -105,7 +108,7 @@ class FlywayMybatisOrderingLiveTest {
     }
 
     @Configuration(proxyBeanMethods = false)
-    @MapperScan(basePackageClasses = FlywayMybatisOrderingLiveTest.class, annotationClass = Mapper.class)
+    @MapperScan(basePackageClasses = FlywayMybatisOrderingIT.class, annotationClass = Mapper.class)
     static class ProbeConfiguration {
         @Bean
         OrderingProbe orderingProbe(OrderingProbeMapper mapper) {

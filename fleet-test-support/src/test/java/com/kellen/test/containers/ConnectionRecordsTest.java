@@ -19,5 +19,9 @@ class ConnectionRecordsTest {
         assertThat(new SharedRustFs.RustFsConnection("http://127.0.0.1:9000", "ak-user", secret, "us-east-1"))
                 .hasToString("RustFsConnection[endpoint=http://127.0.0.1:9000, accessKey=ak-user,"
                         + " secretKey=<hidden>, region=us-east-1]");
+        assertThat(new SharedPostgres.PostgresConnection("jdbc:postgresql://127.0.0.1:5432/fleet_pg_test_container",
+                "fleet_test", secret))
+                .hasToString("PostgresConnection[jdbcUrl=jdbc:postgresql://127.0.0.1:5432/fleet_pg_test_container,"
+                        + " username=fleet_test, password=<hidden>]");
     }
 }

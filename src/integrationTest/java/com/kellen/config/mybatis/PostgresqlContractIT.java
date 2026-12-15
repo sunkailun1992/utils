@@ -11,6 +11,7 @@ import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.kellen.datapermission.DataPermissionProperties;
 import com.kellen.entity.EntityBase;
 import com.kellen.security.config.TenantProperties;
+import com.kellen.test.containers.SharedPostgres;
 import com.kellen.utils.context.TenantContextHolder;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.apache.ibatis.builder.StaticSqlSource;
@@ -18,9 +19,9 @@ import org.apache.ibatis.mapping.MappedStatement;
 import org.apache.ibatis.mapping.SqlCommandType;
 import org.apache.ibatis.session.RowBounds;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.datasource.init.ScriptUtils;
+import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -35,16 +36,18 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** 显式专用PG测试库；拒绝业务库名，只写合成fixture，不读任何真实业务行。 */
-@EnabledIfEnvironmentVariable(named = "FLEET_PG_TEST_URL", matches = "jdbc:postgresql:.*")
-class PostgresqlLiveContractTest {
+/** 连 CI 里起的共用 PostgreSQL 容器（{@link SharedPostgres}）；拒绝业务库名，只写合成fixture，不读任何真实业务行。 */
+@Testcontainers(disabledWithoutDocker = true)
+class PostgresqlContractIT {
     private Connection connection() throws Exception {
+        SharedPostgres.PostgresConnection postgres = SharedPostgres.shared();
         Properties properties = new Properties();
-        properties.setProperty("user", System.getenv("FLEET_PG_TEST_USERNAME"));
-        properties.setProperty("password", System.getenv("FLEET_PG_TEST_PASSWORD"));
-        properties.setProperty("connectTimeout", "3");
-        properties.setProperty("socketTimeout", "5");
-        Connection connection = DriverManager.getConnection(System.getenv("FLEET_PG_TEST_URL"), properties);
+        properties.setProperty("user", postgres.username());
+        properties.setProperty("password", postgres.password());
+        // 只防卡死，不卡快慢：CI 机器忙时语句也要能跑完。
+        properties.setProperty("connectTimeout", "10");
+        properties.setProperty("socketTimeout", "60");
+        Connection connection = DriverManager.getConnection(postgres.jdbcUrl(), properties);
         if (!connection.getCatalog().startsWith("fleet_pg_test_")) {
             connection.close();
             throw new IllegalStateException("dedicated fleet_pg_test_ database required");

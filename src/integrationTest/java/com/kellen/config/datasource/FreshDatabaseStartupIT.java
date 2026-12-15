@@ -6,12 +6,12 @@ import com.baomidou.dynamic.datasource.ds.ItemDataSource;
 import com.baomidou.dynamic.datasource.spring.boot.autoconfigure.DynamicDataSourceAutoConfiguration;
 import com.baomidou.mybatisplus.autoconfigure.MybatisPlusAutoConfiguration;
 import com.kellen.config.flyway.EarlyFlywayMigrationAutoConfiguration;
+import com.kellen.test.containers.SharedPostgres;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Select;
 import org.apache.seata.rm.datasource.SeataDataSourceProxy;
 import org.apache.seata.spring.boot.autoconfigure.SeataDataSourceAutoConfiguration;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.mybatis.spring.annotation.MapperScan;
 import org.springframework.beans.factory.InitializingBean;
 import org.springframework.boot.Banner;
@@ -22,6 +22,7 @@ import org.springframework.boot.flyway.autoconfigure.FlywayAutoConfiguration;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.sql.Connection;
 import javax.sql.DataSource;
@@ -39,14 +40,14 @@ import static org.assertj.core.api.Assertions.assertThat;
  * 表不存在就启动失败。utils 在创建任何 Bean 之前先按 {@code spring.flyway.*} 执行一次迁移，Spring Boot 自己的迁移随后
  * 无事可做。</p>
  *
- * <p>只连 {@code fleet_pg_test_} 开头的专用库，在随机独立 schema 里执行，结束后删除该 schema。</p>
+ * <p>连 CI 里起的共用 PostgreSQL 容器（{@link SharedPostgres}，库名同样以 {@code fleet_pg_test_} 开头），在随机独立 schema 里执行，结束后删除该 schema；本机没有 Docker 时整类跳过。</p>
  */
-@EnabledIfEnvironmentVariable(named = "FLEET_PG_TEST_URL", matches = "jdbc:postgresql:.*")
-class FreshDatabaseStartupLiveTest {
+@Testcontainers(disabledWithoutDocker = true)
+class FreshDatabaseStartupIT {
 
     @Test
     void emptyDatabaseStartsWithSeataOnAndFlywayCreatesTables() throws Exception {
-        String base = System.getenv("FLEET_PG_TEST_URL");
+        String base = SharedPostgres.shared().jdbcUrl();
         String schema = createSchema(base);
         try (ConfigurableApplicationContext context = start(base, schema)) {
             assertThat(context.getBean(FreshProbe.class).rowsAtStartup).isZero();
@@ -68,7 +69,7 @@ class FreshDatabaseStartupLiveTest {
         String url = base + (base.contains("?") ? "&" : "?") + "currentSchema=" + schema;
         Map<String, Object> properties = ServiceDataSourceBlock.asMap(ServiceDataSourceBlock.PROPERTIES,
                 ServiceDataSourceBlock.FLYWAY, ServiceDataSourceBlock.nacosKeys(url,
-                        System.getenv("FLEET_PG_TEST_USERNAME"), System.getenv("FLEET_PG_TEST_PASSWORD")));
+                        SharedPostgres.shared().username(), SharedPostgres.shared().password()));
         properties.put("spring.flyway.locations", "classpath:db/test/fresh");
         return new SpringApplicationBuilder(FreshApplication.class)
                 .web(WebApplicationType.NONE).bannerMode(Banner.Mode.OFF).logStartupInfo(false)
@@ -90,11 +91,13 @@ class FreshDatabaseStartupLiveTest {
     }
 
     private static Connection connection(String url) throws Exception {
+        SharedPostgres.PostgresConnection postgres = SharedPostgres.shared();
         Properties properties = new Properties();
-        properties.setProperty("user", System.getenv("FLEET_PG_TEST_USERNAME"));
-        properties.setProperty("password", System.getenv("FLEET_PG_TEST_PASSWORD"));
-        properties.setProperty("connectTimeout", "3");
-        properties.setProperty("socketTimeout", "10");
+        properties.setProperty("user", postgres.username());
+        properties.setProperty("password", postgres.password());
+        // 只防卡死，不卡快慢：CI 机器忙时语句也要能跑完。
+        properties.setProperty("connectTimeout", "10");
+        properties.setProperty("socketTimeout", "60");
         Connection connection = DriverManager.getConnection(url, properties);
         if (!connection.getCatalog().startsWith("fleet_pg_test_")) {
             connection.close();
@@ -129,7 +132,7 @@ class FreshDatabaseStartupLiveTest {
     @ImportAutoConfiguration({DynamicDataSourceAutoConfiguration.class, DruidDataSourceAutoConfigure.class,
             FlywayAutoConfiguration.class, EarlyFlywayMigrationAutoConfiguration.class, MybatisPlusAutoConfiguration.class,
             SeataDataSourceAutoConfiguration.class})
-    @MapperScan(basePackageClasses = FreshDatabaseStartupLiveTest.class, annotationClass = Mapper.class)
+    @MapperScan(basePackageClasses = FreshDatabaseStartupIT.class, annotationClass = Mapper.class)
     static class FreshApplication {
         @Bean
         FreshProbe freshProbe(FreshProbeMapper mapper) {
