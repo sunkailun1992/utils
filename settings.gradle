@@ -19,3 +19,5 @@ include 'fleet-observability'
 include 'traffic-canary'
 // 服务身份核心：不依赖 Dubbo 与 Servlet，utils 与网关（WebFlux）共用。
 include 'fleet-identity'
+// 容器集成测试的公共支撑：镜像目录、随机凭据、镜像地址改写与共享容器；只进各仓库的测试类路径。
+include 'fleet-test-support'

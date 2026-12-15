@@ -1,0 +1,136 @@
+// 容器集成测试的公共支撑（设计稿“fleet-test-support”一节）：固定到摘要的镜像目录、每次运行现生成的凭据、
+// 镜像地址改写与 JVM 内共享的中间件容器。各仓库只在 integrationTest 类路径引入它，不进任何服务的运行时。
+// 不依赖 utils 与 fleet-identity：消费者先有它，再决定要哪些中间件。
+plugins {
+    id 'java-library'
+    id 'maven-publish'
+    // 与根项目同一套 BOM 管理依赖版本；插件已由根项目加载，这里不写版本。
+    id 'io.spring.dependency-management'
+}
+
+group = 'com'
+version = '1.0.0'
+description = 'Container integration test support for the personal Java fleet: pinned images, per-run secrets, registry substitution and shared middleware containers'
+
+repositories {
+    mavenLocal()
+    mavenCentral()
+    maven { url = 'https://maven.aliyun.com/repository/public' }
+}
+
+java {
+    toolchain { languageVersion = JavaLanguageVersion.of(21) }
+    withSourcesJar()
+    withJavadocJar()
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = 21
+}
+
+tasks.withType(Javadoc).configureEach {
+    options.encoding = 'UTF-8'
+    options.charSet = 'UTF-8'
+    options.docEncoding = 'UTF-8'
+    // 与根项目一致：JavaDoc 报错即构建失败。
+    failOnError = true
+}
+
+// 与根项目一致：不发 Gradle Module Metadata，消费者只读 POM。
+tasks.withType(GenerateModuleMetadata).configureEach {
+    enabled = false
+}
+
+// 版本跟随根项目的 Spring Boot（Testcontainers、JUnit、AssertJ、Flyway、PostgreSQL 驱动都由它的 BOM 管理）。
+dependencyManagement {
+    imports {
+        mavenBom "org.springframework.boot:spring-boot-dependencies:${rootProject.springBootVersion}"
+    }
+}
+
+dependencies {
+    // 容器、JUnit 5 扩展（@Testcontainers）与 PostgreSQL 模块。
+    api 'org.testcontainers:testcontainers'
+    api 'org.testcontainers:testcontainers-junit-jupiter'
+    api 'org.testcontainers:testcontainers-postgresql'
+    // Keycloak 容器（导入测试域、开 HTTPS）。
+    api "com.github.dasniko:testcontainers-keycloak:${rootProject.testcontainersKeycloakVersion}"
+    // 共享容器与迁移夹具在断言里用到的测试库。
+    api 'org.junit.jupiter:junit-jupiter-api'
+    api 'org.assertj:assertj-core'
+    // PostgresqlSchemaFixture：按版本迁移并读回 flyway_schema_history。
+    api 'org.flywaydb:flyway-core'
+    api 'org.springframework:spring-jdbc'
+    runtimeOnly 'org.flywaydb:flyway-database-postgresql'
+    runtimeOnly 'org.postgresql:postgresql'
+
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+tasks.named('test') {
+    useJUnitPlatform()
+}
+
+// 本模块自己的容器测试（共享容器能起、能连）：与各仓库同一写法的 integrationTest 套件，CI 里必跑、本机没有 Docker 时跳过。
+testing {
+    suites {
+        integrationTest(JvmTestSuite) {
+            useJUnitJupiter()
+            dependencies {
+                implementation project()
+            }
+            targets {
+                all {
+                    testTask.configure {
+                        maxParallelForks = 1
+                        shouldRunAfter(tasks.named('test'))
+                    }
+                }
+            }
+        }
+    }
+}
+
+configurations {
+    integrationTestImplementation.extendsFrom testImplementation
+    integrationTestRuntimeOnly.extendsFrom testRuntimeOnly
+}
+
+tasks.named('check') { dependsOn testing.suites.integrationTest }
+
+publishing {
+    publications {
+        mavenJava(MavenPublication) {
+            from components.java
+            artifactId = 'fleet-test-support'
+            pom { name = 'fleet-test-support'; description = project.description }
+            // 把 BOM 管理出的真实版本写进 POM，消费者不用同一套 BOM 也能解析。
+            versionMapping {
+                usage('java-api') {
+                    fromResolutionOf('runtimeClasspath')
+                }
+                usage('java-runtime') {
+                    fromResolutionResult()
+                }
+            }
+        }
+    }
+    repositories {
+        mavenLocal()
+        def target = providers.gradleProperty('privateMavenUrl').orElse(providers.environmentVariable('PRIVATE_MAVEN_URL'))
+        if (target.isPresent()) {
+            maven {
+                name = 'privateRelease'
+                url = uri(target.get())
+                credentials {
+                    username = providers.gradleProperty('privateMavenUsername')
+                            .orElse(providers.environmentVariable('PRIVATE_MAVEN_USERNAME')).getOrNull()
+                    password = providers.gradleProperty('privateMavenPassword')
+                            .orElse(providers.environmentVariable('PRIVATE_MAVEN_PASSWORD')).getOrNull()
+                }
+            }
+        }
+    }
+}
