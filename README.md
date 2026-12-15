@@ -6,7 +6,7 @@
 
 ## 当前定位
 
-- 发布坐标：`com:utils:2.4.0`（服务身份核心另发 `com:fleet-identity:1.1.1`，utils 以 api 引入；容器集成测试支撑另发 `com:fleet-test-support:1.0.0`，只进测试类路径）
+- 发布坐标：`com:utils:2.4.0`（服务身份核心另发 `com:fleet-identity:1.1.1`，utils 以 api 引入；容器集成测试支撑另发 `com:fleet-test-support:1.0.1`，只进测试类路径）
 - Java 版本：`21`
 - Gradle：`9.9.1`（wrapper 校验官方分发 SHA-256）
 - Spring Boot：`4.1.3`

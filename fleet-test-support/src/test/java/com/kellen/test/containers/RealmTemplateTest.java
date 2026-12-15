@@ -40,6 +40,7 @@ class RealmTemplateTest {
 
     /** 测试任务的工作目录是本模块目录，与其他读 ops 目录的测试同一写法。 */
     private static final Path TERRAFORM_CLIENTS = Path.of("../ops/github-dev/keycloak/terraform/clients.tf");
+    private static final Path TERRAFORM_REALM = Path.of("../ops/github-dev/keycloak/terraform/realm.tf");
 
     private static final String TEMPLATE = template();
 
@@ -98,6 +99,16 @@ class RealmTemplateTest {
                 .containsExactlyInAnyOrderElementsOf(stringList(scopes.get("default_scopes")));
         assertThat(JsonPath.<List<String>>read(client, "$.optionalClientScopes"))
                 .containsExactlyInAnyOrderElementsOf(stringList(scopes.get("optional_scopes")));
+    }
+
+    /** user 服务改用户名时经 Admin API 同步过来；Keycloak 缺省不许改（error-user-attribute-read-only），域里要显式打开。 */
+    @Test
+    void usernameCanBeChangedLikeInTerraform() throws IOException {
+        Map<String, String> terraformRealm = terraformResources(Files.readString(TERRAFORM_REALM)).get("keycloak_realm.github_dev");
+        Map<String, Object> templateRealm = realm.read("$");
+
+        assertThat(terraformRealm).containsEntry("edit_username_allowed", "true");
+        assertThat(templateRealm.get("editUsernameAllowed")).as("editUsernameAllowed").isEqualTo(true);
     }
 
     private static String template() {

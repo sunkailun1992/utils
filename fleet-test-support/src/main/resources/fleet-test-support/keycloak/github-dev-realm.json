@@ -5,6 +5,7 @@
   "accessTokenLifespan": 300,
   "revokeRefreshToken": false,
   "bruteForceProtected": true,
+  "editUsernameAllowed": true,
   "components": {
     "org.keycloak.userprofile.UserProfileProvider": [
       {

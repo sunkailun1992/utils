@@ -250,7 +250,7 @@ utils 当前没有切面。原有的请求日志切面与防重复提交从未�
 
 ## 容器集成测试支撑子制品
 
-`fleet-test-support` 独立发布 `com:fleet-test-support:1.0.0`（2.4.0 起），只进各仓库 `integrationTest` 套件的类路径，utils 的 POM 不依赖它：
+`fleet-test-support` 独立发布 `com:fleet-test-support:1.0.1`（2.4.0 起），只进各仓库 `integrationTest` 套件的类路径，utils 的 POM 不依赖它：
 
 - `com.kellen.test.containers.TestImages`：中间件镜像目录，每个固定版本与多架构摘要，版本与 NAS 一致。
 - `com.kellen.test.containers.TestSecrets`：每次运行现生成的口令、令牌、密钥与资源名；`assertAbsent` 核对日志与报错里没有带出。

@@ -54,6 +54,7 @@ version = '1.5.2'
 - 2.3.0：`com:fleet-identity:1.1.0`、`com:utils:2.3.0`；`fleet-observability` 仍是 0.1.5，`traffic-canary` 仍是 0.1.1。两个都要发：`./gradlew :fleet-identity:publish :publish`。
 - 2.4.0：`com:fleet-test-support:1.0.0`（新）、`com:fleet-identity:1.1.1`、`com:utils:2.4.0`；`fleet-observability` 仍是 0.1.5，`traffic-canary` 仍是 0.1.1。三个都要发：`./gradlew :fleet-test-support:publish :fleet-identity:publish :publish`。
 - `fleet-test-support`（2.4.0 起）也是独立坐标的子制品，但只给各仓库的 `integrationTest` 套件用，utils 的 POM 不依赖它；改了它的代码就提升它自己的版本并单独发布：`./gradlew :fleet-test-support:publish`。
+  - 1.0.1：测试域打开 `editUsernameAllowed`，与 Terraform 管理的域一致，user 的账号同步测试才能改用户名；`com:utils` 仍是 2.4.0，用不到共用 Keycloak 的仓库不必跟着升。
 
 ## 交付检查
 

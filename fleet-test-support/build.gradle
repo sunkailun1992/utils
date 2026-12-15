@@ -9,7 +9,7 @@ plugins {
 }
 
 group = 'com'
-version = '1.0.0'
+version = '1.0.1'
 description = 'Container integration test support for the personal Java fleet: pinned images, per-run secrets, registry substitution and shared middleware containers'
 
 repositories {
