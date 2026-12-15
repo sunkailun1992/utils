@@ -296,7 +296,7 @@ AI 或新接手开发者按下面顺序阅读，不要只根据类名推断行�
 还在 Boot 4.0 的服务不能用 2.3.0：新的 class 引用了 4.1 才有的类。消费方把 Boot 升到 4.1.3、Spring Cloud 升到 2025.1.5，写了 `fleetIdentityVersion` 的改为 1.1.0；测试里引用旧类 `servlet.OAuth2ResourceServerAutoConfiguration` 的同样一换二。回滚：服务与 utils 一起退回 Boot 4.0.9、utils 2.2.6。
 
 `2.4.0`（`fleet-identity` 1.1.1，新子制品 `fleet-test-support` 1.0.0）删 MinIO，S3 兼容存储改用 AWS SDK v2；用到中间件的测试改在 CI 起临时容器。公共 API 不兼容，消费者只有 ai：
-- 删除 MinIO 平台与 `io.minio:minio`（连同它独有的 simple-xml-safe、commons-compress、snappy-java）。S3 兼容存储（RustFS 等）改走 X File Storage 的 `AmazonS3V2FileStorage`：AWS SDK for Java v2（BOM 2.60.2，`api` 带出 `s3` 与 `apache5-client`，不带 Netty 异步客户端），支持上传、查存在、签名下载。OSS、COS 的代码一字未动。
+- 删除 MinIO 平台与 `io.minio:minio`（连同它独有的 simple-xml-safe、commons-compress、snappy-java）。S3 兼容存储（RustFS 等）改走 X File Storage 的 `AmazonS3V2FileStorage`：AWS SDK for Java v2（`api` 带出 `s3`、`apache5-client` 与它们的 BOM 2.60.2；BOM 是 Gradle 平台，按源码引用 utils 的组合构建也拿得到版本；不带 Netty 异步客户端），支持上传、查存在、签名下载。OSS、COS 的代码一字未动。
 - X File Storage 从 `x-file-storage-spring` 换成核心包 `x-file-storage-core`：`ObjectStorageConfig`（`@EnableFileStorage`）删除，`PrivateObjectStorageService` 不再是 Spring bean，调用方用自己装配的 `FileStorageService` 构造。
 - 浏览器表单直传（`createUploadPolicy`）只有 OSS、COS；S3 兼容平台调用时抛 `UnsupportedOperationException`。
 - 测试：PostgreSQL、RocketMQ、Seata、Keycloak 与对象存储的测试都改成 `src/integrationTest` 里的容器测试，由新子制品 `fleet-test-support`（见 [fleet-test-support/README.md](fleet-test-support/README.md)）起临时容器，只在 CI 跑，汇总检查不许跳过；连 NAS 的环境变量开关与真库测试删除。Keycloak 合约在 HTTP 与 HTTPS 下各跑一遍，HTTPS 证书由 `fleet-identity` 测试夹具新增的 `TestPki.issueTlsServer` 现签。

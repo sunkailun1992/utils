@@ -148,8 +148,7 @@ dependencyManagement {
         mavenBom "com.alibaba.cloud:spring-cloud-alibaba-dependencies:${springCloudAlibabaVersion}"
         // API/context/common 必须同版；覆盖 Boot BOM 的旧 OTel 版本，避免 API 混装。
         mavenBom 'io.opentelemetry:opentelemetry-bom:1.67.0'
-        // AWS SDK v2 各模块必须同版（s3、apache-client 与它们的 auth、http、regions 等）。
-        mavenBom "software.amazon.awssdk:bom:${awsSdkVersion}"
+        // AWS SDK v2 的 BOM 不在这里导入，见 dependencies 里的 api platform（调用方按源码引用时也要拿到版本）。
     }
     // 单独锁定的传递依赖版本，优先于上面 BOM 的管理版本。
     dependencies {
@@ -237,6 +236,10 @@ dependencies {
     // S3 兼容存储（RustFS 等）走 AWS SDK v2：X File Storage 的 Amazon S3 V2 平台的驱动。
     // 同步客户端用 SDK 现行默认的 Apache 5（apache5-client；2.60.2 里旧的 apache-client 已标记弃用），
     // 显式声明是因为调用方要自己配连接与读写超时；只用同步客户端，排除 Netty 异步客户端。
+    // 各模块版本由 AWS 的 BOM 统一给出（s3、apache5-client 与它们的 auth、http、regions 等必须同版）。BOM 作为 Gradle 平台放在 api 里，
+    // 不用上面 dependencyManagement 的导入：IDEA 组合构建按源码引用 utils 时，调用方看不到本仓库那里导入的 BOM，
+    // 这两项会解析成无版本（Could not find software.amazon.awssdk:s3:.）；平台随 api 传给调用方，发布的 POM 里是一条 import。
+    api platform("software.amazon.awssdk:bom:${awsSdkVersion}")
     api('software.amazon.awssdk:s3') {
         exclude group: 'software.amazon.awssdk', module: 'netty-nio-client'
     }
