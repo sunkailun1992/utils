@@ -56,7 +56,8 @@ ext {
     // Dynamic Datasource 版本，用于主库、灰度库等数据源切换能力。
     dynamicDatasourceVersion = '4.6.0'
     xFileStorageVersion = '2.3.0'
-    minioVersion = '8.6.0'
+    // AWS SDK for Java v2 版本（S3 兼容存储的驱动）；fleet-test-support 的探针测试用同一版本。
+    awsSdkVersion = '2.60.2'
     tencentCosVersion = '5.6.283'
     // 阿里云 OSS SDK 版本，用于对象存储上传、下载和签名能力。
     aliyunOssVersion = '3.18.5'
@@ -147,6 +148,8 @@ dependencyManagement {
         mavenBom "com.alibaba.cloud:spring-cloud-alibaba-dependencies:${springCloudAlibabaVersion}"
         // API/context/common 必须同版；覆盖 Boot BOM 的旧 OTel 版本，避免 API 混装。
         mavenBom 'io.opentelemetry:opentelemetry-bom:1.67.0'
+        // AWS SDK v2 各模块必须同版（s3、apache-client 与它们的 auth、http、regions 等）。
+        mavenBom "software.amazon.awssdk:bom:${awsSdkVersion}"
     }
     // 单独锁定的传递依赖版本，优先于上面 BOM 的管理版本。
     dependencies {
@@ -229,9 +232,15 @@ dependencies {
     api "com.baomidou:mybatis-plus-jsqlparser:${mybatisPlusVersion}"
     // MyBatis Mate：提供 MyBatis-Plus 企业增强能力。
     api "com.baomidou:mybatis-mate-starter:${mybatisMateVersion}"
-    // X File Storage 统一管理对象存储客户端；MinIO 保持兼容的 8.x 安全修复线。
-    api "org.dromara.x-file-storage:x-file-storage-spring:${xFileStorageVersion}"
-    api "io.minio:minio:${minioVersion}"
+    // X File Storage 统一管理对象存储客户端：只用核心包，平台由调用方装配（不带它的 Spring 自动装配）。
+    api "org.dromara.x-file-storage:x-file-storage-core:${xFileStorageVersion}"
+    // S3 兼容存储（RustFS 等）走 AWS SDK v2：X File Storage 的 Amazon S3 V2 平台的驱动。
+    // 同步客户端用 SDK 现行默认的 Apache 5（apache5-client；2.60.2 里旧的 apache-client 已标记弃用），
+    // 显式声明是因为调用方要自己配连接与读写超时；只用同步客户端，排除 Netty 异步客户端。
+    api('software.amazon.awssdk:s3') {
+        exclude group: 'software.amazon.awssdk', module: 'netty-nio-client'
+    }
+    api 'software.amazon.awssdk:apache5-client'
     // 腾讯 COS：排除它依赖的已停更 bcprov-jdk15on 1.70（BouncyCastle 1.71 起改名 jdk18on），统一用 jdk18on。两者同包同类、坐标不同，
     // Gradle 不当冲突处理；旧包排在前面会遮住 bcpkix 1.85 需要的新类，续期生成 CSR 失败（2026-12-04 各服务证书到期，见 VERSIONING_SPEC 2.2.4）。
     api("com.qcloud:cos_api:${tencentCosVersion}") {

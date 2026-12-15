@@ -7,7 +7,7 @@ import java.util.Map;
  *
  * <p>客户端把 {@code formFields} 原样提交到 {@code host}；其余字段供展示与排查。</p>
  *
- * @param accessId       平台公开的访问标识（OSS AccessKeyId、COS SecretId、MinIO 的 x-amz-credential），不含密钥。
+ * @param accessId       平台公开的访问标识（OSS AccessKeyId、COS SecretId），不含密钥。
  * @param policy         Base64 编码后的 POST policy。
  * @param signature      POST 表单签名。
  * @param host           上传地址。

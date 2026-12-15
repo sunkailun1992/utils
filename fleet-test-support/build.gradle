@@ -84,7 +84,7 @@ testing {
                 implementation "org.apache.rocketmq:rocketmq-client:${rootProject.rocketmqClientVersion}"
                 implementation "com.alibaba.nacos:nacos-client:${rootProject.nacosClientVersion}"
                 // S3 兼容存储：AWS SDK v2 同步客户端走 Apache HTTP 客户端，不带 Netty 异步客户端。
-                implementation platform('software.amazon.awssdk:bom:2.60.2')
+                implementation platform("software.amazon.awssdk:bom:${rootProject.awsSdkVersion}")
                 implementation('software.amazon.awssdk:s3') {
                     exclude group: 'software.amazon.awssdk', module: 'netty-nio-client'
                 }

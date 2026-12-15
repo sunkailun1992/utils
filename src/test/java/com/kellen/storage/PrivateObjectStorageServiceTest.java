@@ -1,18 +1,15 @@
 package com.kellen.storage;
 
-import io.minio.MinioClient;
-import io.minio.PostPolicy;
-import io.minio.credentials.Credentials;
 import org.dromara.x.file.storage.core.FileInfo;
 import org.dromara.x.file.storage.core.FileStorageProperties;
 import org.dromara.x.file.storage.core.FileStorageService;
-import org.dromara.x.file.storage.core.platform.MinioFileStorage;
+import org.dromara.x.file.storage.core.platform.AmazonS3V2FileStorage;
+import org.dromara.x.file.storage.core.platform.AmazonS3V2FileStorageClientFactory;
+import org.dromara.x.file.storage.core.platform.FileStorage;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 
-import java.nio.charset.StandardCharsets;
-import java.util.Base64;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 
@@ -22,60 +19,50 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
 class PrivateObjectStorageServiceTest {
-    private final MinioClient client = mock(MinioClient.class);
-    private final MinioFileStorage platform = mock(MinioFileStorage.class);
-    private FileStorageService files;
+    private final AmazonS3V2FileStorageClientFactory.AmazonS3V2Client client =
+            mock(AmazonS3V2FileStorageClientFactory.AmazonS3V2Client.class);
+    private final AmazonS3V2FileStorage platform = mock(AmazonS3V2FileStorage.class);
     private PrivateObjectStorageService storage;
 
     @BeforeEach
     void setUp() {
-        var minio = new FileStorageProperties.MinioConfig();
-        minio.setPlatform("private-minio");
-        minio.setEndPoint("https://storage.example.test");
-        minio.setBucketName("private-files");
-        var properties = new FileStorageProperties();
-        properties.setDefaultPlatform("private-minio");
-        properties.setMinio(List.of(minio));
-        files = new FileStorageService();
-        files.setSelf(files);
-        files.setProperties(properties);
-        files.setFileStorageList(new CopyOnWriteArrayList<>(List.of(platform)));
-        files.setAspectList(new CopyOnWriteArrayList<>());
-        when(platform.getPlatform()).thenReturn("private-minio");
+        when(platform.getPlatform()).thenReturn("private-s3");
         when(platform.getBasePath()).thenReturn("");
         when(platform.getBucketName()).thenReturn("private-files");
         when(platform.getClient()).thenReturn(client);
-        storage = new PrivateObjectStorageService(files);
+        storage = new PrivateObjectStorageService(service("private-s3", platform));
     }
 
     @Test
-    void minioPostPolicyPinsExactKeyMimeAndSizeAndKeepsOwnerIsolation() throws Exception {
-        when(client.getPresignedPostFormData(any())).thenAnswer(invocation -> {
-            PostPolicy policy = invocation.getArgument(0);
-            return policy.formData(new Credentials("synthetic-access", "synthetic-secret", null, null), "us-east-1");
-        });
-        var policy = storage.createUploadPolicy("tenant-1/user-2", "image", "image/png", "../logo.png",
-                "github", 300, 300, 1024);
-        assertThat(policy.objectKey()).startsWith("github/tenant-1/user-2/image/").endsWith(".png");
-        assertThat(policy.host()).isEqualTo("https://storage.example.test/private-files");
-        assertThat(policy.formFields()).containsEntry("key", policy.objectKey()).containsEntry("Content-Type", "image/png")
-                .containsKey("x-amz-signature");
-        String decoded = new String(Base64.getDecoder().decode(policy.policy()), StandardCharsets.UTF_8);
-        assertThat(decoded).contains(policy.objectKey(), "content-length-range", "1024", "image/png");
-        storage.validateObjectOwner("github", "tenant-1/user-2", policy.objectKey());
-        assertThatThrownBy(() -> storage.validateObjectOwner("github", "tenant-1/user-3", policy.objectKey()))
-                .isInstanceOf(IllegalArgumentException.class);
+    void s3CompatibleUploadPolicyIsUnsupported() {
+        // 真实的 S3 兼容平台，客户端指向没有服务监听的地址：判断在碰 SDK 之前做完，这个地址不会被访问。
+        var config = new FileStorageProperties.AmazonS3V2Config();
+        config.setPlatform("real-s3");
+        config.setAccessKey("synthetic-access").setSecretKey("synthetic-secret").setRegion("us-east-1")
+                .setEndPoint("http://127.0.0.1:9").setBucketName("private-files").setBasePath("");
+        var real = new AmazonS3V2FileStorage(config, new AmazonS3V2FileStorageClientFactory(config));
+        var s3 = new PrivateObjectStorageService(service("real-s3", real));
+
+        assertThatThrownBy(() -> s3.createUploadPolicy("tenant-1/user-2", "image", "image/png", "logo.png",
+                "github", 300, 300, 1024))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("不支持");
+    }
+
+    @Test
+    void s3CompatiblePlatformIsConfigured() {
+        assertThat(storage.configured()).isTrue();
     }
 
     @Test
     void existenceCheckUsesStoredPlatformAndExactObjectKey() {
         when(platform.exists(any())).thenReturn(true);
-        storage.verifyObjectExists("private-minio", "github/user-1/file.png");
+        storage.verifyObjectExists("private-s3", "github/user-1/file.png");
         var file = ArgumentCaptor.forClass(FileInfo.class);
         verify(platform).exists(file.capture());
         assertThat(file.getValue().getPath()).isEqualTo("github/user-1/");
         assertThat(file.getValue().getFilename()).isEqualTo("file.png");
-        assertThat(file.getValue().getPlatform()).isEqualTo("private-minio");
+        assertThat(file.getValue().getPlatform()).isEqualTo("private-s3");
     }
 
     @Test
@@ -89,5 +76,16 @@ class PrivateObjectStorageServiceTest {
         assertThatThrownBy(() -> storage.verifyObjectExists("github/file.png"))
                 .isInstanceOf(IllegalStateException.class);
         verifyNoInteractions(client);
+    }
+
+    private static FileStorageService service(String defaultPlatform, FileStorage platform) {
+        var properties = new FileStorageProperties();
+        properties.setDefaultPlatform(defaultPlatform);
+        var files = new FileStorageService();
+        files.setSelf(files);
+        files.setProperties(properties);
+        files.setFileStorageList(new CopyOnWriteArrayList<>(List.of(platform)));
+        files.setAspectList(new CopyOnWriteArrayList<>());
+        return files;
     }
 }

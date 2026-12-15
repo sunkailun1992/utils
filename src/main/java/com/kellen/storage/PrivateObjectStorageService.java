@@ -5,25 +5,20 @@ import com.aliyun.oss.model.MatchMode;
 import com.aliyun.oss.model.PolicyConditions;
 import com.qcloud.cos.auth.COSSigner;
 import cn.hutool.json.JSONUtil;
-import io.minio.PostPolicy;
 import org.dromara.x.file.storage.core.FileInfo;
 import org.dromara.x.file.storage.core.FileStorageService;
 import org.dromara.x.file.storage.core.constant.Constant;
 import org.dromara.x.file.storage.core.platform.AliyunOssFileStorage;
+import org.dromara.x.file.storage.core.platform.AmazonS3V2FileStorage;
 import org.dromara.x.file.storage.core.platform.FileStorage;
-import org.dromara.x.file.storage.core.platform.MinioFileStorage;
 import org.dromara.x.file.storage.core.platform.TencentCosFileStorage;
-import org.springframework.stereotype.Service;
 
 import java.io.InputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
-import java.time.ZoneOffset;
-import java.time.ZonedDateTime;
 import java.util.Date;
 import java.util.Base64;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -31,10 +26,12 @@ import java.util.Objects;
 /**
  * 私有对象存储适配器。业务服务保留所有者、展示 token、持久化和授权职责。
  *
- * <p>上传、存在性检查、GET 签名均由 X File Storage 处理。其 2.3.0 没有 POST policy API，
- * 因而仅表单签名按原生协议适配 OSS / MinIO / COS；不另建 SDK 客户端或维护第二套凭据。</p>
+ * <p>上传、存在性检查、GET 签名均由 X File Storage 处理，支持 S3 兼容（AWS SDK v2，如 RustFS）、OSS、COS 三类平台。
+ * X File Storage 2.3.0 没有 POST policy API，因而浏览器表单直传只按原生协议适配 OSS / COS；
+ * S3 兼容平台不支持表单直传，服务端上传走 {@link #putObject}。不另建 SDK 客户端或维护第二套凭据。</p>
+ *
+ * <p>不是 Spring bean：调用方用自己装配的 {@link FileStorageService} 构造。</p>
  */
-@Service
 public class PrivateObjectStorageService {
     private final FileStorageService files;
 
@@ -49,7 +46,7 @@ public class PrivateObjectStorageService {
     /** 未配置私有存储时保持服务可启动，实际文件操作失败关闭。 */
     public boolean configured() {
         FileStorage storage = files.getFileStorage(platform());
-        return storage instanceof MinioFileStorage || storage instanceof AliyunOssFileStorage
+        return storage instanceof AmazonS3V2FileStorage || storage instanceof AliyunOssFileStorage
                 || storage instanceof TencentCosFileStorage;
     }
 
@@ -70,20 +67,11 @@ public class PrivateObjectStorageService {
         String key = UploadFiles.objectKey(baseDir, ownerScope, type, fileName, mime);
         Date expiration = expiration(uploadExpireSeconds);
         FileStorage storage = requiredStorage(platform());
+        if (storage instanceof AmazonS3V2FileStorage) {
+            // 表单直传只有 OSS、COS；S3 兼容平台的表单签名已随 MinIO 删除，要用时另行设计。写在 try 外，不被包成通用错误。
+            throw new UnsupportedOperationException("S3 兼容存储不支持浏览器表单直传");
+        }
         try {
-            if (storage instanceof MinioFileStorage minio) {
-                PostPolicy policy = new PostPolicy(minio.getBucketName(),
-                        ZonedDateTime.ofInstant(expiration.toInstant(), ZoneOffset.UTC));
-                policy.addEqualsCondition("key", key);
-                policy.addEqualsCondition("Content-Type", mime);
-                policy.addContentLengthRangeCondition(1, maxUploadBytes);
-                Map<String, String> fields = new LinkedHashMap<>(minio.getClient().getPresignedPostFormData(policy));
-                fields.put("key", key);
-                fields.put("Content-Type", mime);
-                String host = minioUploadHost(minio.getPlatform(), minio.getBucketName());
-                return result(fields.get("x-amz-credential"), fields.get("policy"), fields.get("x-amz-signature"),
-                        host, expiration, key, type, mime, maxUploadBytes, fields);
-            }
             if (storage instanceof TencentCosFileStorage cos) {
                 var config = files.getProperties().getTencentCos().stream()
                         .filter(item -> item.getPlatform().equals(cos.getPlatform())).findFirst().orElseThrow();
@@ -177,7 +165,7 @@ public class PrivateObjectStorageService {
 
     private FileStorage requiredStorage(String platform) {
         FileStorage storage = files.getFileStorage(platform);
-        if (!(storage instanceof MinioFileStorage) && !(storage instanceof AliyunOssFileStorage)
+        if (!(storage instanceof AmazonS3V2FileStorage) && !(storage instanceof AliyunOssFileStorage)
                 && !(storage instanceof TencentCosFileStorage)) {
             throw new IllegalStateException("未配置可用的私有对象存储平台");
         }
@@ -189,15 +177,9 @@ public class PrivateObjectStorageService {
     }
 
     private static String basePath(FileStorage storage) {
-        if (storage instanceof MinioFileStorage minio) return minio.getBasePath();
+        if (storage instanceof AmazonS3V2FileStorage s3) return s3.getBasePath();
         if (storage instanceof AliyunOssFileStorage oss) return oss.getBasePath();
         return ((TencentCosFileStorage) storage).getBasePath();
-    }
-
-    private String minioUploadHost(String platform, String bucket) {
-        var config = files.getProperties().getMinio().stream()
-                .filter(item -> item.getPlatform().equals(platform)).findFirst().orElseThrow();
-        return endpoint(config.getEndPoint()).toString().replaceAll("/+$", "") + "/" + bucket;
     }
 
     private static URI endpoint(String value) {
