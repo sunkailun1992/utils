@@ -12,6 +12,7 @@ import mockwebserver3.MockWebServer;
 import mockwebserver3.RecordedRequest;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -76,24 +77,13 @@ abstract class KeycloakEndToEndTestSupport {
      */
     static final String REDIRECT_URI = "http://localhost:8000/login/oauth2/code/keycloak";
 
-    static final MockWebServer DOWNSTREAM = new MockWebServer();
+    /**
+     * 下游桩服务，每个测试类一个：{@code @BeforeAll} 起、{@code @AfterAll} 关。两个子类在同一个 JVM 里先后跑，
+     * 关掉的 MockWebServer 不能再起，所以不能在静态块里起一个大家共用。
+     */
+    static MockWebServer downstream;
 
     static final List<String> DOWNSTREAM_AUTHORIZATION = new CopyOnWriteArrayList<>();
-
-    static {
-        DOWNSTREAM.setDispatcher(new Dispatcher() {
-            @Override
-            public MockResponse dispatch(RecordedRequest request) {
-                DOWNSTREAM_AUTHORIZATION.add(String.valueOf(request.getHeaders().get("Authorization")));
-                return new MockResponse.Builder().code(200).body("ok").build();
-            }
-        });
-        try {
-            DOWNSTREAM.start(InetAddress.getByName("127.0.0.1"), 0);
-        } catch (Exception ex) {
-            throw new IllegalStateException(ex);
-        }
-    }
 
     @Autowired
     private WebApplicationContext context;
@@ -129,9 +119,22 @@ abstract class KeycloakEndToEndTestSupport {
         registry.add("spring.security.oauth2.client.registration.github-ai-agent.client-secret", aiClientSecret::get);
     }
 
+    @BeforeAll
+    static void startDownstream() throws Exception {
+        downstream = new MockWebServer();
+        downstream.setDispatcher(new Dispatcher() {
+            @Override
+            public MockResponse dispatch(RecordedRequest request) {
+                DOWNSTREAM_AUTHORIZATION.add(String.valueOf(request.getHeaders().get("Authorization")));
+                return new MockResponse.Builder().code(200).body("ok").build();
+            }
+        });
+        downstream.start(InetAddress.getByName("127.0.0.1"), 0);
+    }
+
     @AfterAll
     static void stopDownstream() throws Exception {
-        DOWNSTREAM.close();
+        downstream.close();
     }
 
     @BeforeEach
@@ -185,7 +188,7 @@ abstract class KeycloakEndToEndTestSupport {
         SecurityContextHolder.getContext().setAuthentication(new FleetAuthenticationToken(jwtDecoder.decode(userToken),
                 SecurityContextResult.ok(user), List.of(), account().userId()));
         RestClient client = RestClient.builder().requestInterceptor(clients.interceptor("github-ai-agent")).build();
-        client.get().uri(DOWNSTREAM.url("/agent").newBuilder().host("127.0.0.1").build().uri()).retrieve().body(String.class);
+        client.get().uri(downstream.url("/agent").newBuilder().host("127.0.0.1").build().uri()).retrieve().body(String.class);
         return DOWNSTREAM_AUTHORIZATION.getLast().substring("Bearer ".length());
     }
 
