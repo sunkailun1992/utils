@@ -2,36 +2,24 @@
 
 ## 目标与边界
 
-`SeataDubboPostgresqlLiveContractTest` 验证公共基础设施链：已有 TC、两个独立 Java JVM、真实 Dubbo Triple、现有 `DubboContextPropagationFilter`、dynamic-datasource 原生配置（`seata: true`、`seata-mode: AT`）给两个池包的 AT 代理，以及两个专用 PostgreSQL 库。
+`SeataDubboPostgresqlIT` 验证公共基础设施链：CI 里起的 TC（fleet-test-support 的 `SharedSeata`，file 模式）、两个独立 Java JVM、真实 Dubbo Triple、现有 `DubboContextPropagationFilter`、dynamic-datasource 原生配置（`seata: true`、`seata-mode: AT`）给两个池包的 AT 代理，以及在共用 PostgreSQL 容器里另建的两个库。
 
-普通 `./gradlew test` 不运行该联调。所有探针类都在 `src/test/java`，不进入 Maven 主制品；不新增业务 RPC、HTTP 写接口或业务全局事务，不改 Nacos、TC 配置或业务库。它使用程序化 Seata TM 开始/提交/回滚全局事务，分支由 Spring `TransactionTemplate` 通过实际 `DataSourceProxy` 提交并注册到 TC；并非用普通 SQL 本地事务代替 Seata。
+它是 `src/integrationTest` 里的容器测试，只在 CI 实际跑，本机没有 Docker 时整类跳过；探针类不进入 Maven 主制品。不新增业务 RPC、HTTP 写接口或业务全局事务，不连 NAS 上的 Nacos、TC 或业务库。它使用程序化 Seata TM 开始/提交/回滚全局事务，分支由 Spring `TransactionTemplate` 通过实际 `DataSourceProxy` 提交并注册到 TC；并非用普通 SQL 本地事务代替 Seata。
 
 本合同成功只证明上述基础设施链可执行。实际 fleet 是否已配置正确事务分组/注册中心、业务边界是否使用全局事务，需要分别验收。没有跨库业务需求时，不把所有 `@Transactional` 改为 `@GlobalTransactional`。
 
-## 前提与私有环境变量
+## 前提与运行
 
-- 已有 TC 可达，实际服务端版本独立核实。测试不会安装、启动、重启或修改 TC。
-- 两个不同的专用 PostgreSQL 数据库，实际库名均以 `fleet_pg_test_` 开头；拒绝所有 `github_dev_*` 业务库。两库各自的账号只须测试库连接、schema 建删表及合成记录读写权限。
-- 在两专用库首次启动 RM 前准备 `public.undo_log`（结构同 `src/test/resources/db/test/undo_log.sql`，与各服务 `V1__baseline.sql` 一致）：代理在建池阶段就检查该表；本测试不经 Flyway，不会创建、删除或清空该表。两库 JDBC URL 不带 `connectTimeout`、`socketTimeout`。
-- 只通过环境变量注入以下值，勿写入 Git、命令行参数或日志：
-
-| 变量 | 用途 |
-| --- | --- |
-| `FLEET_SEATA_LIVE=true` | 明确启用真实联调；缺省跳过 |
-| `FLEET_SEATA_TC_ADDRESS` | 已有单 TC 的 `host:port` |
-| `FLEET_SEATA_PG_A_URL` / `FLEET_SEATA_PG_B_URL` | 两个不同专用库的 JDBC URL |
-| `FLEET_SEATA_PG_A_USERNAME` / `FLEET_SEATA_PG_B_USERNAME` | 各库低权限账号 |
-| `FLEET_SEATA_PG_A_PASSWORD` / `FLEET_SEATA_PG_B_PASSWORD` | 对应凭据 |
-
-变量已从私有环境载入后执行：
+- TC 与 PostgreSQL 都由 fleet-test-support 在测试 JVM 里起临时容器（`SharedSeata`、`SharedPostgres`），版本与 NAS 上运行的一致（见 `TestImages`）；不需要任何环境变量或测试凭据。
+- 两个业务库每次用 `SharedPostgres.createDatabase` 另建，库名以 `fleet_pg_test_` 开头、带随机后缀。RM 启动前按 `src/test/resources/db/test/undo_log.sql`（与各服务 `V1__baseline.sql` 一致）在 `public` 里建好 `undo_log`：代理在建池阶段就检查该表。两库 JDBC URL 不带 `connectTimeout`、`socketTimeout`。
 
 ```bash
-./gradlew :test --tests com.kellen.config.seata.SeataDubboPostgresqlLiveContractTest -x :fleet-observability:test --rerun-tasks
+./gradlew :integrationTest --tests com.kellen.config.seata.SeataDubboPostgresqlIT
 ```
 
-探针使用独立 file registry/config 直接连接已有 TC，事务分组为测试专用 `fleet_probe_tx`，客户端映射到直连 `default`。它不向 Nacos 发布任何配置/注册信息，不验证生产注册发现路径。两个 JVM 只在 IPv6 loopback `::1` 上暴露临时 Triple 端口，关闭 QoS，不新增公网端口。Dubbo 3.3.6 会拒绝显式 `127.*` bind，因此本机须支持 IPv6 loopback；不自动回落到局域网监听。
+本机没有 Docker 时整类跳过，结果以 CI 为准。
 
-定向命令排除无匹配类的观测子模块测试任务；日常完整回归仍执行 `./gradlew test`，包含该子模块。
+探针使用独立 file registry/config 直接连接 TC 容器，事务分组为测试专用 `fleet_probe_tx`，客户端映射到直连 `default`。它不向 Nacos 发布任何配置/注册信息，不验证生产注册发现路径。两个 JVM 只在 IPv6 loopback `::1` 上暴露临时 Triple 端口，关闭 QoS，不新增公网端口。Dubbo 3.3.6 会拒绝显式 `127.*` bind，因此运行机须支持 IPv6 loopback；不自动回落到局域网监听。
 
 ## 验收标准与实现构成
 
@@ -78,8 +66,8 @@ ALTER TABLE seata.lock_table
 
 ## 清理、失败与证据
 
-成功后停止两个 JVM、删除两张随机表和私有临时目录；公共 `undo_log` 保留。若失败且 TC 仍有未补偿 undo，保留隔离表和私有临时证据，不能通过删除 undo 或业务表把失败伪装成清理成功；由操作者先核实 TC 和 RM 状态，再处理专用测试库。
+成功后停止两个 JVM、删除两张随机表和私有临时目录；公共 `undo_log` 保留。若失败且 TC 仍有未补偿 undo，保留隔离表和私有临时证据，不能通过删除 undo 或业务表把失败伪装成清理成功；由操作者先核实 TC 和 RM 状态，再处理专用测试库。容器随测试 JVM 结束由 Ryuk 回收，失败时看 CI 上传的测试报告。
 
-第三方日志和含 TC 地址的 XID 只进入权限 `0700` 的系统临时目录 `fleet-seata-live-*`，节点日志与 TC 配置文件权限 `0600`。测试异常不输出凭据、完整配置、连接串或 XID。只报告断言阶段和执行结果；原始文件不进入仓库或 Wiki。
+第三方日志和含 TC 地址的 XID 只进入权限 `0700` 的系统临时目录 `fleet-seata-probe-*`，节点日志与 TC 配置文件权限 `0600`。测试异常不输出凭据、完整配置、连接串或 XID。只报告断言阶段和执行结果；原始文件不进入仓库或 Wiki。
 
 该变更仅测试与说明，不改变 Maven 主制品或消费者 API，不提升公共制品版本。撤销时移除测试和此文档即可；无业务数据 migration、Nacos 回滚或 TC 回滚步骤。

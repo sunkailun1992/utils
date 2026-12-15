@@ -29,6 +29,6 @@ Spring Boot 建 Flyway 时会先取主数据源；dynamic-datasource 在建池�
 
 本地组件测试实际生成 PG `LIMIT/OFFSET`、租户 SQL 和 Boolean 逻辑删除条件，并用服务的数据源块建出两个池核对预算与超时；不连接业务数据库。
 
-以下真库测试仅在显式设置 `FLEET_PG_TEST_URL/USERNAME/PASSWORD` 时连接，并拒绝名称不以 `fleet_pg_test_` 开始的数据库，都在随机独立 schema 里执行并在结束后删除：`PostgresqlLiveContractTest` 连跑两次 `db/test/undo_log.sql` 并核对 BYTEA/序列与微秒精度往返，执行租户、分页和逻辑删除 SQL；`FlywayMybatisOrderingLiveTest` 核对 Flyway 先于 MyBatis；`NativeDynamicDataSourceTest` 核对两池包着 AT 代理；`FreshDatabaseStartupLiveTest` 核对 Seata 开启时空库也能启动：提前迁移建出 `undo_log` 与业务表，两池包着 AT 代理。默认跳过，不把默认 skip 报为真实 PG 已通过。
+以下 PostgreSQL 测试是 `src/integrationTest` 里的容器测试，连 fleet-test-support 的共用容器（`SharedPostgres`，库名以 `fleet_pg_test_` 开头），只在 CI 跑，本机没有 Docker 时整类跳过；都在随机独立 schema 里执行并在结束后删除：`PostgresqlContractIT` 连跑两次 `db/test/undo_log.sql` 并核对 BYTEA/序列与微秒精度往返，执行租户、分页和逻辑删除 SQL；`FlywayMybatisOrderingIT` 核对 Flyway 先于 MyBatis；`NativeDynamicDataSourceSeataIT` 核对两池包着 AT 代理；`FreshDatabaseStartupIT` 核对 Seata 开启时空库也能启动：提前迁移建出 `undo_log` 与业务表，两池包着 AT 代理。CI 的汇总检查不许跳过，跳过即失败。
 
 迁移采用新 PG 库与独立角色，保留源 MySQL 数据。先验证 schema/约束/字符大小写/ID与序列、迁移演练和按表对账，再暂停个人业务写入、执行最终同步、切换配置和精确制品，最后验收认证/租户/分页/记忆/问卷/Outbox及监控。失败回滚需匹配旧制品、旧私有配置与源数据库；切换后的新增写入必须单独决定回流策略，不能直接丢弃。

@@ -124,4 +124,4 @@ public class UserAccountCreatedConsumer implements RocketMQListener<UserAccountC
 ## 测试
 
 - 单元测试：发送方模拟 `MqTemplate` 或 `RocketMQTemplate`；消费方直接调监听器的 `onMessage`。
-- 真库测试只在本机跑：变量 `FLEET_MQ_TEST_NAMESRV`、`FLEET_MQ_TEST_ACCESS_KEY`、`FLEET_MQ_TEST_SECRET_KEY` 放在本机私有的 env 文件里，CI 里没有这些变量，测试整类跳过。写法见 utils 的 `RocketMqLiveTest`：消费组名带本次运行的时间戳，消息内容带唯一标记（新消费组可能从头读到以前运行留下的消息），发送前等消费者分到全部队列。
+- 真实 RocketMQ 的测试是 `src/integrationTest` 里的容器测试（utils 的 `RocketMqIT`），连 fleet-test-support 的 `SharedRocketMq`（ACL 2.0 与属性过滤都开，访问密钥每次现生成），只在 CI 跑，本机没有 Docker 时整类跳过。写法见 `RocketMqIT`：主题与消费组名带本次运行的唯一标记，消息内容带唯一标记（新消费组可能从头读到以前留下的消息），发送前等消费者分到全部队列。

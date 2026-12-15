@@ -153,9 +153,8 @@ utils 当前没有切面。原有的请求日志切面与防重复提交从未�
 
 对象存储：
 
-- `com.kellen.storage.PrivateObjectStorageService`：X File Storage 私有存储门面，统一 OSS / MinIO / COS 的 POST 策略（返回 `UploadPolicy`）、对象存在性、短时 GET 签名与服务端上传；所有者与 token 授权由业务服务维护。
+- `com.kellen.storage.PrivateObjectStorageService`：X File Storage 私有存储门面，统一 OSS / COS / S3 兼容（RustFS 等，AWS SDK v2）的对象存在性、短时 GET 签名与服务端上传，POST 表单策略（返回 `UploadPolicy`）只有 OSS、COS；2.4.0 起不是 Spring bean，调用方用自己装配的 `FileStorageService` 构造；所有者与 token 授权由业务服务维护。
 - `com.kellen.storage.DisplayTokenUtils`：私有文件展示 token 的哈希与常量时间比对，业务表只存哈希。
-- `com.kellen.storage.ObjectStorageConfig`：加载官方 `dromara.x-file-storage` 平台配置，不复制业务文件服务或保存另一套存储凭据。
 
 使用原则：
 
@@ -202,6 +201,12 @@ utils 当前没有切面。原有的请求日志切面与防重复提交从未�
 - 保留的工具，写法与命名对照同类的多个主流项目，以多数做法为准，不以单个项目为准（如 Hutool、OkHttp、Redisson、MyBatis-Plus、Spring Boot；后台框架对照 RuoYi-Vue、RuoYi-Vue-Plus、JeecgBoot、芋道 ruoyi-vue-pro 等）。
 - 删除或迁移前必须先用 `rg` 检查 `utils` 与消费者项目引用。
 
+### 已移除（2.4.0）
+
+- MinIO 平台、`io.minio:minio` 及其独有依赖：MinIO 社区版服务端已停更、仓库已归档；S3 兼容存储改走 X File Storage 的 `AmazonS3V2FileStorage`（AWS SDK v2），服务端换成 RustFS。
+- `ObjectStorageConfig`（`@EnableFileStorage`）与 `x-file-storage-spring`：唯一消费者 ai 自己装配 `FileStorageService`，Spring 装配没人用；X File Storage 换成核心包 `x-file-storage-core`。
+- 连 NAS 的真库测试及其环境变量开关（含 `KeycloakLiveTest` 与 MinIO 冒烟）：改成 `src/integrationTest` 里的容器测试，见下文「容器集成测试支撑子制品」。
+
 ### 已移除（1.6.8）
 
 - 钉钉机器人、阿里云短信、直播、函数工作流、旧 `OssUtils`，以及 `CommonAliyunProperties`、`CommonWechatProperties`、`SmsEnum`：无人使用，告警已由 Grafana 负责。
@@ -242,3 +247,14 @@ utils 当前没有切面。原有的请求日志切面与防重复提交从未�
 ## 轻量HTTP观测子制品
 
 `fleet-observability` 独立发布 `com:fleet-observability:0.1.0`，提供类型安全JSON投影、真实OTel关联、一次终态Servlet/Reactive适配。Spring/Web栈compileOnly，不为网关或Agent传入完整utils依赖；安全边界与实际验证入口见 [HTTP安全结构化观测](../fleet-http-observability.md)。
+
+## 容器集成测试支撑子制品
+
+`fleet-test-support` 独立发布 `com:fleet-test-support:1.0.0`（2.4.0 起），只进各仓库 `integrationTest` 套件的类路径，utils 的 POM 不依赖它：
+
+- `com.kellen.test.containers.TestImages`：中间件镜像目录，每个固定版本与多架构摘要，版本与 NAS 一致。
+- `com.kellen.test.containers.TestSecrets`：每次运行现生成的口令、令牌、密钥与资源名；`assertAbsent` 核对日志与报错里没有带出。
+- `SharedPostgres`（加基类 `PostgresqlSchemaFixture`）、`SharedRocketMq`、`SharedNacos`、`SharedSeata`、`SharedRustFs`、`SharedKeycloak`：每个测试 JVM 一份的共用容器，凭据现生成，启动失败记住原因。
+- `FleetImageNameSubstitutor`：设了 `FLEET_TEST_REGISTRY_PREFIX` 时把镜像改从内网镜像仓库拉。
+
+用法与规矩见 [fleet-test-support/README.md](../../fleet-test-support/README.md)。

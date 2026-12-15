@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 模型 deployment、provider/API base、上游凭据、虚拟密钥、预算、限流、用量 | LiteLLM 原生控制台及其专属数据库 | 只读模型目录、能力分类、配置入口；跳转原生控制台 |
 | 业务选择哪个 provider、角色 Prompt、知识库、租户与来源权限 | 各业务服务自己的数据库/既有业务 API | provider 选择及既有知识库/权限页面；Prompt CRUD 与任务绑定管理仍缺，不复制第二套 LiteLLM CRUD |
-| OSS、COS、MinIO/S3 连接、默认上传平台、上传开关、有效期和容量策略 | AI 存储管理 API 及 PostgreSQL | 文件存储页面；X File Storage 原生适配器 |
+| OSS、COS、S3 兼容（RustFS）连接、默认上传平台、上传开关、有效期和容量策略 | AI 存储管理 API 及 PostgreSQL | 文件存储页面；X File Storage 原生适配器 |
 | 数据源、注册发现、消息队列、环境、治理参数 | Nacos 的对应基础设施/服务 dataId | 不为每个基础设施复制管理 UI |
 | 存储加密根密钥、允许连接的私有存储 origin | 仅 AI 服务 OS 环境/私有部署输入 | 不可在业务页面或 Nacos 修改 |
 

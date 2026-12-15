@@ -21,8 +21,10 @@
 
 ## 外部环境
 
-- 不默认连接真实 Nacos、数据库、Redis、RocketMQ 或 OSS。
-- 真库测试只在设置了对应环境变量时运行（`@EnabledIfEnvironmentVariable`），变量放本机私有 env，CI 里没有、整类跳过：PostgreSQL 用 `FLEET_PG_TEST_URL`、`FLEET_PG_TEST_USERNAME`、`FLEET_PG_TEST_PASSWORD`；RocketMQ 用 `FLEET_MQ_TEST_NAMESRV`、`FLEET_MQ_TEST_ACCESS_KEY`、`FLEET_MQ_TEST_SECRET_KEY`（写法见 [消息队列规范](MQ_SPEC.md) 的「测试」）。
+- 单元测试（`test`）不连接真实 Nacos、数据库、Redis、RocketMQ 或对象存储。
+- 用到中间件的测试一律是 `src/integrationTest` 里以 `IT` 结尾的容器测试，由 fleet-test-support 起临时容器，只在 CI 上实际跑；本机没有 Docker 时整类跳过。CI 的汇总检查（`scripts/check-integration-tests.py`）核对每个 `*IT` 类都实际跑了、没有跳过。
+- 不再有连 NAS 的环境变量开关，也不需要测试凭据。
+- 涉及网络、并发、超时的容器测试，合入前在分支上用 `workflow_dispatch` 连跑三次，全绿才合（代替本机连续三轮）。
 - 涉及外部组件时优先 fake、stub、Testcontainers 或专用测试 profile。OpenBao 用 Testcontainers 起真实实例（`OpenBaoContainerIT`，含 Transit 签名后由 Nimbus 验过的用例），本机没有 Docker 时跳过，CI 里跑。
 - 事务令牌与 Transit（2.2.5 起）在单元测试里不连 OpenBao：签令牌用 utils 测试夹具 `com.kellen.security.txn.test.TestTxnTokens`（P-256 钥在测试运行时生成，按设计的缺省声明签发，`mint` 的回调可改任一声明，`rotate()` 加新版本），Transit 用 fleet-identity 测试夹具 `com.kellen.security.identity.openbao.FakeTransit`。两者都可注入 `Clock`；私钥不提交进仓库。
 - 真实 Triple 加 TLS 的用例与过渡补丁的守护测试标 `@Tag("tls")`，不进 `test`，由 `tlsTest` 单独串行跑：它设 `-Dio.netty.handler.ssl.defaultEndpointVerificationAlgorithm=NONE`（等同过渡补丁 1 在启动早期的设置，这个属性只在 Netty 首次加载时读一次）。`check` 依赖 `tlsTest`，`./gradlew clean build` 会跑；改了 TLS 或 Dubbo 接入相关代码，提交前跑 `./gradlew tlsTest`。子项目 `fleet-identity` 的 `tlsTest` 是单独的 JVM 测试套件（`src/tlsTest`，自带 Tomcat、Netty 与 Actuator，起真实 Web 服务器测服务端 TLS 与换证书）；它的 `test` 类路径不带 Servlet 与 Dubbo（`FleetIdentityClasspathTest` 守住这一点），根项目的 `./gradlew tlsTest` 一并执行两者。HTTP 与 RPC 的启动模式按 JVM 记在 `SecurityStartupModes`（先记先得），起 Spring 应用的测试在起上下文前用 `SecurityStartupModes.resetForTests()` 清掉。
@@ -35,7 +37,7 @@
 - 测试里起的服务（Spring Boot 的 Tomcat 与 Reactor Netty、JDK `HttpServer`、MockWebServer）一律只绑回环地址 `127.0.0.1`，客户端连同一个字面地址。Spring Boot 设 `server.address`；有独立管理端口时再设 `management.server.address`（管理端口与主端口相同时 Spring Boot 不许设它）。要先取空闲端口或“没人监听的端口”，也在 `127.0.0.1` 上取（`new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))`）。原因（2026-12-15 在 macOS 上实测）：通配地址（JDK 缺省是 IPv6 双栈）能与别的进程只在 `127.0.0.1` 上的监听共用同一端口号，端口 0 也会被分到这样的端口，连 `127.0.0.1` 的请求就进了那个进程（`FleetHttpServerTlsTest` 偶发 PKIX 失败）。绑回环地址时内核不会分到这样的端口，显式端口撞上时直接报端口已占用。Linux 上的行为未单独验证。Dubbo 把 `127.*` 当作任意地址，仍然绑在通配地址上，所以它的端口照样在回环地址上取（`TlsDubboHarness.freePort`）。各 TLS 测试里的 `doesNotStartBesideAnotherProcessListeningOnItsLoopbackPort` 守住这一点。
 - 连接池、事件循环、静态单例、系统属性等进程级共享状态，不能成为测试之间的隐含依赖；用到时写明隔离方式，不依赖测试类或测试方法的执行顺序。
 - 只核对 TLS 握手进展的用例（如建流工厂等握手、握手途中断开）用 Netty 本地通道（`LocalChannel`）模拟对端，不经网络、不占端口；要在“调用正等着握手”时触发对端动作，就让调用在另一线程里跑，等它进入 `TIMED_WAITING` 再动作，不用 `sleep` 赌时序。
-- 新增或修改涉及网络、并发、超时、流式的测试，合并前本机连续三轮运行该测试类全部通过：`./gradlew test --rerun --tests '<测试类全名>'`。
+- 新增或修改涉及网络、并发、超时、流式的测试，合并前本机连续三轮运行该测试类全部通过：`./gradlew test --rerun --tests '<测试类全名>'`；容器测试本机跑不了，按「外部环境」在分支 CI 上连跑三次。
 - 偶发失败按缺陷处理：先查明原因再修，不用自动重试、放宽断言、`@Disabled` 或删除测试换取通过。确需临时禁用时，在注解里写明原因与恢复条件，并在交付说明中列出。
 - 测试任务只对 Netty 的 `io.netty.util.collection.IntObjectHashMap` 关 JVM 断言（`build.gradle` 给全部测试任务加 `-da:io.netty.util.collection.IntObjectHashMap`），其余类照常开，`TestJvmAssertionScopeTest` 核对范围。原因（2026-12-02 查明）：Dubbo 3.3.7 回收 HTTP/2 流控额度时，在业务线程上查连接的流表（这个哈希表不是线程安全的）；开着断言时事件循环同时删表项会抛 `AssertionError`，同批排队的回包任务无人执行，Triple 调用卡到超时（开断言时单线程连续调用 2.5 秒，约三成会出现一次）。生产不开断言，多数情况是偶尔跳过一次回收（大响应的流控窗口可能逐渐用尽）；也可能把额度记到别的流上；并发扩容时若查表抛错，正文已被读走却没交出，一元调用会以成功返回 null（罕见）。上游 3.3 分支提交 d1d1bde70 已把查表与回收一起放进事件循环；升到含该提交的 Dubbo 后 `DubboFlowControlOffEventLoopGuardTest` 会失败，届时删掉这个参数和这两个测试。
 - 本机 macOS 通过不代表 CI 的 Linux 通过；只在一个平台验证过的结论要写明平台。

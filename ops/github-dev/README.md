@@ -44,14 +44,14 @@ user 的 `V1__baseline.sql` 种子段只建立通用租户、管理员角色及�
 
 - 容器：`orb-rocketmq-namesrv`（9876）、`orb-rocketmq-broker`（10911，单 broker、异步刷盘、文件保留 48 小时）、`orb-rocketmq-dashboard`（宿主 18082，须登录）；`orb-rocketmq-prepare` 与 `orb-rocketmq-init` 是一次性任务，分别准备数据卷与写入主题、账号和授权，可重复执行。镜像按摘要固定。
 - broker 开 ACL 2.0 认证与授权、关自动建主题、开属性过滤（SQL92 订阅要用）。新主题与账号写进初始化任务后重跑它，不在 dashboard 上手工建。
-- 账号：`github-dev-user`（发送）、`github-dev-message`（消费）、`github-dev-utils-test`（utils 真库测试），另有只给 dashboard 与初始化任务用的管理账号。授权规则见消息队列规范的「命名与账号」。
-- 私有变量：dev.env 里的 `GITHUB_ROCKETMQ_HOST`、`GITHUB_ROCKETMQ_PORT`、`GITHUB_ROCKETMQ_USER_ACCESS_KEY`、`GITHUB_ROCKETMQ_USER_SECRET_KEY`、`GITHUB_ROCKETMQ_MESSAGE_ACCESS_KEY`、`GITHUB_ROCKETMQ_MESSAGE_SECRET_KEY`；utils 真库测试的 `FLEET_MQ_TEST_NAMESRV`、`FLEET_MQ_TEST_ACCESS_KEY`、`FLEET_MQ_TEST_SECRET_KEY` 放 `~/.config/kellen-github/phase4/fleet-mq-test.env`。管理账号与 dashboard 口令只在 NAS 编排与本机私有文件里，不进 Git 与 Wiki。
+- 账号：`github-dev-user`（发送）、`github-dev-message`（消费）、`github-dev-utils-test`（原 utils 真库测试用；utils 2.4.0 起 RocketMQ 测试在 CI 起容器，不再用它，删除与否在退役步骤逐项确认），另有只给 dashboard 与初始化任务用的管理账号。授权规则见消息队列规范的「命名与账号」。
+- 私有变量：dev.env 里的 `GITHUB_ROCKETMQ_HOST`、`GITHUB_ROCKETMQ_PORT`、`GITHUB_ROCKETMQ_USER_ACCESS_KEY`、`GITHUB_ROCKETMQ_USER_SECRET_KEY`、`GITHUB_ROCKETMQ_MESSAGE_ACCESS_KEY`、`GITHUB_ROCKETMQ_MESSAGE_SECRET_KEY`；原 utils 真库测试的变量文件 `~/.config/kellen-github/phase4/fleet-mq-test.env` 自 2.4.0 起不再使用，与上面的测试账号一起待退役。管理账号与 dashboard 口令只在 NAS 编排与本机私有文件里，不进 Git 与 Wiki。
 - 内存：2026-11-20 上线后 NAS 可用内存约 5.1GB、交换区已用约 4.0GB（新基线；涨的是闲置服务被挤出的冷页，RocketMQ 自身几乎不用交换）。以后按“可用内存不低于 3.5GB、`vmstat` 持续采样没有换出（so 为 0）”判断，不以交换区已用量本身为准。
 - 只读查询（集群、主题、消费进度与堆积、在线消费者、账号授权、按 key 查消息）与定向重投（`resend`，与 dashboard 的“重新投递”同一接口，消费方按事件 ID 去重）用本机私有工具目录里的 `nas_mq.py`：在 compose 网络上起临时容器执行 `mqadmin`，不在 broker 容器里执行（`mqadmin` 的堆固定 1GB）。
 
 ## 统一存储
 
-新文件通过 X File Storage `2.3.0`，默认平台 `minio-private`，使用已授权的测试 MinIO 与独立私有 bucket `kellen-github-dev`。本轮不安装新的 MinIO 服务。新对象前缀为 `github/ai`，不导入公司文件。
+新文件通过 X File Storage 写入 AI 存储控制台登记的平台：阿里云 OSS（默认）、腾讯 COS 或 S3 兼容存储（RustFS）。MinIO 平台已随 utils 2.4.0 删除。新对象前缀为 `github/ai`，不导入公司文件。
 
 AI 上传策略、完成登记和展示下载都调用统一门面；小程序提交完整签名 `formFields`，数据库保存 `storage_platform`。已登记文件继续按记录中的平台读取，切换默认平台不会把历史文件读到另一后端。历史空平台记录仅为原 OSS 兼容，新平台明确选定但配置错误时拒绝回落。凭据不传给前端。
 

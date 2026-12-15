@@ -9,6 +9,7 @@ import com.kellen.security.identity.SpiffeId;
 import com.kellen.security.identity.TestPki;
 import com.kellen.security.identity.WorkloadIdentity;
 import com.kellen.security.identity.WorkloadIdentityValidator;
+import com.kellen.test.containers.TestImages;
 import com.nimbusds.jose.JWSAlgorithm;
 import com.nimbusds.jose.JWSHeader;
 import com.nimbusds.jose.crypto.ECDSAVerifier;
@@ -71,8 +72,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 @Testcontainers(disabledWithoutDocker = true)
 class OpenBaoContainerIT {
 
-    static final DockerImageName IMAGE = DockerImageName.parse(
-            "openbao/openbao:2.7.3@sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9");
+    static final DockerImageName IMAGE = TestImages.OPENBAO.imageName();
 
     static final TestPki PKI = TestPki.create("github-dev");
 

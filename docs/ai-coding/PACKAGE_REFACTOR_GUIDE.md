@@ -47,7 +47,7 @@ com.kellen.security            安全过滤器、认证用户与用户上下文
 com.kellen.security.config     安全认证与租户配置属性
 com.kellen.aop                 通用请求切面
 com.kellen.log                 请求日志、RPC 日志、ES 日志采集存储
-com.kellen.storage             对象存储统一入口（X File Storage 平台：OSS / MinIO / COS）
+com.kellen.storage             对象存储统一入口（X File Storage 平台：OSS / COS / S3 兼容）
 ```
 
 ## 新增类放置规则

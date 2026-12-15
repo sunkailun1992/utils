@@ -6,7 +6,7 @@
 
 ## 当前定位
 
-- 发布坐标：`com:utils:2.3.0`（服务身份核心另发 `com:fleet-identity:1.1.0`，utils 以 api 引入）
+- 发布坐标：`com:utils:2.4.0`（服务身份核心另发 `com:fleet-identity:1.1.1`，utils 以 api 引入；容器集成测试支撑另发 `com:fleet-test-support:1.0.0`，只进测试类路径）
 - Java 版本：`21`
 - Gradle：`9.9.1`（wrapper 校验官方分发 SHA-256）
 - Spring Boot：`4.1.3`
@@ -57,18 +57,19 @@
 ./gradlew publishToMavenLocal
 ```
 
-真实 Seata 两库提交与回滚使用显式 opt-in 的[跨进程 PostgreSQL 合同](docs/seata-live-contract.md)：
-两个独立 JVM 通过 Triple 调用并连接两个专用测试库，复用公共数据源代理与 XID filter。
-默认测试不连接外部组件；该基础设施合同与 fleet 业务全局事务接入分别验收。
+单元测试（`test`）不连接外部组件。用到中间件的测试都在 `src/integrationTest`（`./gradlew integrationTest`，`build` 包含），
+由 [fleet-test-support](fleet-test-support/README.md) 起临时容器，只在 CI 实际跑；本机没有 Docker 时整类跳过。
+真实 Seata 两库提交与回滚由[跨进程 PostgreSQL 合同](docs/seata-live-contract.md)验证：两个独立 JVM 通过 Triple 调用并连接两个测试库，
+复用公共数据源代理与 XID filter，TC 与 PostgreSQL 都是 CI 里起的临时容器。该基础设施合同与 fleet 业务全局事务接入分别验收。
 
 ## 管理端点与私有文件存储
 
 - `ActuatorSecurityConfig` 为已暴露的 Actuator 端点建立独立安全链，与是否接入资源服务器无关。health 及探针保持公开；其它端点需要 `actuatorReq` 请求头匹配运行时 `security.actuator.token`，配置缺失时拒绝访问。令牌每次请求重新读取，轮换无需重启。旧 MVC `ActuatorInterceptor` 已停用，不能再注册为保护措施。
 - 身份由 NAS 上的 Keycloak 签发：配了 `spring.security.oauth2.resourceserver.jwt.issuer-uri` 的服务自动成为 OAuth2 资源服务器（只收 RS256、校验签发方与受众，Keycloak 不可达时启动不受影响、受保护接口返回 401），业务上下文经 `SecurityContextRpcService` 按请求取自 user 服务并缓存（2.2.5 起用户上下文模式不是 off 时，改为凭 user 签发的事务令牌经 `UserContextRpcService` 取 user 签名的业务上下文，Dubbo 提供方也按事务令牌得知用户）；出站服务间调用用客户端凭证或 RFC 8693 令牌交换。自签 JWT（jjwt、`JwtUtils`）、网关透传身份头已删除。接入方式见 [认证规范](docs/ai-coding/AUTH_SPEC.md)。
 - MVC 租户上下文只取认证上下文：活动租户由 `X-Tenant-Id` 在用户所属租户里选择（user 服务校验归属），`tenantId`、`tenant-id` 等其它 HTTP 头不认；已认证但无租户的请求返回 403，匿名请求不带租户上下文。`tenant.ignore-without-tenant=false` 防止 SQL 层缺上下文时跳过租户条件；Dubbo/MQ 的既有租户头契约保留。
-- 文件存储统一入口是 `com.kellen.storage.PrivateObjectStorageService`，使用 X File Storage `2.3.0` 管理 OSS / MinIO / 腾讯 COS 平台与客户端。`1.6.3` 补充 COS 原生 POST 表单签名，固定官方 SDK `com.qcloud:cos_api:5.6.283`，保留原方法与构造器。MinIO SDK 固定 `8.6.0`，也用于兼容 S3 的平台。
-- 静态配置使用官方 `dromara.x-file-storage.default-platform`、`minio[]`、`aliyun-oss[]` 或 `tencent-cos[]`。MinIO/OSS 使用 `end-point`、`access-key/secret-key`，COS 使用 `region`、`secret-id/secret-key`；平台项有稳定 `platform` 和私有 `bucket-name`。Spring 配置另有 `enable-storage`，core Builder 不使用该字段；`base-path` 必须为空，由业务 `baseDir` 形成对象键。凭据仅在服务端注入，不进入源码、日志或管理元数据响应。AI 的 DB 加密配置、权限和动态句柄管理属于 AI 业务控制面，不放进公共包。
-- `createUploadPolicy(...)` 返回 `UploadPolicy`，保持 POST 表单上传；`formFields` 是完整表单字段，客户端原样提交。MinIO 使用 S3 V4 签名字段，COS 使用官方 `COSSigner.buildPostObjectSignature` 及其专用表单协议。三者均固定精确对象 key、MIME、大小范围和到期时间，不能用普通请求签名冒充 POST 签名。真实云端权限/CORS、私有访问和读写仍需单独验收。
+- 文件存储统一入口是 `com.kellen.storage.PrivateObjectStorageService`，使用 X File Storage `2.3.0`（2.4.0 起只用核心包 `x-file-storage-core`）管理阿里云 OSS、腾讯 COS 与 S3 兼容（RustFS 等）平台与客户端。`1.6.3` 补充 COS 原生 POST 表单签名，固定官方 SDK `com.qcloud:cos_api:5.6.283`，保留原方法与构造器。S3 兼容平台走 X File Storage 的 `AmazonS3V2FileStorage`（AWS SDK for Java v2，同步客户端用 SDK 默认的 Apache 5）；MinIO 平台与 MinIO SDK 已在 2.4.0 删除。
+- 门面不是 Spring bean（2.4.0 起）：调用方用自己装配的 `FileStorageService` 构造，平台、凭据与默认平台由调用方维护。OSS 用 `endPoint`、`accessKey`/`secretKey`，COS 用 `region`、`secretId`/`secretKey`，S3 兼容用 `endPoint`、`region`、`accessKey`/`secretKey`；平台项有稳定 `platform` 和私有 `bucketName`；`basePath` 必须为空，由业务 `baseDir` 形成对象键。凭据仅在服务端注入，不进入源码、日志或管理元数据响应。AI 的 DB 加密配置、权限和动态句柄管理属于 AI 业务控制面，不放进公共包。
+- `createUploadPolicy(...)` 返回 `UploadPolicy`，保持 POST 表单上传；`formFields` 是完整表单字段，客户端原样提交。只有 OSS、COS 支持，COS 使用官方 `COSSigner.buildPostObjectSignature` 及其专用表单协议；S3 兼容平台调用时抛 `UnsupportedOperationException`（表单签名随 MinIO 一起删除，要用时另行设计）。两者均固定精确对象 key、MIME、大小范围和到期时间，不能用普通请求签名冒充 POST 签名。真实云端权限/CORS、私有访问和读写仍需单独验收。
 - `verifyObjectExists(platform, key)`、`signedViewUri(platform, key, expiry)` 支持读取持久化平台；调用方必须先完成所有者和展示 token 校验（`DisplayTokenUtils.matches`，库里只存哈希），不能把此通用门面当成授权服务。历史文件保留原平台，切换默认平台不会迁移已有对象。
 - 上传下载统一走 X File Storage，OSS 只是其中一个平台；阿里云 OSS 专用的静态配置（`aliyun.oss.*`、`AliyunKey`）与直传工具已删除。
 
@@ -293,3 +294,12 @@ AI 或新接手开发者按下面顺序阅读，不要只根据类名推断行�
 - `fleet-identity` 1.1.0 只为发布 POM 换基线：它导入的 Boot、Spring Cloud BOM 随根项目变了，class 与 1.0.3 相同。`fleet-observability` 0.1.5、`traffic-canary` 0.1.1 的 jar 与 POM 都没变，不重发。
 
 还在 Boot 4.0 的服务不能用 2.3.0：新的 class 引用了 4.1 才有的类。消费方把 Boot 升到 4.1.3、Spring Cloud 升到 2025.1.5，写了 `fleetIdentityVersion` 的改为 1.1.0；测试里引用旧类 `servlet.OAuth2ResourceServerAutoConfiguration` 的同样一换二。回滚：服务与 utils 一起退回 Boot 4.0.9、utils 2.2.6。
+
+`2.4.0`（`fleet-identity` 1.1.1，新子制品 `fleet-test-support` 1.0.0）删 MinIO，S3 兼容存储改用 AWS SDK v2；用到中间件的测试改在 CI 起临时容器。公共 API 不兼容，消费者只有 ai：
+- 删除 MinIO 平台与 `io.minio:minio`（连同它独有的 simple-xml-safe、commons-compress、snappy-java）。S3 兼容存储（RustFS 等）改走 X File Storage 的 `AmazonS3V2FileStorage`：AWS SDK for Java v2（BOM 2.60.2，`api` 带出 `s3` 与 `apache5-client`，不带 Netty 异步客户端），支持上传、查存在、签名下载。OSS、COS 的代码一字未动。
+- X File Storage 从 `x-file-storage-spring` 换成核心包 `x-file-storage-core`：`ObjectStorageConfig`（`@EnableFileStorage`）删除，`PrivateObjectStorageService` 不再是 Spring bean，调用方用自己装配的 `FileStorageService` 构造。
+- 浏览器表单直传（`createUploadPolicy`）只有 OSS、COS；S3 兼容平台调用时抛 `UnsupportedOperationException`。
+- 测试：PostgreSQL、RocketMQ、Seata、Keycloak 与对象存储的测试都改成 `src/integrationTest` 里的容器测试，由新子制品 `fleet-test-support`（见 [fleet-test-support/README.md](fleet-test-support/README.md)）起临时容器，只在 CI 跑，汇总检查不许跳过；连 NAS 的环境变量开关与真库测试删除。Keycloak 合约在 HTTP 与 HTTPS 下各跑一遍，HTTPS 证书由 `fleet-identity` 测试夹具新增的 `TestPki.issueTlsServer` 现签。
+- `fleet-identity` 1.1.1 只改了测试夹具（`TestPki.issueTlsServer`），class 与 1.1.0 相同。`fleet-observability` 0.1.5、`traffic-canary` 0.1.1 没变，不重发。
+
+ai 随这次改动删 MinIO 类型、S3 兼容改用 AWS SDK v2（ai 2.1.5）；其它服务不用存储门面，升级版本即可，各自的中间件测试改用 `fleet-test-support`。回滚：ai 与 utils 一起退回 ai 2.1.4、utils 2.3.0；库不用动（迁移只软删了 MinIO 配置、改了历史映射，没有改表结构）。
