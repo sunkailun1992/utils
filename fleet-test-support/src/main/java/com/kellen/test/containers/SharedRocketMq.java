@@ -12,7 +12,7 @@ import java.net.ServerSocket;
 import java.time.Duration;
 
 /**
- * 每个 JVM 一份的 RocketMQ：一个 namesrv 加一个 broker，ACL 2.0 开，自动建主题开。
+ * 每个 JVM 一份的 RocketMQ：一个 namesrv 加一个 broker，ACL 2.0 开，自动建主题开，属性过滤开（SQL92 订阅要用）。
  *
  * <p>第一次调用 {@link #shared()} 时启动，之后各测试类共用；不开 reuse，进程结束由 Ryuk 清理。
  * 启动失败会记住，后面的调用直接报同一个原因，不再重试（免得每个用例都等一轮超时）。</p>
@@ -120,6 +120,8 @@ public final class SharedRocketMq {
                 "listenPort=" + listenPort,
                 "autoCreateTopicEnable=true",
                 "autoCreateSubscriptionGroup=true",
+                // utils 的消费者一律按 SQL92 订阅（泳道过滤）；broker 缺省不开属性过滤，消费者启动时会被拒。与 NAS 一致。
+                "enablePropertyFilter=true",
                 "authenticationEnabled=true",
                 "authenticationProvider=org.apache.rocketmq.auth.authentication.provider.DefaultAuthenticationProvider",
                 "authenticationMetadataProvider="
