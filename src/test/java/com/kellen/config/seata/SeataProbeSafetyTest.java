@@ -14,7 +14,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-/** 默认离线验证动态 SQL 表名的拒绝边界，避免 opt-in 工具变成任意表写入口。 */
+/** 默认离线验证动态 SQL 表名的拒绝边界，避免探针工具变成任意表写入口。 */
 class SeataProbeSafetyTest {
 
     @Test

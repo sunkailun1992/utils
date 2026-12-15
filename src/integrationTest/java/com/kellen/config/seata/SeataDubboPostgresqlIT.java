@@ -1,8 +1,13 @@
 package com.kellen.config.seata;
 
+import com.kellen.test.containers.SharedPostgres;
+import com.kellen.test.containers.SharedSeata;
+import com.kellen.test.containers.TestSecrets;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
-import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.springframework.core.io.ClassPathResource;
+import org.springframework.jdbc.datasource.init.ScriptUtils;
+import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.io.File;
 import java.io.InputStream;
@@ -13,6 +18,7 @@ import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.sql.Connection;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Properties;
@@ -23,27 +29,37 @@ import java.util.concurrent.TimeUnit;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * 显式 opt-in 的基础设施联调：真实 TC、两个独立 JVM、Triple 和两个独立 PG 测试库。
- * 普通 test 不联网；不把探针成功扩大为业务服务已有全局事务或 Nacos 配置已启用。
+ * 跨进程全局事务的基础设施联调：CI 里起的 Seata TC（{@link SharedSeata}，file 模式）、两个独立 JVM 经 Triple 互调，
+ * 两个业务库在共用 PostgreSQL 里另建（{@link SharedPostgres#createDatabase}）。本机没有 Docker 时整类跳过；
+ * 不把探针成功扩大为业务服务已有全局事务或 Nacos 配置已启用。
  */
-@EnabledIfEnvironmentVariable(named = "FLEET_SEATA_LIVE", matches = "true")
+@Testcontainers(disabledWithoutDocker = true)
 @Timeout(360)
-class SeataDubboPostgresqlLiveContractTest {
+class SeataDubboPostgresqlIT {
+
+    /** 两个探针子进程的完整命令行，用来核对口令只经环境变量传入。 */
+    private final List<String> commandLines = new ArrayList<>();
 
     @Test
     void actualTcCommitsAndCompensatesTwoLocallyCommittedBranchesAcrossJvms() throws Exception {
         String table = "seata_probe_" + UUID.randomUUID().toString().replace("-", "");
         String tenant = "probe-" + UUID.randomUUID();
-        Path directory = Files.createTempDirectory("fleet-seata-live-");
+        Path directory = Files.createTempDirectory("fleet-seata-probe-");
         Files.setPosixFilePermissions(directory, PosixFilePermissions.fromString("rwx------"));
         Set<String> xids = new LinkedHashSet<>();
         Process provider = null;
         Process caller = null;
         boolean success = false;
         Set<Connection> fixtures = new LinkedHashSet<>();
-        try (Connection first = connection("A"); Connection second = connection("B")) {
+        String tcAddress = SharedSeata.shared().grouplist();
+        String firstUrl = SharedPostgres.createDatabase("fleet_pg_test_" + TestSecrets.name("seata_a_"));
+        String secondUrl = SharedPostgres.createDatabase("fleet_pg_test_" + TestSecrets.name("seata_b_"));
+        try (Connection first = connection(firstUrl); Connection second = connection(secondUrl)) {
             assertThat(first.getCatalog().equals(second.getCatalog()))
                     .as("two distinct dedicated PostgreSQL databases required").isFalse();
+            // 新建的库里还没有 undo_log：按测试夹具脚本建在 public 里，RM 启动前就位。
+            ScriptUtils.executeSqlScript(first, new ClassPathResource("db/test/undo_log.sql"));
+            ScriptUtils.executeSqlScript(second, new ClassPathResource("db/test/undo_log.sql"));
             requireUndoTable(first);
             requireUndoTable(second);
             try {
@@ -51,15 +67,18 @@ class SeataDubboPostgresqlLiveContractTest {
                 fixtures.add(first);
                 createFixture(second, table, tenant);
                 fixtures.add(second);
-                writeSeataConfiguration(directory);
+                writeSeataConfiguration(directory, tcAddress);
                 int port;
                 try (ServerSocket reservation = new ServerSocket(0, 1, java.net.InetAddress.getByName("::1"))) {
                     port = reservation.getLocalPort();
                 }
-                provider = launch("provider", "B", table, tenant, port, directory);
+                provider = launch("provider", secondUrl, table, tenant, port, directory);
                 Properties providerReady = evidence(directory, "provider-ready", provider);
-                caller = launch("caller", "A", table, tenant, port, directory);
+                caller = launch("caller", firstUrl, table, tenant, port, directory);
                 Properties callerReady = evidence(directory, "caller-ready", caller);
+                // 库口令只经环境变量传：两个子进程的完整命令行里不能出现任何测试凭据。
+                assertThat(commandLines).hasSize(2);
+                commandLines.forEach(TestSecrets::assertAbsent);
                 assertThat(caller.pid()).isNotEqualTo(provider.pid()).isNotEqualTo(ProcessHandle.current().pid());
                 assertThat(callerReady.getProperty("pid")).isEqualTo(Long.toString(caller.pid()));
                 assertThat(providerReady.getProperty("pid")).isEqualTo(Long.toString(provider.pid()));
@@ -127,10 +146,9 @@ class SeataDubboPostgresqlLiveContractTest {
         }
     }
 
-    private Connection connection(String role) throws Exception {
-        return SeataProbeDatabase.connect(SeataProbeDatabase.required("FLEET_SEATA_PG_" + role + "_URL"),
-                SeataProbeDatabase.required("FLEET_SEATA_PG_" + role + "_USERNAME"),
-                SeataProbeDatabase.required("FLEET_SEATA_PG_" + role + "_PASSWORD"));
+    private Connection connection(String url) throws Exception {
+        SharedPostgres.PostgresConnection postgres = SharedPostgres.shared();
+        return SeataProbeDatabase.connect(url, postgres.username(), postgres.password());
     }
 
     private void requireUndoTable(Connection connection) throws Exception {
@@ -164,8 +182,7 @@ class SeataDubboPostgresqlLiveContractTest {
         }
     }
 
-    private void writeSeataConfiguration(Path directory) throws Exception {
-        String address = SeataProbeDatabase.required("FLEET_SEATA_TC_ADDRESS");
+    private void writeSeataConfiguration(Path directory, String address) throws Exception {
         if (!address.matches("[a-zA-Z0-9._-]+:[0-9]{1,5}")) {
             throw new IllegalArgumentException("single TC host:port required");
         }
@@ -188,7 +205,7 @@ class SeataDubboPostgresqlLiveContractTest {
         Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rw-------"));
     }
 
-    private Process launch(String role, String database, String table, String tenant, int port, Path directory) throws Exception {
+    private Process launch(String role, String jdbcUrl, String table, String tenant, int port, Path directory) throws Exception {
         ProcessBuilder builder = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 "-Xms32m", "-Xmx256m", "-XX:ActiveProcessorCount=2",
                 "-Ddubbo.protocol.triple.rest.enabled=false",
@@ -202,14 +219,15 @@ class SeataDubboPostgresqlLiveContractTest {
         // Dubbo 拒绝显式 127.* bind；IPv6 loopback 可通过配置校验且仍严格仅限本机。
         environment.put("DUBBO_IP_TO_BIND", "::1");
         environment.put("DUBBO_IP_TO_REGISTRY", "::1");
-        environment.put("FLEET_PROBE_JDBC_URL", SeataProbeDatabase.required("FLEET_SEATA_PG_" + database + "_URL"));
-        environment.put("FLEET_PROBE_JDBC_USERNAME", SeataProbeDatabase.required("FLEET_SEATA_PG_" + database + "_USERNAME"));
-        environment.put("FLEET_PROBE_JDBC_PASSWORD", SeataProbeDatabase.required("FLEET_SEATA_PG_" + database + "_PASSWORD"));
-        // 子 JVM 不继承另一测试库的登录资料，也不需要 Gradle/Maven 或 Nacos 凭据。
-        environment.keySet().removeIf(key -> key.startsWith("FLEET_SEATA_PG_") || key.startsWith("GITHUB_")
-                || key.startsWith("PRIVATE_MAVEN_"));
+        SharedPostgres.PostgresConnection postgres = SharedPostgres.shared();
+        environment.put("FLEET_PROBE_JDBC_URL", jdbcUrl);
+        environment.put("FLEET_PROBE_JDBC_USERNAME", postgres.username());
+        environment.put("FLEET_PROBE_JDBC_PASSWORD", postgres.password());
+        // 子 JVM 不需要 GitHub、Gradle 或私有 Maven 仓库的凭据，不继承它们。
+        environment.keySet().removeIf(key -> key.startsWith("GITHUB_") || key.startsWith("PRIVATE_MAVEN_"));
         Path log = directory.resolve(role + ".log");
         Files.createFile(log, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+        commandLines.add(String.join(" ", builder.command()));
         return builder.redirectErrorStream(true).redirectOutput(log.toFile()).start();
     }
 

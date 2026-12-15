@@ -2,11 +2,18 @@ package com.kellen.config.mq;
 
 import com.kellen.security.SecurityUser;
 import com.kellen.security.UserContextHolder;
+import com.kellen.test.containers.SharedRocketMq;
+import com.kellen.test.containers.SharedRocketMq.RocketMqConnection;
+import com.kellen.test.containers.TestSecrets;
 import com.kellen.utils.context.TenantContextHolder;
 import com.kellen.utils.mq.MqSendException;
 import com.kellen.utils.mq.MqSendOptions;
 import com.kellen.utils.mq.MqTemplate;
+import org.apache.rocketmq.acl.common.AclClientRPCHook;
+import org.apache.rocketmq.acl.common.SessionCredentials;
 import org.apache.rocketmq.client.impl.consumer.RebalanceImpl;
+import org.apache.rocketmq.client.producer.DefaultMQProducer;
+import org.apache.rocketmq.common.message.Message;
 import org.apache.rocketmq.common.message.MessageQueue;
 import org.apache.rocketmq.spring.annotation.ConsumeMode;
 import org.apache.rocketmq.spring.annotation.RocketMQMessageListener;
@@ -14,12 +21,14 @@ import org.apache.rocketmq.spring.autoconfigure.RocketMQAutoConfiguration;
 import org.apache.rocketmq.spring.core.RocketMQListener;
 import org.apache.rocketmq.spring.support.DefaultRocketMQListenerContainer;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.ApplicationContext;
+import org.testcontainers.junit.jupiter.Testcontainers;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
@@ -37,34 +46,60 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 
 /**
- * 连 NAS 上的 RocketMQ 5.5 验证 utils 消息模块：上下文随消息传递、泳道过滤、延时、顺序、错误口令被拒。
+ * 连 CI 里起的 RocketMQ 5.5 容器（{@link SharedRocketMq}，ACL 2.0 开）验证 utils 消息模块：上下文随消息传递、
+ * 泳道过滤、延时、顺序、错误口令被拒。本机没有 Docker 时整类跳过。
  *
- * <p>只在设置了 {@code FLEET_MQ_TEST_NAMESRV} 时运行（变量在本机私有的 fleet-mq-test.env 里），用测试账号
- * {@code github-dev-utils-test}：只能收发两个测试主题、只能用 {@code github-dev-utils-test-} 开头的消费组。
- * 消费组名带本次运行的时间戳，消息内容带本次运行的标记；新消费组可能从头读到以前运行留下的消息，断言只看本次发出的。</p>
+ * <p>两个主题名每次运行随机生成，用例开始前先建好；生产者与消费者都用容器的超级用户账号。消费组名带本次运行的时间戳，
+ * 消息内容带本次运行的标记；同一 JVM 里后起的消费组可能读到前面用例留下的消息，断言只看本用例发出的。</p>
  */
-@EnabledIfEnvironmentVariable(named = "FLEET_MQ_TEST_NAMESRV", matches = ".+")
-class RocketMqLiveTest {
+@Testcontainers(disabledWithoutDocker = true)
+class RocketMqIT {
 
-    /** 普通测试主题。 */
-    static final String TOPIC = "github-dev-utils-live-test";
+    /** 普通测试主题，每次运行随机生成。 */
+    static final String TOPIC = TestSecrets.name("utils-it-");
 
-    /** 顺序测试主题。 */
-    static final String ORDERLY_TOPIC = "github-dev-utils-live-test-orderly";
+    /** 顺序测试主题，每次运行随机生成。 */
+    static final String ORDERLY_TOPIC = TestSecrets.name("utils-it-orderly-");
 
     /** 本次运行的标记（新加坡时间，到毫秒）。 */
     private static final String RUN = DateTimeFormatter.ofPattern("yyyyMMddHHmmssSSS")
             .format(LocalDateTime.now(ZoneId.of("Asia/Singapore")));
 
-    /** 真实的 rocketmq-spring 与 utils 自动配置，生产者与消费者都用测试账号。 */
+    private final RocketMqConnection mq = SharedRocketMq.shared();
+
+    /** 真实的 rocketmq-spring 与 utils 自动配置，生产者与消费者都用容器的账号；监听器的主题经属性给出。 */
     private final ApplicationContextRunner runner = new ApplicationContextRunner()
             .withConfiguration(AutoConfigurations.of(RocketMQAutoConfiguration.class, MqAutoConfiguration.class))
             .withPropertyValues(
-                    "rocketmq.name-server=" + System.getenv("FLEET_MQ_TEST_NAMESRV"),
-                    "rocketmq.producer.access-key=" + System.getenv("FLEET_MQ_TEST_ACCESS_KEY"),
-                    "rocketmq.producer.secret-key=" + System.getenv("FLEET_MQ_TEST_SECRET_KEY"),
-                    "rocketmq.consumer.access-key=" + System.getenv("FLEET_MQ_TEST_ACCESS_KEY"),
-                    "rocketmq.consumer.secret-key=" + System.getenv("FLEET_MQ_TEST_SECRET_KEY"));
+                    "rocketmq.name-server=" + mq.nameServer(),
+                    "rocketmq.producer.access-key=" + mq.accessKey(),
+                    "rocketmq.producer.secret-key=" + mq.secretKey(),
+                    "rocketmq.consumer.access-key=" + mq.accessKey(),
+                    "rocketmq.consumer.secret-key=" + mq.secretKey(),
+                    "fleet.mq.test.topic=" + TOPIC,
+                    "fleet.mq.test.orderly-topic=" + ORDERLY_TOPIC);
+
+    /**
+     * 用例开始前先建好两个主题，并等 namesrv 查得到路由：消费者启动时要先拿到主题的队列，{@link #awaitAssigned} 才等得到。
+     * broker 开着自动建主题，第一条消息就会建出主题；这条消息不在任何用例的断言里。
+     */
+    @BeforeAll
+    static void createTopics() throws Exception {
+        RocketMqConnection shared = SharedRocketMq.shared();
+        DefaultMQProducer producer = new DefaultMQProducer(groupName("topics"),
+                new AclClientRPCHook(new SessionCredentials(shared.accessKey(), shared.secretKey())));
+        producer.setNamesrvAddr(shared.nameServer());
+        producer.start();
+        try {
+            for (String topic : List.of(TOPIC, ORDERLY_TOPIC)) {
+                producer.send(new Message(topic, (RUN + "-create").getBytes(StandardCharsets.UTF_8)));
+                await().atMost(Duration.ofSeconds(30)).ignoreExceptions()
+                        .until(() -> !producer.fetchPublishMessageQueues(topic).isEmpty());
+            }
+        } finally {
+            producer.shutdown();
+        }
+    }
 
     @AfterEach
     void clearContext() {
@@ -117,7 +152,8 @@ class RocketMqLiveTest {
 
                             awaitReceived(canaryListener, canaryId, Duration.ofSeconds(30));
                             awaitReceived(stableListener, stableId, Duration.ofSeconds(30));
-                            await().during(Duration.ofSeconds(10)).atMost(Duration.ofSeconds(11))
+                            // 条件一旦变假就不会再变真（收到的消息不会被移除），所以 atMost 只给轮询留余量，不放宽判定。
+                            await().during(Duration.ofSeconds(10)).atMost(Duration.ofSeconds(20))
                                     .until(() -> !stableListener.received.containsKey(canaryId)
                                             && !canaryListener.received.containsKey(stableId));
                         }));
@@ -134,7 +170,9 @@ class RocketMqLiveTest {
                     context.getBean(MqTemplate.class).send(TOPIC, id, MqSendOptions.none().withDelay(Duration.ofSeconds(5)));
 
                     Received received = awaitReceived(context.getBean(TopicListener.class), id, Duration.ofSeconds(30));
-                    assertThat(Duration.ofNanos(received.at() - sentAt)).isGreaterThanOrEqualTo(Duration.ofMillis(4500));
+                    // broker 把投递时刻按 timerPrecisionMs（缺省 1 秒）向下取整（RocketMQ 5.5 的 HookUtils.transformTimerMessage），
+                    // 所以延时 5 秒的消息最早 4 秒后到；下限照这条规则写，上限由上面 30 秒的等待兜住。
+                    assertThat(Duration.ofNanos(received.at() - sentAt)).isGreaterThanOrEqualTo(Duration.ofSeconds(4));
                 });
     }
 
@@ -167,7 +205,7 @@ class RocketMqLiveTest {
 
     /** 本次运行某个用例的消费组名（未加泳道后缀）。 */
     private static String groupName(String name) {
-        return "github-dev-utils-test-" + RUN + "-" + name;
+        return "utils-it-" + RUN + "-" + name;
     }
 
     private static String consumerGroup(String name) {
@@ -175,7 +213,7 @@ class RocketMqLiveTest {
     }
 
     private static String producerGroup(String name) {
-        return "rocketmq.producer.group=github-dev-utils-test-" + RUN + "-producer-" + name;
+        return "rocketmq.producer.group=utils-it-" + RUN + "-producer-" + name;
     }
 
     /** 等消费者完成负载均衡、拿到主题的全部队列：此后发出的消息一定在它的起始位点之后。 */
@@ -213,12 +251,13 @@ class RocketMqLiveTest {
     }
 
     /** 普通主题的监听器；消费组由各用例的 {@code fleet.mq.test.group} 给出。 */
-    @RocketMQMessageListener(topic = TOPIC, consumerGroup = "${fleet.mq.test.group}")
+    @RocketMQMessageListener(topic = "${fleet.mq.test.topic}", consumerGroup = "${fleet.mq.test.group}")
     static class TopicListener extends RecordingListener {
     }
 
     /** 顺序主题的顺序消费监听器。 */
-    @RocketMQMessageListener(topic = ORDERLY_TOPIC, consumerGroup = "${fleet.mq.test.group}", consumeMode = ConsumeMode.ORDERLY)
+    @RocketMQMessageListener(topic = "${fleet.mq.test.orderly-topic}", consumerGroup = "${fleet.mq.test.group}",
+            consumeMode = ConsumeMode.ORDERLY)
     static class OrderlyListener extends RecordingListener {
     }
 }

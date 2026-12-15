@@ -51,12 +51,9 @@ public final class SeataProbeNode {
     private TransactionTemplate localTransaction;
     private JdbcTemplate jdbc;
 
-    /** 由受 opt-in 保护的父测试启动；命令行不携带凭据或数据库地址。 */
+    /** 由 {@code SeataDubboPostgresqlIT} 启动；数据库地址、账号与口令经环境变量传入，命令行里没有。 */
     public static void main(String[] args) {
         try {
-            if (!"true".equals(System.getenv("FLEET_SEATA_LIVE"))) {
-                throw new IllegalStateException("explicit live probe opt-in required");
-            }
             new SeataProbeNode().run(args[0]);
         } catch (Throwable failure) {
             // 第三方驱动异常可能包含连接串；受控状态只保留类型，原始日志留在私有临时目录。
@@ -101,9 +98,10 @@ public final class SeataProbeNode {
         settings.put("spring.datasource.dynamic.seata-mode", "AT");
         settings.put("spring.datasource.dynamic.druid.initial-size", "1");
         settings.put("spring.datasource.dynamic.druid.min-idle", "1");
-        settings.put("spring.datasource.dynamic.druid.max-wait", "3000");
-        settings.put("spring.datasource.dynamic.druid.connect-timeout", "3000");
-        settings.put("spring.datasource.dynamic.druid.socket-timeout", "30000");
+        // 只防卡死，不卡快慢：CI 机器忙时取连接与语句也要能完成。
+        settings.put("spring.datasource.dynamic.druid.max-wait", "10000");
+        settings.put("spring.datasource.dynamic.druid.connect-timeout", "10000");
+        settings.put("spring.datasource.dynamic.druid.socket-timeout", "60000");
         for (String name : new String[] {"master", "gray"}) {
             String prefix = "spring.datasource.dynamic.datasource." + name + ".";
             settings.put(prefix + "type", "com.alibaba.druid.pool.DruidDataSource");

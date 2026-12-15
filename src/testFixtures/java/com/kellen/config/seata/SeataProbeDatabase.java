@@ -15,8 +15,9 @@ final class SeataProbeDatabase {
         Properties properties = new Properties();
         properties.setProperty("user", username);
         properties.setProperty("password", password);
-        properties.setProperty("connectTimeout", "3");
-        properties.setProperty("socketTimeout", "10");
+        // 只防卡死，不卡快慢：CI 机器忙时语句也要能跑完。
+        properties.setProperty("connectTimeout", "10");
+        properties.setProperty("socketTimeout", "60");
         Connection connection;
         try {
             connection = DriverManager.getConnection(url, properties);
