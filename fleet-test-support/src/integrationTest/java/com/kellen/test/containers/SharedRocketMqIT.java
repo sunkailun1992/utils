@@ -1,0 +1,129 @@
+package com.kellen.test.containers;
+
+import com.kellen.test.containers.SharedRocketMq.RocketMqConnection;
+import org.apache.rocketmq.acl.common.AclClientRPCHook;
+import org.apache.rocketmq.acl.common.SessionCredentials;
+import org.apache.rocketmq.client.ClientConfig;
+import org.apache.rocketmq.client.consumer.DefaultMQPushConsumer;
+import org.apache.rocketmq.client.consumer.listener.ConsumeConcurrentlyStatus;
+import org.apache.rocketmq.client.consumer.listener.MessageListenerConcurrently;
+import org.apache.rocketmq.client.consumer.rebalance.AllocateMessageQueueAveragely;
+import org.apache.rocketmq.client.exception.MQBrokerException;
+import org.apache.rocketmq.client.exception.MQClientException;
+import org.apache.rocketmq.client.producer.DefaultMQProducer;
+import org.apache.rocketmq.client.producer.SendResult;
+import org.apache.rocketmq.client.producer.SendStatus;
+import org.apache.rocketmq.common.consumer.ConsumeFromWhere;
+import org.apache.rocketmq.common.message.Message;
+import org.apache.rocketmq.remoting.protocol.ResponseCode;
+import org.junit.jupiter.api.Test;
+import org.testcontainers.junit.jupiter.Testcontainers;
+
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
+
+/**
+ * 共用 RocketMQ 的探针：宿主上的客户端经 namesrv 拿到 broker 登记的地址后能收发；
+ * 错的密钥被 ACL 2.0 拒绝；容器日志里没有凭据。
+ */
+@Testcontainers(disabledWithoutDocker = true)
+class SharedRocketMqIT {
+
+    /** 新主题要等 broker 登记路由、消费者重新均衡（默认 20 秒一轮），总时限给 60 秒。 */
+    private static final long RECEIVE_SECONDS = 60;
+    private static final int SEND_TIMEOUT_MILLIS = 10_000;
+
+    @Test
+    void messageReachesConsumerThroughRegisteredBrokerAddress() throws Exception {
+        RocketMqConnection mq = SharedRocketMq.shared();
+        String topic = TestSecrets.name("it-");
+        String body = TestSecrets.name("probe-");
+
+        assertThat(sendOnce(mq, mq.secretKey(), topic, body).getSendStatus()).isEqualTo(SendStatus.SEND_OK);
+
+        BlockingQueue<String> received = new LinkedBlockingQueue<>();
+        DefaultMQPushConsumer consumer = startConsumer(mq, topic, received);
+        try {
+            assertThat(received.poll(RECEIVE_SECONDS, TimeUnit.SECONDS)).isEqualTo(body);
+        } finally {
+            consumer.shutdown();
+        }
+    }
+
+    @Test
+    void wrongSecretIsRejected() {
+        RocketMqConnection mq = SharedRocketMq.shared();
+
+        Throwable thrown = catchThrowable(() -> sendOnce(mq, TestSecrets.password(), TestSecrets.name("it-"), "denied"));
+
+        assertThat(thrown).isInstanceOfAny(MQClientException.class, MQBrokerException.class);
+        assertThat(responseCode(thrown)).as("broker 的鉴权失败码").isEqualTo(ResponseCode.NO_PERMISSION);
+    }
+
+    @Test
+    void containerLogsCarryNoSecret() throws Exception {
+        RocketMqConnection mq = SharedRocketMq.shared();
+        // 先走一遍对的与错的密钥，让鉴权相关的日志都出现过，再核对。
+        sendOnce(mq, mq.secretKey(), TestSecrets.name("it-"), "logs");
+        catchThrowable(() -> sendOnce(mq, TestSecrets.password(), TestSecrets.name("it-"), "logs"));
+
+        TestSecrets.assertAbsent(SharedRocketMq.logs());
+    }
+
+    private static SendResult sendOnce(RocketMqConnection mq, String secretKey, String topic, String body)
+            throws Exception {
+        DefaultMQProducer producer = client(
+                new DefaultMQProducer(TestSecrets.name("it-pg-"), hook(mq.accessKey(), secretKey)), mq);
+        producer.setRetryTimesWhenSendFailed(0);
+        producer.setSendMsgTimeout(SEND_TIMEOUT_MILLIS);
+        producer.start();
+        try {
+            return producer.send(new Message(topic, body.getBytes(StandardCharsets.UTF_8)));
+        } finally {
+            producer.shutdown();
+        }
+    }
+
+    private static DefaultMQPushConsumer startConsumer(RocketMqConnection mq, String topic,
+            BlockingQueue<String> received) throws MQClientException {
+        DefaultMQPushConsumer consumer = client(new DefaultMQPushConsumer(TestSecrets.name("it-cg-"),
+                hook(mq.accessKey(), mq.secretKey()), new AllocateMessageQueueAveragely()), mq);
+        consumer.setConsumeFromWhere(ConsumeFromWhere.CONSUME_FROM_FIRST_OFFSET);
+        consumer.subscribe(topic, "*");
+        consumer.registerMessageListener((MessageListenerConcurrently) (messages, context) -> {
+            messages.forEach(message -> received.add(new String(message.getBody(), StandardCharsets.UTF_8)));
+            return ConsumeConcurrentlyStatus.CONSUME_SUCCESS;
+        });
+        consumer.start();
+        return consumer;
+    }
+
+    private static <T extends ClientConfig> T client(T client, RocketMqConnection mq) {
+        client.setNamesrvAddr(mq.nameServer());
+        // 每个客户端用自己的实例：同一实例名会共用第一个客户端的签名钩子，错密钥的用例就测不出来。
+        client.setInstanceName(TestSecrets.name("it-"));
+        client.setPollNameServerInterval(1_000);
+        client.setVipChannelEnabled(false);
+        return client;
+    }
+
+    private static AclClientRPCHook hook(String accessKey, String secretKey) {
+        return new AclClientRPCHook(new SessionCredentials(accessKey, secretKey));
+    }
+
+    /** 不重试时 broker 的拒绝码在 {@link MQBrokerException} 上，重试用尽后转到 {@link MQClientException} 上。 */
+    private static int responseCode(Throwable thrown) {
+        if (thrown instanceof MQBrokerException broker) {
+            return broker.getResponseCode();
+        }
+        if (thrown instanceof MQClientException client) {
+            return client.getResponseCode();
+        }
+        return -1;
+    }
+}

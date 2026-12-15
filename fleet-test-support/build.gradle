@@ -80,6 +80,16 @@ testing {
             useJUnitJupiter()
             dependencies {
                 implementation project()
+                // 探针测试用的客户端（只在本套件，不进发布的 POM）：版本与 utils 根项目解析到的一致。
+                implementation "org.apache.rocketmq:rocketmq-client:${rootProject.rocketmqClientVersion}"
+                implementation "com.alibaba.nacos:nacos-client:${rootProject.nacosClientVersion}"
+                // S3 兼容存储：AWS SDK v2 同步客户端走 Apache HTTP 客户端，不带 Netty 异步客户端。
+                implementation platform('software.amazon.awssdk:bom:2.60.2')
+                implementation('software.amazon.awssdk:s3') {
+                    exclude group: 'software.amazon.awssdk', module: 'netty-nio-client'
+                }
+                implementation 'software.amazon.awssdk:apache-client'
+                implementation "org.dromara.x-file-storage:x-file-storage-core:${rootProject.xFileStorageVersion}"
             }
             targets {
                 all {
