@@ -14,7 +14,6 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Duration;
-import java.util.Arrays;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -51,6 +50,10 @@ class SharedKeycloakIT {
                 .containsEntry("user_id", keycloak.testUserId());
     }
 
+    /**
+     * Keycloak 26.8.2 起管理接口要求令牌的受众含本域的管理接口地址，由 {@code kc-admin-api} 作用域加上；
+     * 模板给 {@code github-user-admin} 配了它，这里以管理接口真的放行为准，不看令牌里的作用域写法。
+     */
     @Test
     void userAdminServiceAccountReadsUsersThroughAdminApi() throws Exception {
         KeycloakConnection keycloak = SharedKeycloak.shared();
@@ -61,7 +64,6 @@ class SharedKeycloakIT {
         HttpResponse<String> response = send(HttpRequest.newBuilder(users).timeout(TIMEOUT)
                 .header("Authorization", "Bearer " + token).GET().build());
 
-        assertThat(Arrays.asList(String.valueOf(claims(token).get("scope")).split(" "))).contains("kc-admin-api");
         assertThat(response.statusCode()).isEqualTo(200);
         assertThat(JsonPath.<List<String>>read(response.body(), "$[*].username")).containsExactly(keycloak.testUsername());
     }
