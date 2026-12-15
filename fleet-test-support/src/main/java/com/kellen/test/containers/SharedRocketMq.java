@@ -74,22 +74,9 @@ public final class SharedRocketMq {
     private static RocketMqConnection start() {
         String accessKey = TestSecrets.name("rmq-");
         String secretKey = TestSecrets.password();
-        int listenPort = freeListenPort();
-        DockerImageName image = TestImages.ROCKETMQ.imageName();
         Network network = Network.newNetwork();
-        GenericContainer<?> nameServer = new GenericContainer<>(image)
-                .withNetwork(network)
-                .withNetworkAliases(NAMESRV_ALIAS)
-                .withEnv("HEAP_OPTS", "-Xms256m -Xmx256m -Xmn128m")
-                .withCommand("sh", "mqnamesrv")
-                .withExposedPorts(NAMESRV_PORT)
-                .waitingFor(Wait.forLogMessage(BOOT_SUCCESS, 1).withStartupTimeout(STARTUP_TIMEOUT));
-        GenericContainer<?> brokerServer = new FixedPortBroker(image, listenPort)
-                .withNetwork(network)
-                .withEnv("HEAP_OPTS", "-Xms512m -Xmx512m -Xmn256m -XX:MaxDirectMemorySize=512m")
-                .withCopyToContainer(Transferable.of(brokerConfig(listenPort, accessKey, secretKey)), BROKER_CONFIG)
-                .withCommand("sh", "mqbroker", "-n", NAMESRV_ALIAS + ":" + NAMESRV_PORT, "-c", BROKER_CONFIG)
-                .waitingFor(Wait.forLogMessage(BOOT_SUCCESS, 1).withStartupTimeout(STARTUP_TIMEOUT));
+        GenericContainer<?> nameServer = nameServer(network);
+        GenericContainer<?> brokerServer = broker(network, accessKey, secretKey);
         try {
             nameServer.start();
             brokerServer.start();
@@ -101,7 +88,31 @@ public final class SharedRocketMq {
         }
         namesrv = nameServer;
         broker = brokerServer;
+        return connection(nameServer, accessKey, secretKey);
+    }
+
+    static RocketMqConnection connection(GenericContainer<?> nameServer, String accessKey, String secretKey) {
         return new RocketMqConnection("127.0.0.1:" + nameServer.getMappedPort(NAMESRV_PORT), accessKey, secretKey);
+    }
+
+    static GenericContainer<?> nameServer(Network network) {
+        return new GenericContainer<>(TestImages.ROCKETMQ.imageName())
+                .withNetwork(network)
+                .withNetworkAliases(NAMESRV_ALIAS)
+                .withEnv("HEAP_OPTS", "-Xms256m -Xmx256m -Xmn128m")
+                .withCommand("sh", "mqnamesrv")
+                .withExposedPorts(NAMESRV_PORT)
+                .waitingFor(Wait.forLogMessage(BOOT_SUCCESS, 1).withStartupTimeout(STARTUP_TIMEOUT));
+    }
+
+    static GenericContainer<?> broker(Network network, String accessKey, String secretKey) {
+        int listenPort = freeListenPort();
+        return new FixedPortBroker(TestImages.ROCKETMQ.imageName(), listenPort)
+                .withNetwork(network)
+                .withEnv("HEAP_OPTS", "-Xms512m -Xmx512m -Xmn256m -XX:MaxDirectMemorySize=512m")
+                .withCopyToContainer(Transferable.of(brokerConfig(listenPort, accessKey, secretKey)), BROKER_CONFIG)
+                .withCommand("sh", "mqbroker", "-n", NAMESRV_ALIAS + ":" + NAMESRV_PORT, "-c", BROKER_CONFIG)
+                .waitingFor(Wait.forLogMessage(BOOT_SUCCESS, 1).withStartupTimeout(STARTUP_TIMEOUT));
     }
 
     /**

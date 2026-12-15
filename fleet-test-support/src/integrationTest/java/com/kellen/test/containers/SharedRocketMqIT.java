@@ -17,19 +17,24 @@ import org.apache.rocketmq.common.consumer.ConsumeFromWhere;
 import org.apache.rocketmq.common.message.Message;
 import org.apache.rocketmq.remoting.protocol.ResponseCode;
 import org.junit.jupiter.api.Test;
+import org.testcontainers.containers.GenericContainer;
+import org.testcontainers.containers.Network;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.awaitility.Awaitility.await;
 
 /**
  * 共用 RocketMQ 的探针：宿主上的客户端经 namesrv 拿到 broker 登记的地址后能收发；
- * 错的密钥被 ACL 2.0 拒绝；容器日志里没有凭据。
+ * 错的密钥被 ACL 2.0 拒绝；容器日志里没有凭据；broker 登记到 namesrv 之后才算就绪。
  */
 @Testcontainers(disabledWithoutDocker = true)
 class SharedRocketMqIT {
@@ -73,6 +78,32 @@ class SharedRocketMqIT {
         catchThrowable(() -> sendOnce(mq, TestSecrets.password(), TestSecrets.name("it-"), "logs"));
 
         TestSecrets.assertAbsent(SharedRocketMq.logs());
+    }
+
+    /**
+     * 让 broker 先于 namesrv 启动：连不上 namesrv 时第一次登记会落空，broker 照样打印 boot success，10 秒后才再登记。
+     * 这段时间里发消息会报 No route info，夹具不能算就绪；就绪之后第一条消息不用重试就要发得出去。
+     */
+    @Test
+    void brokerIsReadyOnlyAfterRegisteringWithNameServer() throws Exception {
+        String accessKey = TestSecrets.name("rmq-");
+        String secretKey = TestSecrets.password();
+        try (Network network = Network.newNetwork();
+                GenericContainer<?> nameServer = SharedRocketMq.nameServer(network);
+                GenericContainer<?> broker = SharedRocketMq.broker(network, accessKey, secretKey)) {
+            CompletableFuture<Void> brokerStart = CompletableFuture.runAsync(broker::start);
+            await().atMost(Duration.ofSeconds(60)).ignoreExceptions()
+                    .until(() -> broker.getLogs().contains("boot success"));
+            await("broker 还没登记到 namesrv，不能算就绪").during(Duration.ofSeconds(3)).atMost(Duration.ofSeconds(5))
+                    .until(() -> !brokerStart.isDone());
+
+            nameServer.start();
+            brokerStart.get(60, TimeUnit.SECONDS);
+
+            RocketMqConnection mq = SharedRocketMq.connection(nameServer, accessKey, secretKey);
+            assertThat(sendOnce(mq, secretKey, TestSecrets.name("it-"), "first").getSendStatus())
+                    .isEqualTo(SendStatus.SEND_OK);
+        }
     }
 
     private static SendResult sendOnce(RocketMqConnection mq, String secretKey, String topic, String body)
