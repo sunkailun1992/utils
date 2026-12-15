@@ -52,8 +52,8 @@ class SeataDubboPostgresqlIT {
         boolean success = false;
         Set<Connection> fixtures = new LinkedHashSet<>();
         String tcAddress = SharedSeata.shared().grouplist();
-        String firstUrl = SharedPostgres.createDatabase("fleet_pg_test_" + TestSecrets.name("seata_a_"));
-        String secondUrl = SharedPostgres.createDatabase("fleet_pg_test_" + TestSecrets.name("seata_b_"));
+        String firstUrl = SharedPostgres.createDatabase("fleet_pg_test_" + TestSecrets.name("seata"));
+        String secondUrl = SharedPostgres.createDatabase("fleet_pg_test_" + TestSecrets.name("seata"));
         try (Connection first = connection(firstUrl); Connection second = connection(secondUrl)) {
             assertThat(first.getCatalog().equals(second.getCatalog()))
                     .as("two distinct dedicated PostgreSQL databases required").isFalse();
