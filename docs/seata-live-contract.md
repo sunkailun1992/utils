@@ -11,7 +11,7 @@
 ## 前提与运行
 
 - TC 与 PostgreSQL 都由 fleet-test-support 在测试 JVM 里起临时容器（`SharedSeata`、`SharedPostgres`），版本与 NAS 上运行的一致（见 `TestImages`）；不需要任何环境变量或测试凭据。
-- 两个业务库每次用 `SharedPostgres.createDatabase` 另建，库名以 `fleet_pg_test_` 开头、带随机后缀。RM 启动前按 `src/test/resources/db/test/undo_log.sql`（与各服务 `V1__baseline.sql` 一致）在 `public` 里建好 `undo_log`：代理在建池阶段就检查该表。两库 JDBC URL 不带 `connectTimeout`、`socketTimeout`。
+- 两个业务库每次用 `SharedPostgres.createDatabase` 另建，库名以 `fleet_pg_test_` 开头、带随机后缀。RM 启动前按 `src/integrationTest/resources/db/test/undo_log.sql`（与各服务 `V1__baseline.sql` 一致）在 `public` 里建好 `undo_log`：代理在建池阶段就检查该表。两库 JDBC URL 不带 `connectTimeout`、`socketTimeout`。
 
 ```bash
 ./gradlew :integrationTest --tests com.kellen.config.seata.SeataDubboPostgresqlIT

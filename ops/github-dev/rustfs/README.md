@@ -44,7 +44,9 @@ mkcert -ecdsa -cert-file rustfs_cert.pem -key-file rustfs_key.pem <与 Keycloak 
 ## 接进存储控制台
 
 1. 把 RustFS 的来源（`https://主机:18900`，不带路径）加进 ai 私有环境的 `AI_STORAGE_ALLOWED_ORIGINS`（逗号分隔），重启 ai。不在这份名单里的地址，控制台会拒绝保存。
-2. 在 admin-web 的“文件存储”里点“新增存储”，供应商类型选 S3 兼容存储：存储桶 `github-dev-files`，区域留空，“允许新上传”先关着。保存后跑一次“读写探测”。
+2. 在 admin-web 的“文件存储”里点“新增存储”，供应商类型选 S3 兼容存储：存储桶 `github-dev-files`，区域留空。保存后跑一次“读写探测”。“允许新上传”开着（维护者 2026-12-15 定）：新上传只进默认平台，默认仍是阿里云 OSS，所以现在没有文件写到这里。
+
+设为默认平台之前，要先做浏览器用预签名 PUT 上传：现有的表单签名只支持 OSS 与 COS，对 S3 兼容存储会报不支持，直接设成默认，浏览器上传会失败。
 
 ## 回滚
 
