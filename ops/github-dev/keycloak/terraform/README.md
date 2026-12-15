@@ -29,5 +29,5 @@ TF_DATA_DIR=~/.config/kellen-github/phase5/terraform/.terraform terraform init -
 - 账号（`github-dev` 域的用户）由 user 服务经 Admin API 管理，不进 Terraform：用户名、昵称（`firstName`）、`user_id`、启停与临时口令由 user 服务写入；邮箱与姓选填（user 服务不收集），首次登录只要求改临时口令。域开了「允许改用户名」，供管理员改名同步；用户在账号控制台只能改邮箱与姓。
 - 首次部署用 Keycloak 的临时引导管理客户端 apply，之后改用 `terraform-admin`，临时客户端与编排里的引导环境变量已删除。
 - `terraform-admin` 丢失或密钥泄露时，按 Keycloak 官方的管理员恢复做法（`kc.sh bootstrap-admin service`，连同一个库）建一个临时管理客户端，把它的 ID 与密钥写进 `keycloak.env` 的 `KC_BOOTSTRAP_ADMIN_CLIENT_ID`、`KC_BOOTSTRAP_ADMIN_CLIENT_SECRET`，以 `KC_TF_USE_BOOTSTRAP=1` 运行 `kc_terraform.py apply` 轮换 `terraform-admin` 的密钥，再 `export-secrets`；完成后删除临时客户端与这两个键。
-- 真库测试用户 `fleet-live-test`（`user_id` 为 `live-test-0001`，邮箱用保留域 `example.invalid`）由 `~/.config/kellen-github/tools/kc_test_user.py` 维护，不进 Terraform；它生成 `fleet-kc-test.env` 供 utils 的 `KeycloakLiveTest` 使用。
+- 原来给真库测试用的用户 `fleet-live-test` 已于 2026-12-15 删除。登录合约测试改在 CI 起临时 Keycloak（`fleet-test-support` 的 `SharedKeycloak`，领域模板自带同名用户），不再连这里。
 - 改域本身（`keycloak_realm.github_dev`）时，`realm-management` 数据源会推迟到应用阶段才读，计划里两条 github-user-admin 的服务账号角色会显示为替换（配置并没变）。这时先 `apply -target=keycloak_realm.github_dev`（连同要改的其他资源），再整体 `plan -detailed-exitcode` 确认无差异（2026-11-21 改档案与改名设置时这样做）。
