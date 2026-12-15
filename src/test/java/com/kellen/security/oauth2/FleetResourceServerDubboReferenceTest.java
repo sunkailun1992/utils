@@ -1,6 +1,7 @@
 package com.kellen.security.oauth2;
 
 import com.kellen.security.oauth2.test.FakeIssuer;
+import com.kellen.security.oauth2.test.ResourceServerProbeController;
 import jakarta.servlet.Filter;
 import org.apache.dubbo.spring.boot.autoconfigure.DubboAutoConfiguration;
 import org.apache.dubbo.spring.boot.autoconfigure.DubboRelaxedBinding2AutoConfiguration;
@@ -108,7 +109,7 @@ class FleetResourceServerDubboReferenceTest {
             SecurityAutoConfiguration.class,
             ServletWebSecurityAutoConfiguration.class
     })
-    @Import(FleetResourceServerTest.ProbeController.class)
+    @Import(ResourceServerProbeController.class)
     static class TestApplication {
     }
 }

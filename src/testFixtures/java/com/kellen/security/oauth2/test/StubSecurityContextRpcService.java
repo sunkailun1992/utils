@@ -1,6 +1,8 @@
-package com.kellen.security.oauth2;
+package com.kellen.security.oauth2.test;
 
 import com.kellen.security.SecurityUser;
+import com.kellen.security.oauth2.SecurityContextResult;
+import com.kellen.security.oauth2.SecurityContextRpcService;
 
 import java.util.List;
 import java.util.Map;

@@ -1,7 +1,8 @@
 package com.kellen.security.oauth2;
 
 import com.kellen.security.oauth2.test.FakeIssuer;
-import com.kellen.security.SecurityUser;
+import com.kellen.security.oauth2.test.ResourceServerProbeController;
+import com.kellen.security.oauth2.test.StubSecurityContextRpcService;
 import com.kellen.security.UserContextHolder;
 import com.kellen.utils.context.TenantContextHolder;
 import jakarta.servlet.Filter;
@@ -28,23 +29,16 @@ import org.springframework.boot.webmvc.autoconfigure.DispatcherServletAutoConfig
 import org.springframework.boot.webmvc.autoconfigure.WebMvcAutoConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
-import org.springframework.security.access.prepost.PreAuthorize;
-import org.springframework.security.core.Authentication;
-import org.springframework.security.core.GrantedAuthority;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
-import org.springframework.web.bind.annotation.GetMapping;
-import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.context.WebApplicationContext;
 
 import java.time.Instant;
 import java.util.Date;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.containsString;
@@ -397,53 +391,12 @@ class FleetResourceServerTest {
             SecurityAutoConfiguration.class,
             ServletWebSecurityAutoConfiguration.class
     })
-    @Import(ProbeController.class)
+    @Import(ResourceServerProbeController.class)
     static class TestApplication {
 
         @Bean
         StubSecurityContextRpcService securityContextRpcService() {
             return new StubSecurityContextRpcService();
-        }
-    }
-
-    /**
-     * 探针接口：把处理器里读到的认证与上下文原样返回。
-     */
-    @RestController
-    static class ProbeController {
-
-        @GetMapping("/api/probe")
-        Map<String, Object> probe() {
-            Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
-            SecurityUser user = UserContextHolder.get();
-            Map<String, Object> view = new LinkedHashMap<>();
-            view.put("type", authentication.getClass().getSimpleName());
-            view.put("name", authentication.getName());
-            if (user != null) {
-                view.put("userId", user.getUserId());
-                view.put("deptId", user.getDeptId());
-            }
-            if (TenantContextHolder.getTenantId() != null) {
-                view.put("tenantId", TenantContextHolder.getTenantId());
-            }
-            view.put("authorities", authentication.getAuthorities().stream().map(GrantedAuthority::getAuthority).sorted().toList());
-            return view;
-        }
-
-        @PreAuthorize("hasAuthority('a:b')")
-        @GetMapping("/api/needs-ab")
-        String needsAb() {
-            return "ok";
-        }
-
-        @GetMapping("/actuator/health")
-        String health() {
-            return "UP";
-        }
-
-        @GetMapping("/v3/api-docs")
-        String apiDocs() {
-            return "{}";
         }
     }
 }

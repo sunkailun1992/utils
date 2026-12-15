@@ -9,7 +9,7 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 /**
- * 对容器里真实 Keycloak 26.8.2 的端到端测试（导入 src/test/resources/keycloak/github-dev-realm.json；Keycloak 按目录导入时要求文件名为“域名-realm.json”）。
+ * 对容器里真实 Keycloak 26.8.2 的端到端测试（导入 src/integrationTest/resources/keycloak/github-dev-realm.json；Keycloak 按目录导入时要求文件名为“域名-realm.json”）。
  *
  * <p>测试域与 utils/ops/github-dev/keycloak/terraform 一致；github-api 作用域的三个映射器（受众 github-api、github-ai 与 user_id）
  * 直接挂在网关客户端上：导入文件里写 clientScopes 会让 Keycloak 不再建内置作用域，签出的令牌声明与正式域相同。口令与密钥只用于容器。</p>

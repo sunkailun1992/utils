@@ -81,10 +81,7 @@ dependencies {
     // 模拟 OpenBao 的 HTTPS 接口。mockwebserver3 要同版本的 okhttp；BOM 把 okhttp 管成 4.x，这里显式写版本（与根项目一致）。
     testImplementation "com.squareup.okhttp3:mockwebserver3:${rootProject.okhttpVersion}"
     testImplementation "com.squareup.okhttp3:okhttp:${rootProject.okhttpVersion}"
-    // 真实 OpenBao 的容器测试（OpenBaoContainerIT），本机没有 Docker 时跳过，CI 必跑。
-    testImplementation 'org.testcontainers:testcontainers-junit-jupiter'
-    testImplementation 'org.testcontainers:testcontainers'
-    // 容器测试用 Nimbus 核对 Transit 签出的 ES256 签名（消费方就是这样验的）。只在测试类路径，不进发布的 POM；
+    // 容器测试（integrationTest）用 Nimbus 核对 Transit 签出的 ES256 签名（消费方就是这样验的）。只在测试类路径，不进发布的 POM；
     // 版本与根项目经 Spring Security 解析到的一致（Spring Boot 的 BOM 不管它）。
     testImplementation 'com.nimbusds:nimbus-jose-jwt:10.4'
     // reactor-netty 客户端：核对 Netty 客户端上下文（网关与 WebClient 的出站）。
@@ -123,10 +120,35 @@ testing {
                 }
             }
         }
+        // 真实 OpenBao 的容器测试（OpenBaoContainerIT）：本机没有 Docker 时跳过，CI 里必须实际运行。
+        // 依赖沿用 test 的（含测试夹具 TestPki、FakeIdentitySource），再加 fleet-test-support（固定摘要的镜像）。
+        integrationTest(JvmTestSuite) {
+            useJUnitJupiter()
+            dependencies {
+                implementation project()
+                implementation project(':fleet-test-support')
+            }
+            targets {
+                all {
+                    testTask.configure {
+                        maxParallelForks = 1
+                        shouldRunAfter(tasks.named('test'))
+                    }
+                }
+            }
+        }
     }
 }
 
-tasks.named('check') { dependsOn testing.suites.tlsTest }
+configurations {
+    integrationTestImplementation.extendsFrom testImplementation
+    integrationTestRuntimeOnly.extendsFrom testRuntimeOnly
+}
+
+tasks.named('check') {
+    dependsOn testing.suites.tlsTest
+    dependsOn testing.suites.integrationTest
+}
 
 publishing {
     publications {

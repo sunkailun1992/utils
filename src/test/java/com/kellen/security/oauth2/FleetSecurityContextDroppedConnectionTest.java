@@ -1,6 +1,7 @@
 package com.kellen.security.oauth2;
 
 import com.kellen.config.dubbo.InterruptingTcpProxy;
+import com.kellen.security.oauth2.test.StubSecurityContextRpcService;
 import org.apache.dubbo.common.utils.NetUtils;
 import org.apache.dubbo.config.ApplicationConfig;
 import org.apache.dubbo.config.ProtocolConfig;

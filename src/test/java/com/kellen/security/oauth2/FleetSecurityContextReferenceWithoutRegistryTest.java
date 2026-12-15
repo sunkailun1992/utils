@@ -1,6 +1,7 @@
 package com.kellen.security.oauth2;
 
 import com.kellen.security.oauth2.test.FakeIssuer;
+import com.kellen.security.oauth2.test.ResourceServerProbeController;
 import jakarta.servlet.Filter;
 import org.apache.dubbo.config.ReferenceConfig;
 import org.apache.dubbo.config.spring.ReferenceBean;
@@ -132,7 +133,7 @@ class FleetSecurityContextReferenceWithoutRegistryTest {
             SecurityAutoConfiguration.class,
             ServletWebSecurityAutoConfiguration.class
     })
-    @Import(FleetResourceServerTest.ProbeController.class)
+    @Import(ResourceServerProbeController.class)
     static class TestApplication {
     }
 }

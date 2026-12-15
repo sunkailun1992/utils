@@ -1,5 +1,6 @@
 package com.kellen.security.oauth2;
 
+import com.kellen.security.oauth2.test.StubSecurityContextRpcService;
 import com.kellen.security.SecurityUser;
 import com.kellen.security.identity.MutableClock;
 import com.kellen.security.identity.SecurityMode;

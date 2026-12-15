@@ -3,6 +3,7 @@ package com.kellen.security.oauth2;
 import com.kellen.config.web.CanaryGrantBindingFilter;
 import com.kellen.config.web.ReqConfig;
 import com.kellen.security.oauth2.test.FakeIssuer;
+import com.kellen.security.oauth2.test.StubSecurityContextRpcService;
 import jakarta.servlet.DispatcherType;
 import jakarta.servlet.RequestDispatcher;
 import com.kellen.traffic.CanaryContext;

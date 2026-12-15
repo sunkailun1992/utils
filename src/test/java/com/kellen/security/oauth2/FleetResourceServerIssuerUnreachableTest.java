@@ -1,6 +1,7 @@
 package com.kellen.security.oauth2;
 
 import com.kellen.security.oauth2.test.FakeIssuer;
+import com.kellen.security.oauth2.test.StubSecurityContextRpcService;
 import jakarta.servlet.Filter;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;

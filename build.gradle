@@ -74,7 +74,7 @@ ext {
     rocketmqSpringVersion = '2.3.6'
     // RocketMQ 客户端版本：与 NAS 上 5.5 服务端同一版本线；5.5.1 的 rocketmq-common 不再依赖 fastjson 1.x。
     rocketmqClientVersion = '5.5.1'
-    // Testcontainers Keycloak 版本（4.4.0 对应 Keycloak 26.8、Testcontainers 2.0）。
+    // Testcontainers Keycloak 版本（4.4.0 对应 Keycloak 26.8、Testcontainers 2.0），由 fleet-test-support 引入。
     testcontainersKeycloakVersion = '4.4.0'
 }
 
@@ -276,12 +276,6 @@ dependencies {
     testImplementation 'org.springframework.boot:spring-boot-starter-test'
     testImplementation 'org.springframework.boot:spring-boot-starter-webmvc-test'
     testImplementation 'org.springframework.security:spring-security-test'
-    // Testcontainers Keycloak：CI 里起真实 Keycloak 26.8 做资源服务器与令牌交换的端到端测试，本机没有 Docker 时跳过。
-    testImplementation "com.github.dasniko:testcontainers-keycloak:${testcontainersKeycloakVersion}"
-    // Testcontainers JUnit 5 扩展（@Testcontainers、@Container），版本由 Spring Boot BOM 管理。
-    testImplementation 'org.testcontainers:testcontainers-junit-jupiter'
-    // Testcontainers 核心：起真实 OpenBao 做服务身份签发的集成测试（GenericContainer），本机没有 Docker 时跳过。
-    testImplementation 'org.testcontainers:testcontainers'
     // reactor-netty HTTP 客户端：守护测试确认关掉 Netty 默认主机名校验后，它仍校验主机名，版本由 Spring Boot BOM 管理。
     testImplementation 'io.projectreactor.netty:reactor-netty-http'
     // MockWebServer：为 OkHttpUtils 起本地 HTTP/HTTPS 测试服务。
@@ -311,6 +305,35 @@ def tlsTest = tasks.register('tlsTest', Test) {
     maxParallelForks = 1
 }
 
+// 容器集成测试（*IT）：单独的 integrationTest 套件与源码集 src/integrationTest，连真实中间件容器（Keycloak 等），
+// 本机没有 Docker 时整类跳过，CI 里必须实际运行（scripts/check-integration-tests.py 核对）。依赖沿用 test 的，
+// 再加 fleet-test-support（固定摘要的镜像、随机凭据、共享容器）；单元测试也要用的替身放 testFixtures。
+testing {
+    suites {
+        integrationTest(JvmTestSuite) {
+            useJUnitJupiter()
+            dependencies {
+                implementation project()
+                implementation project(':fleet-test-support')
+            }
+            targets {
+                all {
+                    testTask.configure {
+                        maxParallelForks = 1
+                        shouldRunAfter(tasks.named('test'))
+                        shouldRunAfter(tlsTest)
+                    }
+                }
+            }
+        }
+    }
+}
+
+configurations {
+    integrationTestImplementation.extendsFrom testImplementation
+    integrationTestRuntimeOnly.extendsFrom testRuntimeOnly
+}
+
 // 测试 JVM 只对 Netty 的 IntObjectHashMap 关断言，其余照常开：Dubbo 3.3.7 回收 HTTP/2 流控额度时在业务线程上查流表
 // （IntObjectHashMap，非线程安全），开着断言时并发删表项会抛 AssertionError，Triple 调用卡到超时；生产不开断言，多半是偶尔跳过回收，
 // 也可能记错流，极少数情况下一元调用以成功返回 null（详见 docs/ai-coding/TESTING_SPEC.md）。
@@ -337,11 +360,14 @@ allprojects {
 tasks.named('check') {
     dependsOn ':fleet-observability:check'
     dependsOn ':fleet-identity:check'
+    dependsOn ':fleet-test-support:check'
     dependsOn tlsTest
+    dependsOn testing.suites.integrationTest
 }
 tasks.named('publishToMavenLocal') {
     dependsOn ':fleet-observability:publishToMavenLocal'
     dependsOn ':fleet-identity:publishToMavenLocal'
+    dependsOn ':fleet-test-support:publishToMavenLocal'
 }
 
 // 配置 Maven 发布。

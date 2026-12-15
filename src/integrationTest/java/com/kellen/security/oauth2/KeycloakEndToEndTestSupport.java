@@ -3,6 +3,8 @@ package com.kellen.security.oauth2;
 import com.kellen.security.SecurityUser;
 import com.kellen.security.oauth2.client.FleetOAuth2ClientAutoConfiguration;
 import com.kellen.security.oauth2.client.FleetOAuth2Clients;
+import com.kellen.security.oauth2.test.ResourceServerProbeController;
+import com.kellen.security.oauth2.test.StubSecurityContextRpcService;
 import jakarta.servlet.Filter;
 import mockwebserver3.Dispatcher;
 import mockwebserver3.MockResponse;
@@ -223,7 +225,7 @@ abstract class KeycloakEndToEndTestSupport {
             SecurityAutoConfiguration.class,
             ServletWebSecurityAutoConfiguration.class
     })
-    @Import(FleetResourceServerTest.ProbeController.class)
+    @Import(ResourceServerProbeController.class)
     static class TestApplication {
 
         @Bean

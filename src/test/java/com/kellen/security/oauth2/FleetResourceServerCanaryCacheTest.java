@@ -2,6 +2,7 @@ package com.kellen.security.oauth2;
 
 import com.kellen.config.web.ReqConfig;
 import com.kellen.security.oauth2.test.FakeIssuer;
+import com.kellen.security.oauth2.test.StubSecurityContextRpcService;
 import com.kellen.traffic.CanaryGrant;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
