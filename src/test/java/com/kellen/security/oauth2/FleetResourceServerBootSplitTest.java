@@ -30,8 +30,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * Boot 4.1 把资源服务器的自动配置拆成两个类：解码器在 {@link OAuth2ResourceServerAutoConfiguration}，
- * 过滤器链在 {@link OAuth2ResourceServerWebSecurityAutoConfiguration}。Fleet 必须排在两者之前，过滤器链与解码器才与 4.0 一样只来自 Fleet。
- * 排错了，Boot 会自建过滤器链或另建解码器，认证行为跟着变，按请求断言的用例却未必发现。
+ * 过滤器链在 {@link OAuth2ResourceServerWebSecurityAutoConfiguration}。Fleet 必须排在两者之前，过滤器链才与 4.0 一样只由 Fleet 声明；
+ * 解码器由 Boot 按 issuer-uri 建，装上 Fleet 的校验器与算法定制器。
+ * 排错了，Boot 会自建过滤器链，认证行为跟着变，按请求断言的用例却未必发现。
  */
 class FleetResourceServerBootSplitTest {
 
@@ -71,8 +72,12 @@ class FleetResourceServerBootSplitTest {
         });
     }
 
+    /**
+     * 只看装配：解码器唯一，定制器在场。定制器确实套到了解码器上（只收 RS256），由 {@link FleetResourceServerTest} 的
+     * {@code rs512TokenIs401EvenWhenKeyDoesNotPinAlgorithm} 与 {@code hs256TokenIs401} 证明。
+     */
     @Test
-    void singleJwtDecoderCarriesFleetCustomizer() {
+    void singleJwtDecoderAndFleetCustomizerAreRegistered() {
         runner.run(context -> {
             assertThat(context).hasSingleBean(JwtDecoder.class);
             assertThat(context.getBeansOfType(JwkSetUriJwtDecoderBuilderCustomizer.class))

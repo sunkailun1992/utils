@@ -289,7 +289,7 @@ AI 或新接手开发者按下面顺序阅读，不要只根据类名推断行�
 消费方升级版本即可；自己调 `SignedContextCodec` 的 `verify`、`decode` 的代码，要把 `keys_unavailable` 当技术故障处理（各服务目前都不直接调）。回滚：退回 2.2.5。
 
 `2.3.0`（`fleet-identity` 1.1.0）升 Spring Boot 4.1.3、Spring Cloud 2025.1.5（原为 4.0.9、2025.1.4；4.0.x 的免费支持 2026-12-31 结束）。公共 API 不变：
-- Boot 4.1 把 OAuth2 资源服务器的自动配置拆成解码器（`OAuth2ResourceServerAutoConfiguration`）与过滤器链（`web.OAuth2ResourceServerWebSecurityAutoConfiguration`）两个类，Fleet 排在两者之前；解码器定制器改用新包的 `JwkSetUriJwtDecoderBuilderCustomizer`（`servlet` 包的旧接口 4.1 标了将删除）。过滤器链与解码器仍只来自 Fleet，行为不变，新测试 `FleetResourceServerBootSplitTest` 守着这一点。
+- Boot 4.1 把 OAuth2 资源服务器的自动配置拆成解码器（`OAuth2ResourceServerAutoConfiguration`）与过滤器链（`web.OAuth2ResourceServerWebSecurityAutoConfiguration`）两个类，Fleet 排在两者之前；解码器定制器改用新包的 `JwkSetUriJwtDecoderBuilderCustomizer`（`servlet` 包的旧接口 4.1 标了将删除）。过滤器链仍只由 Fleet 声明；解码器与 4.0 一样由 Boot 按 `issuer-uri` 建，装上 Fleet 的校验器与算法定制器，再交给 Fleet 的过滤器链用。行为不变：`FleetResourceServerBootSplitTest` 守着装配，`FleetResourceServerTest` 守着只收 RS256。4.1 的解码器配置不再限定应用类型，类路径上同时有 servlet 与 reactive 两套类的服务会多出一个没人注入的闲置解码器（gateway、ai、ai-agent），延迟构建，不影响认证。
 - Seata、Dubbo 的环境后处理器还登记在 Boot 的旧键下，4.1 照常执行，新测试 `LegacyEnvironmentPostProcessorKeyTest` 守着；4.2 起不再读旧键，所以暂不升 4.2。
 - `fleet-identity` 1.1.0 只为发布 POM 换基线：它导入的 Boot、Spring Cloud BOM 随根项目变了，class 与 1.0.3 相同。`fleet-observability` 0.1.5、`traffic-canary` 0.1.1 的 jar 与 POM 都没变，不重发。
 
