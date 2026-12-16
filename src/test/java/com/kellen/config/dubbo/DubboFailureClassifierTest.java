@@ -68,6 +68,20 @@ class DubboFailureClassifierTest {
                 .isEqualTo(DubboFailureCategory.TIMEOUT);
     }
 
+    /**
+     * 对方说过载（提供方并发满了），或本进程的熔断、调用方并发上限拒绝：{@code RESOURCE_EXHAUSTED}，单独一类，不重试。
+     * 经过网络的会被同步等待包一层、失败转移再包一层，沿原因链也要认出来。
+     */
+    @Test
+    void resourceExhaustedIsOverloaded() {
+        RpcException overloaded = TriRpcStatus.fromCode(TriRpcStatus.Code.RESOURCE_EXHAUSTED).withDescription("full").asException();
+
+        assertThat(classify(overloaded)).isEqualTo(DubboFailureCategory.OVERLOADED);
+        assertThat(classify(wrap(overloaded))).isEqualTo(DubboFailureCategory.OVERLOADED);
+        assertThat(classify(new RpcException(UNKNOWN_EXCEPTION, "failover", wrap(overloaded))))
+                .isEqualTo(DubboFailureCategory.OVERLOADED);
+    }
+
     @Test
     void explicitCodesAreOther() {
         for (int code : new int[] {3, 4, 5, 7, 9, 10, 11, 12, 13}) {

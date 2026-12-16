@@ -1,5 +1,6 @@
 package com.kellen.config.dubbo.tls;
 
+import com.kellen.config.dubbo.LocalRejection;
 import com.kellen.config.dubbo.UnprocessedRequestFilter;
 import com.kellen.config.dubbo.tls.patch.TripleRequestedServicePatch;
 import com.kellen.security.identity.SpiffeId;
@@ -76,7 +77,7 @@ public class ServerIdentityClientStreamFactory implements ClientStreamFactory {
         if (installed.isEmpty()) {
             if (DubboIdentityBridge.missingWhileEnabled(client.getUrl().getOrDefaultApplicationModel())) {
                 throw reject(pending.map(ServerExpectationHolder.Pending::interfaceName).orElse(UNKNOWN_SERVICE),
-                        RpcAccessReason.IDENTITY_NOT_READY, Optional.empty());
+                        RpcAccessReason.IDENTITY_NOT_READY, Optional.empty(), pending);
             }
             return null;
         }
@@ -88,7 +89,7 @@ public class ServerIdentityClientStreamFactory implements ClientStreamFactory {
         } else {
             Optional<String> requested = TripleRequestedServicePatch.of(clientCall).filter(DUBBO_METADATA_SERVICES::contains);
             if (requested.isEmpty()) {
-                throw reject(UNKNOWN_SERVICE, RpcAccessReason.NO_EXPECTATION, Optional.empty());
+                throw reject(UNKNOWN_SERVICE, RpcAccessReason.NO_EXPECTATION, Optional.empty(), pending);
             }
             service = requested.get();
             expectation = ServerExpectationFilter.expectationFor(installed.get(), service);
@@ -102,7 +103,7 @@ public class ServerIdentityClientStreamFactory implements ClientStreamFactory {
             if (!channel.isActive()) {
                 throw notReady(service, pending, "连接已断开");
             }
-            throw reject(service, RpcAccessReason.NO_TLS, Optional.empty());
+            throw reject(service, RpcAccessReason.NO_TLS, Optional.empty(), pending);
         }
         Future<Channel> handshake = ssl.handshakeFuture();
         long waitMillis = handshakeWaitMillis(pending);
@@ -113,7 +114,7 @@ public class ServerIdentityClientStreamFactory implements ClientStreamFactory {
             if (transportFailure(handshake.cause())) {
                 throw notReady(service, pending, "TLS 握手途中连接断开或读写失败");
             }
-            throw reject(service, RpcAccessReason.HANDSHAKE_FAILED, Optional.empty());
+            throw reject(service, RpcAccessReason.HANDSHAKE_FAILED, Optional.empty(), pending);
         }
         if (!channel.isActive()) {
             throw notReady(service, pending, "连接已断开");
@@ -121,7 +122,7 @@ public class ServerIdentityClientStreamFactory implements ClientStreamFactory {
         Optional<SpiffeId> peer = peerIdentity(ssl);
         RpcAccessReason reason = installed.get().policy().checkServer(expectation, peer);
         if (reason != RpcAccessReason.ALLOWED) {
-            throw reject(service, reason, peer);
+            throw reject(service, reason, peer, pending);
         }
         RpcIdentityDecisions.record("consumer", service, "allowed", RpcAccessReason.ALLOWED, peer);
         return new Http2TripleClientStream(frameworkModel, executor, channel, clientCall, writeQueue);
@@ -170,8 +171,13 @@ public class ServerIdentityClientStreamFactory implements ClientStreamFactory {
         return new RpcException(RpcException.NETWORK_EXCEPTION, "请求未发出：到 " + service + " 的连接未就绪（" + detail + "）");
     }
 
-    private static RpcException reject(String service, RpcAccessReason reason, Optional<SpiffeId> peer) {
+    /**
+     * 身份拒绝：还没建流、没发请求帧，是本进程拒绝的。经过滤器链的调用在调用对象上标 {@link LocalRejection}，熔断不把它算成对方的失败。
+     */
+    private static RpcException reject(String service, RpcAccessReason reason, Optional<SpiffeId> peer,
+                                       Optional<ServerExpectationHolder.Pending> pending) {
         RpcIdentityDecisions.record("consumer", service, "rejected", reason, peer);
+        pending.ifPresent(current -> LocalRejection.mark(current.invocation()));
         return new RpcException(RpcException.FORBIDDEN_EXCEPTION, "Server identity rejected: " + service + " " + reason);
     }
 }

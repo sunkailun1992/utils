@@ -1,5 +1,6 @@
 package com.kellen.config.dubbo.tls;
 
+import com.kellen.config.dubbo.LocalRejection;
 import com.kellen.config.dubbo.RetryProbeService;
 import com.kellen.security.identity.FakeIdentitySource;
 import com.kellen.security.identity.SecurityMode;
@@ -98,12 +99,14 @@ class TxnTokenConsumerFilterTest {
         filter.setUserContextModes(modes("strict"));
         TxnTokenSession session = session("txn-token-1");
         RecordingInvoker invoker = new RecordingInvoker(REQUIRED);
+        Invocation invocation = invocation();
 
         try (TxnTokenBinding.Scope ignored = TxnTokenBinding.bind(session)) {
-            filter.invoke(invoker, invocation());
+            filter.invoke(invoker, invocation);
         }
 
         assertThat(invoker.calls()).isEqualTo(1);
+        assertThat(LocalRejection.isMarked(invocation)).isFalse();
         assertThat(invoker.invocationTokens.getFirst()).containsExactly(entry("txn-token", "txn-token-1"));
         assertThat(invoker.clientTokens.getFirst()).isEmpty();
         assertThat(session.acquired()).isTrue();
@@ -154,12 +157,15 @@ class TxnTokenConsumerFilterTest {
         assertThat(invoker.clientTokens.get(1)).isEmpty();
     }
 
+    /** 本进程拒绝、没有发出：标上 {@link LocalRejection}，熔断不把它算成对方的失败。 */
     @Test
     void strictWithoutATokenSendsNothing() {
         filter.setUserContextModes(modes("strict"));
         RecordingInvoker invoker = new RecordingInvoker(REQUIRED);
+        Invocation missing = invocation();
+        Invocation unavailable = invocation();
 
-        assertThatThrownBy(() -> filter.invoke(invoker, invocation())).isInstanceOfSatisfying(RpcException.class, e -> {
+        assertThatThrownBy(() -> filter.invoke(invoker, missing)).isInstanceOfSatisfying(RpcException.class, e -> {
             assertThat(e.getCode()).isEqualTo(RpcException.FORBIDDEN_EXCEPTION);
             assertThat(e.getMessage()).contains("missing_token");
         });
@@ -167,13 +173,15 @@ class TxnTokenConsumerFilterTest {
             throw new TxnTokenUnavailableException("user 暂不可用");
         });
         try (TxnTokenBinding.Scope ignored = TxnTokenBinding.bind(failing)) {
-            assertThatThrownBy(() -> filter.invoke(invoker, invocation())).isInstanceOfSatisfying(RpcException.class, e -> {
+            assertThatThrownBy(() -> filter.invoke(invoker, unavailable)).isInstanceOfSatisfying(RpcException.class, e -> {
                 assertThat(e.getCode()).isEqualTo(RpcException.FORBIDDEN_EXCEPTION);
                 assertThat(e.getMessage()).contains("acquisition_failed").doesNotContain("subject-access-token");
             });
         }
 
         assertThat(invoker.calls()).isZero();
+        assertThat(LocalRejection.isMarked(missing)).isTrue();
+        assertThat(LocalRejection.isMarked(unavailable)).isTrue();
         assertThat(decisions("rejected", "missing_token")).isEqualTo(1.0);
         assertThat(decisions("rejected", "acquisition_failed")).isEqualTo(1.0);
     }
@@ -182,8 +190,10 @@ class TxnTokenConsumerFilterTest {
     void permissiveWithoutATokenCallsAndRecordsWouldReject() {
         filter.setUserContextModes(modes("permissive"));
         RecordingInvoker invoker = new RecordingInvoker(REQUIRED);
+        Invocation passed = invocation();
 
-        filter.invoke(invoker, invocation());
+        filter.invoke(invoker, passed);
+        assertThat(LocalRejection.isMarked(passed)).isFalse();
         TxnTokenSession denied = TxnTokenSession.acquiring(request(), ignored -> {
             throw new TxnTokenDeniedException("invalid_request", "user_disabled");
         });

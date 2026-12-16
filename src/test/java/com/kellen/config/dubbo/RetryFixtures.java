@@ -1,5 +1,6 @@
 package com.kellen.config.dubbo;
 
+import com.kellen.resilience.FleetResilience;
 import org.apache.dubbo.common.URL;
 import org.apache.dubbo.common.constants.CommonConstants;
 import org.apache.dubbo.rpc.AsyncRpcResult;
@@ -13,6 +14,7 @@ import org.apache.dubbo.rpc.TimeoutCountDown;
 import org.apache.dubbo.rpc.TriRpcStatus;
 import org.apache.dubbo.rpc.cluster.directory.AbstractDirectory;
 import org.apache.dubbo.rpc.cluster.directory.StaticDirectory;
+import org.apache.dubbo.rpc.cluster.filter.ClusterFilter;
 import org.apache.dubbo.rpc.cluster.filter.DefaultFilterChainBuilder;
 import org.apache.dubbo.rpc.cluster.router.state.BitList;
 import org.apache.dubbo.rpc.cluster.SingleRouterChain;
@@ -112,6 +114,30 @@ final class RetryFixtures {
      */
     static Invoker<Service> join(AbstractDirectory<Service> directory) {
         return new FailoverCluster().join(directory, true);
+    }
+
+    /**
+     * 把熔断、重试、并发上限三个集群过滤器接上给定的 {@link FleetResilience}，代替运行时 Dubbo 从 Spring 按名字注入。
+     * 过滤器是模块级扩展，取到的就是这个模块里调用链用的同一批实例。
+     *
+     * @param module     调用端所在的模块
+     * @param resilience 熔断与并发计数
+     */
+    static void useResilience(ModuleModel module, FleetResilience resilience) {
+        clusterFilter(module, "kellenCircuitBreaker", CircuitBreakerClusterFilter.class).setFleetResilience(resilience);
+        clusterFilter(module, "kellenConsumerRetry", ConsumerRetryClusterFilter.class).setFleetResilience(resilience);
+        clusterFilter(module, "kellenCallerLimit", CallerLimitClusterFilter.class).setFleetResilience(resilience);
+    }
+
+    /**
+     * @param module 模块
+     * @param name   SPI 名
+     * @param type   过滤器类型
+     * @param <T>    过滤器类型
+     * @return 模块里这个名字的集群过滤器实例
+     */
+    static <T extends ClusterFilter> T clusterFilter(ModuleModel module, String name, Class<T> type) {
+        return type.cast(module.getExtensionLoader(ClusterFilter.class).getExtension(name));
     }
 
     /**

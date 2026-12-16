@@ -6,6 +6,7 @@ import com.kellen.security.oauth2.test.StubSecurityContextRpcService;
 import com.kellen.security.UserContextHolder;
 import com.kellen.utils.context.TenantContextHolder;
 import jakarta.servlet.Filter;
+import org.apache.dubbo.rpc.TriRpcStatus;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -365,6 +366,21 @@ class FleetResourceServerTest {
                 .andExpect(jsonPath("$.success").value(false));
         assertThat(output.getAll()).contains("SecurityContextRpcService").doesNotContain("\tat ");
         assertThat(UserContextHolder.get()).isNull();
+    }
+
+    /**
+     * 取登录上下文时收到“过载”（user 服务并发满了，或本进程到 user 的熔断打开）：照常回 503，不放行，不写业务上下文。
+     * 身份核对不因为熔断或限流的失败而通过（设计稿的反目标之一）。
+     */
+    @Test
+    void anOverloadedUserServiceIsStill503() throws Exception {
+        provider.failWith(TriRpcStatus.fromCode(TriRpcStatus.Code.RESOURCE_EXHAUSTED)
+                .withDescription("熔断已打开，没有发出调用").asException());
+        mockMvc.perform(get("/api/probe").header("Authorization", "Bearer " + KEYCLOAK.userToken("u1")))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.success").value(false));
+        assertThat(UserContextHolder.get()).isNull();
+        assertThat(TenantContextHolder.getTenantId()).isNull();
     }
 
     @Test

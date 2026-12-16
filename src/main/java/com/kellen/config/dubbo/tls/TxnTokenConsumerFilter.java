@@ -1,5 +1,6 @@
 package com.kellen.config.dubbo.tls;
 
+import com.kellen.config.dubbo.LocalRejection;
 import com.kellen.security.identity.SecurityMode;
 import com.kellen.security.rpc.RpcAccessPolicy;
 import com.kellen.security.txn.TxnTokenBinding;
@@ -31,7 +32,8 @@ import java.util.Optional;
  *   <li>用户上下文模式 {@code off}（含没在 Spring 里、没注入模式）：直接调用。</li>
  *   <li>接口在策略表里标了 {@code user-context: required}：线程上绑定了会话就写附件 {@value TxnTokens#ATTACHMENT} = 会话的令牌（第一次
  *   用时申请）。拿不到时（没绑定记原因 {@code missing_token}，申请失败记 {@code acquisition_failed}）：strict 抛
- *   {@link RpcException#FORBIDDEN_EXCEPTION}、不发请求；permissive 记“本该拒绝”，照常调用。</li>
+ *   {@link RpcException#FORBIDDEN_EXCEPTION}、不发请求，并标上 {@link LocalRejection}（熔断不把它算成对方的失败）；
+ *   permissive 记“本该拒绝”，照常调用。</li>
  *   <li>接口没有这条要求（含身份没装、没有策略表）：不写附件，也不触发申请。</li>
  * </ol>
  *
@@ -85,6 +87,7 @@ public class TxnTokenConsumerFilter implements Filter {
         }
         if (mode == SecurityMode.STRICT) {
             UserContextDecisions.record("rpc", "consumer", service, "rejected", reason);
+            LocalRejection.mark(invocation);
             throw new RpcException(RpcException.FORBIDDEN_EXCEPTION,
                     "User context rejected: " + service + " " + reason + "（接口要求用户上下文，本请求拿不到事务令牌，不发请求）", failure);
         }

@@ -1,5 +1,6 @@
 package com.kellen.config.dubbo.tls;
 
+import com.kellen.config.dubbo.LocalRejection;
 import com.kellen.config.dubbo.RetryProbeService;
 import com.kellen.security.identity.FakeIdentitySource;
 import com.kellen.security.identity.SpiffeId;
@@ -37,6 +38,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * 消费方期望过滤器：期望按引用地址里的接口名求（泛化调用也一样），只在本次调用期间放在线程上，嵌套调用结束后还原外层的期望。
+ * 本进程拒绝（身份没就绪、协议核对不了、接口不在策略表里）的调用标上 {@link LocalRejection}，熔断不把它算成对方的失败；放行的不标。
  */
 class ServerExpectationFilterTest {
 
@@ -71,11 +73,15 @@ class ServerExpectationFilterTest {
     @Test
     void notInstalledOrOffPassesThroughWithoutAnExpectation() {
         RecordingInvoker<RetryProbeService> invoker = new RecordingInvoker<>(RetryProbeService.class, SERVICE, () -> { });
-        filter.invoke(invoker, invocation());
+        Invocation notInstalled = invocation();
+        filter.invoke(invoker, notInstalled);
         install(OFF);
-        filter.invoke(invoker, invocation());
+        Invocation off = invocation();
+        filter.invoke(invoker, off);
 
         assertThat(invoker.seen).containsExactly(Optional.empty(), Optional.empty());
+        assertThat(LocalRejection.isMarked(notInstalled)).isFalse();
+        assertThat(LocalRejection.isMarked(off)).isFalse();
     }
 
     @Test
@@ -83,11 +89,13 @@ class ServerExpectationFilterTest {
         FleetRpcSecurityEnvironmentPostProcessor.recordJvmStartupModeForTests(STRICT);
         try {
             RecordingInvoker<RetryProbeService> invoker = new RecordingInvoker<>(RetryProbeService.class, SERVICE, () -> { });
+            Invocation invocation = invocation();
 
-            assertThatThrownBy(() -> filter.invoke(invoker, invocation())).isInstanceOfSatisfying(
+            assertThatThrownBy(() -> filter.invoke(invoker, invocation)).isInstanceOfSatisfying(
                     org.apache.dubbo.rpc.RpcException.class,
                     failure -> assertThat(failure.getCode()).isEqualTo(org.apache.dubbo.rpc.RpcException.FORBIDDEN_EXCEPTION));
             assertThat(invoker.seen).isEmpty();
+            assertThat(LocalRejection.isMarked(invocation)).isTrue();
         } finally {
             FleetRpcSecurityEnvironmentPostProcessor.resetJvmStartupModeForTests();
         }
@@ -100,13 +108,41 @@ class ServerExpectationFilterTest {
             DubboIdentityBridge.clear();
             install(mode);
             RecordingInvoker<RetryProbeService> invoker = new RecordingInvoker<>(RetryProbeService.class, "dubbo", SERVICE, () -> { });
+            Invocation invocation = invocation();
 
-            assertThatThrownBy(() -> filter.invoke(invoker, invocation())).isInstanceOfSatisfying(
+            assertThatThrownBy(() -> filter.invoke(invoker, invocation)).isInstanceOfSatisfying(
                     org.apache.dubbo.rpc.RpcException.class,
                     failure -> assertThat(failure.getCode()).isEqualTo(org.apache.dubbo.rpc.RpcException.FORBIDDEN_EXCEPTION));
             assertThat(invoker.seen).isEmpty();
+            assertThat(LocalRejection.isMarked(invocation)).as(mode.name()).isTrue();
         }
         assertThat(decisions(SERVICE, "rejected", "no_tls")).isEqualTo(2.0);
+    }
+
+    /** 严格模式下接口不在策略表里：不求期望、不调用，抛禁止访问；宽松模式只记“本该拒绝”，照常调用，不标。 */
+    @Test
+    void unlistedInterfaceIsRejectedOnlyInStrictMode() {
+        String unlisted = "com.kellen.rpc.unlisted.UnlistedService";
+        install(STRICT);
+        RecordingInvoker<RetryProbeService> strict = new RecordingInvoker<>(RetryProbeService.class, unlisted, () -> { });
+        Invocation rejected = invocation();
+
+        assertThatThrownBy(() -> filter.invoke(strict, rejected)).isInstanceOfSatisfying(
+                org.apache.dubbo.rpc.RpcException.class,
+                failure -> assertThat(failure.getCode()).isEqualTo(org.apache.dubbo.rpc.RpcException.FORBIDDEN_EXCEPTION));
+        assertThat(strict.seen).isEmpty();
+        assertThat(LocalRejection.isMarked(rejected)).isTrue();
+        assertThat(decisions(unlisted, "rejected", "interface_not_in_policy")).isEqualTo(1.0);
+
+        DubboIdentityBridge.clear();
+        install(PERMISSIVE);
+        RecordingInvoker<RetryProbeService> permissive = new RecordingInvoker<>(RetryProbeService.class, unlisted, () -> { });
+        Invocation passed = invocation();
+        filter.invoke(permissive, passed);
+
+        assertThat(permissive.seen).containsExactly(Optional.of(new AnyInTrustDomain("github-dev")));
+        assertThat(LocalRejection.isMarked(passed)).isFalse();
+        assertThat(decisions(unlisted, "would_reject", "interface_not_in_policy")).isEqualTo(1.0);
     }
 
     /** grpc 协议是 Triple 的子类（{@code GrpcProtocol extends TripleProtocol}），建流走同一个工厂、同样核对服务端证书，照常求期望。 */
@@ -114,10 +150,12 @@ class ServerExpectationFilterTest {
     void grpcProtocolIsTripleAndGetsAnExpectation() {
         install(STRICT);
         RecordingInvoker<RetryProbeService> invoker = new RecordingInvoker<>(RetryProbeService.class, "grpc", SERVICE, () -> { });
+        Invocation invocation = invocation();
 
-        filter.invoke(invoker, invocation());
+        filter.invoke(invoker, invocation);
 
         assertThat(invoker.seen).containsExactly(Optional.of(new Exact(SpiffeId.forService("github-dev", "user"))));
+        assertThat(LocalRejection.isMarked(invocation)).isFalse();
     }
 
     /** injvm 调用不出进程，没有服务端可核对：不求期望直接调用（接口不在策略表里也一样），提供方那一侧记“本地”。 */

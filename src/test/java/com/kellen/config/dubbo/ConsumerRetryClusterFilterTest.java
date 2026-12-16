@@ -249,14 +249,18 @@ class ConsumerRetryClusterFilterTest {
         assertThat(provider.calls()).isEqualTo(1);
     }
 
+    /**
+     * 集群过滤器里只有熔断在重试之内（每次尝试都过熔断）；调用方并发上限紧挨在重试之外（一个调用连同它的重试只占一个名额），
+     * 其余过滤器都在更外面，把整个重试过程当成一次调用。
+     */
     @Test
-    void filterIsInnermostAmongClusterFilters() {
+    void onlyTheBreakerSitsInsideTheRetries() {
         List<ClusterFilter> filters = module.getExtensionLoader(ClusterFilter.class).getActivateExtension(
                 consumer("traffic.canary.enabled", "true"), CommonConstants.REFERENCE_FILTER_KEY, CommonConstants.CONSUMER);
 
         assertThat(filters).extracting(filter -> filter.getClass().getSimpleName())
-                .contains("ConsumerContextFilter", "DubboCanaryClusterFilter");
-        assertThat(filters.get(filters.size() - 1)).isInstanceOf(ConsumerRetryClusterFilter.class);
+                .contains("ConsumerContextFilter", "DubboCanaryClusterFilter")
+                .endsWith("CallerLimitClusterFilter", "ConsumerRetryClusterFilter", "CircuitBreakerClusterFilter");
     }
 
     @Test

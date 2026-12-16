@@ -1,5 +1,6 @@
 package com.kellen.config.dubbo.tls;
 
+import com.kellen.config.dubbo.LocalRejection;
 import com.kellen.security.rpc.RpcAccessReason;
 import com.kellen.security.rpc.RpcSecurityMode;
 import com.kellen.security.rpc.ServerExpectation;
@@ -28,6 +29,8 @@ import java.util.concurrent.TimeUnit;
  * 不建流、不发请求；宽松模式记“本该拒绝”，改为接受信任域内任意已认证身份。未安装或启动模式是 {@code off} 时直接放行。
  * injvm 调用不出进程，直接放行；不是 Triple 协议族（{@code tri}、{@code grpc}）的远程协议（如 {@code dubbo}）不经建流核对，两种模式
  * 都按 {@code NO_TLS} 拒绝。</p>
+ *
+ * <p>这里的拒绝都是本进程拒绝、请求没有发出，抛出前标上 {@link LocalRejection}，熔断不把它算成对方的失败。</p>
  */
 @Activate(group = CommonConstants.CONSUMER, order = -20_000)
 public class ServerExpectationFilter implements Filter {
@@ -50,6 +53,7 @@ public class ServerExpectationFilter implements Filter {
         if (installed.isEmpty()) {
             if (DubboIdentityBridge.missingWhileEnabled(url.getOrDefaultApplicationModel())) {
                 RpcIdentityDecisions.record("consumer", service, "rejected", RpcAccessReason.IDENTITY_NOT_READY);
+                LocalRejection.mark(invocation);
                 throw new RpcException(RpcException.FORBIDDEN_EXCEPTION,
                         "Server identity rejected: " + service + " " + RpcAccessReason.IDENTITY_NOT_READY);
             }
@@ -63,10 +67,17 @@ public class ServerExpectationFilter implements Filter {
             // 只有 Triple 协议族在建流前核对服务端证书（ServerIdentityClientStreamFactory）；别的远程协议核对不了，与明文连接一样两种模式都拒绝。
             // 没写协议的引用已由 IdentityFilterGuard 限定为 Triple 协议族，走到这里的是写明了别的协议的引用
             RpcIdentityDecisions.record("consumer", service, "rejected", RpcAccessReason.NO_TLS);
+            LocalRejection.mark(invocation);
             throw new RpcException(RpcException.FORBIDDEN_EXCEPTION,
                     "Server identity rejected: " + service + " " + RpcAccessReason.NO_TLS + "（协议 " + url.getProtocol() + "）");
         }
-        ServerExpectation expectation = expectationFor(installed.get(), service);
+        ServerExpectation expectation;
+        try {
+            expectation = expectationFor(installed.get(), service);
+        } catch (RpcException rejected) {
+            LocalRejection.mark(invocation);
+            throw rejected;
+        }
         try (ServerExpectationHolder.Scope ignored = ServerExpectationHolder.enter(service, expectation, invocation,
                 deadlineNanos(invoker, invocation))) {
             return invoker.invoke(invocation);

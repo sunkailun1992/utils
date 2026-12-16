@@ -28,6 +28,12 @@ enum DubboFailureCategory {
     TIMEOUT,
 
     /**
+     * 过载：Triple 状态 {@code RESOURCE_EXHAUSTED}。提供方说自己并发满了，或本进程的熔断打开、调用方并发满了，请求没有发出。
+     * 不重试：再试只会加重对方的负担，熔断打开时也不该等。
+     */
+    OVERLOADED,
+
+    /**
      * 其它：序列化、鉴权、限流、方法不存在、校验等带明确错误码的失败，以及判定不了的失败。不重试。
      */
     OTHER

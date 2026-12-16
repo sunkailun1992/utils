@@ -1,15 +1,13 @@
 package com.kellen.config.dubbo;
 
+import com.kellen.resilience.FleetResilience;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Metrics;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.dubbo.common.URL;
 import org.apache.dubbo.common.constants.CommonConstants;
 import org.apache.dubbo.common.extension.Activate;
-import org.apache.dubbo.common.utils.StringUtils;
 import org.apache.dubbo.remoting.RemotingException;
-import org.apache.dubbo.rpc.AppResponse;
-import org.apache.dubbo.rpc.AsyncRpcResult;
 import org.apache.dubbo.rpc.Invocation;
 import org.apache.dubbo.rpc.InvokeMode;
 import org.apache.dubbo.rpc.Invoker;
@@ -19,15 +17,12 @@ import org.apache.dubbo.rpc.RpcContextAttachment;
 import org.apache.dubbo.rpc.RpcException;
 import org.apache.dubbo.rpc.StatusRpcException;
 import org.apache.dubbo.rpc.TimeoutCountDown;
-import org.apache.dubbo.rpc.cluster.ClusterInvoker;
-import org.apache.dubbo.rpc.cluster.directory.AbstractDirectory;
 import org.apache.dubbo.rpc.cluster.filter.ClusterFilter;
 import org.apache.dubbo.rpc.support.RpcUtils;
 import org.springframework.util.backoff.BackOffExecution;
 
+import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.CancellationException;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
@@ -43,16 +38,19 @@ import java.util.concurrent.TimeUnit;
  *     <li>超时、业务异常与其它失败一律不重试（见 {@link DubboFailureClassifier}）。</li>
  * </ul>
  *
- * <p>失败有两种来法：从调用里抛出的 {@link RpcException}，以及 Triple 请求发出后放在结果里带回的失败（见 {@link #failureIn}）。
- * 两种都按同一张分类表判定；不再重试时，抛出的照原样抛出，结果里带回的交回原结果。</p>
+ * <p>失败有两种来法：从调用里抛出的 {@link RpcException}，以及 Triple 请求发出后放在结果里带回的失败（见
+ * {@link DubboCalls#failureIn}）。两种都按同一张分类表判定；不再重试时，抛出的照原样抛出，结果里带回的交回原结果。</p>
  *
  * <p>每次尝试前把调用上下文附件的 {@code retries} 设为 0（{@code FailoverClusterInvoker#calculateInvokeTimes} 读后即删），
  * Dubbo 自己只试一次；同时放入这次调用的超时倒计时（{@code TimeoutCountDown}），下层按剩余时间设超时。上游请求带来了倒计时就沿用它，
  * 与 {@code RpcUtils#calculateTimeout} 的取值顺序一致。退避用 {@link DubboRetryPolicy#startBackOff()}，剩余时间不够一次退避就放弃，
  * 不睡到截止时间，与 Spring Framework 7 {@code RetryTemplate} 的超时判断一致。</p>
  *
- * <p>排在调用端集群过滤器链的最内层：consumercontext、灰度路由、指标、monitor、future 等过滤器把整个重试过程当成一次调用，
- * 与 Dubbo 自带失败转移在集群调用端内部循环的位置一致；每次重试都重新走目录、路由与负载均衡。异步调用原样下传。</p>
+ * <p>排在调用端集群过滤器链的内层：consumercontext、灰度路由、指标、monitor、future 等过滤器与调用方并发上限
+ * （{@link CallerLimitClusterFilter}）把整个重试过程当成一次调用，与 Dubbo 自带失败转移在集群调用端内部循环的位置一致；每次重试都重新走
+ * 目录、路由与负载均衡。之内只有熔断（{@link CircuitBreakerClusterFilter}）：它按每次尝试记结果，打开时这次尝试立刻以“过载”失败，
+ * 这里不再重试。整个调用等满了自己超时的一半以上仍没发出去（一直连不上、没有可用的连接），这里给熔断记一次失败：每次尝试都没发出、
+ * 熔断不计，提供方整个不可达却要靠这一次才算得上。异步调用原样下传。</p>
  *
  * <p>可观测：重试、重试后成功与放弃各计一个计数器（仿 Envoy 的 {@code upstream_rq_retry}、{@code _success}、
  * {@code _overflow}、{@code _limit_exceeded}），注册在 Micrometer 全局注册表上；重试后成功记 INFO，放弃记 WARN，每次重试记 DEBUG。
@@ -84,21 +82,25 @@ public class ConsumerRetryClusterFilter implements ClusterFilter {
 
     private static final int MAX_DECLARATIONS_LOGGED = 4096;
 
-    private static final String TRIPLE_PROTOCOL = "tri";
-
-    /**
-     * Triple 调用端在方法与引用都没配超时时自己用的缺省超时，见 {@code TripleInvoker#invokeUnary}。
-     */
-    private static final long TRIPLE_DEFAULT_TIMEOUT_MILLIS = 3000;
-
     private final ConcurrentMap<String, DubboRetryBudget> budgets = new ConcurrentHashMap<>();
 
     private final Set<String> declarationsLogged = ConcurrentHashMap.newKeySet();
 
+    private volatile FleetResilience fleetResilience = FleetResilience.disabled();
+
     /**
-     * 由 Dubbo 扩展加载器创建，每个应用模型一个实例，预算随实例走。
+     * 由 Dubbo 扩展加载器创建，每个模块一个实例，预算随实例走。
      */
     public ConsumerRetryClusterFilter() {
+    }
+
+    /**
+     * Dubbo 按名字从 Spring 注入（bean {@code fleetResilience}）；不在 Spring 里时不注入，按 {@code off} 处理。
+     *
+     * @param fleetResilience 熔断与并发计数
+     */
+    public void setFleetResilience(FleetResilience fleetResilience) {
+        this.fleetResilience = Objects.requireNonNull(fleetResilience, "fleetResilience");
     }
 
     @Override
@@ -108,7 +110,8 @@ public class ConsumerRetryClusterFilter implements ClusterFilter {
             return invoker.invoke(invocation);
         }
         Call call = new Call(url.getServiceInterface(), RpcUtils.getMethodName(invocation), System.nanoTime());
-        TimeoutCountDown deadline = deadline(invoker, url, invocation);
+        long ownTimeoutMillis = DubboCalls.ownTimeoutMillis(invoker, invocation);
+        TimeoutCountDown deadline = deadline(ownTimeoutMillis);
         DubboRetryBudget budget = budgets.computeIfAbsent(url.getApplication() + "/" + url.getServiceKey(),
                 key -> new DubboRetryBudget(DubboRetryPolicy.BUDGET_MAX_TOKENS, DubboRetryPolicy.BUDGET_TOKEN_RATIO));
         BackOffExecution backOff = DubboRetryPolicy.startBackOff();
@@ -121,12 +124,12 @@ public class ConsumerRetryClusterFilter implements ClusterFilter {
             attachments.setObjectAttachment(CommonConstants.TIME_COUNTDOWN_KEY, deadline);
             call.attempts++;
             // 尝试前先看一次：目录复查可能恰在“没有可用提供方”抛出与下面判类之间把提供方放回，只看事后会误判为无提供方。
-            boolean recheckPendingBefore = awaitingRecheck(invoker);
+            boolean recheckPendingBefore = DubboCalls.awaitingRecheck(invoker);
             RpcException failure;
             Result failedResult = null;
             try {
                 Result result = invoker.invoke(invocation);
-                RpcException returned = failureIn(result);
+                RpcException returned = DubboCalls.failureIn(result);
                 if (returned == null) {
                     // 业务异常随结果返回、不是 RpcException，与成功一样原样交回，并计为一次成功。
                     noteDeclaration(call, invocation);
@@ -144,7 +147,7 @@ public class ConsumerRetryClusterFilter implements ClusterFilter {
             noteDeclaration(call, invocation);
             DubboFailureCategory category = DubboFailureClassifier.classify(failure,
                     Boolean.TRUE.equals(invocation.get(UnprocessedRequestFilter.NOT_SENT)),
-                    recheckPendingBefore || awaitingRecheck(invoker));
+                    recheckPendingBefore || DubboCalls.awaitingRecheck(invoker));
             call.noteFailure(category, failure);
             String giveUpReason = null;
             if (category == DubboFailureCategory.SENT_TRANSIENT) {
@@ -180,33 +183,14 @@ public class ConsumerRetryClusterFilter implements ClusterFilter {
             }
             if (giveUpReason != null) {
                 gaveUp(call, giveUpReason);
+                if ("deadline".equals(giveUpReason) && category == DubboFailureCategory.UNPROCESSED
+                        && call.elapsedMillis() * 2 >= ownTimeoutMillis) {
+                    fleetResilience.recordUnsentCall(call.service, DubboCalls.lane(invocation));
+                }
                 return giveBack(failure, failedResult);
             }
             count(RETRIES_METRIC, call, "layer", category == DubboFailureCategory.UNPROCESSED ? "unprocessed" : "sent");
         }
-    }
-
-    /**
-     * 取出同步调用结果里带回的框架失败。
-     *
-     * <p>Triple 请求发出后的失败（对端复位为 CANCELLED、服务端返回非 OK 状态）不从调用里抛出：
-     * {@code UnaryClientCallListener} 把状态异常写进结果，调用端 {@code RpcExceptionFilter} 在结果监听里重抛，
-     * 结果的 future 于是以异常结束，要到代理层取值时才抛。这里在同步调用返回后先取一次。</p>
-     *
-     * @param result 一次尝试的结果
-     * @return 结果里的 {@link RpcException}；成功或业务异常（不是 {@link RpcException}）返回 {@code null}
-     */
-    private static RpcException failureIn(Result result) {
-        if (result instanceof AsyncRpcResult async && async.getResponseFuture().isCompletedExceptionally()) {
-            // 直接取 future 的原因，不经 AsyncRpcResult#getAppResponse：那里会为同一次失败再记一条 ERROR。
-            CompletableFuture<AppResponse> future = async.getResponseFuture();
-            Throwable cause = future.isCancelled() ? new CancellationException("结果已被取消") : future.exceptionNow();
-            return cause instanceof RpcException failure ? failure : new RpcException(cause);
-        }
-        if (!result.hasException()) {
-            return null;
-        }
-        return result.getException() instanceof RpcException failure ? failure : null;
     }
 
     /**
@@ -220,55 +204,19 @@ public class ConsumerRetryClusterFilter implements ClusterFilter {
     }
 
     /**
-     * 这次调用的截止倒计时：引用自己的超时，与上游请求带来的倒计时（ConsumerContextFilter 已放进客户端附件）取较小的一个。
+     * 这次调用的截止倒计时：引用自己的超时（{@link DubboCalls#ownTimeoutMillis}），与上游请求带来的倒计时（ConsumerContextFilter
+     * 已放进客户端附件）取较小的一个。
      *
      * <p>倒计时放进客户端附件后，Dubbo 按剩余时间设每次尝试的超时，并以 {@code _TO} 附件把剩余时间发给提供方；提供方处理时再调下游，
      * 默认受这段剩余时间约束（Dubbo 的超时倒计时，同 gRPC 的截止时间传递），可在下游引用上用方法参数
      * {@code enable-timeout-countdown=false} 关掉。</p>
      */
-    private static TimeoutCountDown deadline(Invoker<?> invoker, URL url, Invocation invocation) {
-        RpcContextAttachment attachments = RpcContext.getClientAttachment();
-        String method = RpcUtils.getMethodName(invocation);
-        long own = timeoutConfigured(url, method, attachments, invocation)
-                ? RpcUtils.getTimeout(url, method, attachments, invocation, CommonConstants.DEFAULT_TIMEOUT)
-                : defaultTimeout(invoker);
-        if (attachments.getObjectAttachment(CommonConstants.TIME_COUNTDOWN_KEY) instanceof TimeoutCountDown upstream
-                && upstream.timeRemaining(TimeUnit.MILLISECONDS) <= own) {
-            return upstream;
+    private static TimeoutCountDown deadline(long ownTimeoutMillis) {
+        Object upstream = RpcContext.getClientAttachment().getObjectAttachment(CommonConstants.TIME_COUNTDOWN_KEY);
+        if (upstream instanceof TimeoutCountDown countdown && countdown.timeRemaining(TimeUnit.MILLISECONDS) <= ownTimeoutMillis) {
+            return countdown;
         }
-        return TimeoutCountDown.newCountDown(own, TimeUnit.MILLISECONDS);
-    }
-
-    /**
-     * @return 调用上下文附件、调用对象附件或 URL（方法级或服务级）里配了超时时为真，取值顺序同 {@code RpcUtils#getTimeout}
-     */
-    private static boolean timeoutConfigured(URL url, String method, RpcContextAttachment attachments, Invocation invocation) {
-        return attachments.getObjectAttachment(CommonConstants.TIMEOUT_KEY) != null
-                || invocation.getObjectAttachment(CommonConstants.TIMEOUT_KEY) != null
-                || StringUtils.isNotEmpty(url.getMethodParameter(method, CommonConstants.TIMEOUT_KEY));
-    }
-
-    /**
-     * 方法与引用都没配超时时的缺省：Triple 调用端自己按 3000 毫秒（{@code TripleInvoker#invokeUnary}），其余协议按 Dubbo 的通用缺省。
-     */
-    private static long defaultTimeout(Invoker<?> invoker) {
-        if (invoker instanceof ClusterInvoker<?> cluster) {
-            for (Invoker<?> provider : cluster.getDirectory().getAllInvokers()) {
-                if (TRIPLE_PROTOCOL.equals(provider.getUrl().getProtocol())) {
-                    return TRIPLE_DEFAULT_TIMEOUT_MILLIS;
-                }
-            }
-        }
-        return CommonConstants.DEFAULT_TIMEOUT;
-    }
-
-    /**
-     * @return 目录里有提供方正暂时被移出可用列表、等待复查时为真（{@code AbstractDirectory#addInvalidateInvoker}）
-     */
-    private static boolean awaitingRecheck(Invoker<?> invoker) {
-        return invoker instanceof ClusterInvoker<?> cluster
-                && cluster.getDirectory() instanceof AbstractDirectory<?> directory
-                && !directory.getInvokersToReconnect().isEmpty();
+        return TimeoutCountDown.newCountDown(ownTimeoutMillis, TimeUnit.MILLISECONDS);
     }
 
     /**

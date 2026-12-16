@@ -7,6 +7,7 @@ import org.apache.dubbo.common.constants.CommonConstants;
 import org.apache.dubbo.rpc.Invoker;
 import org.apache.dubbo.rpc.RpcContext;
 import org.apache.dubbo.rpc.RpcException;
+import org.apache.dubbo.rpc.RpcInvocation;
 import org.apache.dubbo.rpc.TimeoutCountDown;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.FrameworkModel;
@@ -111,6 +112,23 @@ class ConsumerRetryClusterFilterDeadlineTest {
 
         assertThat(provider.countdownsSeen()).singleElement()
                 .satisfies(remaining -> assertThat(remaining).isBetween(1L, 1000L));
+    }
+
+    /**
+     * 这个调用自己的超时：不看上游剩多少；第一次算出后就记住——Triple 调用端每次尝试都把剩余时间写回调用对象的 {@code timeout}
+     * 附件，第二次尝试再按附件算会得到上一次剩下的时间。
+     */
+    @Test
+    void theOwnTimeoutIsTheReferencesAndStaysPutForTheWholeCall() {
+        Invoker<Service> cluster = cluster(consumer("timeout", "1000"), new FakeProvider(provider(31001)));
+        RpcInvocation invocation = RetryFixtures.invocation("read");
+        RpcContext.getClientAttachment().setObjectAttachment(
+                CommonConstants.TIME_COUNTDOWN_KEY, TimeoutCountDown.newCountDown(200, TimeUnit.MILLISECONDS));
+
+        assertThat(DubboCalls.ownTimeoutMillis(cluster, invocation)).isEqualTo(1000);
+        invocation.setAttachment(CommonConstants.TIMEOUT_KEY, "100");
+        assertThat(DubboCalls.ownTimeoutMillis(cluster, invocation)).isEqualTo(1000);
+        assertThat(DubboCalls.ownTimeoutMillis(cluster, RetryFixtures.invocation("read"))).as("新的调用重新算").isEqualTo(1000);
     }
 
     @Test

@@ -77,6 +77,7 @@ final class DubboFailureClassifier {
             return switch (status.getStatus().code) {
                 case DEADLINE_EXCEEDED -> DubboFailureCategory.TIMEOUT;
                 case UNAVAILABLE, CANCELLED -> DubboFailureCategory.SENT_TRANSIENT;
+                case RESOURCE_EXHAUSTED -> DubboFailureCategory.OVERLOADED;
                 default -> DubboFailureCategory.OTHER;
             };
         }
