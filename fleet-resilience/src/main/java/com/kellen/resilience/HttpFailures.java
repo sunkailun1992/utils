@@ -4,6 +4,7 @@ import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLPeerUnverifiedException;
 import java.io.EOFException;
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.net.ConnectException;
 import java.net.NoRouteToHostException;
 import java.net.SocketException;
@@ -11,6 +12,7 @@ import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
 import java.net.http.HttpConnectTimeoutException;
 import java.net.http.HttpTimeoutException;
+import java.nio.channels.ClosedByInterruptException;
 import java.nio.channels.ClosedChannelException;
 import java.security.cert.CertificateException;
 import java.util.Optional;
@@ -20,12 +22,14 @@ import java.util.function.Predicate;
 
 /**
  * 内部 HTTP 调用的结果怎么记入熔断（设计稿“什么算失败”）：对方答了不算失败；没等到回答、断开、连不上、对方说过载算失败；
- * 自己这边拒绝、证书或身份不符、对方的 TLS 告警不计。
+ * 自己这边拒绝、调用方取消、证书或身份不符、对方的 TLS 告警不计。
  *
  * <p>出错时按下面的规则依次判断，先命中的为准；每条规则都查异常自己和整条原因链。Netty 与 reactor-netty 的类按全限定名比对，
  * 本模块不依赖它们。</p>
  * <ol>
  *     <li>{@link CallRejectedException}、连接池排队超时或排队已满：不计；</li>
+ *     <li>调用方自己的线程被中断：{@link InterruptedException}、{@link ClosedByInterruptException}、不是读超时的
+ *         {@link InterruptedIOException}，不计（JDK 客户端把中断包成 {@link IOException}，不能当成断开）；</li>
  *     <li>{@link CertificateException}、{@link SSLPeerUnverifiedException}：不计；</li>
  *     <li>{@link ConnectException}、{@link HttpConnectTimeoutException}、{@link UnknownHostException}、
  *         {@link NoRouteToHostException}：{@code connect}；</li>
@@ -77,6 +81,9 @@ public final class HttpFailures {
         if (anyInChain(failure, t -> t instanceof CallRejectedException || isA(t, LOCAL_POOL_REJECTIONS))) {
             return Optional.empty();
         }
+        if (anyInChain(failure, HttpFailures::interruptedCaller)) {
+            return Optional.empty();
+        }
         if (anyInChain(failure, t -> t instanceof CertificateException || t instanceof SSLPeerUnverifiedException)) {
             return Optional.empty();
         }
@@ -98,6 +105,12 @@ public final class HttpFailures {
             return Optional.of("disconnected");
         }
         return Optional.empty();
+    }
+
+    /** 调用方自己的线程被中断；{@link SocketTimeoutException} 也是 {@link InterruptedIOException}，但它是读超时。 */
+    private static boolean interruptedCaller(Throwable failure) {
+        return failure instanceof InterruptedException || failure instanceof ClosedByInterruptException
+                || failure instanceof InterruptedIOException && !(failure instanceof SocketTimeoutException);
     }
 
     private static boolean closedUnderneath(Throwable cause) {

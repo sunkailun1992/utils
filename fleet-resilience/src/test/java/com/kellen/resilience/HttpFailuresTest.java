@@ -17,6 +17,7 @@ import javax.net.ssl.SSLHandshakeException;
 import javax.net.ssl.SSLPeerUnverifiedException;
 import java.io.EOFException;
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.lang.reflect.Method;
 import java.net.ConnectException;
 import java.net.NoRouteToHostException;
@@ -25,6 +26,7 @@ import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
 import java.net.http.HttpConnectTimeoutException;
 import java.net.http.HttpTimeoutException;
+import java.nio.channels.ClosedByInterruptException;
 import java.nio.channels.ClosedChannelException;
 import java.security.cert.CertificateExpiredException;
 import java.time.Duration;
@@ -66,6 +68,11 @@ class HttpFailuresTest {
                         Duration.ZERO)), null),
                 arguments(new PoolAcquireTimeoutException(Duration.ofSeconds(1)), null),
                 arguments(new RuntimeException(new PoolAcquirePendingLimitException(1)), null),
+                // 调用方自己的线程被中断（调用方取消）：不计。JDK 客户端把中断包成 I/O 异常，RestClient 再包一层。
+                arguments(new IOException("Request was interrupted", new InterruptedException()), null),
+                arguments(new RuntimeException(new IOException("Request was interrupted", new InterruptedException())), null),
+                arguments(new ClosedByInterruptException(), null),
+                arguments(new InterruptedIOException("interrupted"), null),
                 // 对方证书或身份不符：不计，即使外面包的是 I/O 异常。
                 arguments(new SSLHandshakeException("handshake", new CertificateExpiredException("expired")), null),
                 arguments(new IOException(new SSLPeerUnverifiedException("peer")), null),

@@ -32,14 +32,14 @@ config 与 discovery 共用 custom.nacos-ip/custom.namespace。Dubbo、Nacos AI 
 |---|---|---|---|---|
 | `fleet.resilience.mode` | `DEFAULT_GROUP/traffic-governance.yaml` | off | observe | 不用重启 |
 | `fleet.resilience.breaker.window-type`、`window-size`、`minimum-calls`、`failure-rate`、`open-duration` | 同上 | count、10、5、50、10s | 同左 | 不用重启 |
-| `fleet.resilience.max-concurrent-calls`（调用方，每个目标、每个泳道） | 同上 | 50 | 50 | 不用重启 |
+| `fleet.resilience.max-concurrent-calls`（调用方，每个目标、每个泳道；Dubbo 与内部 HTTP 的 `restClient`） | 同上 | 50 | 50 | 不用重启 |
 | `fleet.resilience.max-concurrent-requests`（Dubbo 提供方，每个进程） | 同上 | 32 | 32 | 不用重启 |
 | `fleet.resilience.targets."[目标]".*`（个别目标另设，写法同全局） | 同上 | 无 | `{}` | 不用重启 |
 | `fleet.http.internal.connect-timeout` | 各服务（模板未写） | 2s | — | 重启 |
 | `fleet.http.internal.read-timeout`（`restClient` 没给时限时的总时限） | 各服务（模板未写） | 5s | — | 重启 |
 | `fleet.http.internal.response-header-timeout`（`webClient` 等响应头） | 各服务（模板未写） | 8s | — | 重启 |
 | `fleet.http.internal.body-gap-timeout`（`webClient` 正文两段数据之间） | 各服务（模板未写） | 45s | — | 重启 |
-| `fleet.http.internal.max-connections`（`webClient` 每个目标的连接数） | 各服务（模板未写） | 50 | — | 重启 |
+| `fleet.http.internal.max-connections`（`webClient` 对目标每个实例的连接数，也就是它的并发上限） | 各服务（模板未写） | 50 | — | 重启 |
 | `fleet.http.internal.acquire-timeout`（`webClient` 等空闲连接） | 各服务（模板未写） | 1s | — | 重启 |
 | `fleet.security.oauth2.jwk-set.connect-timeout`、`read-timeout`（取 Keycloak 元数据与公钥；读是整次请求的时限） | 各服务（模板未写） | 2s、5s | — | 重启 |
 | `fleet.security.identity.openbao.transit.connect-timeout`、`read-timeout`（OpenBao 签名会话，user 用） | user（模板未写） | 1s、2s | — | 重启 |

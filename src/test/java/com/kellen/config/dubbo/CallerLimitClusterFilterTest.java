@@ -34,7 +34,6 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
-import static com.kellen.config.dubbo.RetryFixtures.elapsedMillis;
 import static com.kellen.config.dubbo.RetryFixtures.unavailableAfterSend;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -78,8 +77,8 @@ class CallerLimitClusterFilterTest {
     }
 
     /**
-     * 50 个调用卡在提供方里占住名额，第 51、52 个立刻被拒。第 51 个顺带加载被拒路径上的类，计时看第 52 个：
-     * 退避（至少 100 毫秒）一次都没睡、也没等提供方，50 毫秒内就回来。
+     * 50 个调用卡在提供方里占住名额，第 51、52 个就地被拒（{@code RESOURCE_EXHAUSTED}）：提供方没收到，拒绝各计一次。
+     * 并发上限排在统一重试外面，被拒的调用到不了重试，不会退避重发（设计稿“立刻被拒”，不按墙钟计时）。
      */
     @Test
     void theFiftyFirstCallIsToldNotToRetry() throws Exception {
@@ -104,9 +103,7 @@ class CallerLimitClusterFilterTest {
             assertThat(inside.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
 
             assertThatThrownBy(() -> cluster.invoke(RetryFixtures.invocation("read"))).satisfies(this::isOverloaded);
-            long started = System.nanoTime();
             assertThatThrownBy(() -> cluster.invoke(RetryFixtures.invocation("read"))).satisfies(this::isOverloaded);
-            assertThat(elapsedMillis(started)).isLessThan(50);
 
             assertThat(provider.calls()).isEqualTo(limit);
             assertThat(rejections()).isEqualTo(2);

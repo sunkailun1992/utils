@@ -14,7 +14,8 @@ import java.time.Duration;
  * @param responseHeaderTimeout {@code WebClient} 过了熔断以后最多等多久收到响应头（排队取连接、建连接都算在内），超时算目标的失败；
  *                              默认 8 秒
  * @param bodyGapTimeout        {@code WebClient} 收到响应头以后，最多多久没收到正文数据（第一段也算）就结束，不计入熔断；默认 45 秒
- * @param maxConnections        {@code WebClient} 对每个目标服务最多开多少条连接，也就是它的并发上限；默认 50
+ * @param maxConnections        {@code WebClient} 对目标服务每个实例最多开多少条连接（连接池按实例地址分），也就是它的并发上限；
+ *                              不用 {@code fleet.resilience.max-concurrent-calls}；默认 50
  * @param acquireTimeout        {@code WebClient} 连接都占着时最多排队等多久，等不到就拒绝，不计入熔断；默认 1 秒
  */
 @ConfigurationProperties("fleet.http.internal")

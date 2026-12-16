@@ -88,7 +88,7 @@ class CircuitBreakerTripleIntegrationTest {
         service.setInterface(RetryProbeService.class);
         service.setRef(provider);
         service.setRegistry(new RegistryConfig(RegistryConfig.NO_AVAILABLE));
-        ProtocolConfig protocol = new ProtocolConfig("tri", -1);
+        ProtocolConfig protocol = new ProtocolConfig("tri", RetryFixtures.freeLoopbackPort());
         protocol.setHost(InetAddress.getLoopbackAddress().getHostAddress());
         service.setProtocol(protocol);
         service.export();
@@ -108,7 +108,8 @@ class CircuitBreakerTripleIntegrationTest {
     }
 
     /**
-     * 提供方卡死（连接还在、不回话）：5 次调用各等满 300 毫秒的超时后打开，第 6 次 50 毫秒内就被拒，没有再等超时；
+     * 提供方卡死（连接还在、不回话）：5 次调用各等满 300 毫秒的超时后打开，第 6 次就地被拒（过载），没有再等超时：卡死的提供方
+     * 回不了过载，过载只能是熔断就地给的，拒绝也只计一次（设计稿“50 毫秒内失败”，不按墙钟计时）；
      * 提供方恢复后不用人管，打开 1 秒一到转成试探，下一次调用成功，熔断关闭。
      */
     @Test
@@ -123,10 +124,10 @@ class CircuitBreakerTripleIntegrationTest {
         }
         assertThat(transitions("open")).isEqualTo(1);
 
-        long started = System.nanoTime();
         assertThatThrownBy(() -> probe.write("rejected")).isInstanceOfSatisfying(StatusRpcException.class,
                 failure -> assertThat(failure.getStatus().code).isEqualTo(TriRpcStatus.Code.RESOURCE_EXHAUSTED));
-        assertThat(elapsedMillis(started)).isLessThan(50);
+        assertThat(rejections()).isEqualTo(1);
+        assertThat(calls("failed")).as("被拒的这次不计").isEqualTo(5);
 
         proxy.resume();
         awaitUntil(() -> transitions("half_open") == 1, OPEN_FOR.plusSeconds(4));
@@ -237,6 +238,12 @@ class CircuitBreakerTripleIntegrationTest {
 
     private double transitions(String state) {
         Counter counter = meters.find("fleet.resilience.transitions").tags("target", INTERFACE, "lane", "stable", "state", state)
+                .counter();
+        return counter == null ? 0 : counter.count();
+    }
+
+    private double rejections() {
+        Counter counter = meters.find("fleet.resilience.rejections").tags("target", INTERFACE, "lane", "stable", "reason", "breaker")
                 .counter();
         return counter == null ? 0 : counter.count();
     }

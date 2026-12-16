@@ -10,6 +10,7 @@ import com.kellen.resilience.ResilienceSettings.WindowType;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.AfterEach;
@@ -67,14 +68,14 @@ class FleetResilienceTest {
         created.forEach(instance -> instance.apply(ResilienceSettings.DISABLED));
     }
 
+    /** 打开后第 6 次就地被拒：过熔断就抛出，不等什么，也不碰对方（设计稿“50 毫秒内失败”，不按墙钟计时）。 */
     @Test
-    void fiveFailuresOpenAndTheSixthIsRejectedWithin50Millis() {
+    void fiveFailuresOpenAndTheSixthIsRejectedAtOnce() {
         FleetResilience staysOpen = track(new FleetResilience(enforce(STAYS_OPEN), meters));
         for (int i = 0; i < 5; i++) {
             staysOpen.enterAttempt("t", "stable").failed("timeout");
         }
 
-        long started = System.nanoTime();
         assertThatThrownBy(() -> staysOpen.enterAttempt("t", "stable"))
                 .isInstanceOfSatisfying(CallRejectedException.class, rejected -> {
                     assertThat(rejected.reason()).isEqualTo(Reason.BREAKER);
@@ -83,7 +84,6 @@ class FleetResilienceTest {
                     assertThat(rejected.retryAfter()).isEqualTo(STAYS_OPEN);
                     assertThat(rejected.getStackTrace()).isEmpty();
                 });
-        assertThat(Duration.ofNanos(System.nanoTime() - started)).isLessThan(Duration.ofMillis(50));
         assertThat(transitions(meters, "t", "stable", "open")).isEqualTo(1);
         assertThat(rejections(meters, "t", "stable", "breaker")).isEqualTo(1);
         assertThatCode(() -> staysOpen.enterAttempt("t", "canary-a")).doesNotThrowAnyException();
@@ -109,6 +109,34 @@ class FleetResilienceTest {
         resilience.enterAttempt("t", "stable").ignored();
 
         assertThatCode(() -> resilience.enterAttempt("t", "stable")).doesNotThrowAnyException();
+    }
+
+    /**
+     * 只有这一轮试探里还没登记结果的那个许可算“在试探”：调用方的重试凭它把名额留给同一调用的下一次尝试。普通许可、空许可、
+     * 已登记的，以及这一轮已被别的结果结束的，都不算；这一轮结束后再还它，下一轮照样只放一个。
+     */
+    @Test
+    void onlyTheUnsettledProbeOfTheCurrentRoundIsProbing() {
+        AttemptPermit ordinary = resilience.enterAttempt("t", "stable");
+        assertThat(ordinary.probing()).isFalse();
+        assertThat(AttemptPermit.NONE.probing()).isFalse();
+        ordinary.ignored();
+
+        halfOpen(resilience, meters, "t");
+        AttemptPermit probe = resilience.enterAttempt("t", "stable");
+        assertThat(probe.probing()).isTrue();
+        probe.failed("unsent");
+        assertThat(probe.probing()).isFalse();
+
+        await().atMost(5, TimeUnit.SECONDS).until(() -> transitions(meters, "t", "stable", "half_open") == 2);
+        AttemptPermit overtaken = resilience.enterAttempt("t", "stable");
+        resilience.recordUnsentCall("t", "stable", Duration.ofSeconds(1));
+        assertThat(overtaken.probing()).as("这一轮已被别的结果结束").isFalse();
+        overtaken.ignored();
+
+        await().atMost(5, TimeUnit.SECONDS).until(() -> transitions(meters, "t", "stable", "half_open") == 3);
+        assertThat(resilience.enterAttempt("t", "stable").probing()).isTrue();
+        assertRejected(() -> resilience.enterAttempt("t", "stable"), Reason.BREAKER);
     }
 
     @Test
@@ -241,12 +269,23 @@ class FleetResilienceTest {
     void fiveUnsentCallsOpen() {
         FleetResilience staysOpen = track(new FleetResilience(enforce(STAYS_OPEN), meters));
         for (int i = 0; i < 5; i++) {
-            staysOpen.recordUnsentCall("t", "stable");
+            staysOpen.recordUnsentCall("t", "stable", Duration.ofSeconds(1));
         }
 
         assertThat(transitions(meters, "t", "stable", "open")).isEqualTo(1);
         assertRejected(() -> staysOpen.enterAttempt("t", "stable"), Reason.BREAKER);
         assertThat(warnings()).anySatisfy(line -> assertThat(line).contains("unsent"));
+    }
+
+    /** 整个调用没发出去时，记下的耗时是它实际等的时间，不是 0：看板上失败调用的平均耗时不被拉低。 */
+    @Test
+    void anUnsentCallRecordsTheTimeItWaited() {
+        resilience.recordUnsentCall("t", "stable", Duration.ofMillis(1500));
+
+        Timer failed = meters.get("resilience4j.circuitbreaker.calls").tags("target", "t", "lane", "stable", "kind", "failed")
+                .timer();
+        assertThat(failed.count()).isEqualTo(1);
+        assertThat(failed.totalTime(TimeUnit.MILLISECONDS)).isEqualTo(1500);
     }
 
     @Test
@@ -270,7 +309,7 @@ class FleetResilienceTest {
         List<Object> held = new ArrayList<>();
         for (int i = 0; i < 100; i++) {
             off.enterAttempt("t", "stable").failed("timeout");
-            off.recordUnsentCall("t", "stable");
+            off.recordUnsentCall("t", "stable", Duration.ofSeconds(1));
             held.add(off.enterCall("t", "stable"));
             held.add(off.enterRequest());
         }

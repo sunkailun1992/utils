@@ -75,7 +75,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
  *   只看到响应头为止：没按时收到响应头、连接断开或连不上、对方回 429/502/503/504 算失败，其余状态码（含 500）算对方答了；负载均衡选不到
  *   实例、证书或身份不符、连接池排队超时、调用方取消不计（{@link HttpFailures}）。流式应答开始以后再中断，不计。</li>
  *   <li>并发上限：{@link #restClient} 每个目标、每个泳道同时在途的调用数（{@code fleet.resilience.max-concurrent-calls}），过熔断之前占名额，
- *   应答关掉才归还；{@link #webClient} 用连接池，每个目标最多 {@link FleetInternalHttpProperties#maxConnections()} 条连接，排队超过
+ *   应答关掉才归还；{@link #webClient} 用连接池，目标的每个实例最多 {@link FleetInternalHttpProperties#maxConnections()} 条连接，排队超过
  *   {@link FleetInternalHttpProperties#acquireTimeout()} 就拒绝。流式应答一直占着连接，信号量只能管到响应头，所以流式客户端不用信号量。</li>
  *   <li>熔断打开、并发已满时请求不发出，按 I/O 失败抛出，原因是 {@link CallRejectedIOException}：{@code RestClient} 包成
  *   {@code ResourceAccessException}，{@code WebClient} 包成 {@link WebClientRequestException}。</li>
@@ -497,8 +497,8 @@ public class FleetInternalHttp implements AutoCloseable {
     }
 
     /**
-     * 只在类路径上有 reactor-netty 时才加载（引用了它的类型）。每个目标服务一个连接池：最多 {@code max-connections} 条连接，
-     * 排队超过 {@code acquire-timeout} 就拒绝；TLS 用 {@link FleetTlsContexts#nettyClient}。
+     * 只在类路径上有 reactor-netty 时才加载（引用了它的类型）。每个目标服务一个连接池，里面按实例地址各一个池：每个实例最多
+     * {@code max-connections} 条连接，排队超过 {@code acquire-timeout} 就拒绝；TLS 用 {@link FleetTlsContexts#nettyClient}。
      */
     private static final class NettyConnectors {
 

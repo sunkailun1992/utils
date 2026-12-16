@@ -40,7 +40,8 @@ fleet:
       failure-rate: 50
       # 打开多久后自动转成试探，带单位（如 10s），100 毫秒到 10 分钟；试探只放一个请求，成功就关闭。
       open-duration: 10s
-    # 调用方对每个目标、每个泳道同时进行的调用上限（每个进程），1–10000；enforce 档超出的立刻拒绝。
+    # 调用方对每个目标、每个泳道同时进行的调用上限（每个进程），1–10000；enforce 档超出的立刻拒绝。管 Dubbo 调用与内部 HTTP 的 restClient；
+    # 内部 HTTP 的 webClient 不用它，由连接池限制（各服务的 fleet.http.internal.max-connections，目标每个实例 50 条）。
     max-concurrent-calls: 50
     # Dubbo 提供方每个进程同时处理的请求上限，1–10000；enforce 档超出的回 RESOURCE_EXHAUSTED。
     max-concurrent-requests: 32

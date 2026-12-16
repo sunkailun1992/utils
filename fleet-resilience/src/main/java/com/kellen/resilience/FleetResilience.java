@@ -245,15 +245,18 @@ public final class FleetResilience {
     }
 
     /**
-     * 整个调用等满了仍没发出去（一直连不上、没有可用的连接）：没拿过许可，也记一次失败，类别 {@code unsent}。
+     * 整个调用等满了仍没发出去（一直连不上、没有可用的连接），手里又没有留着的试探许可：也记一次失败，类别 {@code unsent}。
+     * 留着试探许可的，用它登记（{@link AttemptPermit#failed}），不调这里。
      *
      * @param target Dubbo 接口全名
      * @param lane   {@code stable} 或灰度标签
+     * @param waited 这个调用一共等了多久，记进调用耗时
      */
-    public void recordUnsentCall(String target, String lane) {
+    public void recordUnsentCall(String target, String lane, Duration waited) {
+        Objects.requireNonNull(waited, "waited");
         Breaker breaker = breaker(new Key(target, lane));
         if (breaker != null) {
-            breaker.failed(UNSENT, 0);
+            breaker.failed(UNSENT, Math.max(0, waited.toNanos()));
         }
     }
 
@@ -462,11 +465,17 @@ public final class FleetResilience {
 
         /**
          * 试探被取消：仍是同一轮试探才把名额还回去。普通调用不还：试探状态下多还一个，就会同时放进两个试探。
+         * 这一轮试探失败打开后，打开状态沿用这一轮的统计对象，这时还名额什么也不做（Resilience4j 打开状态不收名额）。
          */
         void giveBack(CircuitBreaker.Metrics probe) {
             if (circuitBreaker.getMetrics() == probe) {
                 circuitBreaker.releasePermission();
             }
+        }
+
+        /** 仍在试探，而且还是拿到这个名额的那一轮：每一轮试探 Resilience4j 都新建统计对象。 */
+        boolean probingIn(CircuitBreaker.Metrics probe) {
+            return circuitBreaker.getState() == State.HALF_OPEN && circuitBreaker.getMetrics() == probe;
         }
 
         void retire() {
@@ -565,6 +574,11 @@ public final class FleetResilience {
             if (done.compareAndSet(false, true) && probe != null) {
                 breaker.giveBack(probe);
             }
+        }
+
+        @Override
+        public boolean probing() {
+            return probe != null && !done.get() && breaker.probingIn(probe);
         }
 
         private long elapsed() {

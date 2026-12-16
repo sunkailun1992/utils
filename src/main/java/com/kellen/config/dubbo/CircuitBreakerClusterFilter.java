@@ -13,7 +13,10 @@ import org.apache.dubbo.rpc.RpcException;
 import org.apache.dubbo.rpc.cluster.filter.ClusterFilter;
 import org.apache.dubbo.rpc.support.RpcUtils;
 
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
 
@@ -29,11 +32,15 @@ import java.util.function.LongSupplier;
  *     <li>失败 {@code timeout}：{@code TIMEOUT}，且这次尝试实际等了自己超时的一半以上。</li>
  *     <li>失败 {@code overloaded}：{@code OVERLOADED}，对方说自己过载。</li>
  *     <li>不计：{@code TIMEOUT} 不到一半（上游给的时间不够、前几次尝试用掉了大半）；{@code UNPROCESSED}、
- *     {@code NO_WAITABLE_PROVIDER}（没发出去、没有可用实例）；本进程拒绝（{@link LocalRejection}）；抛出的不是 {@link RpcException}。</li>
+ *     {@code NO_WAITABLE_PROVIDER}（没发出去、没有可用实例）；本进程拒绝（{@link LocalRejection}）；调用方自己的线程被中断；
+ *     抛出的不是 {@link RpcException}。</li>
  * </ul>
  *
  * <p>“自己的超时”是这个调用自己配的超时（{@link DubboCalls#ownTimeoutMillis}），不是上游剩下的时间：上游只剩一点时间时超时，
  * 是上游的时间用完了，不算对方的失败。整个调用等满了仍没发出去，由统一重试记一次失败（{@link FleetResilience#recordUnsentCall}）。</p>
+ *
+ * <p>试探的名额归整次调用（{@link CallProbe}）：在统一重试之下，不计的试探尝试不还名额，下一次尝试接着用，不再重新过熔断；调用结束时由
+ * 统一重试结算——等满自己超时的一半以上仍没发出去记 {@code unsent} 失败，否则还回名额。试探期间别的调用因此立刻被拒。</p>
  *
  * <p>只管同步调用，异步调用原样下传（判断方法与统一重试相同）。开关与阈值在 {@link FleetResilience}；不在 Spring 里（Dubbo 没注入
  * {@code fleetResilience}）时按 {@code off} 处理，什么也不记、不拒。</p>
@@ -78,35 +85,40 @@ public class CircuitBreakerClusterFilter implements ClusterFilter {
         }
         LocalRejection.clear(invocation);
         long ownTimeoutMillis = DubboCalls.ownTimeoutMillis(invoker, invocation);
-        AttemptPermit permit;
-        try {
-            permit = fleetResilience.enterAttempt(invoker.getUrl().getServiceInterface(), DubboCalls.lane(invocation));
-        } catch (CallRejectedException rejected) {
-            throw DubboCalls.overloaded(rejected.getMessage());
+        CallProbe callProbe = CallProbe.of(invocation);
+        AttemptPermit permit = callProbe == null ? null : callProbe.take();
+        if (permit == null) {
+            try {
+                permit = fleetResilience.enterAttempt(invoker.getUrl().getServiceInterface(), DubboCalls.lane(invocation));
+            } catch (CallRejectedException rejected) {
+                throw DubboCalls.overloaded(rejected.getMessage());
+            }
         }
         LongSupplier clock = nanoTime;
         long started = clock.getAsLong();
         try {
             Result result = invoker.invoke(invocation);
-            record(permit, invocation, DubboCalls.failureIn(result), clock.getAsLong() - started, ownTimeoutMillis);
+            record(permit, callProbe, invocation, DubboCalls.failureIn(result), clock.getAsLong() - started, ownTimeoutMillis);
             return result;
         } catch (RpcException failure) {
-            record(permit, invocation, failure, clock.getAsLong() - started, ownTimeoutMillis);
+            record(permit, callProbe, invocation, failure, clock.getAsLong() - started, ownTimeoutMillis);
             throw failure;
         } finally {
-            // 前面已登记的不受影响（许可只认第一次）；抛出的不是 RpcException 时走到这里，不计。
-            permit.ignored();
+            // 前面已登记的不受影响（许可只认第一次）；抛出的不是 RpcException 时走到这里，不计。留给下一次尝试的试探许可不动。
+            if (callProbe == null || !callProbe.keeps(permit)) {
+                permit.ignored();
+            }
         }
     }
 
-    private static void record(AttemptPermit permit, Invocation invocation, RpcException failure, long elapsedNanos,
-                               long ownTimeoutMillis) {
+    private static void record(AttemptPermit permit, CallProbe callProbe, Invocation invocation, RpcException failure,
+                               long elapsedNanos, long ownTimeoutMillis) {
         if (failure == null) {
             permit.succeeded();
             return;
         }
-        if (LocalRejection.isMarked(invocation)) {
-            permit.ignored();
+        if (LocalRejection.isMarked(invocation) || interruptedCaller(failure)) {
+            notCounted(permit, callProbe);
             return;
         }
         DubboFailureCategory category = DubboFailureClassifier.classify(failure, UnprocessedRequestFilter.isMarkedNotSent(invocation),
@@ -118,11 +130,39 @@ public class CircuitBreakerClusterFilter implements ClusterFilter {
                 if (TimeUnit.NANOSECONDS.toMillis(elapsedNanos) * 2 >= ownTimeoutMillis) {
                     permit.failed("timeout");
                 } else {
-                    permit.ignored();
+                    notCounted(permit, callProbe);
                 }
             }
             case OTHER -> permit.succeeded();
-            case UNPROCESSED, NO_WAITABLE_PROVIDER -> permit.ignored();
+            case UNPROCESSED, NO_WAITABLE_PROVIDER -> notCounted(permit, callProbe);
+        }
+    }
+
+    /**
+     * 调用方自己的线程被中断（停机、上层取消）：Dubbo 等结果时被中断，补回中断标记后抛出以 {@link InterruptedException} 为原因的
+     * {@link RpcException}。对方转回来的异常也可能带着它，所以还要本线程确实处于中断状态。
+     */
+    private static boolean interruptedCaller(RpcException failure) {
+        if (!Thread.currentThread().isInterrupted()) {
+            return false;
+        }
+        Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Throwable current = failure; current != null && seen.add(current); current = current.getCause()) {
+            if (current instanceof InterruptedException) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 不计：在统一重试之下、正在试探的许可留给同一调用的下一次尝试（调用结束时由统一重试结算），其余就地不计。
+     */
+    private static void notCounted(AttemptPermit permit, CallProbe callProbe) {
+        if (callProbe != null) {
+            callProbe.keepOrIgnore(permit);
+        } else {
+            permit.ignored();
         }
     }
 }

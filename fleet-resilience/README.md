@@ -32,12 +32,15 @@ dependencies {
 | 方法 | 做什么 |
 | --- | --- |
 | `enterCall(目标, 泳道)` | 占一个调用方并发名额，返回 `ConcurrencyPermit`，调用结束时 `close()`（关两次只还一次） |
-| `enterAttempt(目标, 泳道)` | 过熔断，返回 `AttemptPermit`；每次尝试（含重试）各拿一个，结束时登记 `succeeded()`、`failed(类别)` 或 `ignored()`，只认第一次 |
+| `enterAttempt(目标, 泳道)` | 过熔断，返回 `AttemptPermit`；每次尝试（含重试）各拿一个，结束时登记 `succeeded()`、`failed(类别)` 或 `ignored()`，只认第一次。`probing()` 为真表示它是这一轮试探唯一的名额、还没登记 |
+| `recordUnsentCall(目标, 泳道, 等了多久)` | 整个调用等满了仍没发出去时记一次 `unsent` 失败，耗时记它等了多久；手上还留着试探名额时改用那个名额的 `failed("unsent")` |
 | `enterRequest()` | 占一个提供方并发名额 |
 | `requireNotOpen(目标, 泳道)` | 只在熔断打开时拒绝，试探状态放行、不占试探名额（网关的长接口用） |
 | `HttpFailures.countsAsFailure(状态码)`、`HttpFailures.category(异常)` | 内部 HTTP 的结果怎么记，见下节 |
 
 拒绝时抛 `CallRejectedException`（不带堆栈，消息只有原因、目标和泳道）：`reason()` 是 `BREAKER`、`CALLER_LIMIT` 或 `PROVIDER_LIMIT`，`retryAfter()` 在熔断打开时是打开时长，其余是 0。目标是 Dubbo 接口全名或 HTTP 服务名；泳道是 `stable` 或灰度标签（Dubbo 取灰度过滤器写的 `dubbo.tag`，内部 HTTP 取灰度过滤器定下的标签）。
+
+调用方自己会重试的，试探名额归整个调用：试探的那次尝试没发出去（不计）时不还名额，留给同一调用的下一次尝试，调用结束时再登记，等满了仍没发出去记 `failed("unsent")`，否则 `ignored()`。不然试探期间别的调用会轮流拿走名额、各自重试。名额的 `probing()` 变成假（这一轮已被别的结果结束）时还掉它，下一次尝试重新过熔断。utils 的 Dubbo 统一重试这样做；引用关掉统一重试时，每次尝试照旧各过一次熔断。
 
 ## 开关与配置
 
@@ -53,7 +56,7 @@ fleet:
       minimum-calls: 5             # 窗口里至少这么多次才判断，1–1000，按次数时不大于 window-size
       failure-rate: 50             # 百分比，大于 0、不大于 100
       open-duration: 10s           # 打开多久后放一个试探请求，100 毫秒到 10 分钟
-    max-concurrent-calls: 50       # 调用方，每个目标、每个泳道，1–10000
+    max-concurrent-calls: 50       # 调用方，每个目标、每个泳道，1–10000；Dubbo 与内部 HTTP 的 restClient
     max-concurrent-requests: 32    # Dubbo 提供方，每个进程，1–10000
     targets: {}                    # 个别目标另设，写法同全局；接口全名带点，键写成 "[全名]"
 ```
@@ -78,9 +81,9 @@ fleet:
 | 答了（含业务异常、鉴权或校验失败） | 返回值、业务异常、对方的拒绝 | 429、502、503、504 以外的状态码（含 500） | 成功 |
 | 没按时答 | 超时，且这次尝试实际等了自己超时的一半以上 | `webClient` 8 秒没收到响应头，`restClient` 收到响应头之前超过总时限 | 失败 `timeout` |
 | 发出后断开 | `UNAVAILABLE`、`CANCELLED`、远程异常 | 连接中断 | 失败 `disconnected` |
-| 连不上 | 整个调用等满了仍没发出去（记一次） | 连接被拒、连接超时、找不到主机 | 失败 `unsent` / `connect` |
+| 连不上 | 整个调用等满了仍没发出去（记一次，耗时是它等了多久） | 连接被拒、连接超时、找不到主机 | 失败 `unsent` / `connect` |
 | 对方说过载或不可用 | `RESOURCE_EXHAUSTED` | 429、502、503、504 | 失败 `overloaded` |
-| 不计 | 超时不到自己超时的一半（上游时间用完了）、没发出去的单次尝试、没有可用实例、本进程拒绝 | 选不到实例、证书或身份不符、连接池排队超时、调用方取消、流式正文开始以后中断 | 不计 |
+| 不计 | 超时不到自己超时的一半（上游时间用完了）、没发出去的单次尝试、没有可用实例、本进程拒绝、调用方线程被中断 | 选不到实例、证书或身份不符、连接池排队超时、调用方取消或线程被中断、流式正文开始以后中断 | 不计 |
 
 内部 HTTP 按整个服务计，不分接口；Dubbo 按接口计。熔断不用 Resilience4j 的“慢调用”判定：有的调用本来就要好几分钟，成功再慢也不算失败。试探最长 150 秒，到点没有结果就重新打开。熔断状态不进健康检查：依赖坏了，不该把自己也摘掉。
 
@@ -93,7 +96,7 @@ fleet:
 | `fleet_resilience_transitions_total` | `target`、`lane`、`mode`、`state` | 熔断状态变化：`open`、`half_open`、`closed`；`observe` 档达到阈值记 `would_open` |
 | `fleet_resilience_rejections_total` | `target`、`lane`、`mode`、`reason` | 拒绝次数，`reason` 是 `breaker`、`caller_limit`、`provider_limit`；提供方那一行 `target="provider"`、`lane="all"` |
 | `fleet_resilience_requests_active` | — | 提供方这个进程正在处理的请求数 |
-| `resilience4j_circuitbreaker_calls_seconds_{count,sum}` | `name`、`target`、`lane`、`kind` | Resilience4j 自带：每次尝试的次数与耗时，`kind` 是 `successful`、`failed`、`ignored` |
+| `resilience4j_circuitbreaker_calls_seconds_{count,sum}` | `name`、`target`、`lane`、`kind` | Resilience4j 自带：记进熔断的每次尝试的次数与耗时（整个调用没发出去时记一次，耗时是它等了多久），`kind` 是 `successful` 或 `failed`；另有一条 `ignored` 恒为 0：不计的尝试直接还掉名额，不登记 |
 | `resilience4j_circuitbreaker_state` | `name`、`target`、`lane`、`state` | 当前状态，值为 1 的那一行是当前状态 |
 
 熔断名是 `<目标>@<泳道>`。计数器在目标第一次用到时、每次换配置后都先以 0 登记，告警才算得出第一次的增量。看板 `fleet.json` 的“服务间调用”一行（调用量、平均耗时、失败率、熔断状态与拒绝）和三条告警（`FleetCircuitBreakerOpened`、`FleetProviderConcurrencyLimited`、`FleetGatewayRedisUnavailable`）见 [观测配置](../ops/github-dev/observability/README.md)。
@@ -121,6 +124,7 @@ fleet:
 - 依赖一直卡住时，每个打开时长会有一个试探请求等满一次超时。
 - 提供方停十几秒以上、期间又有 5 个以上调用，熔断会打开；它回来以后，最多再等一个打开时长才恢复。Dubbo 3.3.7 Triple 断线后重连被拒，下一次要等约 60 秒（实测），这期间的调用等满超时后各记一次 `unsent`。
 - 内部 HTTP 按服务计：同一服务一个接口卡住，另一个也会被断开最多一个打开时长。
-- `webClient` 只在类路径上有 reactor-netty 时用连接池；只有 JDK 连接器的服务没有连接数上限，流式调用的并发不受限，其余照旧。
-- 过载状态的异常里有 `TriRpcStatus`，utils 2.5.0 才把它登记进 Dubbo 序列化白名单（`security/serialize.allowlist`）。2.4.0 及更早的服务收到它解不出来，所以全部服务升到 2.5.0 之前不切 `enforce`（上线顺序本来就是先 `observe`）。
+- `webClient` 用连接池限并发，不用 `max-concurrent-calls`：连接池按目标的实例地址分，每个实例最多 50 条（`fleet.http.internal.max-connections`），不分泳道（灰度实例本来就是另外的地址）。只在类路径上有 reactor-netty 时用连接池；只有 JDK 连接器的服务没有连接数上限，流式调用的并发不受限，其余照旧。
+- 过载状态的异常里有 `TriRpcStatus`，utils 2.5.0 才把它登记进 Dubbo 序列化白名单（`security/serialize.allowlist`）。2.4.0 及更早的服务收到它解不出来，所以全部服务升到 2.5.0 之前不切 `enforce`（上线顺序本来就是先 `observe`）。有服务要退回 2.4.0 时也一样：先把 `mode` 改回 `observe` 或 `off`，再退版本。
+- 过载状态原样穿过一跳（上一跳不重试）。提供方方法里再调 Dubbo、把下游回的过载原样转出去时，上一跳的熔断把它记成这个提供方过载，按接口计，同一接口别的方法也一起被拒。现在没有提供方方法再调 Dubbo，碰不到。
 - 并发上限按估算定，没有压测。看到提供方拒绝的告警时，先查是不是上限定低了。
