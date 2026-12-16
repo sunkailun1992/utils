@@ -1,0 +1,6 @@
+# Dubbo 序列化白名单（按类名前缀匹配），随 utils 发布：提供方序列化、调用方反序列化都要登记。
+# Dubbo 3.3.7 的默认白名单收了 org.apache.dubbo.rpc.StatusRpcException，没收它的字段类型 TriRpcStatus（连同内部枚举 Code）。
+# Triple 用 Java 接口时，提供方抛出的异常会整个序列化给调用方；熔断打开、调用方并发已满、提供方并发已满时抛的
+# RESOURCE_EXHAUSTED 状态异常缺这一行就序列化失败，调用方只看到 UNKNOWN，Dubbo 3.3.7 还可能断开整条连接，
+# 连上其他正在进行的调用一起失败。
+org.apache.dubbo.rpc.TriRpcStatus
