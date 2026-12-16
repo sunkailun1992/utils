@@ -16,9 +16,11 @@ import org.apache.rocketmq.client.consumer.store.ReadOffsetType;
 import org.apache.rocketmq.client.impl.MQAdminImpl;
 import org.apache.rocketmq.client.impl.consumer.ProcessQueue;
 import org.apache.rocketmq.client.impl.consumer.RebalanceImpl;
+import org.apache.rocketmq.client.impl.factory.MQClientInstance;
 import org.apache.rocketmq.client.producer.DefaultMQProducer;
 import org.apache.rocketmq.common.message.Message;
 import org.apache.rocketmq.common.message.MessageQueue;
+import org.apache.rocketmq.remoting.protocol.body.ConsumerConnection;
 import org.apache.rocketmq.remoting.protocol.heartbeat.SubscriptionData;
 import org.apache.rocketmq.spring.annotation.ConsumeMode;
 import org.apache.rocketmq.spring.annotation.RocketMQMessageListener;
@@ -73,6 +75,9 @@ class RocketMqIT {
     /** broker 收下延时消息后先存进这个系统主题，到点再转投原主题（RocketMQ 5.5 的 {@code TimerMessageStore.TIMER_TOPIC}）。 */
     private static final String TIMER_TOPIC = "rmq_sys_wheel_timer";
 
+    /** 等 broker 认到消费者当前订阅版本的上限：两次定时心跳（客户端缺省 30 秒一次）再留 5 秒。 */
+    private static final Duration SUBSCRIPTION_CATCH_UP = Duration.ofSeconds(65);
+
     /** 本次运行的标记（新加坡时间，到毫秒）。 */
     private static final String RUN = DateTimeFormatter.ofPattern("yyyyMMddHHmmssSSS")
             .format(LocalDateTime.now(ZoneId.of("Asia/Singapore")));
@@ -92,7 +97,7 @@ class RocketMqIT {
                     "fleet.mq.test.orderly-topic=" + ORDERLY_TOPIC);
 
     /**
-     * 用例开始前先建好两个主题，并等 namesrv 查得到路由：消费者启动时要先拿到主题的队列，{@link #awaitAssigned} 才等得到。
+     * 用例开始前先建好两个主题，并等 namesrv 查得到路由：消费者启动时要先拿到主题的队列，{@link #awaitReady} 才等得到。
      * broker 开着自动建主题，第一条消息就会建出主题；这条消息不在任何用例的断言里。
      */
     @BeforeAll
@@ -124,7 +129,7 @@ class RocketMqIT {
         runner.withPropertyValues(producerGroup("ctx"), consumerGroup("ctx"))
                 .withBean(TopicListener.class)
                 .run(context -> {
-                    awaitAssigned(context, TOPIC);
+                    awaitReady(context, TOPIC);
                     String id = RUN + "-ctx";
                     TenantContextHolder.setTenantId("tenant-live");
                     UserContextHolder.set(new SecurityUser("user-live", "live", "tenant-live", List.of()));
@@ -152,8 +157,8 @@ class RocketMqIT {
                         .run(canary -> {
                             assertThat(canary.getBean(DefaultRocketMQListenerContainer.class).getConsumerGroup())
                                     .isEqualTo(groupName("lane") + "-canary-kellen-local");
-                            awaitAssigned(stable, TOPIC);
-                            awaitAssigned(canary, TOPIC);
+                            awaitReady(stable, TOPIC);
+                            awaitReady(canary, TOPIC);
                             TopicListener stableListener = stable.getBean(TopicListener.class);
                             TopicListener canaryListener = canary.getBean(TopicListener.class);
                             String canaryId = RUN + "-lane-canary";
@@ -176,7 +181,7 @@ class RocketMqIT {
         runner.withPropertyValues(producerGroup("delay"), consumerGroup("delay"))
                 .withBean(TopicListener.class)
                 .run(context -> {
-                    awaitAssigned(context, TOPIC);
+                    awaitReady(context, TOPIC);
                     String id = RUN + "-delay";
                     long sentAt = System.nanoTime();
                     context.getBean(MqTemplate.class).send(TOPIC, id, MqSendOptions.none().withDelay(Duration.ofSeconds(5)));
@@ -195,7 +200,7 @@ class RocketMqIT {
         runner.withPropertyValues(producerGroup("orderly"), consumerGroup("orderly"))
                 .withBean(OrderlyListener.class)
                 .run(context -> {
-                    awaitAssigned(context, ORDERLY_TOPIC);
+                    awaitReady(context, ORDERLY_TOPIC);
                     List<String> sent = IntStream.range(0, 20).mapToObj(i -> RUN + "-orderly-" + i).toList();
                     MqTemplate template = context.getBean(MqTemplate.class);
                     for (String id : sent) {
@@ -230,15 +235,42 @@ class RocketMqIT {
         return "rocketmq.producer.group=utils-it-" + RUN + "-producer-" + name;
     }
 
-    /** 等消费者完成负载均衡、拿到主题的全部队列：此后发出的消息一定在它的起始位点之后。 */
-    private static void awaitAssigned(ApplicationContext context, String topic) {
-        RebalanceImpl rebalance = context.getBean(DefaultRocketMQListenerContainer.class)
-                .getConsumer().getDefaultMQPushConsumerImpl().getRebalanceImpl();
+    /**
+     * 等消费者就绪：负载均衡分到了主题的全部队列（此后发出的消息一定在它的起始位点之后），而且 broker 认到了它当前的订阅版本。
+     *
+     * <p>RocketMQ 5.5.1 客户端分到的队列一变，就把订阅版本换成当前时刻，再用 tryLock 发一次心跳；锁正被别的心跳占着时，这次心跳
+     * 直接放弃（{@code MQClientInstance#sendHeartbeatToAllBrokerWithLockV2}）。broker 手里还是旧版本时，带新版本的拉取一律回
+     * “订阅不是最新”，客户端隔几秒重拉，等下一次定时心跳（缺省 30 秒一次）才恢复，这期间一条也收不到。所以发消息前先等 broker
+     * 认到当前版本，等了多久打成“实测”行；超过两次定时心跳还没认到，按缺陷失败。</p>
+     */
+    private static void awaitReady(ApplicationContext context, String topic) {
+        DefaultMQPushConsumer consumer = context.getBean(DefaultRocketMQListenerContainer.class).getConsumer();
+        RebalanceImpl rebalance = consumer.getDefaultMQPushConsumerImpl().getRebalanceImpl();
         await().atMost(Duration.ofSeconds(30)).until(() -> {
             Set<MessageQueue> queues = rebalance.getTopicSubscribeInfoTable().get(topic);
             long assigned = rebalance.getProcessQueueTable().keySet().stream().filter(q -> topic.equals(q.getTopic())).count();
             return queues != null && !queues.isEmpty() && assigned == queues.size();
         });
+        long started = System.nanoTime();
+        await().atMost(SUBSCRIPTION_CATCH_UP).ignoreExceptions()
+                .until(() -> brokerSubVersion(consumer, topic) >= clientSubVersion(rebalance, topic));
+        System.out.println("实测 RocketMqIT 消费组 " + consumer.getConsumerGroup().substring(groupName("").length())
+                + " 分到队列后，broker 认到当前订阅版本等了 " + Duration.ofNanos(System.nanoTime() - started).toMillis() + " 毫秒");
+    }
+
+    /** 消费者自己当前的订阅版本；没有这个主题的订阅时是 -1。 */
+    private static long clientSubVersion(RebalanceImpl rebalance, String topic) {
+        SubscriptionData subscription = rebalance.getSubscriptionInner().get(topic);
+        return subscription == null ? -1 : subscription.getSubVersion();
+    }
+
+    /** broker 上登记的这个消费组对主题的订阅版本（来自消费者最近一次送到的心跳）；没有登记时是 -1。 */
+    private static long brokerSubVersion(DefaultMQPushConsumer consumer, String topic) throws Exception {
+        MQClientInstance client = consumer.getDefaultMQPushConsumerImpl().getmQClientFactory();
+        ConsumerConnection connection = client.getMQClientAPIImpl()
+                .getConsumerConnectionList(client.findBrokerAddrByTopic(topic), consumer.getConsumerGroup(), 3_000);
+        SubscriptionData subscription = connection.getSubscriptionTable().get(topic);
+        return subscription == null ? -1 : subscription.getSubVersion();
     }
 
     /**
@@ -256,7 +288,7 @@ class RocketMqIT {
     }
 
     /**
-     * 等不到消息时的诊断：本次运行已收到哪些、订阅表达式、各队列 broker 上的最大位点与本地消费位点、处理队列的状态、
+     * 等不到消息时的诊断：本次运行已收到哪些、订阅表达式、消费者与 broker 各自的订阅版本、各队列 broker 上的最大位点与本地消费位点、处理队列的状态、
      * 定时主题的最大位点和 broker 定时消息的进度。据此分得清是 broker 没投到主题（定时进度落后、主题位点没涨），
      * 还是消息已在主题里而消费者没取走。每一项单独取，取不到就写下原因，诊断本身不掩盖原来的失败。
      */
@@ -269,6 +301,7 @@ class RocketMqIT {
         MQAdminImpl admin = consumer.getDefaultMQPushConsumerImpl().getmQClientFactory().getMQAdminImpl();
         SubscriptionData subscription = rebalance.getSubscriptionInner().get(TOPIC);
         lines.add("订阅 " + (subscription == null ? "无" : subscription.getExpressionType() + " " + subscription.getSubString()));
+        lines.add("订阅版本：消费者 " + clientSubVersion(rebalance, TOPIC) + "，broker " + attempt(() -> brokerSubVersion(consumer, TOPIC)));
         List<MessageQueue> queues = rebalance.getTopicSubscribeInfoTable().getOrDefault(TOPIC, Set.of()).stream()
                 .sorted(Comparator.comparingInt(MessageQueue::getQueueId)).toList();
         long now = System.currentTimeMillis();
