@@ -108,11 +108,19 @@ publishing {
     }
 }
 
-// 发布合同验收用实际生成的 POM 与运行时类路径（照 fleet-observability 的同名任务）：网关引入本模块时，
-// 不能因此多带 Servlet、Reactor、Netty、Dubbo、Redis 或 JDBC。
+// 发布合同验收用实际生成的 POM、jar 与运行时类路径（照 fleet-observability 的同名任务）：网关引入本模块时，
+// 不能因此多带 Servlet、Reactor、Netty、Dubbo、Redis 或 JDBC；jar 里要有自动配置的登记，网关不经 utils 也能拿到 Bean。
+def resilienceJar = tasks.named('jar').flatMap { it.archiveFile }
 tasks.register('verifyLightweightPublication') {
     dependsOn 'generatePomFileForMavenJavaPublication', 'jar'
     doLast {
+        def imports = 'META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports'
+        new java.util.zip.ZipFile(resilienceJar.get().asFile).withCloseable { zip ->
+            def entry = zip.getEntry(imports)
+            assert entry != null : "fleet-resilience 的 jar 里没有 ${imports}"
+            def registered = zip.getInputStream(entry).getText('UTF-8').readLines()*.trim()
+            assert registered.contains('com.kellen.resilience.FleetResilienceAutoConfiguration')
+        }
         def pom = new groovy.xml.XmlSlurper(false, false).parse(layout.buildDirectory.file('publications/mavenJava/pom-default.xml').get().asFile)
         assert pom.groupId.text() == 'com' && pom.artifactId.text() == 'fleet-resilience' && pom.version.text() == project.version
         def artifacts = pom.dependencies.dependency.collect { it.artifactId.text() } as Set
