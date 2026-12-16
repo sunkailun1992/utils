@@ -11,7 +11,6 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean
 import org.springframework.cloud.context.environment.EnvironmentChangeEvent;
 import org.springframework.context.ApplicationListener;
 import org.springframework.context.annotation.Bean;
-import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
 
 import java.util.List;
@@ -45,6 +44,20 @@ public class FleetResilienceAutoConfiguration {
     @ConditionalOnMissingBean
     public FleetResilience fleetResilience(Environment environment, ObjectProvider<MeterRegistry> meters) {
         return new FleetResilience(startupSettings(environment), meters.getIfUnique(() -> Metrics.globalRegistry));
+    }
+
+    /**
+     * Spring Cloud 发布配置变更事件时重读；没有 Spring Cloud 时不注册。条件写在方法上而不另起嵌套配置类：消费服务扫描整个
+     * {@code com.kellen} 包，嵌套的 {@code @Configuration} 会被当成普通组件提前加载。
+     *
+     * @param resilience  熔断与并发上限
+     * @param environment 环境
+     * @return 监听器
+     */
+    @Bean
+    @ConditionalOnClass(name = "org.springframework.cloud.context.environment.EnvironmentChangeEvent")
+    ResilienceRefresher fleetResilienceRefresher(FleetResilience resilience, Environment environment) {
+        return new ResilienceRefresher(resilience, environment);
     }
 
     /**
@@ -88,26 +101,6 @@ public class FleetResilienceAutoConfiguration {
         List<String> unknown = ResilienceSettings.unknownKeys(environment);
         if (!unknown.isEmpty()) {
             log.warn("熔断与并发上限的配置里有认不得的键，已忽略：{}", String.join("、", unknown));
-        }
-    }
-
-    /**
-     * 有 Spring Cloud 时才注册重读配置的监听。
-     */
-    @Configuration(proxyBeanMethods = false)
-    @ConditionalOnClass(name = "org.springframework.cloud.context.environment.EnvironmentChangeEvent")
-    static class RefreshConfiguration {
-
-        /**
-         * Spring Cloud 发布配置变更事件时重读。
-         *
-         * @param resilience  熔断与并发上限
-         * @param environment 环境
-         * @return 监听器
-         */
-        @Bean
-        ResilienceRefresher fleetResilienceRefresher(FleetResilience resilience, Environment environment) {
-            return new ResilienceRefresher(resilience, environment);
         }
     }
 
