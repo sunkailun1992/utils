@@ -344,6 +344,13 @@ testing {
                         shouldRunAfter(tlsTest)
                         // 每次都实际起容器跑：不判 UP-TO-DATE，也不从构建缓存回放（回放出来的是上次的报告，计数照样全绿）。
                         outputs.upToDateWhen { false }
+                        // 测试用 System.out 打的实测值（以“实测 ”开头的行，如 Redis 卡住后多久失败）转到构建日志：
+                        // 测试报告只在失败时上传，成功时 CI 日志里也要看得到。其余标准输出照旧只进报告。
+                        onOutput { descriptor, event ->
+                            if (event.message.startsWith('实测 ')) {
+                                logger.lifecycle(event.message.stripTrailing())
+                            }
+                        }
                     }
                 }
             }

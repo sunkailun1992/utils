@@ -34,13 +34,14 @@ Spring 上下文测试用 `@DynamicPropertySource` 接连接信息，不要给�
 | `SharedNacos` | 单机模式，客户端鉴权开，令牌密钥与服务端身份键值随机 | `shared()`：服务地址、gRPC 端口偏移、管理员账号与口令 |
 | `SharedSeata` | Seata TC，镜像自带的 file 模式，不连 Nacos，也不要数据库 | `shared()`：填进 `service.default.grouplist` 的地址 |
 | `SharedRustFs` | RustFS（S3 兼容），网页控制台关 | `shared()`：S3 地址、访问密钥对、区域 |
+| `SharedRedis` | Redis 7.4，口令随机；同一 Docker 网络里前面挡一个 Toxiproxy | `shared()`：主机、直连端口、经代理的端口、口令与代理；在 `proxy()` 上造卡住（`timeout` toxic，回复全丢、连接不断）或断开（`disable()`），每个用例结束调 `heal()` 去掉全部故障 |
 | `SharedKeycloak` | Keycloak（`start-dev`），导入 realm 模板 `github-dev` | `shared()`：签发方，网关、ai、user 管理三个机密客户端的密钥，测试用户；`startTls(证书, 私钥)`：另起一个走 HTTPS 的，用完 `close()` |
 
 Keycloak 的 realm 模板在类路径 `/fleet-test-support/keycloak/github-dev-realm.json`，与 `ops/github-dev/keycloak/terraform` 一致（`RealmTemplateTest` 逐项核对 user 管理客户端）。三个客户端密钥与测试口令写成 `${REALM_…}` 占位符，导入时由环境变量填入本次现生成的值；不建 master 域的引导管理员。
 
 ## 镜像目录
 
-`TestImages` 列出用到的全部镜像，每个都写版本加多架构清单摘要（linux/amd64 与 linux/arm64）：`imageName()` 给 Testcontainers 用，`reference()` 是 `仓库:版本@摘要` 的文本。版本与 NAS 上运行的一致；NAS 升级某个中间件时，在同一次改动里改这里的版本与摘要，并重新核对多架构。
+`TestImages` 列出用到的全部镜像，每个都写版本加多架构清单摘要（linux/amd64 与 linux/arm64）：`imageName()` 给 Testcontainers 用，`reference()` 是 `仓库:版本@摘要` 的文本。版本与 NAS 上运行的一致（Toxiproxy 只在测试里用，NAS 上没有）；NAS 升级某个中间件时，在同一次改动里改这里的版本与摘要，并重新核对多架构。
 
 ## 镜像地址改写
 

@@ -26,6 +26,7 @@
 - 单元测试直接读仓库里的文件（如 `ops/` 下的配置）时，在 `test` 任务里用 `inputs.files(...)` 声明：不声明的话，只改那个文件时测试不会重跑。
 - 不再有连 NAS 的环境变量开关，也不需要测试凭据。
 - 涉及网络、并发、超时的容器测试，合入前在分支上用 `workflow_dispatch` 连跑三次，全绿才合（代替本机连续三轮）。
+- 容器测试要留下实测值（例如 `RedisFailureIT` 测的 Redis 卡住后多久失败）时，用 `System.out` 打一行以“实测 ”开头的文字：根项目的 `integrationTest` 只把这类行转到构建日志，CI 成功时也看得到；其余标准输出照旧只进测试报告（报告只在失败时上传）。
 - 涉及外部组件时优先 fake、stub、Testcontainers 或专用测试 profile。OpenBao 用 Testcontainers 起真实实例（`OpenBaoContainerIT`，含 Transit 签名后由 Nimbus 验过的用例），本机没有 Docker 时跳过，CI 里跑。
 - 事务令牌与 Transit（2.2.5 起）在单元测试里不连 OpenBao：签令牌用 utils 测试夹具 `com.kellen.security.txn.test.TestTxnTokens`（P-256 钥在测试运行时生成，按设计的缺省声明签发，`mint` 的回调可改任一声明，`rotate()` 加新版本），Transit 用 fleet-identity 测试夹具 `com.kellen.security.identity.openbao.FakeTransit`。两者都可注入 `Clock`；私钥不提交进仓库。
 - 真实 Triple 加 TLS 的用例与过渡补丁的守护测试标 `@Tag("tls")`，不进 `test`，由 `tlsTest` 单独串行跑：它设 `-Dio.netty.handler.ssl.defaultEndpointVerificationAlgorithm=NONE`（等同过渡补丁 1 在启动早期的设置，这个属性只在 Netty 首次加载时读一次）。`check` 依赖 `tlsTest`，`./gradlew clean build` 会跑；改了 TLS 或 Dubbo 接入相关代码，提交前跑 `./gradlew tlsTest`。子项目 `fleet-identity` 的 `tlsTest` 是单独的 JVM 测试套件（`src/tlsTest`，自带 Tomcat、Netty 与 Actuator，起真实 Web 服务器测服务端 TLS 与换证书）；它的 `test` 类路径不带 Servlet 与 Dubbo（`FleetIdentityClasspathTest` 守住这一点），根项目的 `./gradlew tlsTest` 一并执行两者。HTTP 与 RPC 的启动模式按 JVM 记在 `SecurityStartupModes`（先记先得），起 Spring 应用的测试在起上下文前用 `SecurityStartupModes.resetForTests()` 清掉。

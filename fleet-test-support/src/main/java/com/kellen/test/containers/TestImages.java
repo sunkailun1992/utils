@@ -5,8 +5,9 @@ import org.testcontainers.utility.DockerImageName;
 /**
  * 容器测试用到的中间件镜像，每个都固定到版本与多架构清单摘要（linux/amd64 与 linux/arm64 都有）。
  *
- * <p>版本与 NAS 上运行的一致，摘要于 2026-12-15 用 {@code crane digest} 取得；升级时版本与摘要一起改，
- * 并在同一提交里重新核对多架构。镜像地址经 {@link FleetImageNameSubstitutor} 可改到内网镜像仓库，摘要不变。</p>
+ * <p>版本与 NAS 上运行的一致（Toxiproxy 只在测试里用，NAS 上没有），摘要用 {@code crane digest} 取得：前七个于 2026-12-15，
+ * Redis 与 Toxiproxy 于 2026-12-16 补入。升级时版本与摘要一起改，并在同一提交里重新核对多架构。
+ * 镜像地址经 {@link FleetImageNameSubstitutor} 可改到内网镜像仓库，摘要不变。</p>
  */
 public enum TestImages {
 
@@ -26,7 +27,12 @@ public enum TestImages {
     /** OpenBao 2.7.3。 */
     OPENBAO("openbao/openbao", "2.7.3", "sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9"),
     /** RustFS 1.0.7（S3 兼容对象存储，替换 MinIO）。 */
-    RUSTFS("rustfs/rustfs", "1.0.7", "sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c");
+    RUSTFS("rustfs/rustfs", "1.0.7", "sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c"),
+    /** Redis 7.4.7。 */
+    REDIS("redis", "7.4.7", "sha256:976ab0f0939b78c06d802bcd3bea44c5142ea9a756a57b861e08819817f768c8"),
+    /** Toxiproxy 2.13.0：只在测试里挡在中间件前面造卡住、断开，NAS 上没有。 */
+    TOXIPROXY("ghcr.io/shopify/toxiproxy", "2.13.0",
+            "sha256:5d3dae09bc185dcc5ff6cf43abf6062a4a720aff0c4306a471e773acdcd107aa");
 
     private final String repository;
     private final String version;

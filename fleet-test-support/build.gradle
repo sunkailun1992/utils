@@ -54,6 +54,8 @@ dependencies {
     api 'org.testcontainers:testcontainers'
     api 'org.testcontainers:testcontainers-junit-jupiter'
     api 'org.testcontainers:testcontainers-postgresql'
+    // Toxiproxy 容器与客户端（SharedRedis 在它后面造卡住、断开）。
+    api 'org.testcontainers:testcontainers-toxiproxy'
     // Keycloak 容器（导入测试域、开 HTTPS）。
     api "com.github.dasniko:testcontainers-keycloak:${rootProject.testcontainersKeycloakVersion}"
     // 共享容器与迁移夹具在断言里用到的测试库。
@@ -93,6 +95,8 @@ testing {
                 }
                 implementation 'software.amazon.awssdk:apache5-client'
                 implementation "org.dromara.x-file-storage:x-file-storage-core:${rootProject.xFileStorageVersion}"
+                // Redis：用各服务同一个客户端 Redisson。
+                implementation "org.redisson:redisson:${rootProject.redissonVersion}"
             }
             targets {
                 all {

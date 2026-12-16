@@ -25,6 +25,8 @@ class TestImagesTest {
         assertThat(version(TestImages.KEYCLOAK)).isEqualTo("26.8.2");
         assertThat(version(TestImages.OPENBAO)).isEqualTo("2.7.3");
         assertThat(version(TestImages.RUSTFS)).isEqualTo("1.0.7");
+        assertThat(version(TestImages.REDIS)).isEqualTo("7.4.7");
+        assertThat(version(TestImages.TOXIPROXY)).isEqualTo("2.13.0");
     }
 
     @ParameterizedTest

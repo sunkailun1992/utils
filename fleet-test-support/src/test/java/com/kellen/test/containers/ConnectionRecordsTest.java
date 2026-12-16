@@ -23,5 +23,7 @@ class ConnectionRecordsTest {
                 "fleet_test", secret))
                 .hasToString("PostgresConnection[jdbcUrl=jdbc:postgresql://127.0.0.1:5432/fleet_pg_test_container,"
                         + " username=fleet_test, password=<hidden>]");
+        assertThat(new SharedRedis("127.0.0.1", 6379, 8666, secret, null))
+                .hasToString("SharedRedis[host=127.0.0.1, port=6379, proxiedPort=8666, password=<hidden>]");
     }
 }
