@@ -71,6 +71,8 @@ jobs:
             fleet-identity/build/reports/tests/
             fleet-test-support/build/test-results/
             fleet-test-support/build/reports/tests/
+            fleet-resilience/build/test-results/
+            fleet-resilience/build/reports/tests/
           retention-days: 7
 
       - name: Migration route contract tests

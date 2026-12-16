@@ -1,0 +1,127 @@
+// 服务间熔断与并发上限的核心（服务韧性设计稿“fleet-resilience”）：三档开关、阈值快照、按目标与泳道的熔断、并发计数和指标。
+// 不依赖 Dubbo、Servlet 与 Reactor：utils 以 api 引入它，网关（WebFlux、不依赖 utils）单独引入它，不因此多带运行时依赖。
+plugins {
+    id 'java-library'
+    id 'maven-publish'
+    // 与根项目同一套 BOM 管理依赖版本；插件已由根项目加载，这里不写版本。
+    id 'io.spring.dependency-management'
+}
+
+group = 'com'
+version = '1.0.0'
+description = 'Circuit breakers and concurrency limits between the services of the personal Java fleet: off, observe and enforce modes, per target and lane'
+
+repositories {
+    mavenLocal()
+    mavenCentral()
+    maven { url = 'https://maven.aliyun.com/repository/public' }
+}
+
+java {
+    toolchain { languageVersion = JavaLanguageVersion.of(21) }
+    withSourcesJar()
+    withJavadocJar()
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = 21
+}
+
+tasks.withType(Javadoc).configureEach {
+    options.encoding = 'UTF-8'
+    options.charSet = 'UTF-8'
+    options.docEncoding = 'UTF-8'
+    // 与根项目一致：JavaDoc 报错即构建失败。
+    failOnError = true
+}
+
+// 与根项目一致：不发 Gradle Module Metadata，消费者只读 POM。
+tasks.withType(GenerateModuleMetadata).configureEach {
+    enabled = false
+}
+
+// 版本跟随根项目的 Spring Boot 与 Spring Cloud（Resilience4j 由 Spring Cloud BOM 管理，不另写版本）。
+dependencyManagement {
+    imports {
+        mavenBom "org.springframework.boot:spring-boot-dependencies:${rootProject.springBootVersion}"
+        mavenBom "org.springframework.cloud:spring-cloud-dependencies:${rootProject.springCloudVersion}"
+    }
+}
+
+dependencies {
+    // 熔断器本体：按次数或按时间的滑动窗口、半开试探、手动登记每次调用的结果。
+    api 'io.github.resilience4j:resilience4j-circuitbreaker'
+    // Resilience4j 自带的 Micrometer 指标（每个熔断的调用次数、耗时、失败率、状态）。
+    api 'io.github.resilience4j:resilience4j-micrometer'
+    // 状态变化、拒绝次数与提供方在处理请求数的指标。
+    api 'io.micrometer:micrometer-core'
+    // 自动配置、配置绑定（Binder）与条件注解。
+    api 'org.springframework.boot:spring-boot-autoconfigure'
+    implementation 'org.slf4j:slf4j-api'
+    // Nacos 推送后的 EnvironmentChangeEvent（各服务与网关都有 Spring Cloud；没有时不注册刷新监听）。
+    compileOnly 'org.springframework.cloud:spring-cloud-context'
+
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+    testImplementation 'org.springframework.cloud:spring-cloud-context'
+    // 构造 Netty 与 reactor-netty 的超时、连接池异常，核对出错分类（只在测试类路径，不进发布的 POM）。
+    testImplementation 'io.projectreactor.netty:reactor-netty-http'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+tasks.named('test') {
+    useJUnitPlatform()
+}
+
+publishing {
+    publications {
+        mavenJava(MavenPublication) {
+            from components.java
+            artifactId = 'fleet-resilience'
+            pom { name = 'fleet-resilience'; description = project.description }
+            // 把 BOM 管理出的真实版本写进 POM，消费者不用同一套 BOM 也能解析。
+            versionMapping {
+                usage('java-api') {
+                    fromResolutionOf('runtimeClasspath')
+                }
+                usage('java-runtime') {
+                    fromResolutionResult()
+                }
+            }
+        }
+    }
+    repositories {
+        mavenLocal()
+        def target = providers.gradleProperty('privateMavenUrl').orElse(providers.environmentVariable('PRIVATE_MAVEN_URL'))
+        if (target.isPresent()) {
+            maven {
+                name = 'privateRelease'
+                url = uri(target.get())
+                credentials {
+                    username = providers.gradleProperty('privateMavenUsername')
+                            .orElse(providers.environmentVariable('PRIVATE_MAVEN_USERNAME')).getOrNull()
+                    password = providers.gradleProperty('privateMavenPassword')
+                            .orElse(providers.environmentVariable('PRIVATE_MAVEN_PASSWORD')).getOrNull()
+                }
+            }
+        }
+    }
+}
+
+// 发布合同验收用实际生成的 POM 与运行时类路径（照 fleet-observability 的同名任务）：网关引入本模块时，
+// 不能因此多带 Servlet、Reactor、Netty、Dubbo、Redis 或 JDBC。
+tasks.register('verifyLightweightPublication') {
+    dependsOn 'generatePomFileForMavenJavaPublication', 'jar'
+    doLast {
+        def pom = new groovy.xml.XmlSlurper(false, false).parse(layout.buildDirectory.file('publications/mavenJava/pom-default.xml').get().asFile)
+        assert pom.groupId.text() == 'com' && pom.artifactId.text() == 'fleet-resilience' && pom.version.text() == project.version
+        def artifacts = pom.dependencies.dependency.collect { it.artifactId.text() } as Set
+        assert artifacts == ['resilience4j-circuitbreaker', 'resilience4j-micrometer', 'micrometer-core',
+                             'spring-boot-autoconfigure', 'slf4j-api'] as Set
+        def forbidden = configurations.runtimeClasspath.resolvedConfiguration.resolvedArtifacts.findAll {
+            it.name =~ /(?i)(servlet|reactor|netty|dubbo|redis|jdbc)/
+        }.collect { it.moduleVersion.id.toString() }
+        assert forbidden.empty : "fleet-resilience 的运行时依赖不该有这些：${forbidden}"
+    }
+}
+tasks.named('check') { dependsOn 'verifyLightweightPublication' }

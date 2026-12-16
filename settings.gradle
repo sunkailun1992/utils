@@ -21,3 +21,5 @@ include 'traffic-canary'
 include 'fleet-identity'
 // 容器集成测试的公共支撑：镜像目录、随机凭据、镜像地址改写与共享容器；只进各仓库的测试类路径。
 include 'fleet-test-support'
+// 服务间熔断与并发上限：不依赖 Dubbo、Servlet 与 Reactor，utils 与网关（WebFlux）共用。
+include 'fleet-resilience'

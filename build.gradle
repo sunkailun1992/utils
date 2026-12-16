@@ -184,6 +184,8 @@ dependencies {
     api project(':fleet-observability')
     // 服务身份核心（SPIFFE 身份、OpenBao 签发与续期、动态证书）：不依赖 Dubbo 与 Servlet，网关可以单独引用该子制品。
     api project(':fleet-identity')
+    // 服务间熔断与并发上限（三档开关、阈值快照、指标）：不依赖 Dubbo、Servlet 与 Reactor，网关可以单独引用该子制品。
+    api project(':fleet-resilience')
     // Dubbo：提供 RPC 声明式服务发布、引用和 Triple 协议能力。
     api "org.apache.dubbo:dubbo-spring-boot-starter:${dubboVersion}"
     // Dubbo Nacos Registry：让 Dubbo 服务复用当前 Nacos 3.2.2 注册中心。
@@ -302,6 +304,7 @@ dependencies {
 tasks.named('test') {
     dependsOn ':fleet-observability:test'
     dependsOn ':fleet-identity:test'
+    dependsOn ':fleet-resilience:test'
     // 使用 JUnit Platform，兼容 JUnit 5 测试；打了 tls 标签的测试只在 tlsTest 里跑。
     useJUnitPlatform { excludeTags 'tls' }
     // DashboardMetricContractTest 与 StructuredLogPrivacyTest 直接读这两个文件：声明成输入，只改它们时测试也重跑。
@@ -378,6 +381,7 @@ tasks.named('check') {
     dependsOn ':fleet-observability:check'
     dependsOn ':fleet-identity:check'
     dependsOn ':fleet-test-support:check'
+    dependsOn ':fleet-resilience:check'
     dependsOn tlsTest
     dependsOn testing.suites.integrationTest
 }
@@ -385,6 +389,7 @@ tasks.named('publishToMavenLocal') {
     dependsOn ':fleet-observability:publishToMavenLocal'
     dependsOn ':fleet-identity:publishToMavenLocal'
     dependsOn ':fleet-test-support:publishToMavenLocal'
+    dependsOn ':fleet-resilience:publishToMavenLocal'
 }
 
 // 配置 Maven 发布。
