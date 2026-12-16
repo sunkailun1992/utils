@@ -63,10 +63,34 @@ public class IdentityProperties {
         /** OpenBao 服务器证书里的身份；不填为 {@code spiffe://<信任域>/openbao}。 */
         private String serverIdentity;
 
-        /** 连接超时。 */
+        /** 连接超时；连接池占满时等空闲连接也按它。 */
         private Duration connectTimeout = Duration.ofSeconds(5);
 
         /** 读超时。 */
         private Duration readTimeout = Duration.ofSeconds(10);
+
+        /** Transit 签名会话的超时；领证书和续期用上面两个。 */
+        private final Transit transit = new Transit();
+    }
+
+    /**
+     * Transit 签名会话（user 签事务令牌）的超时，登录和签名都按它。签名在请求链路上：调用方等登录上下文一共 3 秒，
+     * 所以比领证书、续期用的短（服务间熔断设计稿“Redis、数据库、Keycloak 与 OpenBao”）。
+     */
+    @Getter
+    @Setter
+    public static class Transit {
+
+        /** 连接超时；连接池占满时等空闲连接也按它。 */
+        private Duration connectTimeout = Duration.ofSeconds(1);
+
+        /** 读超时：两次读之间最多等多久。 */
+        private Duration readTimeout = Duration.ofSeconds(2);
+
+        /**
+         * 创建带缺省值的超时设置，由 Spring Boot 按前缀绑定。
+         */
+        public Transit() {
+        }
     }
 }

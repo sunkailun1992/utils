@@ -78,7 +78,8 @@ public final class OpenBaoTransit implements TransitOperations, AutoCloseable {
      * 以证书认证登录指定角色，返回 Transit 客户端。会话到期前续期、续不上就重新登录，换证后用新证书重新登录；
      * 构造时先登录一次，失败只记 WARN，第一次签名或读钥时再登录。
      *
-     * @param properties 服务身份配置：OpenBao 地址、证书认证与 Transit 的挂载点、服务器身份、超时
+     * @param properties 服务身份配置：OpenBao 地址、证书认证与 Transit 的挂载点、服务器身份；登录和签名都按 Transit 自己的超时
+     *                   （{@code fleet.security.identity.openbao.transit.*}，缺省连接 1 秒、读 2 秒），不用领证书的那两个
      * @param source     身份来源：登录出示它的当前证书，并订阅换证；信任域取自当前身份
      * @param role       证书认证的角色名，例如 {@code user-tts}
      * @param registry   指标注册表，生产传 {@code Metrics.globalRegistry}（同 {@code IdentityMetrics}）
@@ -90,7 +91,7 @@ public final class OpenBaoTransit implements TransitOperations, AutoCloseable {
         if (openBao.getUri() == null || !"https".equalsIgnoreCase(openBao.getUri().getScheme())) {
             throw new IllegalStateException("fleet.security.identity.openbao.uri 未配置或不是 https：" + openBao.getUri());
         }
-        OpenBaoSettings settings = OpenBaoSettings.from(openBao, source.current().id().trustDomain());
+        OpenBaoSettings settings = OpenBaoSettings.forTransit(openBao, source.current().id().trustDomain());
         ThreadPoolTaskScheduler scheduler = new ThreadPoolTaskScheduler();
         scheduler.setPoolSize(1);
         scheduler.setThreadNamePrefix("fleet-openbao-session-");

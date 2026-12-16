@@ -8,6 +8,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.context.properties.bind.Binder;
+import org.springframework.boot.context.properties.source.MapConfigurationPropertySource;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.core.env.MutablePropertySources;
 import org.springframework.core.env.StandardEnvironment;
@@ -223,6 +224,18 @@ class FleetWorkloadIdentityAutoConfigurationTest {
         assertThat(properties.getOpenbao().getUri()).isEqualTo(URI.create("https://openbao.github-dev.internal:8200"));
         assertThat(properties.getOpenbao().getPkiMount()).isEqualTo("pki");
         assertThat(properties.getOpenbao().getConnectTimeout()).isEqualTo(Duration.ofSeconds(5));
+    }
+
+    /** Transit 签名会话的超时单独绑定：缺省连接 1 秒、读 2 秒，按 {@code openbao.transit.*} 改，不动领证书用的两个。 */
+    @Test
+    void bindsTheTransitTimeoutsSeparately() {
+        IdentityProperties properties = new Binder(new MapConfigurationPropertySource(Map.of(
+                "fleet.security.identity.openbao.transit.read-timeout", "1500ms"))).bind("fleet.security.identity", IdentityProperties.class).get();
+
+        assertThat(properties.getOpenbao().getTransit().getConnectTimeout()).isEqualTo(Duration.ofSeconds(1));
+        assertThat(properties.getOpenbao().getTransit().getReadTimeout()).isEqualTo(Duration.ofMillis(1500));
+        assertThat(properties.getOpenbao().getConnectTimeout()).isEqualTo(Duration.ofSeconds(5));
+        assertThat(properties.getOpenbao().getReadTimeout()).isEqualTo(Duration.ofSeconds(10));
     }
 
     private IdentityFileStore store() throws IOException {

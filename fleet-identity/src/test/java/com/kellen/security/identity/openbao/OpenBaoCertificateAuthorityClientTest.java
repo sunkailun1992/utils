@@ -3,6 +3,7 @@ package com.kellen.security.identity.openbao;
 import com.kellen.security.identity.CertificateAuthorityException;
 import com.kellen.security.identity.CertificateSigningRequests;
 import com.kellen.security.identity.IdentityFileStore;
+import com.kellen.security.identity.IdentityProperties;
 import com.kellen.security.identity.InvalidWorkloadIdentityException;
 import com.kellen.security.identity.SpiffeId;
 import com.kellen.security.identity.TestPki;
@@ -26,9 +27,6 @@ import org.junit.jupiter.api.io.TempDir;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
-import javax.net.ssl.KeyManagerFactory;
-import javax.net.ssl.SSLContext;
-import javax.net.ssl.TrustManagerFactory;
 import java.io.StringReader;
 import java.net.InetAddress;
 import java.net.ServerSocket;
@@ -39,10 +37,8 @@ import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.GeneralSecurityException;
 import java.security.KeyPair;
-import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.security.PublicKey;
-import java.security.cert.Certificate;
 import java.security.cert.CertificateEncodingException;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
@@ -53,6 +49,7 @@ import java.util.Base64;
 import java.util.Collections;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 import static com.kellen.security.identity.CertificateAuthorityException.Reason.LOGIN_DENIED;
 import static com.kellen.security.identity.CertificateAuthorityException.Reason.NO_BOOTSTRAP_CREDENTIAL;
@@ -87,7 +84,7 @@ class OpenBaoCertificateAuthorityClientTest {
     void start() throws Exception {
         store = new IdentityFileStore(root, "github-dev", "user");
         pki.writeBundle(store.bundleFile());
-        server.useHttps(serverContext().getSocketFactory());
+        server.useHttps(FakeOpenBaoTls.serverContext(pki).getSocketFactory());
         server.requestClientAuth();
         server.setDispatcher(openBao);
         server.start(InetAddress.getLoopbackAddress(), 0);
@@ -271,6 +268,29 @@ class OpenBaoCertificateAuthorityClientTest {
         assertThat(openBao.paths()).endsWith("/v1/auth/token/revoke-self");
     }
 
+    /**
+     * Transit 签名单独设了更短的超时（{@code openbao.transit.*}），领证书仍按全局的连接 5 秒、读 10 秒：
+     * 签发接口 600 毫秒才回，比这里给 Transit 的读超时（300 毫秒）长，领证书照样成功。
+     */
+    @Test
+    void issuingKeepsTheGeneralTimeouts() throws Exception {
+        IdentityProperties properties = new IdentityProperties();
+        properties.getOpenbao().setUri(URI.create("https://127.0.0.1:" + server.getPort()));
+        properties.getOpenbao().getTransit().setConnectTimeout(Duration.ofMillis(300));
+        properties.getOpenbao().getTransit().setReadTimeout(Duration.ofMillis(300));
+
+        OpenBaoSettings settings = OpenBaoSettings.from(properties.getOpenbao(), "github-dev");
+        assertThat(settings.connectTimeout()).isEqualTo(Duration.ofSeconds(5));
+        assertThat(settings.readTimeout()).isEqualTo(Duration.ofSeconds(10));
+
+        openBao.signDelay = Duration.ofMillis(600);
+        WorkloadIdentity renewed = new OpenBaoCertificateAuthorityClient(settings, store, USER, "user.github-dev.internal", "user",
+                rootSha256()).renew(identity(pki.issue("user", Duration.ofHours(24))), CertificateSigningRequests.newKeyPair());
+
+        assertThat(renewed.id()).isEqualTo(USER);
+        assertThat(openBao.paths()).containsExactly("/v1/auth/cert/login", "/v1/pki/sign/user", "/v1/auth/token/revoke-self");
+    }
+
     @Test
     void serverWithTheWrongIdentityIsRefused() {
         assertThatThrownBy(() -> client(SpiffeId.parse("spiffe://github-dev/other"))
@@ -320,23 +340,6 @@ class OpenBaoCertificateAuthorityClientTest {
         Files.setPosixFilePermissions(store.appRoleFile(), PosixFilePermissions.fromString("rw-------"));
     }
 
-    private SSLContext serverContext() throws Exception {
-        TestPki.IssuedIdentity openbao = pki.issue("openbao", Duration.ofHours(24));
-        char[] password = "test".toCharArray();
-        KeyStore keys = KeyStore.getInstance("PKCS12");
-        keys.load(null, null);
-        keys.setKeyEntry("openbao", openbao.privateKey(), password, openbao.chain().toArray(Certificate[]::new));
-        KeyManagerFactory keyManagers = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
-        keyManagers.init(keys, password);
-        KeyStore trust = KeyStore.getInstance("PKCS12");
-        trust.load(null, null);
-        trust.setCertificateEntry("root", pki.root());
-        TrustManagerFactory trustManagers = TrustManagerFactory.getInstance("PKIX");
-        trustManagers.init(trust);
-        SSLContext context = SSLContext.getInstance("TLS");
-        context.init(keyManagers.getKeyManagers(), trustManagers.getTrustManagers(), null);
-        return context;
-    }
 
     private static JsonNode json(RecordedRequest request) {
         return JSON.readTree(request.getBody() == null ? "{}" : request.getBody().utf8());
@@ -378,6 +381,9 @@ class OpenBaoCertificateAuthorityClientTest {
         /** 照 OpenBao 的实际行为：证书认证遇到过期证书回 500，原话是 x509 的校验错误。 */
         private volatile boolean certificateRejectedAsServerError;
 
+        /** 签发接口晚多久回响应头。 */
+        private volatile Duration signDelay = Duration.ZERO;
+
         @Override
         public MockResponse dispatch(RecordedRequest request) {
             requests.add(request);
@@ -390,7 +396,8 @@ class OpenBaoCertificateAuthorityClientTest {
                         ? error(500, "failed to verify client's certificate: x509: certificate has expired or is not yet valid")
                         : denyLogin ? error(400, "invalid certificate") : login("t-cert");
                 case "/v1/auth/approle/login" -> denyLogin ? error(400, "invalid role or secret ID") : login("t-approle");
-                case "/v1/pki/sign/user" -> denySign ? error(403, "permission denied") : sign(request);
+                case "/v1/pki/sign/user" -> denySign ? error(403, "permission denied")
+                        : sign(request).newBuilder().headersDelay(signDelay.toMillis(), TimeUnit.MILLISECONDS).build();
                 case "/v1/auth/token/revoke-self" -> new MockResponse.Builder().code(204).build();
                 default -> error(404, "no handler for " + path);
             };

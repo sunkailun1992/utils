@@ -1,6 +1,17 @@
 package com.kellen.security.identity.openbao;
 
+import com.kellen.security.identity.FakeIdentitySource;
+import com.kellen.security.identity.IdentityProperties;
+import com.kellen.security.identity.TestPki;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import mockwebserver3.Dispatcher;
+import mockwebserver3.MockResponse;
+import mockwebserver3.MockWebServer;
+import mockwebserver3.RecordedRequest;
+import mockwebserver3.SocketEffect;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -10,15 +21,20 @@ import org.springframework.vault.support.VaultResponse;
 import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.ResourceAccessException;
 
+import java.net.InetAddress;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.interfaces.ECPublicKey;
 import java.security.spec.ECGenParameterSpec;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Base64;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import static java.nio.charset.StandardCharsets.US_ASCII;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -126,6 +142,118 @@ class OpenBaoTransitTest {
 
         assertThatThrownBy(() -> transit.readKey("other-key"))
                 .isInstanceOf(TransitUnavailableException.class).hasMessageContaining("403");
+    }
+
+    /**
+     * 签名会话单独限时（服务间熔断设计稿“Redis、数据库、Keycloak 与 OpenBao”）：调用方等登录上下文一共 3 秒，签名缺省连接 1 秒、
+     * 读 2 秒，领证书和续期仍按全局的 5 秒、10 秒。经公开入口 {@link OpenBaoTransit#login} 对着模拟 OpenBao 的 HTTPS 服务端，
+     * Transit 的读超时给 300 毫秒、全局的给 10 秒。
+     */
+    @Nested
+    class OwnTimeouts {
+
+        private static final String LOGIN = "/v1/auth/cert/login";
+
+        private static final String SIGN = "/v1/transit/sign/fleet-txn-token";
+
+        private final TestPki pki = TestPki.create("github-dev");
+
+        private final MockWebServer server = new MockWebServer();
+
+        private final StallingOpenBao openBao = new StallingOpenBao();
+
+        @BeforeEach
+        void start() throws Exception {
+            server.useHttps(FakeOpenBaoTls.serverContext(pki).getSocketFactory());
+            server.requestClientAuth();
+            server.setDispatcher(openBao);
+            server.start(InetAddress.getLoopbackAddress(), 0);
+        }
+
+        @AfterEach
+        void stop() {
+            server.close();
+        }
+
+        @Test
+        void signingGivesUpAfterItsOwnReadTimeout() {
+            try (OpenBaoTransit transit = login()) {
+                openBao.signStalls = true;
+
+                assertGivesUpAfterTheTransitReadTimeout(transit);
+                assertThat(openBao.paths()).containsExactly(LOGIN, SIGN);
+            }
+        }
+
+        /**
+         * 没有可用的会话（会话过期被丢掉，或启动时没登录上）时，签名先登录，登录接口停住也按同一个时限放弃。用“启动时登录被拒”
+         * 造出没有会话的状态：两种情况走同一段（Spring Vault 发现没有令牌就先登录），等会话真的过期却要靠续期调度和真实时间。
+         */
+        @Test
+        void aLoginInsideSigningUsesTheSameLimit() {
+            openBao.loginSealed = true;
+            try (OpenBaoTransit transit = login()) {
+                openBao.loginStalls = true;
+
+                assertGivesUpAfterTheTransitReadTimeout(transit);
+                assertThat(openBao.paths()).containsExactly(LOGIN, LOGIN);
+            }
+        }
+
+        private OpenBaoTransit login() {
+            IdentityProperties properties = new IdentityProperties();
+            properties.getOpenbao().setUri(URI.create("https://127.0.0.1:" + server.getPort()));
+            properties.getOpenbao().setReadTimeout(Duration.ofSeconds(10));
+            properties.getOpenbao().getTransit().setReadTimeout(Duration.ofMillis(300));
+            return OpenBaoTransit.login(properties, new FakeIdentitySource(pki, "user"), "user-tts", new SimpleMeterRegistry());
+        }
+
+        private static void assertGivesUpAfterTheTransitReadTimeout(OpenBaoTransit transit) {
+            long started = System.nanoTime();
+            assertThatThrownBy(() -> transit.signJws("fleet-txn-token", 1, "h.p".getBytes(US_ASCII)))
+                    .isInstanceOf(TransitUnavailableException.class);
+            assertThat(Duration.ofNanos(System.nanoTime() - started)).as("等满 Transit 的读超时（300 毫秒）就放弃，不等全局的 10 秒")
+                    .isBetween(Duration.ofMillis(250), Duration.ofSeconds(1));
+        }
+    }
+
+    /** 模拟 OpenBao：证书认证登录（可以回 503 或停住）、Transit 签名（可以停住）、吊销令牌；记下请求的路径。 */
+    private static final class StallingOpenBao extends Dispatcher {
+
+        private final List<String> paths = new CopyOnWriteArrayList<>();
+
+        private volatile boolean loginSealed;
+
+        private volatile boolean loginStalls;
+
+        private volatile boolean signStalls;
+
+        @Override
+        public MockResponse dispatch(RecordedRequest request) {
+            String path = request.getUrl().encodedPath();
+            paths.add(path);
+            return switch (path) {
+                case "/v1/auth/cert/login" -> loginStalls ? stalled() : loginSealed ? json(503, "{\"errors\":[\"Vault is sealed\"]}")
+                        : json(200, "{\"auth\":{\"client_token\":\"t-1\",\"accessor\":\"a-1\",\"policies\":[\"user-tts\"],"
+                        + "\"lease_duration\":900,\"renewable\":true}}");
+                case "/v1/transit/sign/fleet-txn-token" -> signStalls ? stalled()
+                        : json(200, "{\"data\":{\"signature\":\"vault:v1:" + b64url(new byte[64]) + "\",\"key_version\":1}}");
+                case "/v1/auth/token/revoke-self" -> new MockResponse.Builder().code(204).build();
+                default -> json(404, "{\"errors\":[\"no handler for " + path + "\"]}");
+            };
+        }
+
+        List<String> paths() {
+            return List.copyOf(paths);
+        }
+
+        private static MockResponse stalled() {
+            return new MockResponse.Builder().onResponseStart(SocketEffect.Stall.INSTANCE).build();
+        }
+
+        private static MockResponse json(int code, String body) {
+            return new MockResponse.Builder().code(code).addHeader("Content-Type", "application/json").body(body).build();
+        }
     }
 
     private static VaultResponse signature(String signature, int keyVersion) {

@@ -22,14 +22,9 @@ import org.springframework.vault.core.VaultOperations;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
-import javax.net.ssl.KeyManagerFactory;
-import javax.net.ssl.SSLContext;
-import javax.net.ssl.TrustManagerFactory;
 import java.math.BigInteger;
 import java.net.InetAddress;
 import java.net.URI;
-import java.security.KeyStore;
-import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.time.Instant;
@@ -67,7 +62,7 @@ class OpenBaoSessionTest {
 
     @BeforeEach
     void start() throws Exception {
-        server.useHttps(serverContext().getSocketFactory());
+        server.useHttps(FakeOpenBaoTls.serverContext(pki).getSocketFactory());
         server.requestClientAuth();
         server.setDispatcher(openBao);
         server.start(InetAddress.getLoopbackAddress(), 0);
@@ -173,23 +168,6 @@ class OpenBaoSessionTest {
         return new OpenBaoSession(settings, source, "user-tts", scheduler);
     }
 
-    private SSLContext serverContext() throws Exception {
-        TestPki.IssuedIdentity openbao = pki.issue("openbao", Duration.ofHours(24));
-        char[] password = "test".toCharArray();
-        KeyStore keys = KeyStore.getInstance("PKCS12");
-        keys.load(null, null);
-        keys.setKeyEntry("openbao", openbao.privateKey(), password, openbao.chain().toArray(Certificate[]::new));
-        KeyManagerFactory keyManagers = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
-        keyManagers.init(keys, password);
-        KeyStore trust = KeyStore.getInstance("PKCS12");
-        trust.load(null, null);
-        trust.setCertificateEntry("root", pki.root());
-        TrustManagerFactory trustManagers = TrustManagerFactory.getInstance("PKIX");
-        trustManagers.init(trust);
-        SSLContext context = SSLContext.getInstance("TLS");
-        context.init(keyManagers.getKeyManagers(), trustManagers.getTrustManagers(), null);
-        return context;
-    }
 
     private static BigInteger serial(RecordedRequest request) {
         return ((X509Certificate) request.getHandshake().peerCertificates().get(0)).getSerialNumber();

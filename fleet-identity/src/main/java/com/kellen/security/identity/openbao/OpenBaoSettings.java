@@ -28,9 +28,25 @@ public record OpenBaoSettings(URI uri, String pkiMount, String certAuthMount, St
      * @return 连接参数
      */
     public static OpenBaoSettings from(IdentityProperties.OpenBao openBao, String trustDomain) {
+        return of(openBao, trustDomain, openBao.getConnectTimeout(), openBao.getReadTimeout());
+    }
+
+    /**
+     * 同 {@link #from}，超时换成 Transit 签名会话自己的（{@code fleet.security.identity.openbao.transit.*}）。
+     *
+     * @param openBao     {@code fleet.security.identity.openbao}
+     * @param trustDomain 信任域
+     * @return 签名会话用的连接参数
+     */
+    public static OpenBaoSettings forTransit(IdentityProperties.OpenBao openBao, String trustDomain) {
+        return of(openBao, trustDomain, openBao.getTransit().getConnectTimeout(), openBao.getTransit().getReadTimeout());
+    }
+
+    private static OpenBaoSettings of(IdentityProperties.OpenBao openBao, String trustDomain, Duration connectTimeout,
+                                      Duration readTimeout) {
         SpiffeId serverIdentity = openBao.getServerIdentity() == null || openBao.getServerIdentity().isBlank()
                 ? SpiffeId.forService(trustDomain, "openbao") : SpiffeId.parse(openBao.getServerIdentity());
         return new OpenBaoSettings(openBao.getUri(), openBao.getPkiMount(), openBao.getCertAuthMount(), openBao.getAppRoleMount(),
-                serverIdentity, openBao.getConnectTimeout(), openBao.getReadTimeout());
+                serverIdentity, connectTimeout, readTimeout);
     }
 }

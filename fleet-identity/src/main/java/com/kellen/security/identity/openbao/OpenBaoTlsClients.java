@@ -3,6 +3,7 @@ package com.kellen.security.identity.openbao;
 import com.kellen.security.identity.DynamicX509KeyManager;
 import com.kellen.security.identity.WorkloadIdentity;
 import org.apache.hc.client5.http.config.ConnectionConfig;
+import org.apache.hc.client5.http.config.RequestConfig;
 import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
 import org.apache.hc.client5.http.impl.classic.HttpClients;
 import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManager;
@@ -22,7 +23,7 @@ import java.util.List;
 
 /**
  * 连 OpenBao 的 HTTP 客户端（Apache HttpClient 5）：关掉主机名校验，改由 {@link SpiffeServerTrustManager} 核对服务器身份。
- * 每次续期按当时的证书新建，用完由调用方关闭。
+ * 每次续期按当时的证书新建，用完由调用方关闭。连接池占满时等空闲连接也按连接超时放弃（库缺省等 3 分钟）。
  */
 public final class OpenBaoTlsClients {
 
@@ -69,6 +70,9 @@ public final class OpenBaoTlsClients {
                     .build();
             CloseableHttpClient client = HttpClients.custom()
                     .setConnectionManager(connections)
+                    .setDefaultRequestConfig(RequestConfig.custom()
+                            .setConnectionRequestTimeout(Timeout.of(settings.connectTimeout()))
+                            .build())
                     .disableAutomaticRetries()
                     .build();
             return new HttpComponentsClientHttpRequestFactory(client);
