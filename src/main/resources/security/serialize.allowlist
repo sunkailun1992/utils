@@ -3,4 +3,6 @@
 # Triple 用 Java 接口时，提供方抛出的异常会整个序列化给调用方；熔断打开、调用方并发已满、提供方并发已满时抛的
 # RESOURCE_EXHAUSTED 状态异常缺这一行就序列化失败，调用方只看到 UNKNOWN，Dubbo 3.3.7 还可能断开整条连接，
 # 连上其他正在进行的调用一起失败。
+# 提供方出口由 utils 的 ProviderExceptionFilter（2.5.0 起）统一整形，只发三类异常：RpcException、StatusRpcException 与
+# RuntimeException，都不带原因、被抑制的异常和栈；其中状态异常靠下面这一行。
 org.apache.dubbo.rpc.TriRpcStatus

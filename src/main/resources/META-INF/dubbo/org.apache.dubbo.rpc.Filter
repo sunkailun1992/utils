@@ -5,3 +5,5 @@ kellenServerExpectation=com.kellen.config.dubbo.tls.ServerExpectationFilter
 kellenTxnTokenConsumer=com.kellen.config.dubbo.tls.TxnTokenConsumerFilter
 kellenTxnTokenProvider=com.kellen.config.dubbo.tls.TxnTokenProviderFilter
 kellenProviderLimit=com.kellen.config.dubbo.ProviderLimitFilter
+kellenProviderException=com.kellen.config.dubbo.ProviderExceptionFilter
+kellenProviderTraceContextCapture=com.kellen.config.dubbo.ProviderTraceContextCapture

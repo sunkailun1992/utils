@@ -162,9 +162,11 @@ class ConsumerRetryTripleIntegrationTest {
         }
     }
 
+    /** 方法抛出的业务异常不重试；调用方收到的是提供方出口整形后那句固定的话（{@link ProviderExceptionFilter}）。 */
     @Test
     void businessExceptionIsNotRetried() {
-        assertThatThrownBy(() -> probe.read("boom")).isInstanceOf(IllegalStateException.class).hasMessage("boom");
+        assertThatThrownBy(() -> probe.read("boom")).isExactlyInstanceOf(RuntimeException.class)
+                .hasMessage("Internal error processing RetryProbeService#read");
         assertThat(provider.calls("read")).isEqualTo(1);
     }
 

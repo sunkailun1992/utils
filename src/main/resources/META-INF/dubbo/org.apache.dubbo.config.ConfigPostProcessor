@@ -1,2 +1,3 @@
 kellenSecurityPropagationExclusion=com.kellen.config.dubbo.SecurityPropagationExclusion
 kellenIdentityFilterGuard=com.kellen.config.dubbo.tls.IdentityFilterGuard
+kellenExceptionFilterExclusion=com.kellen.config.dubbo.ExceptionFilterExclusion

@@ -87,6 +87,7 @@
 - 开关 `fleet.resilience.mode`（off、observe、enforce）与阈值在 Nacos `traffic-governance.yaml`，改了不用重启；没配置时按 off。
 - 同一轮收紧的超时：内部 HTTP（`fleet.http.internal.*`）、Redis 命令与连接（Nacos `redis.yaml`，Redisson 只重发 1 次）、取 Keycloak 元数据与公钥（`fleet.security.oauth2.jwk-set.*`）、OpenBao 签名（`fleet.security.identity.openbao.transit.*`），改了要重启。各键的缺省值见 [环境配置规范](docs/ai-coding/ENVIRONMENT_CONFIG_SPEC.md)「服务间熔断与超时（2.5.0 起）」。
 - `com.kellen.http.sse.SseHeartbeat` 给 SSE 流加心跳（一订阅就发一行，之后每 15 秒一行注释），接收方据此分清“还在想”和“卡死了”。
+- Dubbo 提供方出口统一整形异常（`ProviderExceptionFilter`，替换 Dubbo 自带的 `ExceptionFilter`）：调用方只收到 `RpcException`（码与消息）、Triple 状态异常（码与描述）或一句固定的 `RuntimeException`，原异常只记在提供方日志（ERROR，带 trace_id）；传不出去的异常不再断开整条连接。写接口时的约定见 [RPC 规范](docs/ai-coding/RPC_API_CODING_SPEC.md)「提供方异常的出口整形（2.5.0 起）」。
 
 ## 远程发布
 
@@ -321,8 +322,9 @@ ai 随这次改动删 MinIO 类型、S3 兼容改用 AWS SDK v2（ai 2.1.5）；
 - `fleet-identity` 1.2.0：OpenBao Transit 签名会话单独设超时 `fleet.security.identity.openbao.transit.*`（缺省连接 1 秒、读 2 秒）；领证书与续期仍是 5 秒、10 秒。
 - `fleet-test-support` 1.1.0：新 `SharedRedis`（Redis 7.4 前面挡一个 Toxiproxy，造卡住、断开），`SharedRocketMq.timerProgress()`（延时消息等不到时诊断）。
 - ops：Nacos 模板（`traffic-governance.yaml` 加 `fleet.resilience`，先 observe；`redis.yaml` 两个超时；`gateway-spring.yaml` 连接 2 秒、响应 9 秒、限流超限交给统一出错处理、按登录用户限流、四条长接口路由；`rag-spring.yaml` 图谱查询 7 秒）；三条告警、看板“服务间调用”一行与 promtool 夹具；`verify_configuration.py` 按请求方法匹配路由。
+- Dubbo 提供方出口整形异常（kellen-workspace 的设计补充 `docs/superpowers/specs/2026-12-16-provider-exception-transport-design.md`）：新 `ProviderExceptionFilter`（顺序 −200,000）把离开提供方的异常换成三种一定传得过去的形状，不带原因、被抑制的异常和栈，描述与消息截到 1,024 字；`ExceptionFilterExclusion` 给每个服务的 `filter` 追加 `-exception`，去掉 Dubbo 自带的 `ExceptionFilter`；`ProviderTraceContextCapture`（顺序 0）在 OTel agent 开的服务端 span 里记下上下文，整形记日志时恢复，日志带上 trace_id。以前异常的对象图里有类不在序列化白名单时编码失败，Dubbo 3.3.7 断开整条连接，同一连接上的在途调用一起失败；现在只有出错的这一个调用失败。
 - `fleet-observability` 0.1.5、`traffic-canary` 0.1.1 没变，不重发。
 
-公共 API 有一处不兼容：`FleetInternalHttp` 的构造器从 5 个参数变成 7 个（加 `FleetResilience`、`FleetInternalHttpProperties`），自己 new 它的要改（ai 的 `AgentInstances`），用自动配置的 bean 不受影响。行为变化：`restClient(服务)` 原来不限时，现在 5 秒；内部 HTTP 的连接超时由 5 秒改为 2 秒；Redis 卡住时更快失败。
+公共 API 有一处不兼容：`FleetInternalHttp` 的构造器从 5 个参数变成 7 个（加 `FleetResilience`、`FleetInternalHttpProperties`），自己 new 它的要改（ai 的 `AgentInstances`），用自动配置的 bean 不受影响。行为变化：`restClient(服务)` 原来不限时，现在 5 秒；内部 HTTP 的连接超时由 5 秒改为 2 秒；Redis 卡住时更快失败；Dubbo 调用方不再收到提供方的原异常（类、消息、原因与栈），业务异常只剩一句固定的话，排查按 trace_id 查提供方日志。
 
-升级步骤：先发三个子制品再发 utils，各服务与网关（1.5.0）跟版本；Nacos 发布 `fleet.resilience`（`mode: observe`）与 Redis 超时；逐个重启，ai-agent 先于 ai（新版 ai 靠心跳判断 ai-agent 还活着）；网关先停，再发布 `gateway-spring.yaml`（引用网关 1.5.0 才有的 `userKeyResolver`），再启动；全部服务升到 2.5.0、核对没有“达到阈值”的记录以后，才把 `mode` 改成 enforce（2.4.0 及更早的服务解不出过载状态）。回滚：熔断或并发上限误伤时 `mode` 改 off，立即生效；超时太短就改 Nacos 里的值、重启对应服务；代码退回 2.4.0 之前先把 `mode` 改回 observe 或 off（2.4.0 同样解不出过载状态），再退版本，Nacos 里多出来的键旧版忽略；网关先停，恢复上一版 `gateway-spring.yaml` 与网关版本再启动。
+升级步骤：先发三个子制品再发 utils，各服务与网关（1.5.0）跟版本；Nacos 发布 `fleet.resilience`（`mode: observe`）与 Redis 超时；逐个重启，ai-agent 先于 ai（新版 ai 靠心跳判断 ai-agent 还活着）；网关先停，再发布 `gateway-spring.yaml`（引用网关 1.5.0 才有的 `userKeyResolver`），再启动；全部服务升到 2.5.0、核对没有“达到阈值”的记录以后，才把 `mode` 改成 enforce（2.4.0 及更早的服务解不出过载状态）。回滚：熔断或并发上限误伤时 `mode` 改 off，立即生效；超时太短就改 Nacos 里的值、重启对应服务；代码退回 2.4.0 之前先把 `mode` 改回 observe 或 off（2.4.0 同样解不出过载状态），再退版本，Nacos 里多出来的键旧版忽略；网关先停，恢复上一版 `gateway-spring.yaml` 与网关版本再启动。提供方异常的整形不设开关，出问题按 utils 版本回滚：退回 2.4.0 即恢复 Dubbo 的 `ExceptionFilter`，传不出去的异常断开整条连接的问题也随之回来。

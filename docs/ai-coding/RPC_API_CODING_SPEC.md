@@ -106,3 +106,10 @@
 - 不用 Dubbo 自带的 `executes`：它回的 `LIMIT_EXCEEDED` 在 Dubbo 3.3.7 里变成 `UNAVAILABLE`，统一重试会当成断线再打一遍。
 - 开关与阈值在 Nacos `traffic-governance.yaml` 的 `fleet.resilience`（off、observe、enforce），改了不用重启；个别接口另设写在 `targets."[接口全名]"` 下。全部服务升到 2.5.0 之前保持 observe：过载状态的异常里有 `TriRpcStatus`，utils 2.5.0 才把它登记进序列化白名单（`security/serialize.allowlist`），旧版本的服务解不出来。有服务要退回 2.4.0 时也一样，先改回 observe 或 off，再退版本。
 - 可观测：Resilience4j 的 `resilience4j_circuitbreaker_calls_seconds` 按接口与泳道给出每次尝试的次数与耗时（熔断名 `<接口全名>@<泳道>`），补上了 Dubbo 调用没有指标的缺口；拒绝次数看 `fleet_resilience_rejections_total`。
+
+## 提供方异常的出口整形（2.5.0 起）
+
+- 提供方抛出的异常过 utils 的出口整形（`ProviderExceptionFilter`，替换 Dubbo 自带的 `ExceptionFilter`），调用方只拿到 `RpcException`（码和消息）、状态异常（码和描述）或一句固定的 `RuntimeException`（`Internal error processing <接口简名>#<方法名>`），都不带原因、被抑制的异常和栈，描述与消息截到 1,024 字；原异常的类、消息、原因和栈只记在提供方日志（ERROR，带服务端 span 的 trace_id）。
+- 要让调用方区分的失败，用返回值里的字段或 `RpcException` 的码表达，不靠异常类型和消息。
+- 整形之前，异常的对象图里只要有一个类不在序列化白名单（STRICT）里，编码就失败，Dubbo 3.3.7 断开整条连接，同一连接上的在途调用一起失败；整形以后只有出错的这一个调用失败。熔断与重试只看异常的类别和码，判法不变。
+- 不要在服务的 `filter` 配置里去掉 `kellenProviderException`：`ExceptionFilter` 照样被去掉，两边都不整形。
