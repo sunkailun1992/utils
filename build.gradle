@@ -309,8 +309,11 @@ tasks.named('test') {
     dependsOn ':fleet-resilience:test'
     // 使用 JUnit Platform，兼容 JUnit 5 测试；打了 tls 标签的测试只在 tlsTest 里跑。
     useJUnitPlatform { excludeTags 'tls' }
-    // DashboardMetricContractTest 与 StructuredLogPrivacyTest 直接读这两个文件：声明成输入，只改它们时测试也重跑。
-    inputs.files('ops/github-dev/observability/grafana/dashboards/fleet.json', 'ops/github-dev/nacos/DEFAULT_GROUP/logging.yml')
+    // 这几个测试直接读运维文件（看板、告警、Nacos 模板）：声明成输入，只改它们时测试也重跑。
+    // DashboardMetricContractTest、StructuredLogPrivacyTest、ResilienceTemplateTest、ResilienceMetricContractTest。
+    inputs.files('ops/github-dev/observability/grafana/dashboards/fleet.json', 'ops/github-dev/observability/alerts.yaml',
+            'ops/github-dev/nacos/DEFAULT_GROUP/logging.yml', 'ops/github-dev/nacos/DEFAULT_GROUP/traffic-governance.yaml',
+            'ops/github-dev/nacos/DEFAULT_GROUP/redis.yaml', 'ops/github-dev/nacos/DEFAULT_GROUP/rag-spring.yaml')
             .withPropertyName('opsFiles').withPathSensitivity(PathSensitivity.RELATIVE)
 }
 

@@ -24,3 +24,7 @@ spring:
       database: ${GITHUB_REDIS_DATABASE:12}
       # 连接认证密码；真实值由私有环境注入，禁止写入 Git 和日志。
       password: ${GITHUB_REDIS_PASSWORD:}
+      # 命令超时，带单位（如 1s）：发出命令后等回应多久；Lettuce（网关限流与会话）与 Redisson 都读。Redisson 超时后再重发一次，Redis 卡住时一条命令最坏约 2.2 秒。空值退回客户端缺省（Lettuce 60 秒，Redisson 3 秒）。
+      timeout: 1s
+      # 建连超时，带单位（如 2s）：连不上时多久放弃；Lettuce 与 Redisson 都读。空值退回客户端缺省（两者都是 10 秒）。
+      connect-timeout: 2s

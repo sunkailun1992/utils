@@ -1,6 +1,8 @@
 """服务身份与用户上下文策略（FLEET_SECURITY）的离线核对：共用信任域、RPC 与内部 HTTP 两部分的调用方与路由（第二期计划任务 7）；
-用户上下文三列与模式、user 令牌服务的调用方登记表与放行路径（第三期计划任务 9）。"""
+用户上下文三列与模式、user 令牌服务的调用方登记表与放行路径（第三期计划任务 9）；网关路由认得按方法拆开的长接口，
+模板文件头与 catalog 同步（熔断限流计划 Task 11）。"""
 import copy
+import json
 import re
 import sys
 import unittest
@@ -313,6 +315,69 @@ class TxnTokenServiceRegistryTests(unittest.TestCase):
                       defaults + ["/internal/tts/**", "/error"], None):
             with self.subTest(paths=paths), self.assertRaisesRegex(AssertionError, "permit-paths"):
                 configuration.check_user_permit_paths(user(paths))
+
+
+class GatewayRouteMatchingTests(unittest.TestCase):
+    """网关按 Spring Cloud Gateway 的规则选路由：order 升序，断言全部满足才算。长接口按方法单独拆出路由后（熔断限流计划 Task 11），
+    同一路径不同方法落到不同路由，核对时要认得 Method 断言和整段的 *。"""
+
+    ROUTES = [
+        {"id": "upload", "uri": "lb://rag", "order": 1, "predicates": ["Path=/api/rag/documents", "Method=POST"]},
+        {"id": "validation", "uri": "lb://rag", "order": 2,
+         "predicates": ["Path=/api/rag/documents/*/validation", "Method=POST"]},
+        {"id": "rag", "uri": "lb://rag", "order": 3, "predicates": ["Path=/api/rag/**"]},
+        {"id": "ai", "uri": "lb://ai", "order": 4, "predicates": ["Path=/api/**"]},
+    ]
+
+    def route(self, method, path, routes=None):
+        return configuration.matching_route(path, routes or self.ROUTES, method)["id"]
+
+    def test_a_method_route_takes_only_its_method(self):
+        self.assertEqual(self.route("POST", "/api/rag/documents"), "upload")
+        self.assertEqual(self.route("post", "/api/rag/documents"), "upload")
+        self.assertEqual(self.route("GET", "/api/rag/documents"), "rag")
+        self.assertEqual(self.route("POST", "/api/rag/documents/42"), "rag")
+
+    def test_a_star_is_exactly_one_segment(self):
+        self.assertEqual(self.route("POST", "/api/rag/documents/42/validation"), "validation")
+        self.assertEqual(self.route("POST", "/api/rag/documents/42/7/validation"), "rag")
+        self.assertEqual(self.route("POST", "/api/rag/documents//validation"), "rag")
+        self.assertEqual(self.route("GET", "/api/ragged"), "ai")
+        self.assertIsNone(configuration.matching_route("/other", self.ROUTES, "GET"))
+
+    def test_without_a_method_every_split_must_agree(self):
+        # 前端静态核对不知道请求方法：按方法拆开的路由与其余方法落到同一服务、同一下游路径才算数
+        self.assertEqual(configuration.route_destination("/api/rag/documents", self.ROUTES),
+                         ("lb://rag", "/api/rag/documents"))
+        routes = copy.deepcopy(self.ROUTES)
+        routes[0]["uri"] = "lb://ai"
+        with self.assertRaisesRegex(AssertionError, "请求方法"):
+            configuration.route_destination("/api/rag/documents", routes)
+        self.assertEqual(configuration.route_destination("/api/rag/documents", routes, "GET"),
+                         ("lb://rag", "/api/rag/documents"))
+        self.assertEqual(configuration.route_destination("/api/rag/documents", routes, "POST"),
+                         ("lb://ai", "/api/rag/documents"))
+
+    def test_unknown_predicates_and_patterns_fail_instead_of_guessing(self):
+        for predicate in ("Host=**.example.org", "Path=/api/{id}/x", "Path=/api/**/x", "Path=/api/x*"):
+            routes = [{"id": "x", "uri": "lb://x", "order": 0, "predicates": [predicate]}]
+            with self.subTest(predicate=predicate), self.assertRaisesRegex(AssertionError, "未支持"):
+                configuration.route_destination("/api/1/x", routes)
+
+
+class CatalogTemplateHeaderTests(unittest.TestCase):
+    def test_every_template_header_matches_the_catalog(self):
+        # 完整的 check() 还要九个服务仓库，核对实际导入；单仓 CI 用 catalog 自己登记的消费者，至少核对文件头（用途、导入服务）与 catalog 同步
+        manifests = configuration.NACOS
+        catalog = json.loads((manifests / "catalog.json").read_text())
+        retired = json.loads((manifests / "retired-dataids.json").read_text())
+        templates, groups = {}, {}
+        for group in configuration.GROUPS:
+            for file in sorted((manifests / group).iterdir()):
+                templates[file.name] = file.read_text()
+                groups[file.name] = group
+        consumers = {entry["dataId"]: set(entry["consumers"]) for entry in catalog["entries"]}
+        configuration.check_catalog(templates, catalog, retired, consumers, groups)
 
 
 if __name__ == "__main__":

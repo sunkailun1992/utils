@@ -1,6 +1,6 @@
 # 配置分类：安全与可观测性
 # dataId：traffic-governance.yaml | group：DEFAULT_GROUP | namespace：github-dev
-# 用途：灰度治理开关与服务发现泳道元数据。
+# 用途：灰度治理开关、服务发现泳道元数据与服务间熔断限流。
 # 导入服务：ai、ai-agent、ai-memory、gateway、mcp、message、rag、report、user。
 # 维护：只整理注释；配置值、占位符、列表顺序保持既有语义，真实凭据不进 Git。
 
@@ -22,3 +22,27 @@ spring:
         metadata:
           # 服务实例的个人开发泳道标签，不接受公网请求随意指定实例权重。
           traffic.lane: github-dev
+# 服务间熔断与并发上限，由 utils fleet-resilience 读取（Dubbo 调用、内部 HTTP 调用与网关共用）；整组校验通过才换上，不合法时保留旧值并记 ERROR，改了不用重启。
+fleet:
+  # 熔断与并发上限；没有这一段时按 off。
+  resilience:
+    # 档位：off 不统计、不拒绝；observe 统计，达到阈值或超出上限只记日志和指标、不拒绝；enforce 熔断与并发上限都生效。空值按 off。
+    mode: observe
+    # 熔断阈值：每个目标（Dubbo 接口全名或 HTTP 服务名）在每个泳道各一个熔断器；只计没等到回答、断开、连不上和对方过载，对方答了（含业务异常）不算失败。
+    breaker:
+      # 统计窗口：count 按最近若干次调用，time 按最近若干秒。
+      window-type: count
+      # 窗口大小，1–1000：count 时是调用次数，time 时是秒数。
+      window-size: 10
+      # 窗口里至少有这么多次调用才算失败率，1–1000；count 时不能大于窗口大小。
+      minimum-calls: 5
+      # 失败率达到这个百分比就打开，大于 0、不超过 100。
+      failure-rate: 50
+      # 打开多久后自动转成试探，带单位（如 10s），100 毫秒到 10 分钟；试探只放一个请求，成功就关闭。
+      open-duration: 10s
+    # 调用方对每个目标、每个泳道同时进行的调用上限（每个进程），1–10000；enforce 档超出的立刻拒绝。
+    max-concurrent-calls: 50
+    # Dubbo 提供方每个进程同时处理的请求上限，1–10000；enforce 档超出的回 RESOURCE_EXHAUSTED。
+    max-concurrent-requests: 32
+    # 个别目标另设阈值：键是目标名，接口全名带点要写成 "[全名]"，下面写 breaker.* 或 max-concurrent-calls，没写的项沿用上面；没有另设时保持空。
+    targets: {}

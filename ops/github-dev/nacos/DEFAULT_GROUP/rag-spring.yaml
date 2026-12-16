@@ -73,8 +73,8 @@ rag:
   engine:
     # PDF/PNG/JPEG 解析开关；false 只保留 Office 上传，扫描件另需引擎侧 OCR。
     parse-enabled: true
-    # 图构建提交、图查询及删除屏障的 HTTP 总超时，毫秒；独立于异步构建总预算和检索预算。
-    graph-timeout-millis: 10000
+    # 图构建提交、图查询及删除屏障的 HTTP 总超时，毫秒；独立于异步构建总预算和检索预算。须小于网关缺省的 9 秒，页面才看得到 rag 自己的提示。
+    graph-timeout-millis: 7000
     # 异步图构建状态查询 HTTP 总超时，毫秒；失败由前端明确显示，不解释为构建完成。
     graph-status-timeout-millis: 3500
     # Python 引擎根地址，格式 http(s)://host:port，不含路径；github-dev 远端为 NAS 上的引擎，空值将明确降级/报错，不转回旧实现。

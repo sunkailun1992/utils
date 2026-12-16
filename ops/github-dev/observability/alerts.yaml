@@ -61,3 +61,21 @@ groups:
           severity: warning
         annotations:
           summary: "user的令牌端点签不出事务令牌（OpenBao Transit读钥或签名失败、签发方公钥取不到），外部请求失败；故障持续期间一直触发"
+      - alert: FleetCircuitBreakerOpened
+        expr: sum by(application,target,lane) (increase(fleet_resilience_transitions_total{state="open"}[5m])) > 0 or sum by(application,target,lane) (fleet_resilience_transitions_total{state="open"} unless fleet_resilience_transitions_total{state="open"} offset 5m) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "服务间调用的熔断打开过：到该目标（target、lane）的调用直接失败，打开时长到后自动试探；按次数看，打开只有10秒也不会漏"
+      - alert: FleetProviderConcurrencyLimited
+        expr: sum by(application,mode) (increase(fleet_resilience_rejections_total{reason="provider_limit"}[5m])) > 0 or sum by(application,mode) (fleet_resilience_rejections_total{reason="provider_limit"} unless fleet_resilience_rejections_total{reason="provider_limit"} offset 5m) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Dubbo提供方同时处理的请求超过上限：enforce档多出的请求回RESOURCE_EXHAUSTED，observe档只记不拒"
+      - alert: FleetGatewayRedisUnavailable
+        expr: sum by(source) (increase(fleet_gateway_redis_unavailable_total[5m])) > 0 or sum by(source) (fleet_gateway_redis_unavailable_total unless fleet_gateway_redis_unavailable_total offset 5m) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "网关因Redis出错或超时拒绝了请求（限流或会话，见source），浏览器收到503"

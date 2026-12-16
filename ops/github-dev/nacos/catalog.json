@@ -206,7 +206,7 @@
     },
     {
       "dataId": "traffic-governance.yaml",
-      "description": "灰度治理开关与服务发现泳道元数据；个人 github-dev 配置，凭据由私有环境注入。",
+      "description": "灰度治理开关、服务发现泳道元数据与服务间熔断限流；个人 github-dev 配置，凭据由私有环境注入。",
       "category": "安全与可观测性",
       "consumers": [
         "ai",

@@ -1,4 +1,4 @@
-"""观测配置边界：旧链路不能复活，管理端点只增加受保护的指标。"""
+"""观测配置边界：旧链路不能复活，管理端点只增加受保护的指标；熔断限流的三条告警按次数判断。"""
 import json
 import sys
 import unittest
@@ -29,6 +29,51 @@ class ObservabilityConfigurationTests(unittest.TestCase):
         self.assertEqual(rule['labels'], {'severity': 'warning'})
         self.assertNotIn('for', rule)
         self.assertTrue(rule['annotations']['summary'].strip())
+
+    RESILIENCE_ALERTS = {
+        # 熔断打开只有 10 秒，抓取可能错过，所以看次数、不看状态；or 后面那半接住“计数器第一次被抓到时已经大于 0”（熔断限流计划 Task 11）
+        'FleetCircuitBreakerOpened':
+            'sum by(application,target,lane) (increase(fleet_resilience_transitions_total{state="open"}[5m])) > 0'
+            ' or sum by(application,target,lane) (fleet_resilience_transitions_total{state="open"}'
+            ' unless fleet_resilience_transitions_total{state="open"} offset 5m) > 0',
+        'FleetProviderConcurrencyLimited':
+            'sum by(application,mode) (increase(fleet_resilience_rejections_total{reason="provider_limit"}[5m])) > 0'
+            ' or sum by(application,mode) (fleet_resilience_rejections_total{reason="provider_limit"}'
+            ' unless fleet_resilience_rejections_total{reason="provider_limit"} offset 5m) > 0',
+        'FleetGatewayRedisUnavailable':
+            'sum by(source) (increase(fleet_gateway_redis_unavailable_total[5m])) > 0'
+            ' or sum by(source) (fleet_gateway_redis_unavailable_total'
+            ' unless fleet_gateway_redis_unavailable_total offset 5m) > 0',
+    }
+
+    def test_resilience_alerts_count_events_and_fire_at_once(self):
+        rules = {rule['alert']: rule for group in yaml_json((ROOT / 'observability/alerts.yaml').read_text())['groups']
+                 for rule in group['rules']}
+        for name, expr in self.RESILIENCE_ALERTS.items():
+            with self.subTest(alert=name):
+                rule = rules[name]
+                self.assertEqual(rule['expr'], expr)
+                self.assertEqual(rule['labels'], {'severity': 'warning'})
+                self.assertNotIn('for', rule)
+                self.assertTrue(rule['annotations']['summary'].strip())
+
+    def test_each_resilience_alert_has_three_native_cases(self):
+        # promtool 按真实规则跑（Observability configuration 工作流）：计数不变不响，增加就响，第一次被抓到就大于 0 也响
+        fixture = json.loads((ROOT / 'observability/alerts-promql-tests.json').read_text())
+        self.assertEqual(fixture['rule_files'], ['alerts.yaml'])
+        cases = {case['name']: case for case in fixture['tests']}
+        for name in self.RESILIENCE_ALERTS:
+            for kind, fires in (('unchanged', False), ('increased', True), ('first_seen_above_zero', True)):
+                with self.subTest(alert=name, case=kind):
+                    checks = [check for check in cases[f'{name}_{kind}']['alert_rule_test'] if check['alertname'] == name]
+                    self.assertTrue(checks)
+                    self.assertEqual(any(check['exp_alerts'] for check in checks), fires)
+            # 第一次被抓到时响，5 分钟后（有了 offset 的样本）不再响
+            first_seen = [check for check in cases[f'{name}_first_seen_above_zero']['alert_rule_test']
+                          if check['alertname'] == name]
+            self.assertFalse(first_seen[-1]['exp_alerts'])
+        workflow = (ROOT.parents[1] / '.github/workflows/observability-config.yml').read_text()
+        self.assertIn('alerts-promql-tests.json', workflow)
 
     def test_retired_monitoring_has_no_template_or_active_catalog_entry(self):
         active = {row['dataId'] for row in json.loads((ROOT / 'nacos/catalog.json').read_text())['entries']}

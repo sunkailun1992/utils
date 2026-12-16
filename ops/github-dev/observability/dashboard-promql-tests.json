@@ -519,6 +519,31 @@
           "expr": "histogram_quantile(0.95, sum by(stage,le)(rate(rag_engine_stage_duration_seconds_bucket[5m])))",
           "eval_time": "5m",
           "exp_samples": []
+        },
+        {
+          "expr": "sum by(application,target,lane)(rate(resilience4j_circuitbreaker_calls_seconds_count[5m]))",
+          "eval_time": "5m",
+          "exp_samples": []
+        },
+        {
+          "expr": "sum by(application,target,lane)(rate(resilience4j_circuitbreaker_calls_seconds_sum[5m])) / (sum by(application,target,lane)(rate(resilience4j_circuitbreaker_calls_seconds_count[5m])) > 0)",
+          "eval_time": "5m",
+          "exp_samples": []
+        },
+        {
+          "expr": "sum by(application,target,lane)(rate(resilience4j_circuitbreaker_calls_seconds_count{kind=\"failed\"}[5m])) / (sum by(application,target,lane)(rate(resilience4j_circuitbreaker_calls_seconds_count[5m])) > 0)",
+          "eval_time": "5m",
+          "exp_samples": []
+        },
+        {
+          "expr": "max by(application,target,lane)(resilience4j_circuitbreaker_state{state=\"open\"})",
+          "eval_time": "5m",
+          "exp_samples": []
+        },
+        {
+          "expr": "sum by(application,target,reason)(increase(fleet_resilience_rejections_total[5m]))",
+          "eval_time": "5m",
+          "exp_samples": []
         }
       ]
     },
@@ -791,6 +816,184 @@
             {
               "labels": "{outcome=\"timeout\"}",
               "value": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "resilience_with_traffic",
+      "interval": "15s",
+      "input_series": [
+        {
+          "series": "resilience4j_circuitbreaker_calls_seconds_count{application=\"ai\",target=\"com.kellen.rpc.rag.RagRetrievalRpcService\",lane=\"stable\",name=\"com.kellen.rpc.rag.RagRetrievalRpcService@stable\",job=\"fleet-ai\",instance=\"java-test:7400\",kind=\"successful\"}",
+          "values": "0+15x20"
+        },
+        {
+          "series": "resilience4j_circuitbreaker_calls_seconds_count{application=\"ai\",target=\"com.kellen.rpc.rag.RagRetrievalRpcService\",lane=\"stable\",name=\"com.kellen.rpc.rag.RagRetrievalRpcService@stable\",job=\"fleet-ai\",instance=\"java-test:7400\",kind=\"failed\"}",
+          "values": "0+3x20"
+        },
+        {
+          "series": "resilience4j_circuitbreaker_calls_seconds_count{application=\"ai\",target=\"com.kellen.rpc.rag.RagRetrievalRpcService\",lane=\"stable\",name=\"com.kellen.rpc.rag.RagRetrievalRpcService@stable\",job=\"fleet-ai\",instance=\"java-test:7400\",kind=\"ignored\"}",
+          "values": "0x20"
+        },
+        {
+          "series": "resilience4j_circuitbreaker_calls_seconds_sum{application=\"ai\",target=\"com.kellen.rpc.rag.RagRetrievalRpcService\",lane=\"stable\",name=\"com.kellen.rpc.rag.RagRetrievalRpcService@stable\",job=\"fleet-ai\",instance=\"java-test:7400\",kind=\"successful\"}",
+          "values": "0+1.5x20"
+        },
+        {
+          "series": "resilience4j_circuitbreaker_calls_seconds_sum{application=\"ai\",target=\"com.kellen.rpc.rag.RagRetrievalRpcService\",lane=\"stable\",name=\"com.kellen.rpc.rag.RagRetrievalRpcService@stable\",job=\"fleet-ai\",instance=\"java-test:7400\",kind=\"failed\"}",
+          "values": "0+6x20"
+        },
+        {
+          "series": "resilience4j_circuitbreaker_calls_seconds_sum{application=\"ai\",target=\"com.kellen.rpc.rag.RagRetrievalRpcService\",lane=\"stable\",name=\"com.kellen.rpc.rag.RagRetrievalRpcService@stable\",job=\"fleet-ai\",instance=\"java-test:7400\",kind=\"ignored\"}",
+          "values": "0x20"
+        },
+        {
+          "series": "resilience4j_circuitbreaker_state{application=\"ai\",target=\"com.kellen.rpc.rag.RagRetrievalRpcService\",lane=\"stable\",name=\"com.kellen.rpc.rag.RagRetrievalRpcService@stable\",job=\"fleet-ai\",instance=\"java-test:7400\",state=\"open\"}",
+          "values": "1x20"
+        },
+        {
+          "series": "resilience4j_circuitbreaker_state{application=\"ai\",target=\"com.kellen.rpc.rag.RagRetrievalRpcService\",lane=\"stable\",name=\"com.kellen.rpc.rag.RagRetrievalRpcService@stable\",job=\"fleet-ai\",instance=\"java-test:7400\",state=\"closed\"}",
+          "values": "0x20"
+        },
+        {
+          "series": "fleet_resilience_rejections_total{application=\"ai\",target=\"com.kellen.rpc.rag.RagRetrievalRpcService\",lane=\"stable\",mode=\"enforce\",reason=\"breaker\",job=\"fleet-ai\",instance=\"java-test:7400\"}",
+          "values": "0+1x20"
+        }
+      ],
+      "promql_expr_test": [
+        {
+          "expr": "sum by(application,target,lane)(rate(resilience4j_circuitbreaker_calls_seconds_count[5m]))",
+          "eval_time": "5m",
+          "exp_samples": [
+            {
+              "labels": "{application=\"ai\",lane=\"stable\",target=\"com.kellen.rpc.rag.RagRetrievalRpcService\"}",
+              "value": 1.2
+            }
+          ]
+        },
+        {
+          "expr": "sum by(application,target,lane)(rate(resilience4j_circuitbreaker_calls_seconds_sum[5m])) / (sum by(application,target,lane)(rate(resilience4j_circuitbreaker_calls_seconds_count[5m])) > 0)",
+          "eval_time": "5m",
+          "exp_samples": [
+            {
+              "labels": "{application=\"ai\",lane=\"stable\",target=\"com.kellen.rpc.rag.RagRetrievalRpcService\"}",
+              "value": 0.4166666666666667
+            }
+          ]
+        },
+        {
+          "expr": "sum by(application,target,lane)(rate(resilience4j_circuitbreaker_calls_seconds_count{kind=\"failed\"}[5m])) / (sum by(application,target,lane)(rate(resilience4j_circuitbreaker_calls_seconds_count[5m])) > 0)",
+          "eval_time": "5m",
+          "exp_samples": [
+            {
+              "labels": "{application=\"ai\",lane=\"stable\",target=\"com.kellen.rpc.rag.RagRetrievalRpcService\"}",
+              "value": 0.16666666666666669
+            }
+          ]
+        },
+        {
+          "expr": "max by(application,target,lane)(resilience4j_circuitbreaker_state{state=\"open\"})",
+          "eval_time": "5m",
+          "exp_samples": [
+            {
+              "labels": "{application=\"ai\",lane=\"stable\",target=\"com.kellen.rpc.rag.RagRetrievalRpcService\"}",
+              "value": 1
+            }
+          ]
+        },
+        {
+          "expr": "sum by(application,target,reason)(increase(fleet_resilience_rejections_total[5m]))",
+          "eval_time": "5m",
+          "exp_samples": [
+            {
+              "labels": "{application=\"ai\",reason=\"breaker\",target=\"com.kellen.rpc.rag.RagRetrievalRpcService\"}",
+              "value": 20
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "resilience_idle_target",
+      "interval": "15s",
+      "input_series": [
+        {
+          "series": "resilience4j_circuitbreaker_calls_seconds_count{application=\"ai\",target=\"com.kellen.rpc.rag.RagRetrievalRpcService\",lane=\"stable\",name=\"com.kellen.rpc.rag.RagRetrievalRpcService@stable\",job=\"fleet-ai\",instance=\"java-test:7400\",kind=\"successful\"}",
+          "values": "300x20"
+        },
+        {
+          "series": "resilience4j_circuitbreaker_calls_seconds_count{application=\"ai\",target=\"com.kellen.rpc.rag.RagRetrievalRpcService\",lane=\"stable\",name=\"com.kellen.rpc.rag.RagRetrievalRpcService@stable\",job=\"fleet-ai\",instance=\"java-test:7400\",kind=\"failed\"}",
+          "values": "60x20"
+        },
+        {
+          "series": "resilience4j_circuitbreaker_calls_seconds_count{application=\"ai\",target=\"com.kellen.rpc.rag.RagRetrievalRpcService\",lane=\"stable\",name=\"com.kellen.rpc.rag.RagRetrievalRpcService@stable\",job=\"fleet-ai\",instance=\"java-test:7400\",kind=\"ignored\"}",
+          "values": "0x20"
+        },
+        {
+          "series": "resilience4j_circuitbreaker_calls_seconds_sum{application=\"ai\",target=\"com.kellen.rpc.rag.RagRetrievalRpcService\",lane=\"stable\",name=\"com.kellen.rpc.rag.RagRetrievalRpcService@stable\",job=\"fleet-ai\",instance=\"java-test:7400\",kind=\"successful\"}",
+          "values": "30x20"
+        },
+        {
+          "series": "resilience4j_circuitbreaker_calls_seconds_sum{application=\"ai\",target=\"com.kellen.rpc.rag.RagRetrievalRpcService\",lane=\"stable\",name=\"com.kellen.rpc.rag.RagRetrievalRpcService@stable\",job=\"fleet-ai\",instance=\"java-test:7400\",kind=\"failed\"}",
+          "values": "120x20"
+        },
+        {
+          "series": "resilience4j_circuitbreaker_calls_seconds_sum{application=\"ai\",target=\"com.kellen.rpc.rag.RagRetrievalRpcService\",lane=\"stable\",name=\"com.kellen.rpc.rag.RagRetrievalRpcService@stable\",job=\"fleet-ai\",instance=\"java-test:7400\",kind=\"ignored\"}",
+          "values": "0x20"
+        },
+        {
+          "series": "resilience4j_circuitbreaker_state{application=\"ai\",target=\"com.kellen.rpc.rag.RagRetrievalRpcService\",lane=\"stable\",name=\"com.kellen.rpc.rag.RagRetrievalRpcService@stable\",job=\"fleet-ai\",instance=\"java-test:7400\",state=\"open\"}",
+          "values": "0x20"
+        },
+        {
+          "series": "resilience4j_circuitbreaker_state{application=\"ai\",target=\"com.kellen.rpc.rag.RagRetrievalRpcService\",lane=\"stable\",name=\"com.kellen.rpc.rag.RagRetrievalRpcService@stable\",job=\"fleet-ai\",instance=\"java-test:7400\",state=\"closed\"}",
+          "values": "1x20"
+        },
+        {
+          "series": "fleet_resilience_rejections_total{application=\"ai\",target=\"com.kellen.rpc.rag.RagRetrievalRpcService\",lane=\"stable\",mode=\"enforce\",reason=\"breaker\",job=\"fleet-ai\",instance=\"java-test:7400\"}",
+          "values": "0x20"
+        }
+      ],
+      "promql_expr_test": [
+        {
+          "expr": "sum by(application,target,lane)(rate(resilience4j_circuitbreaker_calls_seconds_count[5m]))",
+          "eval_time": "5m",
+          "exp_samples": [
+            {
+              "labels": "{application=\"ai\",lane=\"stable\",target=\"com.kellen.rpc.rag.RagRetrievalRpcService\"}",
+              "value": 0
+            }
+          ]
+        },
+        {
+          "expr": "sum by(application,target,lane)(rate(resilience4j_circuitbreaker_calls_seconds_sum[5m])) / (sum by(application,target,lane)(rate(resilience4j_circuitbreaker_calls_seconds_count[5m])) > 0)",
+          "eval_time": "5m",
+          "exp_samples": []
+        },
+        {
+          "expr": "sum by(application,target,lane)(rate(resilience4j_circuitbreaker_calls_seconds_count{kind=\"failed\"}[5m])) / (sum by(application,target,lane)(rate(resilience4j_circuitbreaker_calls_seconds_count[5m])) > 0)",
+          "eval_time": "5m",
+          "exp_samples": []
+        },
+        {
+          "expr": "max by(application,target,lane)(resilience4j_circuitbreaker_state{state=\"open\"})",
+          "eval_time": "5m",
+          "exp_samples": [
+            {
+              "labels": "{application=\"ai\",lane=\"stable\",target=\"com.kellen.rpc.rag.RagRetrievalRpcService\"}",
+              "value": 0
+            }
+          ]
+        },
+        {
+          "expr": "sum by(application,target,reason)(increase(fleet_resilience_rejections_total[5m]))",
+          "eval_time": "5m",
+          "exp_samples": [
+            {
+              "labels": "{application=\"ai\",reason=\"breaker\",target=\"com.kellen.rpc.rag.RagRetrievalRpcService\"}",
+              "value": 0
             }
           ]
         }

@@ -331,6 +331,121 @@
         }
       ],
       "description": "过去 5 分钟 Engine 各阶段耗时 P95，单位秒。阶段直方图在实际执行后注册，且窗口内需有观测样本；阶段未执行或无请求时可无数据，不能补为 0 秒。"
+    },
+    {
+      "id": 10,
+      "title": "服务间调用量（次/秒）",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "fleet-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 37,
+        "w": 6,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by(application,target,lane)(rate(resilience4j_circuitbreaker_calls_seconds_count[5m]))",
+          "legendFormat": "{{application}} → {{target}}（{{lane}}）"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        },
+        "overrides": []
+      },
+      "description": "过去 5 分钟各调用方到每个目标（Dubbo 接口或 HTTP 服务）、每个泳道的调用速率，含成功、失败和忽略的；熔断或并发上限拒掉、没发出去的不在内，见“熔断状态与拒绝”。目标第一次被调用后才有线；闲着的目标是真实的 0。"
+    },
+    {
+      "id": 11,
+      "title": "服务间平均耗时（秒）",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "fleet-prometheus"
+      },
+      "gridPos": {
+        "x": 6,
+        "y": 37,
+        "w": 6,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by(application,target,lane)(rate(resilience4j_circuitbreaker_calls_seconds_sum[5m])) / (sum by(application,target,lane)(rate(resilience4j_circuitbreaker_calls_seconds_count[5m])) > 0)",
+          "legendFormat": "{{application}} → {{target}}（{{lane}}）"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "description": "过去 5 分钟每次调用的平均耗时，单位秒，含失败的调用（超时的按等满的时长计）。窗口里没有调用时不显示，不当成 0 秒。"
+    },
+    {
+      "id": 12,
+      "title": "服务间失败率",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "fleet-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 37,
+        "w": 6,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by(application,target,lane)(rate(resilience4j_circuitbreaker_calls_seconds_count{kind=\"failed\"}[5m])) / (sum by(application,target,lane)(rate(resilience4j_circuitbreaker_calls_seconds_count[5m])) > 0)",
+          "legendFormat": "{{application}} → {{target}}（{{lane}}）"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "description": "过去 5 分钟失败的调用占全部调用的比例；只计没等到回答、断开、连不上和对方过载，对方答了（含业务异常）不算失败。窗口里没有调用时不显示，不当成 0%。熔断按自己的窗口（缺省最近 10 次）判断，与这条 5 分钟的线不完全一致。"
+    },
+    {
+      "id": 13,
+      "title": "熔断状态与拒绝",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "fleet-prometheus"
+      },
+      "gridPos": {
+        "x": 18,
+        "y": 37,
+        "w": 6,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by(application,target,lane)(resilience4j_circuitbreaker_state{state=\"open\"})",
+          "legendFormat": "打开 {{application}} → {{target}}（{{lane}}）"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by(application,target,reason)(increase(fleet_resilience_rejections_total[5m]))",
+          "legendFormat": "拒绝 {{application}} → {{target}} {{reason}}"
+        }
+      ],
+      "description": "“打开”：熔断是否打开，1 为打开；打开只有 10 秒，看线可能错过，告警按次数判断。“拒绝”：过去 5 分钟自己这边拒绝、没有发出的调用次数，按原因分：breaker 熔断、caller_limit 调用方并发、provider_limit 提供方并发（目标记作 provider）；observe 档只记不拒，也计在内。目标第一次被调用后才有线。"
     }
   ],
   "templating": {

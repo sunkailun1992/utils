@@ -160,7 +160,7 @@ class JaegerCompatibilityTest(unittest.TestCase):
         self.assertEqual(target['query'], 'Resource.deployment.environment.name:"github-dev"')
         self.assertEqual(target['metrics'], [{'id': '1', 'type': 'logs', 'settings': {'limit': '500'}}])
         self.assertEqual(target['bucketAggs'], [])
-        self.assertEqual(len(dashboard['panels']), 9)
+        self.assertEqual(len(dashboard['panels']), 13)
 
 
 class CollectorRetryBudgetTest(unittest.TestCase):
@@ -199,7 +199,7 @@ class ElasticsearchMappingTest(unittest.TestCase):
 
     def test_existing_error_panel_includes_document_rejections(self):
         dashboard = json.loads((ROOT / 'grafana/dashboards/fleet.json').read_text())
-        self.assertEqual(len(dashboard['panels']), 9)
+        self.assertEqual(len(dashboard['panels']), 13)
         panel = next(item for item in dashboard['panels'] if item['id'] == 5)
         self.assertEqual(len({target['refId'] for target in panel['targets']}), len(panel['targets']))
         expressions = [target['expr'] for target in panel['targets']]
@@ -236,7 +236,7 @@ class DashboardSemanticsTest(unittest.TestCase):
         self.assertNotEqual(mappings['-1']['text'], mappings['0']['text'])
 
     def test_missing_business_samples_and_latency_are_not_invented_as_zero(self):
-        for panel_id in [2, 3, 4, 6, 7, 8, 9]:
+        for panel_id in [2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13]:
             panel = self.panels[panel_id]
             with self.subTest(panel=panel['title']):
                 self.assertIn('description', panel)
@@ -266,6 +266,46 @@ class DashboardSemanticsTest(unittest.TestCase):
                          {target['expr'] for target in self.panels[1]['targets']})
         for query in cases['missing_business_samples_stay_unknown']['promql_expr_test']:
             self.assertEqual(query['exp_samples'], [])
+
+    def test_resilience_row_shows_each_caller_target_and_lane(self):
+        # 熔断限流计划 Task 11：y=37 一行四个面板；调用量、耗时、失败率与熔断状态都按 调用方 → 目标 → 泳道 分开，拒绝按原因分
+        layout = {10: 0, 11: 6, 12: 12, 13: 18}
+        for panel_id, x in layout.items():
+            panel = self.panels[panel_id]
+            with self.subTest(panel=panel['title']):
+                self.assertEqual(panel['type'], 'timeseries')
+                self.assertEqual(panel['datasource'], {'type': 'prometheus', 'uid': 'fleet-prometheus'})
+                self.assertEqual(panel['gridPos'], {'x': x, 'y': 37, 'w': 6, 'h': 8})
+                self.assertEqual(len({target['refId'] for target in panel['targets']}), len(panel['targets']))
+                for target in panel['targets']:
+                    self.assertIn('by(application,target,', target['expr'])
+        self.assertIn('resilience4j_circuitbreaker_calls_seconds_count', self.panels[10]['targets'][0]['expr'])
+        self.assertIn('resilience4j_circuitbreaker_calls_seconds_sum', self.panels[11]['targets'][0]['expr'])
+        self.assertIn('kind="failed"', self.panels[12]['targets'][0]['expr'])
+        state, rejections = self.panels[13]['targets']
+        self.assertIn('resilience4j_circuitbreaker_state{state="open"}', state['expr'])
+        self.assertIn('by(application,target,reason)', rejections['expr'])
+        self.assertIn('fleet_resilience_rejections_total', rejections['expr'])
+        # 没有调用时耗时与失败率不显示，不当成 0 秒、0%
+        for panel_id in [11, 12]:
+            self.assertIn('不当成', self.panels[panel_id]['description'])
+
+    def test_native_promql_fixtures_cover_every_resilience_query(self):
+        fixture = json.loads((ROOT / 'dashboard-promql-tests.json').read_text())
+        cases = {case['name']: case for case in fixture['tests']}
+        queries = [target['expr'] for panel_id in [10, 11, 12, 13] for target in self.panels[panel_id]['targets']]
+        with_traffic = {query['expr']: query['exp_samples'] for query in cases['resilience_with_traffic']['promql_expr_test']}
+        idle = {query['expr']: query['exp_samples'] for query in cases['resilience_idle_target']['promql_expr_test']}
+        missing = {query['expr'] for query in cases['missing_business_samples_stay_unknown']['promql_expr_test']}
+        for query in queries:
+            with self.subTest(query=query):
+                self.assertTrue(with_traffic[query], 'a busy target must produce a value')
+                self.assertIn(query, idle)
+                self.assertIn(query, missing)
+        # 闲着的目标：调用量是真实的 0，耗时与失败率没有值
+        self.assertEqual(idle[self.panels[10]['targets'][0]['expr']][0]['value'], 0)
+        for panel_id in [11, 12]:
+            self.assertEqual(idle[self.panels[panel_id]['targets'][0]['expr']], [])
 
     def test_collector_failure_fallback_needs_current_health_and_real_output_baseline(self):
         panel = self.panels[5]

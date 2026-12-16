@@ -1,0 +1,287 @@
+{
+  "rule_files": [
+    "alerts.yaml"
+  ],
+  "evaluation_interval": "15s",
+  "tests": [
+    {
+      "name": "FleetCircuitBreakerOpened_unchanged",
+      "interval": "15s",
+      "input_series": [
+        {
+          "series": "fleet_resilience_transitions_total{application=\"ai\",target=\"com.kellen.rpc.rag.RagRetrievalRpcService\",lane=\"stable\",mode=\"enforce\",state=\"open\",job=\"fleet-ai\",instance=\"java-test:7400\"}",
+          "values": "2x40"
+        }
+      ],
+      "alert_rule_test": [
+        {
+          "eval_time": "6m",
+          "alertname": "FleetCircuitBreakerOpened",
+          "exp_alerts": []
+        },
+        {
+          "eval_time": "10m",
+          "alertname": "FleetCircuitBreakerOpened",
+          "exp_alerts": []
+        }
+      ]
+    },
+    {
+      "name": "FleetCircuitBreakerOpened_increased",
+      "interval": "15s",
+      "input_series": [
+        {
+          "series": "fleet_resilience_transitions_total{application=\"ai\",target=\"com.kellen.rpc.rag.RagRetrievalRpcService\",lane=\"stable\",mode=\"enforce\",state=\"open\",job=\"fleet-ai\",instance=\"java-test:7400\"}",
+          "values": "0x20 1x20"
+        }
+      ],
+      "alert_rule_test": [
+        {
+          "eval_time": "4m",
+          "alertname": "FleetCircuitBreakerOpened",
+          "exp_alerts": []
+        },
+        {
+          "eval_time": "6m",
+          "alertname": "FleetCircuitBreakerOpened",
+          "exp_alerts": [
+            {
+              "exp_labels": {
+                "severity": "warning",
+                "application": "ai",
+                "target": "com.kellen.rpc.rag.RagRetrievalRpcService",
+                "lane": "stable"
+              },
+              "exp_annotations": {
+                "summary": "服务间调用的熔断打开过：到该目标（target、lane）的调用直接失败，打开时长到后自动试探；按次数看，打开只有10秒也不会漏"
+              }
+            }
+          ]
+        },
+        {
+          "eval_time": "11m",
+          "alertname": "FleetCircuitBreakerOpened",
+          "exp_alerts": []
+        }
+      ]
+    },
+    {
+      "name": "FleetCircuitBreakerOpened_first_seen_above_zero",
+      "interval": "15s",
+      "input_series": [
+        {
+          "series": "fleet_resilience_transitions_total{application=\"ai\",target=\"com.kellen.rpc.rag.RagRetrievalRpcService\",lane=\"stable\",mode=\"enforce\",state=\"open\",job=\"fleet-ai\",instance=\"java-test:7400\"}",
+          "values": "_x20 1x20"
+        }
+      ],
+      "alert_rule_test": [
+        {
+          "eval_time": "5m30s",
+          "alertname": "FleetCircuitBreakerOpened",
+          "exp_alerts": [
+            {
+              "exp_labels": {
+                "severity": "warning",
+                "application": "ai",
+                "target": "com.kellen.rpc.rag.RagRetrievalRpcService",
+                "lane": "stable"
+              },
+              "exp_annotations": {
+                "summary": "服务间调用的熔断打开过：到该目标（target、lane）的调用直接失败，打开时长到后自动试探；按次数看，打开只有10秒也不会漏"
+              }
+            }
+          ]
+        },
+        {
+          "eval_time": "10m",
+          "alertname": "FleetCircuitBreakerOpened",
+          "exp_alerts": []
+        }
+      ]
+    },
+    {
+      "name": "FleetProviderConcurrencyLimited_unchanged",
+      "interval": "15s",
+      "input_series": [
+        {
+          "series": "fleet_resilience_rejections_total{application=\"user\",target=\"provider\",lane=\"all\",mode=\"enforce\",reason=\"provider_limit\",job=\"fleet-user\",instance=\"java-test:7500\"}",
+          "values": "2x40"
+        }
+      ],
+      "alert_rule_test": [
+        {
+          "eval_time": "6m",
+          "alertname": "FleetProviderConcurrencyLimited",
+          "exp_alerts": []
+        },
+        {
+          "eval_time": "10m",
+          "alertname": "FleetProviderConcurrencyLimited",
+          "exp_alerts": []
+        }
+      ]
+    },
+    {
+      "name": "FleetProviderConcurrencyLimited_increased",
+      "interval": "15s",
+      "input_series": [
+        {
+          "series": "fleet_resilience_rejections_total{application=\"user\",target=\"provider\",lane=\"all\",mode=\"enforce\",reason=\"provider_limit\",job=\"fleet-user\",instance=\"java-test:7500\"}",
+          "values": "0x20 1x20"
+        }
+      ],
+      "alert_rule_test": [
+        {
+          "eval_time": "4m",
+          "alertname": "FleetProviderConcurrencyLimited",
+          "exp_alerts": []
+        },
+        {
+          "eval_time": "6m",
+          "alertname": "FleetProviderConcurrencyLimited",
+          "exp_alerts": [
+            {
+              "exp_labels": {
+                "severity": "warning",
+                "application": "user",
+                "mode": "enforce"
+              },
+              "exp_annotations": {
+                "summary": "Dubbo提供方同时处理的请求超过上限：enforce档多出的请求回RESOURCE_EXHAUSTED，observe档只记不拒"
+              }
+            }
+          ]
+        },
+        {
+          "eval_time": "11m",
+          "alertname": "FleetProviderConcurrencyLimited",
+          "exp_alerts": []
+        }
+      ]
+    },
+    {
+      "name": "FleetProviderConcurrencyLimited_first_seen_above_zero",
+      "interval": "15s",
+      "input_series": [
+        {
+          "series": "fleet_resilience_rejections_total{application=\"user\",target=\"provider\",lane=\"all\",mode=\"enforce\",reason=\"provider_limit\",job=\"fleet-user\",instance=\"java-test:7500\"}",
+          "values": "_x20 1x20"
+        }
+      ],
+      "alert_rule_test": [
+        {
+          "eval_time": "5m30s",
+          "alertname": "FleetProviderConcurrencyLimited",
+          "exp_alerts": [
+            {
+              "exp_labels": {
+                "severity": "warning",
+                "application": "user",
+                "mode": "enforce"
+              },
+              "exp_annotations": {
+                "summary": "Dubbo提供方同时处理的请求超过上限：enforce档多出的请求回RESOURCE_EXHAUSTED，observe档只记不拒"
+              }
+            }
+          ]
+        },
+        {
+          "eval_time": "10m",
+          "alertname": "FleetProviderConcurrencyLimited",
+          "exp_alerts": []
+        }
+      ]
+    },
+    {
+      "name": "FleetGatewayRedisUnavailable_unchanged",
+      "interval": "15s",
+      "input_series": [
+        {
+          "series": "fleet_gateway_redis_unavailable_total{application=\"gateway\",source=\"rate_limiter\",job=\"fleet-gateway\",instance=\"java-test:7100\"}",
+          "values": "2x40"
+        }
+      ],
+      "alert_rule_test": [
+        {
+          "eval_time": "6m",
+          "alertname": "FleetGatewayRedisUnavailable",
+          "exp_alerts": []
+        },
+        {
+          "eval_time": "10m",
+          "alertname": "FleetGatewayRedisUnavailable",
+          "exp_alerts": []
+        }
+      ]
+    },
+    {
+      "name": "FleetGatewayRedisUnavailable_increased",
+      "interval": "15s",
+      "input_series": [
+        {
+          "series": "fleet_gateway_redis_unavailable_total{application=\"gateway\",source=\"rate_limiter\",job=\"fleet-gateway\",instance=\"java-test:7100\"}",
+          "values": "0x20 1x20"
+        }
+      ],
+      "alert_rule_test": [
+        {
+          "eval_time": "4m",
+          "alertname": "FleetGatewayRedisUnavailable",
+          "exp_alerts": []
+        },
+        {
+          "eval_time": "6m",
+          "alertname": "FleetGatewayRedisUnavailable",
+          "exp_alerts": [
+            {
+              "exp_labels": {
+                "severity": "warning",
+                "source": "rate_limiter"
+              },
+              "exp_annotations": {
+                "summary": "网关因Redis出错或超时拒绝了请求（限流或会话，见source），浏览器收到503"
+              }
+            }
+          ]
+        },
+        {
+          "eval_time": "11m",
+          "alertname": "FleetGatewayRedisUnavailable",
+          "exp_alerts": []
+        }
+      ]
+    },
+    {
+      "name": "FleetGatewayRedisUnavailable_first_seen_above_zero",
+      "interval": "15s",
+      "input_series": [
+        {
+          "series": "fleet_gateway_redis_unavailable_total{application=\"gateway\",source=\"rate_limiter\",job=\"fleet-gateway\",instance=\"java-test:7100\"}",
+          "values": "_x20 1x20"
+        }
+      ],
+      "alert_rule_test": [
+        {
+          "eval_time": "5m30s",
+          "alertname": "FleetGatewayRedisUnavailable",
+          "exp_alerts": [
+            {
+              "exp_labels": {
+                "severity": "warning",
+                "source": "rate_limiter"
+              },
+              "exp_annotations": {
+                "summary": "网关因Redis出错或超时拒绝了请求（限流或会话，见source），浏览器收到503"
+              }
+            }
+          ]
+        },
+        {
+          "eval_time": "10m",
+          "alertname": "FleetGatewayRedisUnavailable",
+          "exp_alerts": []
+        }
+      ]
+    }
+  ]
+}

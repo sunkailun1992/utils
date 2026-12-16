@@ -1,4 +1,5 @@
-"""网关 BFF（第5阶段）的 Nacos 模板契约：Keycloak 登录注册、Bearer 校验、TokenRelay 与去 Cookie、会话与 Swagger UI 的 CSRF。
+"""网关 BFF（第5阶段）的 Nacos 模板契约：Keycloak 登录注册、Bearer 校验、TokenRelay 与去 Cookie、会话与 Swagger UI 的 CSRF；
+熔断限流（计划 Task 11）的转发超时、长接口路由与按用户限流。
 
 网关代码（gateway 仓库 com.kellen.config.security）与它的集成测试按这些键工作；模板漏一项，网关会登录不了、令牌转发不了或把会话 Cookie 带进下游。
 """
@@ -8,6 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from render_nacos import yaml_json
+from verify_configuration import matching_route
 
 TEMPLATE = Path(__file__).resolve().parents[1] / "nacos" / "DEFAULT_GROUP" / "gateway-spring.yaml"
 
@@ -55,6 +57,67 @@ class GatewayBffTemplateTests(unittest.TestCase):
 
     def test_swagger_ui_sends_the_csrf_header(self):
         self.assertIs(self.config["springdoc"]["swagger-ui"]["csrf"]["enabled"], True)
+
+
+class GatewayResilienceTemplateTests(unittest.TestCase):
+    """熔断限流（设计稿“网关”）：转发的连接与响应头超时，四个长接口拆成单独路由另设超时，按登录用户限流，超限交给统一出错处理。"""
+
+    LONG_ROUTES = [
+        # (order, id, 断言, 目标, 响应头超时毫秒)
+        (7, "github-ai-chat", ["Path=/api/ai/chat", "Method=POST"], "lb://ai", 60000),
+        (8, "github-rag-upload", ["Path=/api/rag/documents", "Method=POST"], "lb://rag", 590000),
+        (9, "github-rag-validation", ["Path=/api/rag/documents/*/validation", "Method=POST"], "lb://rag", 110000),
+        (10, "github-rag-graph-sync", ["Path=/api/rag/graphs/sync", "Method=POST"], "lb://rag", 290000),
+    ]
+
+    def setUp(self):
+        self.webflux = yaml_json(TEMPLATE.read_text())["spring"]["cloud"]["gateway"]["server"]["webflux"]
+        self.routes = {route["id"]: route for route in self.webflux["routes"]}
+
+    def test_forwarding_gives_up_before_the_page_does(self):
+        # 连接 2 秒（毫秒数）；等响应头 9 秒，页面等 10 秒，网关先放弃，页面才显示得出网关的提示
+        self.assertEqual(self.webflux["httpclient"], {"connect-timeout": 2000, "response-timeout": "9s"})
+
+    def test_rate_limit_counts_per_user_and_hands_rejections_to_the_error_handler(self):
+        limiter = next(item for item in self.webflux["default-filters"]
+                       if isinstance(item, dict) and item["name"] == "RequestRateLimiter")
+        self.assertEqual(limiter["args"]["key-resolver"], "#{@userKeyResolver}")
+        self.assertIs(self.webflux["filter"]["request-rate-limiter"]["throw-on-limit"], True)
+
+    def test_long_routes_come_before_their_services_and_set_their_own_timeout(self):
+        for order, route_id, predicates, uri, timeout in self.LONG_ROUTES:
+            with self.subTest(route=route_id):
+                route = self.routes[route_id]
+                self.assertEqual((route["order"], route["predicates"], route["uri"]), (order, predicates, uri))
+                self.assertEqual(route["metadata"], {"response-timeout": timeout, "long-running": True})
+                self.assertNotIn("filters", route)
+        self.assertEqual((self.routes["github-rag"]["order"], self.routes["github-ai"]["order"]), (11, 12))
+        orders = [route["order"] for route in self.webflux["routes"]]
+        self.assertEqual(sorted(orders), list(range(len(orders))), "order 不重复，列表顺序就是匹配顺序")
+        self.assertEqual(orders, sorted(orders))
+        for route in self.webflux["routes"]:
+            if route["id"] not in {item[1] for item in self.LONG_ROUTES}:
+                self.assertNotIn("metadata", route, route["id"])
+
+    def test_only_the_long_method_and_path_take_the_long_timeout(self):
+        # Review Focus 4：GET /api/rag/documents 是文档列表，不能跟着 POST 上传用 590 秒
+        cases = {
+            ("POST", "/api/rag/documents"): "github-rag-upload",
+            ("GET", "/api/rag/documents"): "github-rag",
+            ("POST", "/api/rag/documents/42/validation"): "github-rag-validation",
+            ("GET", "/api/rag/documents/42/validation"): "github-rag",
+            ("POST", "/api/rag/documents/42/chunks"): "github-rag",
+            ("POST", "/api/rag/graphs/sync"): "github-rag-graph-sync",
+            ("GET", "/api/rag/graphs/sync"): "github-rag",
+            ("POST", "/api/rag/retrievals"): "github-rag",
+            ("POST", "/api/ai/chat"): "github-ai-chat",
+            ("GET", "/api/ai/chat"): "github-ai",
+            ("POST", "/api/ai/chat/stop"): "github-ai",
+            ("POST", "/api/ai/model-selection"): "github-ai",
+        }
+        for (method, path), expected in cases.items():
+            with self.subTest(method=method, path=path):
+                self.assertEqual(matching_route(path, self.webflux["routes"], method)["id"], expected)
 
 
 if __name__ == "__main__":

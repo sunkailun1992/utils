@@ -14,9 +14,21 @@ spring:
       server:
         # 响应式网关的路由、过滤器设置。
         webflux:
+          # 转发到下游服务用的 HTTP 客户端（Reactor Netty）。
+          httpclient:
+            # 建连超时，毫秒；连不上的实例 2 秒就放弃。
+            connect-timeout: 2000
+            # 等下游响应头多久，带单位（如 9s）：从开始发请求算起（含上传），到收到响应头为止，不切断已经开始的流。页面等 10 秒，网关先放弃，页面才显示得出网关的提示；长接口在各自路由的 metadata 里另设。
+            response-timeout: 9s
+          # 网关内置过滤器的全局设置。
+          filter:
+            # RequestRateLimiter 过滤器。
+            request-rate-limiter:
+              # 超过限流时抛出 429 异常，交给网关的统一出错处理回 JSON 与 Retry-After，不直接回空响应。
+              throw-on-limit: true
           # 按列表顺序应用于全部路由；限流参数调整需核对 Redis 可用性与客户端突发需求。
           default-filters:
-            # 全局 Redis 令牌桶限流过滤器，对所有路由生效。
+            # 全局 Redis 令牌桶限流过滤器，对所有路由生效；额度按路由分开算，拆出来的长接口各有一份。
             - name: RequestRateLimiter
               # 过滤器参数；键名按 Spring Cloud Gateway 的 redis-rate-limiter 约定。
               args:
@@ -26,13 +38,13 @@ spring:
                 redis-rate-limiter.burstCapacity: 20
                 # 每个请求消耗的令牌数；须与补充速率配套。
                 redis-rate-limiter.requestedTokens: 1
-                # 使用网关已有的 IP key resolver；不直接信任任意代理头。
-                key-resolver: '#{@ipKeyResolver}'
+                # 按登录用户计数（会话与 Bearer 都取令牌主体，同一个人算一个），没有登录信息时按 IP，不直接信任任意代理头。Bean 在网关 1.5.0 起才有，模板与网关版本要一起换。
+                key-resolver: '#{@userKeyResolver}'
             # 会话请求：把会话里的 Keycloak 访问令牌换成 Bearer 头转发（到期用刷新令牌续期）；带 Bearer 的请求原样转发。
             - TokenRelay
             # 网关会话 Cookie（__Host-SESSION、XSRF-TOKEN）不进下游；下游只认 Bearer 访问令牌。
             - RemoveRequestHeader=Cookie
-          # 按 order 升序匹配，数值相同时保留列表顺序；专属路径在 /api/** 兜底前。
+          # 按 order 升序匹配，数值相同时保留列表顺序；专属路径在 /api/** 兜底前，按方法拆出的长接口在所属服务的路由前。
           routes:
             # 路由唯一标识，便于诊断匹配结果。
             - id: github-user
@@ -116,12 +128,84 @@ spring:
               predicates:
                 # 客户端请求路径匹配规则；按 Controller 原生前缀配置，不能额外添加 /rag 等前缀。
                 - Path=/api/ai-memory/**
+            # 路由唯一标识，便于诊断匹配结果；长接口单独一条路由，另设等响应头的时长。
+            - id: github-ai-chat
+              # 按 Nacos 服务名负载均衡转发；目标服务必须在同一隔离空间注册。
+              uri: lb://ai
+              # 路由匹配优先级，数值越小越先匹配；长接口排在所属服务的通配路由之前。
+              order: 7
+              # 本路由断言列表；多个断言同时满足才转发。
+              predicates:
+                # 客户端请求路径匹配规则，只匹配这一个路径；其余方法和路径落到 github-ai。
+                - Path=/api/ai/chat
+                # 只有 POST 走这条长接口路由。
+                - Method=POST
+              # 路由元数据，由网关读取。
+              metadata:
+                # 等响应头多久，毫秒，代替 httpclient 的 9 秒：对话 60 秒（ai 校验附件合计 45 秒，随后流式返回）。
+                response-timeout: 60000
+                # 长接口：不计入熔断统计、不当试探请求，熔断打开时跟着快速失败。
+                long-running: true
+            # 路由唯一标识，便于诊断匹配结果；长接口单独一条路由，另设等响应头的时长。
+            - id: github-rag-upload
+              # 按 Nacos 服务名负载均衡转发；目标服务必须在同一隔离空间注册。
+              uri: lb://rag
+              # 路由匹配优先级，数值越小越先匹配；长接口排在所属服务的通配路由之前。
+              order: 8
+              # 本路由断言列表；多个断言同时满足才转发。
+              predicates:
+                # 客户端请求路径匹配规则，只匹配这一个路径；GET 是文档列表，落到 github-rag，用缺省的 9 秒。
+                - Path=/api/rag/documents
+                # 只有 POST 走这条长接口路由。
+                - Method=POST
+              # 路由元数据，由网关读取。
+              metadata:
+                # 等响应头多久，毫秒，代替 httpclient 的 9 秒：上传 590 秒，页面等 10 分钟。
+                response-timeout: 590000
+                # 长接口：不计入熔断统计、不当试探请求，熔断打开时跟着快速失败。
+                long-running: true
+            # 路由唯一标识，便于诊断匹配结果；长接口单独一条路由，另设等响应头的时长。
+            - id: github-rag-validation
+              # 按 Nacos 服务名负载均衡转发；目标服务必须在同一隔离空间注册。
+              uri: lb://rag
+              # 路由匹配优先级，数值越小越先匹配；长接口排在所属服务的通配路由之前。
+              order: 9
+              # 本路由断言列表；多个断言同时满足才转发。
+              predicates:
+                # 客户端请求路径匹配规则，* 只匹配一段（文档 ID）；其余方法和路径落到 github-rag。
+                - Path=/api/rag/documents/*/validation
+                # 只有 POST 走这条长接口路由。
+                - Method=POST
+              # 路由元数据，由网关读取。
+              metadata:
+                # 等响应头多久，毫秒，代替 httpclient 的 9 秒：校验 110 秒，页面等 2 分钟。
+                response-timeout: 110000
+                # 长接口：不计入熔断统计、不当试探请求，熔断打开时跟着快速失败。
+                long-running: true
+            # 路由唯一标识，便于诊断匹配结果；长接口单独一条路由，另设等响应头的时长。
+            - id: github-rag-graph-sync
+              # 按 Nacos 服务名负载均衡转发；目标服务必须在同一隔离空间注册。
+              uri: lb://rag
+              # 路由匹配优先级，数值越小越先匹配；长接口排在所属服务的通配路由之前。
+              order: 10
+              # 本路由断言列表；多个断言同时满足才转发。
+              predicates:
+                # 客户端请求路径匹配规则，只匹配这一个路径；其余方法和路径落到 github-rag。
+                - Path=/api/rag/graphs/sync
+                # 只有 POST 走这条长接口路由。
+                - Method=POST
+              # 路由元数据，由网关读取。
+              metadata:
+                # 等响应头多久，毫秒，代替 httpclient 的 9 秒：图谱同步 290 秒，页面等 5 分钟。
+                response-timeout: 290000
+                # 长接口：不计入熔断统计、不当试探请求，熔断打开时跟着快速失败。
+                long-running: true
             # 路由唯一标识，便于诊断匹配结果。
             - id: github-rag
               # 按 Nacos 服务名负载均衡转发；目标服务必须在同一隔离空间注册。
               uri: lb://rag
               # 路由匹配优先级，数值越小越先匹配；通配 AI 路由必须排在专属路由之后。
-              order: 7
+              order: 11
               # 本路由断言列表；Path 中逗号分隔的模式为可选匹配，多个断言同时满足才转发。
               predicates:
                 # 客户端请求路径匹配规则；按 Controller 原生前缀配置，不能额外添加 /rag 等前缀。
@@ -131,7 +215,7 @@ spring:
               # 按 Nacos 服务名负载均衡转发；目标服务必须在同一隔离空间注册。
               uri: lb://ai
               # 路由匹配优先级，数值越小越先匹配；通配 AI 路由必须排在专属路由之后。
-              order: 8
+              order: 12
               # 本路由断言列表；Path 中逗号分隔的模式为可选匹配，多个断言同时满足才转发。
               predicates:
                 # 客户端请求路径匹配规则；按 Controller 原生前缀配置，不能额外添加 /rag 等前缀。

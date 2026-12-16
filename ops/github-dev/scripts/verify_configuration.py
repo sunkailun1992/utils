@@ -503,14 +503,55 @@ def check_consolidation_baseline(baseline_file):
     print(f"PASS: {len(before['profiles'])} profile 的参数类型、值、列表及保留导入次序等价；仅允许已核混合写入与观测/旧RAG退役差异")
 
 
-def route_destination(path, routes):
+def route_predicates(route):
+    """路由的 Path 模式与 Method 列表（没有 Method 断言时为 None）；其它断言认不得，报错而不是当成满足。"""
+    patterns, methods = [], None
+    for predicate in route["predicates"]:
+        name, _, argument = predicate.partition("=")
+        if name == "Path":
+            patterns += [pattern.strip() for pattern in argument.split(",")]
+        elif name == "Method":
+            methods = {method.strip().upper() for method in argument.split(",")}
+        else:
+            raise AssertionError("未支持的路由断言，需要扩展契约检查：" + route["id"])
+    return patterns, methods
+
+
+def path_matches(pattern, path):
+    """Path 断言的有限语法：固定区段、整段的 *（恰好一段），以及结尾的 /**；其它写法报错，不静默当成不匹配。"""
+    tail = pattern.endswith("/**")
+    expected = (pattern[:-3] if tail else pattern).split("/")
+    assert all(part == "*" or re.fullmatch(r"[A-Za-z0-9_.~-]*", part) for part in expected), "未支持的路径模式：" + pattern
+    actual = path.split("/")
+    if len(actual) < len(expected) or not tail and len(actual) != len(expected):
+        return False
+    return all(part == "*" and value or part == value for part, value in zip(expected, actual))
+
+
+def matching_route(path, routes, method):
+    """按 Spring Cloud Gateway 的规则选路由：order 升序（相同时保持列表顺序），断言全部满足的第一条；没有就是 None。
+    method 为 None 表示不在任何 Method 断言里的方法。"""
     for route in sorted(routes, key=lambda item: item.get("order", 0)):
-        patterns = [pattern for predicate in route["predicates"]
-                    if predicate.startswith("Path=")
-                    for pattern in predicate.removeprefix("Path=").split(",")]
-        if not any(path == pattern or pattern.endswith("/**") and
-                   (path == pattern[:-3] or path.startswith(pattern[:-2]))
-                   for pattern in patterns):
+        patterns, methods = route_predicates(route)
+        if not any(path_matches(pattern, path) for pattern in patterns):
+            continue
+        if methods is None or method is not None and method.upper() in methods:
+            return route
+    return None
+
+
+def route_destination(path, routes, method=None):
+    """路径（和请求方法）转发到哪：(目标, 下游路径)。不给方法时（前端静态核对不知道方法），按方法拆开的每种方法与其余方法各算一遍，
+    能到达的去向必须相同，否则报错，要求补上方法再核对。"""
+    if method is not None:
+        candidates = [method]
+    else:
+        split = {name for route in routes for name in (route_predicates(route)[1] or ())}
+        candidates = sorted(split) + [None]
+    destinations = set()
+    for candidate in candidates:
+        route = matching_route(path, routes, candidate)
+        if route is None:
             continue
         downstream = path
         for rule in route.get("filters", []):
@@ -518,8 +559,11 @@ def route_destination(path, routes):
                 raise AssertionError("未支持的路径过滤器，需要扩展契约检查：" + route["id"])
             count = int(rule.split("=", 1)[1])
             downstream = "/" + "/".join(downstream.lstrip("/").split("/")[count:])
-        return route["uri"], downstream
-    raise AssertionError("没有网关路由：" + path)
+        destinations.add((route["uri"], downstream))
+    if not destinations:
+        raise AssertionError("没有网关路由：" + path)
+    assert len(destinations) == 1, "同一路径按请求方法转发到不同去向，核对时需要给出请求方法：" + path
+    return destinations.pop()
 
 
 def check_route(path, service, controller_roots, routes):
