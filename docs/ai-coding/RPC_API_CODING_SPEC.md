@@ -92,3 +92,17 @@
 - 不降版本就关掉统一重试：全局在 Nacos 的 Dubbo 配置里写 `dubbo.consumer.filter: -kellenUnprocessedRequest,-kellenConsumerRetry`，单个引用写 `@DubboReference(filter = {"-kellenUnprocessedRequest", "-kellenConsumerRetry"})`；关掉后回到 Dubbo 默认的失败转移。
 - 异步调用（返回 `CompletableFuture`，或引用 `async = true`）不经统一重试，照 Dubbo 原有行为。
 - 可观测：重试、重试后成功与放弃各有 Micrometer 计数器（`dubbo.consumer.retries`、`dubbo.consumer.retry.recoveries`、`dubbo.consumer.retry.giveups`）；重试后成功记 INFO，放弃记 WARN；每个方法的每种幂等声明取值第一次出现时记一行 INFO（新旧版本声明不一致时不随翻转刷屏）。
+
+## 熔断与并发上限（2.5.0 起）
+
+- utils 给全部 Dubbo 调用加熔断与并发上限，经 Dubbo SPI 自动生效，不用逐个改引用。计数与开关在子制品 `fleet-resilience`（`FleetResilience`），接入、指标与日志见 [fleet-resilience/README.md](../../fleet-resilience/README.md)。
+  - 调用方并发上限：一个接口、一个泳道同时在途的同步调用最多 50 个（`fleet.resilience.max-concurrent-calls`），不排队。`CallerLimitClusterFilter` 排在统一重试外面，一个调用连同它的重试只占一个名额。
+  - 熔断：按“接口 + 泳道”各一个，缺省统计最近 10 次尝试，至少 5 次、失败率 50% 及以上就打开 10 秒，之后放 1 个试探请求，成功就关闭。`CircuitBreakerClusterFilter` 排在统一重试里面，每次尝试各记一次。
+  - 提供方并发上限：每个进程同时处理的请求最多 32 个（`fleet.resilience.max-concurrent-requests`），不分接口（争的是同一个数据库连接池），不排队。`ProviderLimitFilter` 排在服务身份校验之后，没通过校验的请求不占名额。
+- 过载回 `RESOURCE_EXHAUSTED`：熔断打开、调用方并发已满、提供方并发已满，调用方都收到 Triple 状态 `RESOURCE_EXHAUSTED` 的 `RpcException`，请求没有进业务方法。统一重试把它归为过载，不重试；状态原样穿过上一跳，上一跳也不重试。调用点按现有的 `RuntimeException` 或 `RpcException` 分支降级，不要再包一层重试。
+- 业务异常不计入熔断：对方答了就算成功，包括业务异常、鉴权或校验失败。只有没按时答（这次尝试实际等了自己超时的一半以上）、发出后断开、对方说过载才算失败。没发出去的单次尝试、没有可用实例、本进程拒绝都不计；整个调用等满了仍没发出去，由统一重试记一次失败。
+- 本进程拒绝不算对方的失败：调用端过滤器在请求发出之前拒绝（接口不在身份策略表、取不到事务令牌、对方身份没核对上），抛出前调 `LocalRejection.mark(invocation)`。新写这类拒绝时照做，否则熔断会把它记成提供方的失败。
+- 只管同步调用：异步调用（返回 `CompletableFuture` 或引用 `async = true`）不经熔断与调用方并发上限，与统一重试一致；提供方并发上限不分同步异步，名额在结果完成时归还。
+- 不用 Dubbo 自带的 `executes`：它回的 `LIMIT_EXCEEDED` 在 Dubbo 3.3.7 里变成 `UNAVAILABLE`，统一重试会当成断线再打一遍。
+- 开关与阈值在 Nacos `traffic-governance.yaml` 的 `fleet.resilience`（off、observe、enforce），改了不用重启；个别接口另设写在 `targets."[接口全名]"` 下。全部服务升到 2.5.0 之前保持 observe：过载状态的异常里有 `TriRpcStatus`，utils 2.5.0 才把它登记进序列化白名单（`security/serialize.allowlist`），旧版本的服务解不出来。
+- 可观测：Resilience4j 的 `resilience4j_circuitbreaker_calls_seconds` 按接口与泳道给出每次尝试的次数与耗时（熔断名 `<接口全名>@<泳道>`），补上了 Dubbo 调用没有指标的缺口；拒绝次数看 `fleet_resilience_rejections_total`。

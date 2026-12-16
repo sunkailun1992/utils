@@ -56,7 +56,8 @@
 - 身份只来自 Keycloak 访问令牌（Dubbo 提供方经 user 按访问令牌签发的事务令牌得知用户，2.2.5 起）；自签 JWT（jjwt、`JwtUtils`）与旧 Redis token 用户模式已在第5阶段删除。
 - 密钥、token、签名串不得写入普通业务日志。
 
-- `com.kellen.http.internal`（2.2.0 起）：`FleetInternalHttp`（服务之间的内部 HTTP 客户端：`webClient(服务)`、`restClient(服务)`，经 Nacos 加 Spring Cloud LoadBalancer 选实例、灰度不回落、mTLS 按目标服务核对身份）、`CanaryTargetResolver`、`InstanceCanaryLane`（本实例所在的灰度泳道，给没有外部请求可跟的内部调用定目标；2.2.6 起）。
+- `com.kellen.http.internal`（2.2.0 起）：`FleetInternalHttp`（服务之间的内部 HTTP 客户端：`webClient(服务)`、`restClient(服务)`，经 Nacos 加 Spring Cloud LoadBalancer 选实例、灰度不回落、mTLS 按目标服务核对身份；2.5.0 起按“服务 + 泳道”熔断并限制并发，拒绝时抛原因为 `CallRejectedIOException` 的 I/O 失败）、`FleetInternalHttpProperties`（2.5.0 起，各段超时与连接池，前缀 `fleet.http.internal`）、`CanaryTargetResolver`、`InstanceCanaryLane`（本实例所在的灰度泳道，给没有外部请求可跟的内部调用定目标；2.2.6 起）。
+- `com.kellen.http.sse.SseHeartbeat`（2.5.0 起）：`keepAlive(流)` 给 `Flux<ServerSentEvent<T>>` 加心跳，一订阅就发一行注释（`:keep-alive`），之后每 15 秒一行；原来的流结束、报错或被取消时一起停，读得慢时多出来的心跳丢掉。流式对话的接收方据此分清“还在想”和“卡死了”。
 
 ## 三、租户、数据源与 MyBatis-Plus
 
@@ -102,11 +103,15 @@ utils 当前没有切面。原有的请求日志切面与防重复提交从未�
 - `com.kellen.config.dubbo.UnprocessedRequestFilter`：Dubbo 调用端协议层过滤器（2.1.1 起），同步调用在连接不可用时不发请求、标记“未发出”，并记下本次提供方对该方法的幂等声明。
 - `com.kellen.config.dubbo.ConsumerRetryClusterFilter`：Dubbo 调用端集群层过滤器（2.1.1 起），全部同步调用的统一重试：未发出的透明重试到超时，声明了幂等的方法在请求发出后的连接类失败按次数、退避与令牌桶预算重试；带重试指标与日志。见 `RPC_API_CODING_SPEC.md`「调用端统一重试」。
 - `com.kellen.config.dubbo.SecurityPropagationExclusion`：Dubbo `ConfigPostProcessor` 扩展（2.1.2 起），给所有引用与服务排除 Dubbo 自带的 Spring Security 认证传递过滤器（`authenticationPrepare`、`contextHolderParametersSelectedTransfer`、`authenticationResolver`、`authenticationExceptionTranslator`），认证对象与访问令牌不随 Dubbo 调用传递。见 `RPC_API_CODING_SPEC.md`「Dubbo 调用不带认证对象」。
+- `com.kellen.config.dubbo.CallerLimitClusterFilter`、`CircuitBreakerClusterFilter`：Dubbo 调用端集群层过滤器（2.5.0 起，顺序 90,000 与 110,000，夹着统一重试），按“接口 + 泳道”限制同时在途的同步调用、每次尝试过熔断；拒绝时回 `RESOURCE_EXHAUSTED`、不重试。计数与开关在 `fleet-resilience` 的 `FleetResilience`。见 `RPC_API_CODING_SPEC.md`「熔断与并发上限」。
+- `com.kellen.config.dubbo.ProviderLimitFilter`：Dubbo 提供方过滤器（2.5.0 起，顺序 −15,000），整个进程同时处理的请求数有上限，满了回 `RESOURCE_EXHAUSTED`。
+- `com.kellen.config.dubbo.LocalRejection`（2.5.0 起）：本进程拒绝、请求没有发出时（接口不在身份策略表、取不到事务令牌等）在调用对象上做的标记，熔断不把它算成对方的失败；新加的本地拒绝抛出前要调 `mark`。
 - `com.kellen.config.dubbo.DubboProfilerInitializer`：Dubbo `ScopeModelInitializer` 扩展（2.2.6 起），Dubbo 建框架模型时关掉它的简单采样（官方叫“请求耗时采样”，对应 QoS 命令 `disableSimpleProfiler`）。这个采样默认开启，调用用时超过超时的 75% 就把全部附件写进 WARN，事务令牌与灰度授权也在里面。不设开关；慢调用看链路追踪与指标。见 `RPC_API_CODING_SPEC.md`「慢调用的附件不进日志」。
 - `com.kellen.config.web.CanaryGrantBindingFilter`：认证之前写入灰度授权与流量治理上下文的 Servlet 过滤器（2.1.2 起），由 `ReqConfig` 注册，顺序 `HIGHEST_PRECEDENCE + 14`、只处理 REQUEST 派发；只写入有效授权、不拒绝，拒绝仍由 `ReqInterceptor` 在认证之后做；核验没通过时给请求留标记（`GRANT_REJECTED_ATTRIBUTE`），资源服务器据此不让业务上下文经过缓存。见 `AUTH_SPEC.md`。
 - `com.kellen.config.web.CanaryRequestContext`（包内）：灰度授权核验与流量治理上下文的共用规则，`ReqInterceptor` 与 `CanaryGrantBindingFilter` 共用，避免两份实现各自演变。
 - `com.kellen.config.redis.RedisCacheConfig`：Redis 缓存配置，值序列化器为 Spring Data Redis 4 的 Jackson 3 `GenericJacksonJsonRedisSerializer`，多态类型只放行 `com.kellen.` 与 `java.` 包。
 - `com.kellen.config.redis.RedisLockAutoConfiguration`：自动配置，有 `RedissonClient` 时装配 `RedissonLocker` 并设入 `LockUtil`。
+- `com.kellen.config.redis.RedissonRetryAutoConfiguration`（2.5.0 起）：Redisson 失败只重发 1 次、间隔 100–200 毫秒；命令与连接超时取 `spring.data.redis.timeout`、`connect-timeout`（Nacos `redis.yaml` 里 1 秒、2 秒），Redis 卡住时一条命令最坏约 2.2 秒。
 - `com.kellen.config.json.JsonUtilAutoConfiguration`：自动配置，容器启动后让 `JsonUtil` 改用 Spring Boot 配好的 `JsonMapper`。
 - `com.kellen.config.swagger.Swagger`：OpenAPI 配置。
 
@@ -248,13 +253,23 @@ utils 当前没有切面。原有的请求日志切面与防重复提交从未�
 
 `fleet-observability` 独立发布 `com:fleet-observability:0.1.0`，提供类型安全JSON投影、真实OTel关联、一次终态Servlet/Reactive适配。Spring/Web栈compileOnly，不为网关或Agent传入完整utils依赖；安全边界与实际验证入口见 [HTTP安全结构化观测](../fleet-http-observability.md)。
 
+## 服务间熔断子制品
+
+`fleet-resilience` 独立发布 `com:fleet-resilience:1.0.0`（2.5.0 起），utils 以 api 引入，网关单独引入；不依赖 Dubbo、Servlet 与 Reactor：
+
+- `com.kellen.resilience.FleetResilience`（bean `fleetResilience`）：调用方按“目标 + 泳道”的熔断（`enterAttempt`）与并发名额（`enterCall`），提供方每个进程的并发名额（`enterRequest`），网关长接口只看是否打开（`requireNotOpen`）；指标 `fleet.resilience.*` 加 Resilience4j 自带的一套。
+- `ResilienceSettings`、`ResilienceMode`：Nacos `traffic-governance.yaml` 的 `fleet.resilience`，三档 off、observe、enforce，整组校验通过才换上，改了不用重启（`FleetResilienceAutoConfiguration`）。
+- `CallRejectedException`（原因 `BREAKER`、`CALLER_LIMIT`、`PROVIDER_LIMIT`）、`AttemptPermit`、`ConcurrencyPermit`、`HttpFailures`（内部 HTTP 的结果怎么记入熔断）。
+
+接入、什么算失败、指标与日志见 [fleet-resilience/README.md](../../fleet-resilience/README.md)。
+
 ## 容器集成测试支撑子制品
 
-`fleet-test-support` 独立发布 `com:fleet-test-support:1.0.2`（2.4.0 起），只进各仓库 `integrationTest` 套件的类路径，utils 的 POM 不依赖它：
+`fleet-test-support` 独立发布 `com:fleet-test-support:1.1.0`（2.4.0 起），只进各仓库 `integrationTest` 套件的类路径，utils 的 POM 不依赖它：
 
 - `com.kellen.test.containers.TestImages`：中间件镜像目录，每个固定版本与多架构摘要，版本与 NAS 一致。
 - `com.kellen.test.containers.TestSecrets`：每次运行现生成的口令、令牌、密钥与资源名；`assertAbsent` 核对日志与报错里没有带出。
-- `SharedPostgres`（加基类 `PostgresqlSchemaFixture`）、`SharedRocketMq`、`SharedNacos`、`SharedSeata`、`SharedRustFs`、`SharedKeycloak`：每个测试 JVM 一份的共用容器，凭据现生成，启动失败记住原因。
+- `SharedPostgres`（加基类 `PostgresqlSchemaFixture`）、`SharedRocketMq`、`SharedNacos`、`SharedSeata`、`SharedRustFs`、`SharedKeycloak`、`SharedRedis`（1.1.0 起，前面挡 Toxiproxy 造卡住、断开）：每个测试 JVM 一份的共用容器，凭据现生成，启动失败记住原因。
 - `FleetImageNameSubstitutor`：设了 `FLEET_TEST_REGISTRY_PREFIX` 时把镜像改从内网镜像仓库拉。
 
 用法与规矩见 [fleet-test-support/README.md](../../fleet-test-support/README.md)。

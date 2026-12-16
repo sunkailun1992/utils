@@ -6,7 +6,7 @@
 
 ## 当前定位
 
-- 发布坐标：`com:utils:2.4.0`（服务身份核心另发 `com:fleet-identity:1.1.1`，utils 以 api 引入；容器集成测试支撑另发 `com:fleet-test-support:1.0.2`，只进测试类路径）
+- 发布坐标：`com:utils:2.5.0`（服务身份核心另发 `com:fleet-identity:1.2.0`，服务间熔断与并发上限另发 `com:fleet-resilience:1.0.0`，utils 都以 api 引入；容器集成测试支撑另发 `com:fleet-test-support:1.1.0`，只进测试类路径）
 - Java 版本：`21`
 - Gradle：`9.9.1`（wrapper 校验官方分发 SHA-256）
 - Spring Boot：`4.1.3`
@@ -81,6 +81,13 @@
 - 收发消息的服务要在自己的 `build.gradle` 把 RocketMQ 客户端锁到 5.5.1（Spring Cloud Alibaba 的 BOM 会压回 5.3.1，缺 ACL 签名类、启动失败），见规范的「服务接入」。
 - 配置模板、命名、账号授权与禁止事项见 [消息队列规范](docs/ai-coding/MQ_SPEC.md)。
 
+## 服务间熔断、并发上限与超时（2.5.0 起）
+
+- 子制品 `fleet-resilience`（utils 以 api 引入）给 Dubbo 调用方按“接口 + 泳道”熔断、限制并发（每个目标 50），给 Dubbo 提供方限制每个进程同时处理的请求（32），内部 HTTP 客户端 `FleetInternalHttp` 也接上熔断与并发上限；拒绝的请求不发出，Dubbo 回 `RESOURCE_EXHAUSTED`，统一重试不再重试。接入、什么算失败、指标与日志见 [fleet-resilience/README.md](fleet-resilience/README.md)。
+- 开关 `fleet.resilience.mode`（off、observe、enforce）与阈值在 Nacos `traffic-governance.yaml`，改了不用重启；没配置时按 off。
+- 同一轮收紧的超时：内部 HTTP（`fleet.http.internal.*`）、Redis 命令与连接（Nacos `redis.yaml`，Redisson 只重发 1 次）、取 Keycloak 元数据与公钥（`fleet.security.oauth2.jwk-set.*`）、OpenBao 签名（`fleet.security.identity.openbao.transit.*`），改了要重启。各键的缺省值见 [环境配置规范](docs/ai-coding/ENVIRONMENT_CONFIG_SPEC.md)「服务间熔断与超时（2.5.0 起）」。
+- `com.kellen.http.sse.SseHeartbeat` 给 SSE 流加心跳（一订阅就发一行，之后每 15 秒一行注释），接收方据此分清“还在想”和“卡死了”。
+
 ## 远程发布
 
 个人公共包统一使用 `com:utils:1.6.0` 和 `com:rpc-api:1.0.7`；美联公共包使用 `com.kellen:utils` 和 `com.kellen:rpc-api`。两边共用阿里云 Maven 地址，由 group 形成不同仓库路径，独立发布和递增版本。个人消费者不得引用 `com.kellen` 的这两个制品；Java package `com.kellen.*` 不受 Maven group 迁移影响。
@@ -101,10 +108,10 @@ privateMavenUsername=<PRIVATE_MAVEN_USERNAME>
 privateMavenPassword=<PRIVATE_MAVEN_PASSWORD>
 ```
 
-发布到阿里云 Maven 仓库：
+发布到阿里云 Maven 仓库（只发版本变了的制品：`:publish` 是 utils 本身，子制品各自 `:<子项目>:publish`；版本没变的再发私服回 409，见[版本规范](docs/ai-coding/VERSIONING_SPEC.md)「子制品」）：
 
 ```bash
-./gradlew publish
+./gradlew :publish
 ```
 
 版本与发布规则：
@@ -113,7 +120,7 @@ privateMavenPassword=<PRIVATE_MAVEN_PASSWORD>
 - 同一批未提交改动只提升一次版本号；提交前继续补代码、补测试、补文档或修编译错误时，不得再次提升版本号。
 - 纯 README、AI 规范、注释或说明文档改动不强制提升制品版本；如果同一任务同时改了代码或构建配置，则仍按代码改动规则提升一次。
 - 非 `main` 分支或未提交状态默认只执行 `./gradlew publishToMavenLocal` 做消费者本地验证，不推送远程私有 Maven 制品。
-- 从 `main` 分支开始提交并推送 Git 仓库时，必须同步执行 `./gradlew publish`，把同版本 jar、sourcesJar、javadocJar 和 Maven 元数据推送到远程私有 Maven 仓库。
+- 从 `main` 分支开始提交并推送 Git 仓库时，必须同步执行 `./gradlew :publish`（连同版本变了的子制品 `:<子项目>:publish`），把同版本 jar、sourcesJar、javadocJar 和 Maven 元数据推送到远程私有 Maven 仓库。
 
 消费者项目升级 `utils` 后，应同步执行消费者项目编译验证。例如 `user` 项目：
 
@@ -161,7 +168,7 @@ AI 或新接手开发者按下面顺序阅读，不要只根据类名推断行�
 2. 判断能力归属：多项目通用留在 `utils`，业务专用迁回业务项目，网关专用留在 `gateway`。
 3. 修改公共 API 时同步更新本 README 和 `docs/ai-coding/*` 对应文档。
 4. 执行 `./gradlew clean build -x test`，需要消费者验证时再执行对应消费者项目编译。
-5. 发布前执行 `./gradlew publishToMavenLocal`；从 `main` 分支提交并推送 Git 仓库时必须同步执行 `./gradlew publish`，凭证放本机 Gradle 配置或环境变量。
+5. 发布前执行 `./gradlew publishToMavenLocal`；从 `main` 分支提交并推送 Git 仓库时必须同步执行 `./gradlew :publish`（连同版本变了的子制品），凭证放本机 Gradle 配置或环境变量。
 
 ## 个人微服务观测
 
@@ -303,3 +310,19 @@ AI 或新接手开发者按下面顺序阅读，不要只根据类名推断行�
 - `fleet-identity` 1.1.1 只改了测试夹具（`TestPki.issueTlsServer`），class 与 1.1.0 相同。`fleet-observability` 0.1.5、`traffic-canary` 0.1.1 没变，不重发。
 
 ai 随这次改动删 MinIO 类型、S3 兼容改用 AWS SDK v2（ai 2.1.5）；其它服务不用存储门面，升级版本即可，各自的中间件测试改用 `fleet-test-support`。回滚：ai 与 utils 一起退回 ai 2.1.4、utils 2.3.0；库不用动（迁移只软删了 MinIO 配置、改了历史映射，没有改表结构）。
+
+`2.5.0`（新子制品 `fleet-resilience` 1.0.0，`fleet-identity` 1.2.0，`fleet-test-support` 1.1.0）加服务间熔断与并发上限，收紧服务之间与访问中间件的超时（kellen-workspace 的服务间熔断设计稿 `docs/superpowers/specs/2026-12-15-service-resilience-design.md`）。熔断与并发上限的开关缺省 off，off 时什么也不做；超时不随开关：
+- 新子制品 `com:fleet-resilience:1.0.0`：Resilience4j 2.3.0 的熔断器加三档开关（off、observe、enforce）、按“目标 + 泳道”的熔断与调用方并发计数、提供方并发计数、指标与日志。不依赖 Dubbo、Servlet 与 Reactor，utils 以 `api` 引入，网关单独引入。开关与阈值在 Nacos `traffic-governance.yaml` 的 `fleet.resilience`，改了不用重启。见 [fleet-resilience/README.md](fleet-resilience/README.md)。
+- Dubbo：调用方加两个集群过滤器，`CallerLimitClusterFilter`（每个接口、每个泳道同时在途 50 个，在统一重试外面）与 `CircuitBreakerClusterFilter`（每次尝试过熔断，在统一重试里面）；提供方加 `ProviderLimitFilter`（每个进程同时处理 32 个请求）。拒绝时回 Triple `RESOURCE_EXHAUSTED`，统一重试把它归为过载、不重试。本进程拒绝（接口不在身份策略表、取不到事务令牌、对方身份没核对上）抛出前标上新的 `LocalRejection`，不算对方的失败。`TriRpcStatus` 登记进 Dubbo 序列化白名单（`security/serialize.allowlist`），过载状态才传得到调用方。
+- 内部 HTTP `FleetInternalHttp`：接上熔断与并发上限（`restClient` 用信号量；`webClient` 用连接池，每个目标 50 条，排队 1 秒）。超时：连接 2 秒（原 5 秒）；`restClient` 没给时限时 5 秒（原为不限）；`webClient` 等响应头 8 秒、正文两段数据之间 45 秒（原都不限）。键在 `fleet.http.internal.*`。拒绝时按 I/O 失败抛出，原因是 `CallRejectedIOException`。`FleetOAuth2Clients#webClientConfiguration` 把取令牌的过滤器插到最前面，排在负载均衡与熔断外面，Keycloak 变慢不再算成目标服务的失败。
+- 新工具 `com.kellen.http.sse.SseHeartbeat`：SSE 流一订阅就发一行注释，之后每 15 秒一行。
+- Redisson 只重发 1 次（原 4 次），间隔 100–200 毫秒；Nacos `redis.yaml` 模板加命令超时 1 秒、连接超时 2 秒。Redis 卡住时一条命令最坏约 2.2 秒，CI 容器测试实测 2189–2225 毫秒。
+- 资源服务器取 Keycloak 元数据与公钥：连接 2 秒、整次请求 5 秒（`fleet.security.oauth2.jwk-set.*`；原为库缺省的各 30 秒，公钥接口卡住时实测 60 秒才回 401），改用 JDK 客户端，对方一点一点吐字节也在整次时限内断开。
+- `fleet-identity` 1.2.0：OpenBao Transit 签名会话单独设超时 `fleet.security.identity.openbao.transit.*`（缺省连接 1 秒、读 2 秒）；领证书与续期仍是 5 秒、10 秒。
+- `fleet-test-support` 1.1.0：新 `SharedRedis`（Redis 7.4 前面挡一个 Toxiproxy，造卡住、断开），`SharedRocketMq.timerProgress()`（延时消息等不到时诊断）。
+- ops：Nacos 模板（`traffic-governance.yaml` 加 `fleet.resilience`，先 observe；`redis.yaml` 两个超时；`gateway-spring.yaml` 连接 2 秒、响应 9 秒、限流超限交给统一出错处理、按登录用户限流、四条长接口路由；`rag-spring.yaml` 图谱查询 7 秒）；三条告警、看板“服务间调用”一行与 promtool 夹具；`verify_configuration.py` 按请求方法匹配路由。
+- `fleet-observability` 0.1.5、`traffic-canary` 0.1.1 没变，不重发。
+
+公共 API 有一处不兼容：`FleetInternalHttp` 的构造器从 5 个参数变成 7 个（加 `FleetResilience`、`FleetInternalHttpProperties`），自己 new 它的要改（ai 的 `AgentInstances`），用自动配置的 bean 不受影响。行为变化：`restClient(服务)` 原来不限时，现在 5 秒；内部 HTTP 的连接超时由 5 秒改为 2 秒；Redis 卡住时更快失败。
+
+升级步骤：先发三个子制品再发 utils，各服务与网关（1.5.0）跟版本；Nacos 发布 `fleet.resilience`（`mode: observe`）与 Redis 超时；逐个重启，ai-agent 先于 ai（新版 ai 靠心跳判断 ai-agent 还活着）；网关先停，再发布 `gateway-spring.yaml`（引用网关 1.5.0 才有的 `userKeyResolver`），再启动；全部服务升到 2.5.0、核对没有“达到阈值”的记录以后，才把 `mode` 改成 enforce（2.4.0 及更早的服务解不出过载状态）。回滚：熔断或并发上限误伤时 `mode` 改 off，立即生效；超时太短就改 Nacos 里的值、重启对应服务；代码退回 2.4.0，Nacos 里多出来的键旧版忽略；网关先停，恢复上一版 `gateway-spring.yaml` 与网关版本再启动。

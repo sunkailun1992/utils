@@ -23,3 +23,34 @@ config 与 discovery 共用 custom.nacos-ip/custom.namespace。Dubbo、Nacos AI 
 当前个人 Nacos 的控制台使用 18080，Spring Cloud/SDK server-addr 使用 8848，客户端 gRPC 使用 9848；控制台 URL 不能直接作为 server-addr。命名空间 ID 为 github-dev，与显示名一致。真实地址及账号密码只填入上述本机私有文件。
 
 只读校验：在 utils 运行 python3 ops/github-dev/scripts/verify_configuration.py。发布前读回旧配置，已有内容更新必须 CAS；发布后逐项读回，不能以命令成功代替运行验收。
+
+## 服务间熔断与超时（2.5.0 起）
+
+这一轮新增或改过的键如下。只有 `fleet.resilience.*` 改了不用重启（Nacos 推送后整组重读，校验通过才换上）；其余的在建客户端或连接时读一次，改了要重启对应服务。“没配时”指 Nacos 与本地都没写这个键时代码或库的取值，模板值是 `ops/github-dev/nacos` 里提交的值。
+
+| 键 | 在哪 | 没配时 | 模板值 | 改后 |
+|---|---|---|---|---|
+| `fleet.resilience.mode` | `DEFAULT_GROUP/traffic-governance.yaml` | off | observe | 不用重启 |
+| `fleet.resilience.breaker.window-type`、`window-size`、`minimum-calls`、`failure-rate`、`open-duration` | 同上 | count、10、5、50、10s | 同左 | 不用重启 |
+| `fleet.resilience.max-concurrent-calls`（调用方，每个目标、每个泳道） | 同上 | 50 | 50 | 不用重启 |
+| `fleet.resilience.max-concurrent-requests`（Dubbo 提供方，每个进程） | 同上 | 32 | 32 | 不用重启 |
+| `fleet.resilience.targets."[目标]".*`（个别目标另设，写法同全局） | 同上 | 无 | `{}` | 不用重启 |
+| `fleet.http.internal.connect-timeout` | 各服务（模板未写） | 2s | — | 重启 |
+| `fleet.http.internal.read-timeout`（`restClient` 没给时限时的总时限） | 各服务（模板未写） | 5s | — | 重启 |
+| `fleet.http.internal.response-header-timeout`（`webClient` 等响应头） | 各服务（模板未写） | 8s | — | 重启 |
+| `fleet.http.internal.body-gap-timeout`（`webClient` 正文两段数据之间） | 各服务（模板未写） | 45s | — | 重启 |
+| `fleet.http.internal.max-connections`（`webClient` 每个目标的连接数） | 各服务（模板未写） | 50 | — | 重启 |
+| `fleet.http.internal.acquire-timeout`（`webClient` 等空闲连接） | 各服务（模板未写） | 1s | — | 重启 |
+| `fleet.security.oauth2.jwk-set.connect-timeout`、`read-timeout`（取 Keycloak 元数据与公钥；读是整次请求的时限） | 各服务（模板未写） | 2s、5s | — | 重启 |
+| `fleet.security.identity.openbao.transit.connect-timeout`、`read-timeout`（OpenBao 签名会话，user 用） | user（模板未写） | 1s、2s | — | 重启 |
+| `spring.data.redis.timeout` | `DEFAULT_GROUP/redis.yaml` | Lettuce 60 秒，Redisson 3 秒 | 1s | 重启 |
+| `spring.data.redis.connect-timeout` | 同上 | 10 秒 | 2s | 重启 |
+| `spring.cloud.gateway.server.webflux.httpclient.connect-timeout`（毫秒） | `DEFAULT_GROUP/gateway-spring.yaml` | Netty 30 秒 | 2000 | 先停网关，发布后再启动 |
+| `spring.cloud.gateway.server.webflux.httpclient.response-timeout` | 同上 | 不限 | 9s | 同上 |
+| `spring.cloud.gateway.server.webflux.filter.request-rate-limiter.throw-on-limit` | 同上 | false | true | 同上 |
+| 路由 `metadata.response-timeout`（毫秒）、`metadata.long-running`（四条长接口） | 同上 | 用全局 9 秒 | 60000–590000、true | 同上 |
+| `rag.engine.graph-timeout-millis` | `DEFAULT_GROUP/rag-spring.yaml` | rag 代码缺省 | 7000（原 10000） | 重启 rag |
+
+- Redisson 只重发 1 次、间隔 100–200 毫秒写在 utils 代码里，不是配置项。
+- 网关模板的限流键改成 `'#{@userKeyResolver}'`，网关 1.5.0 才有这个 bean：模板与网关版本一起换，先停网关再发布。
+- 开关只管熔断与并发上限，表里的超时与连接池上限不随它变。各键的用途与单位写在模板注释里，发布照本文件上面的规则读回、CAS、逐项核对。
