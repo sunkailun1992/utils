@@ -26,6 +26,7 @@ import org.apache.dubbo.rpc.Filter;
 import org.apache.dubbo.rpc.Invocation;
 import org.apache.dubbo.rpc.Invoker;
 import org.apache.dubbo.rpc.Result;
+import org.apache.dubbo.rpc.RpcContext;
 import org.apache.dubbo.rpc.RpcException;
 import org.apache.dubbo.rpc.RpcInvocation;
 import org.apache.dubbo.rpc.StatusRpcException;
@@ -185,8 +186,9 @@ class ProviderExceptionFilterTest {
     }
 
     /**
-     * 三条路都整形：里层同步抛出（非 {@code RpcException} 与 {@code Error} 换成固定的话，{@code RpcException} 保留码）；结果里带异常；
-     * 结果以 {@code CompletionException} 完成，已完成的与稍后才完成的各一例，都变成正常完成、结果里带整形后的异常。
+     * 三条路都整形：里层同步抛出（非 {@code RpcException} 与 {@code Error} 换成固定的话，{@code RpcException} 保留码）；结果里带异常
+     * （真实链里结果都是 {@code AsyncRpcResult}，普通的 {@code AppResponse} 也照样整形）；结果以 {@code CompletionException} 完成，
+     * 已完成的与稍后才完成的各一例，都变成正常完成、结果里带整形后的异常。
      */
     @Test
     void allThreePathsAreShaped() {
@@ -202,6 +204,11 @@ class ProviderExceptionFilterTest {
 
         assertFixedSentence(filter().invoke(method(returning(new UnsupportedOperationException(SECRET))), invocation())
                 .getException());
+        assertFixedSentence(filter().invoke(method(invocation -> {
+            AppResponse plain = new AppResponse(invocation);
+            plain.setException(new UnsupportedOperationException(SECRET));
+            return plain;
+        }), invocation()).getException());
 
         Result failedEarly = filter().invoke(method(invocation -> new AsyncRpcResult(
                 CompletableFuture.failedFuture(new CompletionException(new NoSuchElementException(SECRET))), invocation)),
@@ -288,6 +295,79 @@ class ProviderExceptionFilterTest {
                 IllegalStateException.class.getName(), RpcException.class.getName(), NoSuchElementException.class.getName());
         assertThat(errors()).allSatisfy(event -> assertThat(event.getFormattedMessage())
                 .contains(RetryProbeService.class.getName(), "read", CALLER));
+    }
+
+    /**
+     * 整形与记日志自己出错，也不能让原异常或 {@code ExecutionException} 传出去（后者不在白名单里，Dubbo 3.3.7 会断开整条连接）。
+     * 用消息一取就抛错的异常：logback 记日志时要取消息。三条路仍回整形后的形状，日志退一步只记原异常的类；取不到消息的
+     * {@code RpcException} 回那句固定的话。
+     */
+    @Test
+    void aFailureWhileLoggingStillShapes() {
+        assertCompletedNormallyWithTheFixedSentence(filter().invoke(method(returning(new ExplodingMessage())), invocation()));
+        assertThatThrownBy(() -> filter().invoke(method(throwing(new ExplodingMessage())), invocation()))
+                .satisfies(ProviderExceptionFilterTest::assertFixedSentence);
+        CompletableFuture<AppResponse> pending = new CompletableFuture<>();
+        Result later = filter().invoke(method(invocation -> new AsyncRpcResult(pending, invocation)), invocation());
+        pending.completeExceptionally(new ExplodingMessage());
+        assertCompletedNormallyWithTheFixedSentence(later);
+        assertCompletedNormallyWithTheFixedSentence(filter().invoke(method(returning(new ExplodingRpcMessage())), invocation()));
+
+        assertThat(errors()).hasSize(4).allSatisfy(event -> {
+            assertThat(event.getFormattedMessage()).contains(RetryProbeService.class.getName(), "read", CALLER);
+            assertThat(event.getFormattedMessage()).containsAnyOf(ExplodingMessage.class.getName(),
+                    ExplodingRpcMessage.class.getName());
+            assertThat(event.getThrowableProxy()).isNull();
+        });
+    }
+
+    /**
+     * 完成回调整个兜底：整形之外的步骤出错（这里是结果对象一问有没有异常就抛错）时，回调也不以异常完成，换成带固定那句话的新结果；
+     * 普通的 {@code AppResponse} 同样。出错的经过各记一行 ERROR。
+     */
+    @Test
+    void aResultThatFailsWhenReadIsStillShaped() {
+        CompletableFuture<AppResponse> pending = new CompletableFuture<>();
+        Result later = filter().invoke(method(invocation -> new AsyncRpcResult(pending, invocation)), invocation());
+        pending.complete(new UnreadableResponse());
+        assertCompletedNormallyWithTheFixedSentence(later);
+        assertFixedSentence(filter().invoke(method(invocation -> new UnreadableResponse()), invocation()).getException());
+
+        assertThat(errors()).hasSize(2).allSatisfy(event -> {
+            assertThat(event.getFormattedMessage()).contains(RetryProbeService.class.getName(), "read", CALLER);
+            assertThat(event.getThrowableProxy().getClassName()).isEqualTo(IllegalStateException.class.getName());
+        });
+    }
+
+    /**
+     * 调用方应用名先取附件（Triple 服务端从请求头放进去），没有时退回线程上的 Dubbo 服务上下文。稍后才完成的结果在别的线程上记日志，
+     * 那时线程上的服务上下文是别的调用的；接口、方法与调用方在调用进来时就取好，日志写的仍是这次调用的。
+     */
+    @Test
+    void aLaterCompletionLogsTheCallersOwnLabels() throws Exception {
+        CompletableFuture<AppResponse> pending = new CompletableFuture<>();
+        RpcContext.getServiceContext().setRemoteApplicationName("caller-in-context");
+        try {
+            filter().invoke(method(invocation -> new AsyncRpcResult(pending, invocation)), invocationWithoutCaller());
+        } finally {
+            RpcContext.removeServiceContext();
+        }
+        ExecutorService completing = Executors.newSingleThreadExecutor();
+        try {
+            completing.submit(() -> {
+                RpcContext.getServiceContext().setRemoteApplicationName("another-call");
+                try {
+                    pending.completeExceptionally(new NoSuchElementException(SECRET));
+                } finally {
+                    RpcContext.removeServiceContext();
+                }
+            }).get();
+        } finally {
+            completing.shutdownNow();
+        }
+
+        assertThat(errors()).singleElement().satisfies(event -> assertThat(event.getFormattedMessage())
+                .contains("caller-in-context").doesNotContain("another-call"));
     }
 
     /**
@@ -384,10 +464,15 @@ class ProviderExceptionFilterTest {
 
     /** {@link RetryProbeService#read} 的一次调用，带调用方应用名（Triple 服务端从请求头放进附件）。 */
     private static RpcInvocation invocation() {
-        RpcInvocation invocation = new RpcInvocation(null, "read", RetryProbeService.class.getName(),
-                RetryProbeService.class.getName(), new Class<?>[] {String.class}, new Object[] {"key"});
+        RpcInvocation invocation = invocationWithoutCaller();
         invocation.setAttachment(CommonConstants.REMOTE_APPLICATION_KEY, CALLER);
         return invocation;
+    }
+
+    /** {@link RetryProbeService#read} 的一次调用，附件里没有调用方应用名。 */
+    private static RpcInvocation invocationWithoutCaller() {
+        return new RpcInvocation(null, "read", RetryProbeService.class.getName(), RetryProbeService.class.getName(),
+                new Class<?>[] {String.class}, new Object[] {"key"});
     }
 
     private static Function<Invocation, Result> returning(Throwable failure) {
@@ -452,6 +537,37 @@ class ProviderExceptionFilterTest {
         ObjectOutput output = hessian2.serialize(url(), new ByteArrayOutputStream());
         output.writeObject(value);
         output.flushBuffer();
+    }
+
+    /** 消息一取就抛错的异常。 */
+    private static final class ExplodingMessage extends RuntimeException {
+
+        @Override
+        public String getMessage() {
+            throw new IllegalStateException("getMessage exploded");
+        }
+    }
+
+    /** 消息一取就抛错的 {@link RpcException}。 */
+    private static final class ExplodingRpcMessage extends RpcException {
+
+        ExplodingRpcMessage() {
+            super(RpcException.FORBIDDEN_EXCEPTION);
+        }
+
+        @Override
+        public String getMessage() {
+            throw new IllegalStateException("getMessage exploded");
+        }
+    }
+
+    /** 一问有没有异常就抛错的结果。 */
+    private static final class UnreadableResponse extends AppResponse {
+
+        @Override
+        public boolean hasException() {
+            throw new IllegalStateException("unreadable");
+        }
     }
 
     /**

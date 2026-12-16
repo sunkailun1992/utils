@@ -63,7 +63,8 @@ public class ProviderLimitFilter implements Filter {
         Result result;
         try {
             result = invoker.invoke(invocation);
-        } catch (RuntimeException | Error failure) {
+        } catch (Throwable failure) {
+            // 不只非受检异常：下一层可能不声明就抛出受检异常（Kotlin、Lombok @SneakyThrows），名额同样要还
             permit.close();
             throw failure;
         }

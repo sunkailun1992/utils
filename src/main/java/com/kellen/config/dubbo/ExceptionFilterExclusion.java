@@ -10,8 +10,9 @@ import org.apache.dubbo.config.ServiceConfig;
  *
  * <p>{@code ExceptionFilter} 写在 Dubbo 序列化白名单（3.2 起缺省 STRICT）之前：{@code java.*}、{@code javax.*}、{@code jakarta.*}
  * 开头的异常与 {@code RpcException} 原样放过，原因链与被抑制的异常不管，所以挡不住编码失败断整条连接；包一层时又把原异常的整段栈
- * 放进消息发给调用方。与出口整形叠在一起时它在里面，会重复记日志，整形看到的也已是它转成字符串的异常，所以替换、不叠加（设计补充
- * “提供方异常的出口整形”）。</p>
+ * 放进消息发给调用方。它的两件事都在过滤器回调（{@code Filter.Listener}）里做，回调在整条链返回之后才执行：与出口整形叠在一起时，
+ * 它看到的已是整形后的异常，每个都再记一行 ERROR，记的是没有原异常的内容；同步抛出的（{@code onError}）不分有意无意都记，身份校验、
+ * 并发上限的拒绝也成了 ERROR。所以替换、不叠加（设计补充“提供方异常的出口整形”）。</p>
  *
  * <p>做法与 {@link SecurityPropagationExclusion} 相同：Dubbo 在属性绑定之后、拼导出 URL 之前调用本类（{@code ServiceConfig} 的
  * {@code postProcessConfig}），服务原有的 filter 配置留在前面，已有的项不重复加；与 {@code dubbo.provider.filter} 按

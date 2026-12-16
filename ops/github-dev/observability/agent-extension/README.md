@@ -47,3 +47,18 @@ Jar/IDE 入口也先执行同一 `run-observed.py <service> --dry-run` 校验；
 0.1.2 新增有限的灰度选路属性 `traffic.route.mode`、`traffic.route.decision`、`traffic.route.hop`。真实 agent 测试验证导出合法枚举，同时清除非法类型、未知取值和未经允许的授权属性。
 
 0.1.3 只把编译基线改为 Java 21，probe 应用 API 对齐 agent 内置的 1.67.0；过滤与导出行为不变。已部署的 0.1.2 在 Java 21 上照常可用，换版时按上文重新核对两个摘要。
+
+## 升级 agent 时核对 Dubbo 服务端过滤器的顺序
+
+utils 2.5.0 起，提供方出口整形异常时记的日志要带上服务端 span 的 trace_id，靠 `ProviderTraceContextCapture`（Dubbo 提供方过滤器，顺序 0）排在 agent 开服务端 span 的过滤器里面，在 span 里记下上下文。2.33.1 里开 span 的是 `io.opentelemetry.javaagent.shaded.instrumentation.apachedubbo.v2_7.OpenTelemetryServerFilter`，`@Activate(group = "provider", order = -1)`。换 agent 版本前先核对新版这个顺序仍小于 0：
+
+```bash
+D=$(mktemp -d)
+unzip -p opentelemetry-javaagent-<版本>.jar inst/META-INF/services/org.apache.dubbo.rpc.Filter
+unzip -p opentelemetry-javaagent-<版本>.jar \
+  inst/io/opentelemetry/javaagent/shaded/instrumentation/apachedubbo/v2_7/OpenTelemetryServerFilter.classdata \
+  > "$D/OpenTelemetryServerFilter.class"
+javap -v "$D/OpenTelemetryServerFilter.class" | grep -A1 RuntimeVisibleAnnotations
+```
+
+第一条列出 agent 注册的 Dubbo 过滤器，服务端那个的类名或包变了就按新的取；最后一条显示 `@Activate` 的取值，`order` 后面的 `I#n` 是常量池编号，在同一份输出里找到 `#n = Integer` 那一行就是顺序值。不小于 0 时，先调 `ProviderTraceContextCapture` 的顺序再换 agent。

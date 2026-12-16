@@ -109,7 +109,9 @@
 
 ## 提供方异常的出口整形（2.5.0 起）
 
-- 提供方抛出的异常过 utils 的出口整形（`ProviderExceptionFilter`，替换 Dubbo 自带的 `ExceptionFilter`），调用方只拿到 `RpcException`（码和消息）、状态异常（码和描述）或一句固定的 `RuntimeException`（`Internal error processing <接口简名>#<方法名>`），都不带原因、被抑制的异常和栈，描述与消息截到 1,024 字；原异常的类、消息、原因和栈只记在提供方日志（ERROR，带服务端 span 的 trace_id）。
+- 经过提供方过滤器链抛出的异常过 utils 的出口整形（`ProviderExceptionFilter`，替换 Dubbo 自带的 `ExceptionFilter`），调用方只拿到 `RpcException`（码和消息）、状态异常（码和描述）或一句固定的 `RuntimeException`（`Internal error processing <接口简名>#<方法名>`），都不带原因、被抑制的异常和栈，描述与消息截到 1,024 字；原异常的类、消息、原因和栈只记在提供方日志（ERROR，带服务端 span 的 trace_id）。
 - 要让调用方区分的失败，用返回值里的字段或 `RpcException` 的码表达，不靠异常类型和消息。
 - 整形之前，异常的对象图里只要有一个类不在序列化白名单（STRICT）里，编码就失败，Dubbo 3.3.7 断开整条连接，同一连接上的在途调用一起失败；整形以后只有出错的这一个调用失败。熔断与重试只看异常的类别和码，判法不变。
+- `RpcException` 的消息与状态异常的描述原样发给调用方：拼它们时只写给调用方看的话，不要带上别的异常的消息或栈。`new RpcException(e)` 会把原异常的 `toString()`（类名加消息）当成消息；Dubbo 调用方法本身失败时的 `Failed to invoke remote proxy method …` 也会原样发出，带着提供方的 URL 与原异常的消息。
+- 不经过提供方过滤器链的不整形：Triple 在链外回的错（请求解码失败、找不到服务或方法）由 Dubbo 直接回状态；流式调用（`StreamObserver`）的 `onError` 也不经过过滤器链。rpc-api 现在没有流式方法，要加时另行评估。本进程内（injvm）的调用经过提供方链，同样整形。
 - 不要在服务的 `filter` 配置里去掉 `kellenProviderException`：`ExceptionFilter` 照样被去掉，两边都不整形。

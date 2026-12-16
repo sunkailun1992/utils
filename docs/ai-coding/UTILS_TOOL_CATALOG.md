@@ -106,7 +106,7 @@ utils 当前没有切面。原有的请求日志切面与防重复提交从未�
 - `com.kellen.config.dubbo.CallerLimitClusterFilter`、`CircuitBreakerClusterFilter`：Dubbo 调用端集群层过滤器（2.5.0 起，顺序 90,000 与 110,000，夹着统一重试），按“接口 + 泳道”限制同时在途的同步调用、每次尝试过熔断；拒绝时回 `RESOURCE_EXHAUSTED`、不重试。计数与开关在 `fleet-resilience` 的 `FleetResilience`。见 `RPC_API_CODING_SPEC.md`「熔断与并发上限」。
 - `com.kellen.config.dubbo.ProviderLimitFilter`：Dubbo 提供方过滤器（2.5.0 起，顺序 −15,000），整个进程同时处理的请求数有上限，满了回 `RESOURCE_EXHAUSTED`。
 - `com.kellen.config.dubbo.LocalRejection`（2.5.0 起）：本进程拒绝、请求没有发出时（接口不在身份策略表、取不到事务令牌等）在调用对象上做的标记，熔断不把它算成对方的失败；新加的本地拒绝抛出前要调 `mark`。
-- `com.kellen.config.dubbo.ProviderExceptionFilter`：Dubbo 提供方过滤器（2.5.0 起，顺序 −200,000，在所有常规过滤器外面），出口统一整形异常，替换 Dubbo 自带的 `ExceptionFilter`：离开提供方的只剩 `RpcException`（码与消息）、Triple 状态异常（码与描述）与一句固定的 `RuntimeException`，不带原因、被抑制的异常和栈；原异常记一次 ERROR。
+- `com.kellen.config.dubbo.ProviderExceptionFilter`：Dubbo 提供方过滤器（2.5.0 起，顺序 −200,000：在 Dubbo 的上下文、性能剖析、指标过滤器里面，其余提供方过滤器外面），出口统一整形异常，替换 Dubbo 自带的 `ExceptionFilter`：经过提供方过滤器链出去的只剩 `RpcException`（码与消息）、Triple 状态异常（码与描述）与一句固定的 `RuntimeException`，不带原因、被抑制的异常和栈；原异常记一次 ERROR。整形与记日志自己出错也照样回那句固定的话。
 - `com.kellen.config.dubbo.ProviderTraceContextCapture`：Dubbo 提供方过滤器（2.5.0 起，顺序 0），在 OTel agent 开的服务端 span（顺序 −1）里记下链路上下文，`ProviderExceptionFilter` 记日志时恢复，日志带上这个 span 的 trace_id。
 - `com.kellen.config.dubbo.ExceptionFilterExclusion`：Dubbo `ConfigPostProcessor` 扩展（2.5.0 起），给每个服务的 `filter` 追加 `-exception`，去掉 Dubbo 自带的 `ExceptionFilter`，引用不动。
 - `com.kellen.config.dubbo.DubboProfilerInitializer`：Dubbo `ScopeModelInitializer` 扩展（2.2.6 起），Dubbo 建框架模型时关掉它的简单采样（官方叫“请求耗时采样”，对应 QoS 命令 `disableSimpleProfiler`）。这个采样默认开启，调用用时超过超时的 75% 就把全部附件写进 WARN，事务令牌与灰度授权也在里面。不设开关；慢调用看链路追踪与指标。见 `RPC_API_CODING_SPEC.md`「慢调用的附件不进日志」。

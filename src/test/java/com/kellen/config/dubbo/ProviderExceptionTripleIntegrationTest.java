@@ -140,6 +140,8 @@ class ProviderExceptionTripleIntegrationTest {
             callers.shutdownNow();
         }
         assertThat(provider.calls(thrown.name())).isOne();
+        // 只建过一条连接是被测的性质，而且是确定的：Triple 对同一地址只用一条连接，引用是懒加载的，热身调用建好它；
+        // 再出现第二条，只能是这条被断开后重连
         assertThat(proxy.acceptedConnections()).isOne();
     }
 
@@ -216,6 +218,9 @@ class ProviderExceptionTripleIntegrationTest {
 
         ERROR(() -> new StackOverflowError(SECRET), ProviderExceptionTripleIntegrationTest::fixedSentence),
 
+        /** 消息一取就抛错的业务异常：提供方记日志时 logback 要取消息。整形与记日志出错也照样回固定的话，不断连接。 */
+        MESSAGE_THROWS(ExplodingMessage::new, ProviderExceptionTripleIntegrationTest::fixedSentence),
+
         /**
          * 带原因的“过载”状态（原因的类不在白名单里）：提供方发回的整形后同码、同描述、没有原因，在调用方原因链的底部；调用方仍判为
          * 过载、不重试，整条原因链里没有原异常的内容。
@@ -250,6 +255,15 @@ class ProviderExceptionTripleIntegrationTest {
                 throw error;
             }
             throw (RuntimeException) thrown;
+        }
+    }
+
+    /** 消息一取就抛错的异常。 */
+    private static final class ExplodingMessage extends RuntimeException {
+
+        @Override
+        public String getMessage() {
+            throw new IllegalStateException("getMessage exploded");
         }
     }
 

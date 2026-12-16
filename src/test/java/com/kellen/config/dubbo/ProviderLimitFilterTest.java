@@ -32,6 +32,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 
+import java.io.IOException;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -96,7 +97,7 @@ class ProviderLimitFilterTest {
         assertThat(active()).isZero();
     }
 
-    /** 下一层直接抛异常（{@link RpcException} 或别的）、结果里带回异常，名额都归还。 */
+    /** 下一层直接抛异常（{@link RpcException}、别的非受检异常、偷偷抛出的受检异常）、结果里带回异常，名额都归还。 */
     @Test
     void theSlotIsReturnedWhenTheCallThrows() {
         ProviderLimitFilter filter = wired();
@@ -105,11 +106,16 @@ class ProviderLimitFilterTest {
                 .thenReturn(ignored -> {
                     throw new IllegalStateException("not an RpcException");
                 })
+                .thenReturn(ignored -> {
+                    throw ProviderLimitFilterTest.<RuntimeException>sneakyThrow(new IOException("checked"));
+                })
                 .thenReturn(invocation -> AsyncRpcResult.newDefaultAsyncResult(new IllegalArgumentException("biz"), invocation));
 
         assertThatThrownBy(() -> filter.invoke(service, RetryFixtures.invocation("read"))).isInstanceOf(RpcException.class);
         assertThat(active()).isZero();
         assertThatThrownBy(() -> filter.invoke(service, RetryFixtures.invocation("read"))).isInstanceOf(IllegalStateException.class);
+        assertThat(active()).isZero();
+        assertThatThrownBy(() -> filter.invoke(service, RetryFixtures.invocation("read"))).isInstanceOf(IOException.class);
         assertThat(active()).isZero();
         assertThat(filter.invoke(service, RetryFixtures.invocation("read")).getException()).isInstanceOf(IllegalArgumentException.class);
         assertThat(active()).isZero();
@@ -191,5 +197,11 @@ class ProviderLimitFilterTest {
         Counter counter = meters.find("fleet.resilience.rejections")
                 .tags("target", "provider", "lane", "all", "reason", "provider_limit").counter();
         return counter == null ? 0 : counter.count();
+    }
+
+    /** 不声明就抛出受检异常（Kotlin、Lombok {@code @SneakyThrows} 等写法会这样），编译器只当它是 {@code E}。 */
+    @SuppressWarnings("unchecked")
+    private static <E extends Throwable> RuntimeException sneakyThrow(Throwable failure) throws E {
+        throw (E) failure;
     }
 }
