@@ -72,7 +72,8 @@ class HttpFailuresTest {
                 arguments(new IOException("Request was interrupted", new InterruptedException()), null),
                 arguments(new RuntimeException(new IOException("Request was interrupted", new InterruptedException())), null),
                 arguments(new ClosedByInterruptException(), null),
-                arguments(new InterruptedIOException("interrupted"), null),
+                // 单独的 InterruptedIOException 不算中断：别的客户端用它表示超时（如整次调用超时），照常计入。
+                arguments(new InterruptedIOException("timeout"), "disconnected"),
                 // 对方证书或身份不符：不计，即使外面包的是 I/O 异常。
                 arguments(new SSLHandshakeException("handshake", new CertificateExpiredException("expired")), null),
                 arguments(new IOException(new SSLPeerUnverifiedException("peer")), null),

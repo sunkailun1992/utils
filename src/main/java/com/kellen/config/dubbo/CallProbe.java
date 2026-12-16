@@ -5,11 +5,13 @@ import org.apache.dubbo.rpc.Invocation;
 
 /**
  * 熔断试探的名额归整次调用：试探状态只放一个请求，这个请求的尝试没发出去（或别的“不计”）时名额不还，留在调用对象上，统一重试的
- * 下一次尝试接着用；调用结束时由统一重试结算。这样试探期间别的调用立刻被拒，不会轮流拿走名额、各自重试到截止时间。
+ * 下一次尝试接着用；调用结束时由统一重试取下，还留着的不计。这样试探期间别的调用立刻被拒，不会轮流拿走名额、各自重试到截止时间。
  *
  * <p>统一重试（{@link ConsumerRetryClusterFilter}）在同步调用开始时放上、结束时取下；熔断过滤器（{@link CircuitBreakerClusterFilter}）
- * 每次尝试前取走留着的名额，“不计”的试探尝试再留回来。没有统一重试（引用上配置去掉了它）时没人放，熔断过滤器照旧每次尝试结束就还名额。
- * 同步调用的重试与各次尝试在同一个线程上，不用加锁。标记放在调用对象的本地属性上（{@link Invocation#put}），不随请求发出。</p>
+ * 每次尝试前取走留着的名额，“不计”的试探尝试再留回来。整个调用等满了仍没发出去时，统一重试先在当前的熔断器上记一次失败
+ * （{@code FleetResilience#recordUnsentCall}），再取下：这次失败结束了这一轮试探，取下时不会把名额还回去。没有统一重试（引用上配置
+ * 去掉了它）时没人放，熔断过滤器照旧每次尝试结束就还名额。同步调用的重试与各次尝试在同一个线程上，不用加锁。标记放在调用对象的本地
+ * 属性上（{@link Invocation#put}），不随请求发出。</p>
  *
  * @author 孙凯伦
  */
@@ -81,24 +83,14 @@ final class CallProbe {
     }
 
     /**
-     * 统一重试结算：整个调用等满了自己超时的一半以上仍没发出去时调。
-     *
-     * @return 留着的试探许可（交出后不再留着）；没有时为 {@code null}，由调用方另记一次没发出去的调用
-     */
-    AttemptPermit handOver() {
-        AttemptPermit permit = held;
-        held = null;
-        return permit;
-    }
-
-    /**
-     * 统一重试在调用结束时调：从调用上取下；还留着的许可不计（同一轮试探才还名额）。
+     * 统一重试在调用结束时调：从调用上取下；还留着的许可不计（仍在拿到名额的那一轮试探里才还名额）。
      *
      * @param invocation 调用
      */
     void detach(Invocation invocation) {
         invocation.getAttributes().remove(KEY);
-        AttemptPermit permit = handOver();
+        AttemptPermit permit = held;
+        held = null;
         if (permit != null) {
             permit.ignored();
         }

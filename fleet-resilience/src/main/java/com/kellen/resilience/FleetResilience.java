@@ -29,6 +29,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
+import java.util.function.UnaryOperator;
 
 import static com.kellen.resilience.ResilienceText.duration;
 import static com.kellen.resilience.ResilienceText.percent;
@@ -80,6 +81,9 @@ public final class FleetResilience {
 
     private final Duration halfOpenLimit;
 
+    /** 测试用：给每个新建的熔断器包一层；平常原样返回。 */
+    private final UnaryOperator<CircuitBreaker> wrap;
+
     private final CircuitBreakerRegistry registry = CircuitBreakerRegistry.ofDefaults();
 
     private final ConcurrentMap<Key, Breaker> breakers = new ConcurrentHashMap<>();
@@ -113,10 +117,25 @@ public final class FleetResilience {
      * @param halfOpenLimit 试探状态最长多久
      */
     FleetResilience(ResilienceSettings settings, MeterRegistry meters, LongSupplier nanoTime, Duration halfOpenLimit) {
+        this(settings, meters, nanoTime, halfOpenLimit, UnaryOperator.identity());
+    }
+
+    /**
+     * 测试用：另可给每个新建的熔断器包一层，用来造出转状态的时机；注册表和指标仍用原来那个。
+     *
+     * @param settings      初始配置
+     * @param meters        指标注册表
+     * @param nanoTime      计一次调用耗时用的时钟
+     * @param halfOpenLimit 试探状态最长多久
+     * @param wrap          给每个新建的熔断器包一层
+     */
+    FleetResilience(ResilienceSettings settings, MeterRegistry meters, LongSupplier nanoTime, Duration halfOpenLimit,
+                    UnaryOperator<CircuitBreaker> wrap) {
         this.settings = Objects.requireNonNull(settings, "settings");
         this.meters = Objects.requireNonNull(meters, "meters");
         this.nanoTime = Objects.requireNonNull(nanoTime, "nanoTime");
         this.halfOpenLimit = Objects.requireNonNull(halfOpenLimit, "halfOpenLimit");
+        this.wrap = Objects.requireNonNull(wrap, "wrap");
         TaggedCircuitBreakerMetrics.ofCircuitBreakerRegistry(registry).bindTo(meters);
         Gauge.builder(ACTIVE_REQUESTS, requests, AtomicInteger::get)
                 .description("提供方正在处理的请求数")
@@ -166,10 +185,11 @@ public final class FleetResilience {
                 return;
             }
             for (Breaker old : List.copyOf(breakers.values())) {
-                Breaker fresh = new Breaker(old.key, next,
-                        CircuitBreaker.of(old.key.name(), config(next.limitsFor(old.key.target())), old.key.tags()));
+                CircuitBreaker created =
+                        CircuitBreaker.of(old.key.name(), config(next.limitsFor(old.key.target())), old.key.tags());
+                Breaker fresh = new Breaker(old.key, next, wrap.apply(created));
                 breakers.put(old.key, fresh);
-                registry.replace(old.key.name(), fresh.circuitBreaker);
+                registry.replace(old.key.name(), created);
                 old.retire();
             }
             callers.keySet().forEach(key -> registerCounters(key, next.mode()));
@@ -245,8 +265,10 @@ public final class FleetResilience {
     }
 
     /**
-     * 整个调用等满了仍没发出去（一直连不上、没有可用的连接），手里又没有留着的试探许可：也记一次失败，类别 {@code unsent}。
-     * 留着试探许可的，用它登记（{@link AttemptPermit#failed}），不调这里。
+     * 整个调用等满了仍没发出去（一直连不上、没有可用的连接）：记一次失败，类别 {@code unsent}，记在当前的熔断器上。
+     *
+     * <p>手里留着试探许可的，先调这里，再把许可 {@link AttemptPermit#ignored()}：试探状态只放一个请求，这次失败就结束了这一轮，
+     * 许可不会再把名额还回去；许可若属于换配置时换下来的熔断器，这次失败也不会跟着它丢掉。</p>
      *
      * @param target Dubbo 接口全名
      * @param lane   {@code stable} 或灰度标签
@@ -280,7 +302,7 @@ public final class FleetResilience {
                 used(key);
                 CircuitBreaker circuitBreaker =
                         registry.circuitBreaker(key.name(), config(current.limitsFor(key.target())), key.tags());
-                breaker = new Breaker(key, current, circuitBreaker);
+                breaker = new Breaker(key, current, wrap.apply(circuitBreaker));
                 breakers.put(key, breaker);
             }
             return breaker;
@@ -464,11 +486,13 @@ public final class FleetResilience {
         }
 
         /**
-         * 试探被取消：仍是同一轮试探才把名额还回去。普通调用不还：试探状态下多还一个，就会同时放进两个试探。
-         * 这一轮试探失败打开后，打开状态沿用这一轮的统计对象，这时还名额什么也不做（Resilience4j 打开状态不收名额）。
+         * 试探被取消：仍在拿到名额的那一轮试探里才把名额还回去。普通调用不还：试探状态下多还一个，就会同时放进两个试探。
+         *
+         * <p>先看状态再看统计对象（{@link #probingIn}）。这一轮结束后，打开状态沿用这一轮的统计对象；只看统计对象的话，判断之后、
+         * 还名额之前恰好到点转成下一轮试探，名额就还进了下一轮。先看状态，要整个打开时长都落在这两步之间才会还错。</p>
          */
         void giveBack(CircuitBreaker.Metrics probe) {
-            if (circuitBreaker.getMetrics() == probe) {
+            if (probingIn(probe)) {
                 circuitBreaker.releasePermission();
             }
         }

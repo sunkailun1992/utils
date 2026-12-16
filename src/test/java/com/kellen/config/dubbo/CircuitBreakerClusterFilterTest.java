@@ -218,7 +218,7 @@ class CircuitBreakerClusterFilterTest {
 
     /**
      * 自己的超时 1 秒，上游只剩 400 毫秒：超时是上游的时间用完了，不算对方的失败；上游剩 600 毫秒时等过了自己超时的一半，5 次就打开。
-     * 上游的倒计时每次都要重新放：Dubbo 调完一次就清掉服务端附件。
+     * 上游的倒计时每次都重新放：倒计时从放上时开始走，Dubbo 调用端又不清服务端附件，不重放就一直沿用前一个、越用越少。
      */
     @Test
     void aShortUpstreamDeadlineIsNotHeldAgainstTheProvider() {
@@ -409,6 +409,47 @@ class CircuitBreakerClusterFilterTest {
     }
 
     /**
+     * 试探的调用一直没发出去，等满之前换了配置（熔断器整个换新）：留着的试探许可属于换下来的熔断器，记在它上面就丢了。整个调用等满了的
+     * 那次 unsent 记在当前的熔断器上。
+     *
+     * <p>换配置插在唯一一次尝试结束后、重试层第二次问目录复查时（同 {@link #theProbeStaysWithItsCallWhileItsAttemptsAreUnsent}）。调用超时
+     * 100 毫秒，提供方处理 60 毫秒才答没发出去：已过超时的一半，剩下的不到 40 毫秒，不够第一次退避（100–120 毫秒），只尝试这一次。机器
+     * 再慢也只会等得更久，结论不变。</p>
+     */
+    @Test
+    void anUnsentCallWhoseProbeWentStaleIsRecordedOnTheCurrentBreaker() {
+        halfOpen();
+        FakeProvider neverSends = new FakeProvider(provider(31001)).thenReturn(invocation -> {
+            UnprocessedRequestFilter.markNotSent(invocation);
+            pause(Duration.ofMillis(60));
+            throw new RpcException(RpcException.NETWORK_EXCEPTION, "连接不可用，没有发出");
+        });
+        AtomicBoolean calling = new AtomicBoolean();
+        Thread probingThread = Thread.currentThread();
+        AtomicInteger rechecks = new AtomicInteger();
+        StaticDirectory<Service> directory = new StaticDirectory<Service>(consumer("timeout", "100"),
+                RetryFixtures.consumerChains(neverSends)) {
+            @Override
+            public List<Invoker<Service>> getInvokersToReconnect() {
+                if (calling.get() && Thread.currentThread() == probingThread && rechecks.incrementAndGet() == 2) {
+                    recovering.apply(enforce(STAYS_OPEN));
+                }
+                return super.getInvokersToReconnect();
+            }
+        };
+        directory.buildRouterChain();
+        Invoker<Service> probing = RetryFixtures.join(directory);
+
+        calling.set(true);
+        assertThatThrownBy(() -> probing.invoke(RetryFixtures.invocation("write")))
+                .satisfies(failure -> assertThat(categoryOf(failure)).isNotEqualTo(DubboFailureCategory.OVERLOADED));
+
+        assertThat(neverSends.calls()).as("只尝试一次").isEqualTo(1);
+        assertThat(rechecks.get()).as("配置在尝试结束后换上").isEqualTo(2);
+        assertThat(calls(STABLE, "failed")).as("换上的熔断器记了这次 unsent").isEqualTo(1);
+    }
+
+    /**
      * 试探的调用因为上游时间不够提前结束（没到自己超时的一半，不记失败）：留着的名额在调用结束时还回去，下一个调用接着试探，成功就关闭。
      */
     @Test
@@ -419,6 +460,8 @@ class CircuitBreakerClusterFilterTest {
 
         upstreamLeaves(Duration.ofMillis(200));
         assertThatThrownBy(() -> down.invoke(RetryFixtures.invocation("write"))).isInstanceOf(RpcException.class);
+        // Dubbo 调用端不清服务端附件：上游的倒计时还留着，下一个调用会带上，时间用完就当场超时。下一个调用不属于那个上游请求，先去掉。
+        RpcContext.getServerAttachment().removeAttachment(CommonConstants.TIME_COUNTDOWN_KEY);
 
         assertThat(up.invoke(RetryFixtures.invocation("read")).getValue()).isEqualTo("ok:read");
         assertThat(transitions(STABLE, "closed")).isEqualTo(1);
@@ -599,6 +642,16 @@ class CircuitBreakerClusterFilterTest {
     private static void upstreamLeaves(Duration remaining) {
         RpcContext.getServerAttachment().setObjectAttachment(CommonConstants.TIME_COUNTDOWN_KEY,
                 TimeoutCountDown.newCountDown(remaining.toMillis(), TimeUnit.MILLISECONDS));
+    }
+
+    /** 提供方处理这么久才答。 */
+    private static void pause(Duration duration) {
+        try {
+            Thread.sleep(duration);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(interrupted);
+        }
     }
 
     /** Dubbo 等结果时被中断抛出的异常：码是未知，原因是 {@link InterruptedException}。 */

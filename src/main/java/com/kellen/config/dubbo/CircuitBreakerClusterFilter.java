@@ -40,7 +40,8 @@ import java.util.function.LongSupplier;
  * 是上游的时间用完了，不算对方的失败。整个调用等满了仍没发出去，由统一重试记一次失败（{@link FleetResilience#recordUnsentCall}）。</p>
  *
  * <p>试探的名额归整次调用（{@link CallProbe}）：在统一重试之下，不计的试探尝试不还名额，下一次尝试接着用，不再重新过熔断；调用结束时由
- * 统一重试结算——等满自己超时的一半以上仍没发出去记 {@code unsent} 失败，否则还回名额。试探期间别的调用因此立刻被拒。</p>
+ * 统一重试收尾——等满自己超时的一半以上仍没发出去，在当前的熔断器上记一次 {@code unsent} 失败（这一轮试探就此结束），否则还回名额。
+ * 试探期间别的调用因此立刻被拒。</p>
  *
  * <p>只管同步调用，异步调用原样下传（判断方法与统一重试相同）。开关与阈值在 {@link FleetResilience}；不在 Spring 里（Dubbo 没注入
  * {@code fleetResilience}）时按 {@code off} 处理，什么也不记、不拒。</p>
@@ -156,7 +157,7 @@ public class CircuitBreakerClusterFilter implements ClusterFilter {
     }
 
     /**
-     * 不计：在统一重试之下、正在试探的许可留给同一调用的下一次尝试（调用结束时由统一重试结算），其余就地不计。
+     * 不计：在统一重试之下、正在试探的许可留给同一调用的下一次尝试（调用结束时由统一重试收尾），其余就地不计。
      */
     private static void notCounted(AttemptPermit permit, CallProbe callProbe) {
         if (callProbe != null) {

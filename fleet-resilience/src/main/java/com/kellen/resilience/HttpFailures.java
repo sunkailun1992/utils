@@ -28,8 +28,9 @@ import java.util.function.Predicate;
  * 本模块不依赖它们。</p>
  * <ol>
  *     <li>{@link CallRejectedException}、连接池排队超时或排队已满：不计；</li>
- *     <li>调用方自己的线程被中断：{@link InterruptedException}、{@link ClosedByInterruptException}、不是读超时的
- *         {@link InterruptedIOException}，不计（JDK 客户端把中断包成 {@link IOException}，不能当成断开）；</li>
+ *     <li>调用方自己的线程被中断：{@link InterruptedException}、{@link ClosedByInterruptException}，不计（JDK 客户端把中断包成
+ *         {@link IOException}，不能当成断开）。单独的 {@link InterruptedIOException} 不算中断：有的客户端用它表示整次调用超时，
+ *         按下面的规则计入；</li>
  *     <li>{@link CertificateException}、{@link SSLPeerUnverifiedException}：不计；</li>
  *     <li>{@link ConnectException}、{@link HttpConnectTimeoutException}、{@link UnknownHostException}、
  *         {@link NoRouteToHostException}：{@code connect}；</li>
@@ -37,7 +38,7 @@ import java.util.function.Predicate;
  *     <li>原因是 {@link EOFException}、{@link SocketException} 或 {@link ClosedChannelException} 的 {@link SSLException}，
  *         Netty 的引擎已关闭、握手途中断开：{@code disconnected}；</li>
  *     <li>其余 {@link SSLException}（收到对方的告警）：不计；</li>
- *     <li>其余 {@link IOException}、reactor-netty 的中断：{@code disconnected}；</li>
+ *     <li>其余 {@link IOException}、reactor-netty 的连接中止（{@code AbortedException}）：{@code disconnected}；</li>
  *     <li>其余：不计。</li>
  * </ol>
  */
@@ -107,10 +108,9 @@ public final class HttpFailures {
         return Optional.empty();
     }
 
-    /** 调用方自己的线程被中断；{@link SocketTimeoutException} 也是 {@link InterruptedIOException}，但它是读超时。 */
+    /** 调用方自己的线程被中断。单独的 {@link InterruptedIOException} 不算：有的客户端用它表示超时。 */
     private static boolean interruptedCaller(Throwable failure) {
-        return failure instanceof InterruptedException || failure instanceof ClosedByInterruptException
-                || failure instanceof InterruptedIOException && !(failure instanceof SocketTimeoutException);
+        return failure instanceof InterruptedException || failure instanceof ClosedByInterruptException;
     }
 
     private static boolean closedUnderneath(Throwable cause) {

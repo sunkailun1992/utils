@@ -33,14 +33,14 @@ dependencies {
 | --- | --- |
 | `enterCall(目标, 泳道)` | 占一个调用方并发名额，返回 `ConcurrencyPermit`，调用结束时 `close()`（关两次只还一次） |
 | `enterAttempt(目标, 泳道)` | 过熔断，返回 `AttemptPermit`；每次尝试（含重试）各拿一个，结束时登记 `succeeded()`、`failed(类别)` 或 `ignored()`，只认第一次。`probing()` 为真表示它是这一轮试探唯一的名额、还没登记 |
-| `recordUnsentCall(目标, 泳道, 等了多久)` | 整个调用等满了仍没发出去时记一次 `unsent` 失败，耗时记它等了多久；手上还留着试探名额时改用那个名额的 `failed("unsent")` |
+| `recordUnsentCall(目标, 泳道, 等了多久)` | 整个调用等满了仍没发出去时记一次 `unsent` 失败，耗时记它等了多久，记在当前的熔断器上；手上还留着试探名额的，先调它，再 `ignored()` 那个名额（这次失败结束了这一轮，名额不会还回去） |
 | `enterRequest()` | 占一个提供方并发名额 |
 | `requireNotOpen(目标, 泳道)` | 只在熔断打开时拒绝，试探状态放行、不占试探名额（网关的长接口用） |
 | `HttpFailures.countsAsFailure(状态码)`、`HttpFailures.category(异常)` | 内部 HTTP 的结果怎么记，见下节 |
 
 拒绝时抛 `CallRejectedException`（不带堆栈，消息只有原因、目标和泳道）：`reason()` 是 `BREAKER`、`CALLER_LIMIT` 或 `PROVIDER_LIMIT`，`retryAfter()` 在熔断打开时是打开时长，其余是 0。目标是 Dubbo 接口全名或 HTTP 服务名；泳道是 `stable` 或灰度标签（Dubbo 取灰度过滤器写的 `dubbo.tag`，内部 HTTP 取灰度过滤器定下的标签）。
 
-调用方自己会重试的，试探名额归整个调用：试探的那次尝试没发出去（不计）时不还名额，留给同一调用的下一次尝试，调用结束时再登记，等满了仍没发出去记 `failed("unsent")`，否则 `ignored()`。不然试探期间别的调用会轮流拿走名额、各自重试。名额的 `probing()` 变成假（这一轮已被别的结果结束）时还掉它，下一次尝试重新过熔断。utils 的 Dubbo 统一重试这样做；引用关掉统一重试时，每次尝试照旧各过一次熔断。
+调用方自己会重试的，试探名额归整个调用：试探的那次尝试没发出去（不计）时不还名额，留给同一调用的下一次尝试。调用结束时：等满了仍没发出去，先 `recordUnsentCall` 再 `ignored()`；否则 `ignored()`。不然试探期间别的调用会轮流拿走名额、各自重试。名额的 `probing()` 变成假（这一轮已被别的结果结束）时还掉它，下一次尝试重新过熔断。`ignored()` 只在拿到名额的那一轮试探还没结束时还名额，不会还进下一轮。utils 的 Dubbo 统一重试这样做；引用关掉统一重试时，每次尝试照旧各过一次熔断。
 
 ## 开关与配置
 
@@ -96,7 +96,7 @@ fleet:
 | `fleet_resilience_transitions_total` | `target`、`lane`、`mode`、`state` | 熔断状态变化：`open`、`half_open`、`closed`；`observe` 档达到阈值记 `would_open` |
 | `fleet_resilience_rejections_total` | `target`、`lane`、`mode`、`reason` | 拒绝次数，`reason` 是 `breaker`、`caller_limit`、`provider_limit`；提供方那一行 `target="provider"`、`lane="all"` |
 | `fleet_resilience_requests_active` | — | 提供方这个进程正在处理的请求数 |
-| `resilience4j_circuitbreaker_calls_seconds_{count,sum}` | `name`、`target`、`lane`、`kind` | Resilience4j 自带：记进熔断的每次尝试的次数与耗时（整个调用没发出去时记一次，耗时是它等了多久），`kind` 是 `successful` 或 `failed`；另有一条 `ignored` 恒为 0：不计的尝试直接还掉名额，不登记 |
+| `resilience4j_circuitbreaker_calls_seconds_{count,sum}` | `name`、`target`、`lane`、`kind` | Resilience4j 自带：记进熔断的每次尝试的次数与耗时（整个调用没发出去时记一次，耗时是它等了多久；试探名额留给同一调用后面的尝试时，由登记的那次记一次，耗时从拿到名额算起，含中间的退避），`kind` 是 `successful` 或 `failed`；另有一条 `ignored` 恒为 0：不计的尝试直接还掉名额，不登记 |
 | `resilience4j_circuitbreaker_state` | `name`、`target`、`lane`、`state` | 当前状态，值为 1 的那一行是当前状态 |
 
 熔断名是 `<目标>@<泳道>`。计数器在目标第一次用到时、每次换配置后都先以 0 登记，告警才算得出第一次的增量。看板 `fleet.json` 的“服务间调用”一行（调用量、平均耗时、失败率、熔断状态与拒绝）和三条告警（`FleetCircuitBreakerOpened`、`FleetProviderConcurrencyLimited`、`FleetGatewayRedisUnavailable`）见 [观测配置](../ops/github-dev/observability/README.md)。

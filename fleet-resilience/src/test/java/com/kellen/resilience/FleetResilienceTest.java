@@ -7,6 +7,7 @@ import ch.qos.logback.core.read.ListAppender;
 import com.kellen.resilience.CallRejectedException.Reason;
 import com.kellen.resilience.ResilienceSettings.Limits;
 import com.kellen.resilience.ResilienceSettings.WindowType;
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -18,12 +19,17 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -149,6 +155,52 @@ class FleetResilienceTest {
 
         assertRejected(() -> resilience.enterAttempt("t", "stable"), Reason.BREAKER);
         probe.succeeded();
+    }
+
+    /**
+     * 过期的试探名额在打开状态还回来（打开沿用这一轮的统计对象），不还。若只看统计对象，判断与还名额之间恰好到点转成新一轮试探时，
+     * 名额会还进新一轮，同时放进两个试探。熔断器包一层，读统计对象时就转成新一轮试探，确定地造出这个时机；不读统计对象时照常到点转。
+     */
+    @Test
+    void aStaleProbeGivenBackAsTheNextRoundStartsLetsNoSecondProbeIn() {
+        AtomicReference<CircuitBreaker> underlying = new AtomicReference<>();
+        AtomicBoolean nextRoundOnMetricsRead = new AtomicBoolean();
+        FleetResilience wrapped = track(new FleetResilience(enforce(STAYS_OPEN), meters, System::nanoTime, Duration.ofSeconds(150),
+                breaker -> {
+                    underlying.set(breaker);
+                    return (CircuitBreaker) Proxy.newProxyInstance(CircuitBreaker.class.getClassLoader(),
+                            new Class<?>[]{CircuitBreaker.class}, (proxy, method, args) -> {
+                                Object result = delegate(method, breaker, args);
+                                if (method.getName().equals("getMetrics") && nextRoundOnMetricsRead.compareAndSet(true, false)) {
+                                    breaker.transitionToHalfOpenState();
+                                }
+                                return result;
+                            });
+                }));
+        wrapped.enterAttempt("t", "stable").ignored();
+        underlying.get().transitionToOpenState();
+        underlying.get().transitionToHalfOpenState();
+        AttemptPermit stale = wrapped.enterAttempt("t", "stable");
+        assertThat(stale.probing()).isTrue();
+        underlying.get().transitionToOpenState();
+
+        nextRoundOnMetricsRead.set(true);
+        stale.ignored();
+        if (nextRoundOnMetricsRead.getAndSet(false)) {
+            underlying.get().transitionToHalfOpenState();
+        }
+
+        assertThat(underlying.get().getState()).isEqualTo(CircuitBreaker.State.HALF_OPEN);
+        assertThat(wrapped.enterAttempt("t", "stable").probing()).isTrue();
+        assertRejected(() -> wrapped.enterAttempt("t", "stable"), Reason.BREAKER);
+    }
+
+    private static Object delegate(Method method, Object target, Object[] args) throws Throwable {
+        try {
+            return method.invoke(target, args);
+        } catch (InvocationTargetException failure) {
+            throw failure.getCause();
+        }
     }
 
     @Test

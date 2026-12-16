@@ -1,6 +1,5 @@
 package com.kellen.config.dubbo;
 
-import com.kellen.resilience.AttemptPermit;
 import com.kellen.resilience.FleetResilience;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Metrics;
@@ -52,8 +51,9 @@ import java.util.concurrent.TimeUnit;
  * （{@link CallerLimitClusterFilter}）把整个重试过程当成一次调用，与 Dubbo 自带失败转移在集群调用端内部循环的位置一致；每次重试都重新走
  * 目录、路由与负载均衡。之内只有熔断（{@link CircuitBreakerClusterFilter}）：它按每次尝试记结果，打开时这次尝试立刻以“过载”失败，
  * 这里不再重试。整个调用等满了自己超时的一半以上仍没发出去（一直连不上、没有可用的连接），这里给熔断记一次失败：每次尝试都没发出、
- * 熔断不计，提供方整个不可达却要靠这一次才算得上。熔断试探时，试探名额归整次调用（{@link CallProbe}）：这里在调用开始时放上、
- * 结束时结算，上面这次失败就记在留着的试探许可上，没到一半或别的原因结束的则还回名额。异步调用原样下传。</p>
+ * 熔断不计，提供方整个不可达却要靠这一次才算得上。这次失败记在当前的熔断器上：等的期间换了配置，留着的试探许可属于换下来的那个。
+ * 熔断试探时，试探名额归整次调用（{@link CallProbe}）：这里在调用开始时放上、结束时取下，还留着的不计；记了上面这次失败的，
+ * 这一轮试探已经结束，不会还回名额，没到一半或别的原因结束的则还回名额。异步调用原样下传。</p>
  *
  * <p>可观测：重试、重试后成功与放弃各计一个计数器（仿 Envoy 的 {@code upstream_rq_retry}、{@code _success}、
  * {@code _overflow}、{@code _limit_exceeded}），注册在 Micrometer 全局注册表上；重试后成功记 INFO，放弃记 WARN，每次重试记 DEBUG。
@@ -114,13 +114,13 @@ public class ConsumerRetryClusterFilter implements ClusterFilter {
         }
         CallProbe callProbe = CallProbe.attach(invocation);
         try {
-            return retry(invoker, invocation, callProbe);
+            return retry(invoker, invocation);
         } finally {
             callProbe.detach(invocation);
         }
     }
 
-    private Result retry(Invoker<?> invoker, Invocation invocation, CallProbe callProbe) {
+    private Result retry(Invoker<?> invoker, Invocation invocation) {
         URL url = invoker.getUrl();
         Call call = new Call(url.getServiceInterface(), RpcUtils.getMethodName(invocation), System.nanoTime());
         long ownTimeoutMillis = DubboCalls.ownTimeoutMillis(invoker, invocation);
@@ -198,7 +198,7 @@ public class ConsumerRetryClusterFilter implements ClusterFilter {
                 gaveUp(call, giveUpReason);
                 if ("deadline".equals(giveUpReason) && category == DubboFailureCategory.UNPROCESSED
                         && call.elapsedMillis() * 2 >= ownTimeoutMillis) {
-                    recordUnsent(call, invocation, callProbe);
+                    recordUnsent(call, invocation);
                 }
                 return giveBack(failure, failedResult);
             }
@@ -207,15 +207,11 @@ public class ConsumerRetryClusterFilter implements ClusterFilter {
     }
 
     /**
-     * 整个调用没发出去：留着试探许可的记在许可上（这一轮试探就此失败），否则另记一次没发出去的调用。耗时都是整个调用等的时间。
+     * 整个调用没发出去：在当前的熔断器上记一次失败，耗时是整个调用等的时间。留着的试探许可之后由 {@link CallProbe#detach} 不计：
+     * 这一轮试探已被这次失败结束，不还名额。
      */
-    private void recordUnsent(Call call, Invocation invocation, CallProbe callProbe) {
-        AttemptPermit probe = callProbe.handOver();
-        if (probe != null) {
-            probe.failed("unsent");
-        } else {
-            fleetResilience.recordUnsentCall(call.service, DubboCalls.lane(invocation), Duration.ofNanos(call.elapsedNanos()));
-        }
+    private void recordUnsent(Call call, Invocation invocation) {
+        fleetResilience.recordUnsentCall(call.service, DubboCalls.lane(invocation), Duration.ofNanos(call.elapsedNanos()));
     }
 
     /**
