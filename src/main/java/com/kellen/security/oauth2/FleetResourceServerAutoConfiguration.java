@@ -14,6 +14,8 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.boot.http.client.ClientHttpRequestFactoryBuilder;
+import org.springframework.boot.http.client.HttpClientSettings;
 import org.springframework.boot.security.autoconfigure.SecurityAutoConfiguration;
 import org.springframework.boot.security.autoconfigure.UserDetailsServiceAutoConfiguration;
 import org.springframework.boot.security.autoconfigure.actuate.web.servlet.ManagementWebSecurityAutoConfiguration;
@@ -44,6 +46,7 @@ import org.springframework.security.oauth2.server.resource.web.authentication.Be
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.AuthenticationEntryPointFailureHandler;
 import org.springframework.security.web.servlet.util.matcher.PathPatternRequestMatcher;
+import org.springframework.web.client.RestTemplate;
 
 import java.util.List;
 
@@ -178,21 +181,38 @@ public class FleetResourceServerAutoConfiguration {
     }
 
     /**
-     * 让 {@code spring.security.oauth2.resourceserver.jwt.jws-algorithms} 在 issuer-uri 方式下也生效：
-     * Spring Boot 只在 jwk-set-uri 方式应用该属性，issuer 方式会按公钥集推断算法。
+     * 定制 Spring Boot 建的解码器：
+     *
+     * <ul>
+     *     <li>让 {@code spring.security.oauth2.resourceserver.jwt.jws-algorithms} 在 issuer-uri 方式下也生效：
+     *     Spring Boot 只在 jwk-set-uri 方式应用该属性，issuer 方式会按公钥集推断算法。</li>
+     *     <li>取 Keycloak 元数据和公钥按 {@code fleet.security.oauth2.jwk-set.*} 限时（缺省连接 2 秒、整次请求 5 秒），
+     *     两种请求都走这里设的客户端。库缺省的客户端连接、读各 30 秒，公钥接口卡住时实测 60 秒才回 401（读超时一次，
+     *     关闭响应前先读完剩下的内容又等一次）。用 JDK 自带的客户端：它的读超时管整次请求；按每次读计时的客户端
+     *     挡不住一点一点吐字节的接口。</li>
+     * </ul>
      *
      * @param properties Spring Boot 资源服务器配置
+     * @param fleet      utils 的 OAuth2 配置
      * @return 解码器构建定制
      */
     @Bean
-    public JwkSetUriJwtDecoderBuilderCustomizer fleetJwsAlgorithmsCustomizer(OAuth2ResourceServerProperties properties) {
-        return builder -> builder.jwsAlgorithms(algorithms -> properties.getJwt().getJwsAlgorithms().forEach(name -> {
-            SignatureAlgorithm algorithm = SignatureAlgorithm.from(name);
-            if (algorithm == null) {
-                throw new IllegalStateException("spring.security.oauth2.resourceserver.jwt.jws-algorithms 含未知算法：" + name);
-            }
-            algorithms.add(algorithm);
-        }));
+    public JwkSetUriJwtDecoderBuilderCustomizer fleetJwsAlgorithmsCustomizer(OAuth2ResourceServerProperties properties,
+                                                                             FleetOAuth2Properties fleet) {
+        RestTemplate keySetClient = keySetClient(fleet.getJwkSet());
+        return builder -> builder.restOperations(keySetClient)
+                .jwsAlgorithms(algorithms -> properties.getJwt().getJwsAlgorithms().forEach(name -> {
+                    SignatureAlgorithm algorithm = SignatureAlgorithm.from(name);
+                    if (algorithm == null) {
+                        throw new IllegalStateException("spring.security.oauth2.resourceserver.jwt.jws-algorithms 含未知算法：" + name);
+                    }
+                    algorithms.add(algorithm);
+                }));
+    }
+
+    private static RestTemplate keySetClient(FleetOAuth2Properties.JwkSet keySet) {
+        HttpClientSettings settings = HttpClientSettings.defaults().withTimeouts(keySet.getConnectTimeout(), keySet.getReadTimeout());
+        return new RestTemplate(ClientHttpRequestFactoryBuilder.jdk().build(settings));
     }
 
     /**

@@ -73,7 +73,7 @@ class NativeDynamicDataSourceTest {
         assertThat(pool.getMaxActive()).isEqualTo(maxActive);
         assertThat(pool.getInitialSize()).isEqualTo(1);
         assertThat(pool.getMinIdle()).isEqualTo(1);
-        assertThat(pool.getMaxWait()).isEqualTo(3000);
+        assertThat(pool.getMaxWait()).as("取连接最多等 1 秒，比调用方先放弃").isEqualTo(1000);
         assertThat(pool.getValidationQuery()).isEqualTo("SELECT 1");
         assertThat(pool.getValidationQueryTimeout()).isEqualTo(3);
         assertThat(pool.isTestOnBorrow()).isTrue();

@@ -16,7 +16,7 @@ final class ServiceDataSourceBlock {
             "spring.datasource.dynamic.seata-mode=AT",
             "spring.datasource.dynamic.druid.initial-size=1",
             "spring.datasource.dynamic.druid.min-idle=1",
-            "spring.datasource.dynamic.druid.max-wait=3000",
+            "spring.datasource.dynamic.druid.max-wait=1000",
             "spring.datasource.dynamic.druid.connect-timeout=3000",
             "spring.datasource.dynamic.druid.socket-timeout=30000",
             "spring.datasource.dynamic.druid.validation-query=SELECT 1",

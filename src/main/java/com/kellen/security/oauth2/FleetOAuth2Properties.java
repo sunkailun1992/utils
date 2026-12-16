@@ -60,6 +60,11 @@ public class FleetOAuth2Properties {
     private TokenEndpoint tokenEndpoint = new TokenEndpoint();
 
     /**
+     * 资源服务器取 Keycloak 元数据和公钥的超时。
+     */
+    private JwkSet jwkSet = new JwkSet();
+
+    /**
      * 创建带缺省值的配置，由 Spring Boot 按前缀绑定。
      */
     public FleetOAuth2Properties() {
@@ -106,6 +111,31 @@ public class FleetOAuth2Properties {
          * 创建带缺省值的超时设置，由 Spring Boot 按前缀绑定。
          */
         public TokenEndpoint() {
+        }
+    }
+
+    /**
+     * 取 Keycloak 元数据（OIDC 发现文档）和公钥集的 HTTP 超时。库的缺省是连接、读各 30 秒，比页面的 10 秒还长，Keycloak 卡住时带令牌的
+     * 请求要等这么久才回 401；这里缩短，超时照“取不到”处理（回 401，不放行）。读超时是整次请求的时限：对方细水长流也在这时断开。
+     */
+    @Getter
+    @Setter
+    public static class JwkSet {
+
+        /**
+         * 建立连接的超时，缺省 2 秒。
+         */
+        private Duration connectTimeout = Duration.ofSeconds(2);
+
+        /**
+         * 整次请求（从发出到读完应答）的时限，缺省 5 秒。
+         */
+        private Duration readTimeout = Duration.ofSeconds(5);
+
+        /**
+         * 创建带缺省值的超时设置，由 Spring Boot 按前缀绑定。
+         */
+        public JwkSet() {
         }
     }
 }
