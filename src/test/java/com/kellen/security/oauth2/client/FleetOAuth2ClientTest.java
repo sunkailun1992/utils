@@ -30,6 +30,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.autoconfigure.DispatcherServletAutoConfiguration;
 import org.springframework.boot.webmvc.autoconfigure.WebMvcAutoConfiguration;
 import org.springframework.context.annotation.Bean;
+import org.springframework.http.HttpHeaders;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.oauth2.client.ClientAuthorizationException;
 import org.springframework.security.oauth2.client.OAuth2AuthorizedClientService;
@@ -55,6 +56,7 @@ import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -308,6 +310,24 @@ class FleetOAuth2ClientTest {
         assertThat(TOKEN_REQUESTS).singleElement().satisfies(request ->
                 assertThat(request).containsEntry("subject_token", "subject-hop").containsEntry("audience", "github-ai-agent"));
         assertThat(DOWNSTREAM_AUTHORIZATION).singleElement().asString().startsWith("Bearer exchanged-");
+    }
+
+    /**
+     * 构建配置把令牌过滤器插在已有过滤器的最前面：内部 HTTP 客户端的熔断排在它后面，取令牌慢不会算成目标服务的失败，
+     * 熔断和后面的过滤器看到的请求已经带着令牌。
+     */
+    @Test
+    void theTokenFilterRunsOutsideTheOthers() {
+        AtomicReference<String> seenByTheExistingFilter = new AtomicReference<>();
+        ExchangeFilterFunction existing = (request, next) -> {
+            seenByTheExistingFilter.set(String.valueOf(request.headers().getFirst(HttpHeaders.AUTHORIZATION)));
+            return next.exchange(request);
+        };
+        WebClient client = WebClient.builder().filter(existing)
+                .apply(clients.webClientConfiguration("github-rag-engine")).build();
+
+        assertThat(client.get().uri(DOWNSTREAM).retrieve().bodyToMono(String.class).block()).isEqualTo("ok");
+        assertThat(seenByTheExistingFilter.get()).startsWith("Bearer cc-");
     }
 
     @Test

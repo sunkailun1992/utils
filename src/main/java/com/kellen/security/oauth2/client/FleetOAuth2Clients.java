@@ -80,7 +80,8 @@ public class FleetOAuth2Clients {
     /**
      * 给 {@code WebClient} 用的过滤器（{@code WebClient.builder().filter(...)}）。令牌交换的当前用户取自请求属性，没有时取自 Reactor 上下文：
      * Spring Security 在订阅时把它放进去，但到第一次读取时才从当时线程的线程变量里取值，所以这个过滤器要在订阅线程上执行。
-     * 前面有会换线程的过滤器时（如 {@code FleetInternalHttp} 的负载均衡）用 {@link #webClientConfiguration(String)}。
+     * 前面有会换线程的过滤器时用 {@link #webClientConfiguration(String)}。{@code FleetInternalHttp} 也只用它：追加在末尾的过滤器排在
+     * 负载均衡后面（负载均衡在 {@code boundedElastic} 线程上往下调），也排在熔断里面，取令牌慢会算成目标服务的失败。
      *
      * @param registrationId 客户端注册 ID
      * @return 过滤器
@@ -94,8 +95,9 @@ public class FleetOAuth2Clients {
     /**
      * 给 {@code WebClient} 用的构建配置（{@code WebClient.builder().apply(...)}），即 Spring Security 文档的
      * {@link ServletOAuth2AuthorizedClientExchangeFilterFunction#oauth2Configuration()} 写法：每个请求建立时从当前线程记下当前用户与
-     * servlet 请求、放进请求属性，再挂上与 {@link #webClientFilter(String)} 相同的过滤器。前面的过滤器换了线程也照样以当前用户做令牌交换
-     * （{@code FleetInternalHttp} 的负载均衡在 {@code boundedElastic} 线程上往下调：Nacos 的响应式服务发现在那条线程上取实例）。
+     * servlet 请求、放进请求属性，再把与 {@link #webClientFilter(String)} 相同的过滤器插在已有过滤器的最前面。之后再往最前插的过滤器
+     * 换了线程，也照样以当前用户做令牌交换。插在最前面是为了让取令牌在 {@code FleetInternalHttp} 的负载均衡与熔断外面：Keycloak 变慢
+     * 不算目标服务的失败。调用方之后还可以再往最前插（ai 的事务令牌），次序是事务令牌 → 访问令牌 → 灰度 → 选实例 → 熔断 → 核对身份。
      * 请求要在有当前用户的线程上建立：servlet 请求线程，或在该线程上订阅的 {@code Flux.defer}。
      *
      * @param registrationId 客户端注册 ID
@@ -106,7 +108,7 @@ public class FleetOAuth2Clients {
         ClientRegistration registration = registration(registrationId);
         ServletOAuth2AuthorizedClientExchangeFilterFunction oauth2 = oauth2(registrationId);
         ExchangeFilterFunction filter = webClientFilter(registration, oauth2);
-        return builder -> builder.defaultRequest(oauth2.defaultRequest()).filter(filter);
+        return builder -> builder.defaultRequest(oauth2.defaultRequest()).filters(filters -> filters.add(0, filter));
     }
 
     /**

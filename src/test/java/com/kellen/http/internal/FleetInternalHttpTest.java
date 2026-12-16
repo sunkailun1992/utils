@@ -1,5 +1,6 @@
 package com.kellen.http.internal;
 
+import com.kellen.resilience.FleetResilienceAutoConfiguration;
 import com.kellen.security.http.FleetHttpSecurityAutoConfiguration;
 import com.kellen.security.identity.FakeIdentitySource;
 import com.kellen.security.identity.SecurityMode;
@@ -32,6 +33,8 @@ import org.springframework.cloud.client.discovery.simple.reactive.SimpleReactive
 import org.springframework.cloud.client.loadbalancer.reactive.ReactorLoadBalancerClientAutoConfiguration;
 import org.springframework.cloud.loadbalancer.config.BlockingLoadBalancerClientAutoConfiguration;
 import org.springframework.context.ApplicationContext;
+import org.springframework.web.reactive.function.client.ExchangeFilterFunction;
+import org.springframework.web.reactive.function.client.WebClient;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
@@ -55,7 +58,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * 内部 HTTP 客户端（设计第二期）：经服务发现加 LoadBalancer 选实例；带灰度授权时只选 {@code <服务>-canary-<标签>}，选不到就失败、
  * 不回落；按目标服务的稳定身份核对对端，不符时请求不发出并记 {@code server_mismatch}。用 SimpleDiscoveryClient 登记稳定与灰度实例，
- * 各为一个出示指定身份的 TLS MockWebServer。
+ * 各为一个出示指定身份的 TLS MockWebServer。熔断（{@code enforce} 档的两条）：身份不符不计，稳定与灰度两个泳道各算各的。
  */
 @Tag("tls")
 class FleetInternalHttpTest {
@@ -126,6 +129,27 @@ class FleetInternalHttpTest {
                             .get().uri("/probe").attribute(FleetInternalHttp.CANARY_ATTRIBUTE, snapshot)
                             .retrieve().toBodilessEntity().map(response -> response.getStatusCode().value()))
                     .subscribeOn(Schedulers.boundedElastic()).block(Duration.ofSeconds(10));
+            assertThat(status).isEqualTo(200);
+            assertThat(canary.getRequestCount()).isEqualTo(1);
+            assertThat(stable.getRequestCount()).isZero();
+        });
+    }
+
+    /**
+     * 排在灰度过滤器前面的过滤器换了线程（取访问令牌在 boundedElastic 线程上，访问令牌过滤器排在最前）：建请求时记下的灰度授权
+     * 照样把请求送到灰度实例，不会因为线程变量丢了而落到稳定实例。
+     */
+    @Test
+    void theCanaryGrantSurvivesAFilterThatSwitchesThreadsFirst() throws Exception {
+        tlsInstances("ai-agent", "ai-agent");
+
+        runner().run(context -> {
+            ExchangeFilterFunction switchThreads = (request, next) -> Mono.just(request)
+                    .publishOn(Schedulers.boundedElastic()).flatMap(next::exchange);
+            WebClient client = context.getBean(FleetInternalHttp.class).webClient("ai-agent")
+                    .filters(filters -> filters.add(0, switchThreads)).build();
+            Integer status = withCanary("ai", "kellen-local", () -> client.get().uri("/probe").retrieve().toBodilessEntity()
+                    .map(response -> response.getStatusCode().value()).block(Duration.ofSeconds(10)));
             assertThat(status).isEqualTo(200);
             assertThat(canary.getRequestCount()).isEqualTo(1);
             assertThat(stable.getRequestCount()).isZero();
@@ -255,6 +279,42 @@ class FleetInternalHttpTest {
         assertThat(stable.getRequestCount()).isEqualTo(1);
     }
 
+    /** 对端身份不符是我们这边拒绝握手，请求没有送到，不算目标的失败：10 次都照常报证书错误，熔断不打开。 */
+    @Test
+    void aWrongIdentityIsNotCounted() throws Exception {
+        tlsInstances("rag", "ai-agent");
+
+        runner().withPropertyValues("fleet.resilience.mode=enforce").run(context -> {
+            for (int i = 0; i < 10; i++) {
+                assertThatThrownBy(() -> webGet(context, "ai-agent")).as("第 %d 次", i + 1)
+                        .hasRootCauseInstanceOf(java.security.cert.CertificateException.class);
+            }
+            assertThat(stable.getRequestCount()).isZero();
+        });
+    }
+
+    /** 熔断按泳道分开：灰度实例连回 5 次 503 后灰度熔断打开，灰度调用被拒、不回落稳定实例；稳定调用照常。 */
+    @Test
+    void anOpenCanaryLeavesStableAlone() throws Exception {
+        stable = tlsServer("ai-agent");
+        canary = tlsServer("ai-agent", 503, 5);
+
+        runner().withPropertyValues("fleet.resilience.mode=enforce").run(context -> {
+            for (int i = 0; i < 5; i++) {
+                assertThatThrownBy(() -> withCanary("ai", "kellen-local", () -> webGet(context, "ai-agent")))
+                        .isInstanceOf(org.springframework.web.reactive.function.client.WebClientResponseException.ServiceUnavailable.class);
+            }
+            assertThatThrownBy(() -> withCanary("ai", "kellen-local", () -> webGet(context, "ai-agent")))
+                    .isInstanceOf(org.springframework.web.reactive.function.client.WebClientRequestException.class)
+                    .hasCauseInstanceOf(CallRejectedIOException.class);
+            assertThat(canary.getRequestCount()).isEqualTo(5);
+            assertThat(stable.getRequestCount()).as("灰度被拒不回落稳定实例").isZero();
+
+            assertThat(webGet(context, "ai-agent")).isEqualTo(200);
+            assertThat(stable.getRequestCount()).isEqualTo(1);
+        });
+    }
+
     /** 调用方取消流式响应（例如用户关掉页面）时，到上游的连接要真正关掉，上游才会停下（ai 取消患者分析流的场景）。 */
     @Test
     void cancellingAStreamClosesTheUpstreamConnection() {
@@ -349,7 +409,8 @@ class FleetInternalHttpTest {
                 org.springframework.cloud.client.loadbalancer.LoadBalancerAutoConfiguration.class,
                 org.springframework.cloud.loadbalancer.config.LoadBalancerAutoConfiguration.class,
                 BlockingLoadBalancerClientAutoConfiguration.class, ReactorLoadBalancerClientAutoConfiguration.class,
-                FleetHttpSecurityAutoConfiguration.class, FleetInternalHttpAutoConfiguration.class);
+                FleetHttpSecurityAutoConfiguration.class, FleetResilienceAutoConfiguration.class,
+                FleetInternalHttpAutoConfiguration.class);
     }
 
     private static String[] properties() {
@@ -364,13 +425,20 @@ class FleetInternalHttpTest {
     }
 
     private MockWebServer tlsServer(String identity) throws Exception {
+        return tlsServer(identity, 200, 4);
+    }
+
+    /** 出示 {@code identity} 的证书，依次回 {@code count} 个状态码为 {@code status} 的应答。 */
+    private MockWebServer tlsServer(String identity, int status, int count) throws Exception {
         FakeIdentitySource source = new FakeIdentitySource(PKI, identity);
         SSLContext context = SSLContext.getInstance("TLS");
         context.init(new KeyManager[]{source.keyManager()}, new TrustManager[]{source.trustManager()}, null);
         MockWebServer server = new MockWebServer();
         server.useHttps(context.getSocketFactory());
         server.requestClientAuth();
-        enqueue(server);
+        for (int i = 0; i < count; i++) {
+            server.enqueue(new MockResponse.Builder().code(status).body(status == 200 ? "ok" : "").build());
+        }
         server.start(InetAddress.getLoopbackAddress(), 0);
         servers.add(server);
         return server;
