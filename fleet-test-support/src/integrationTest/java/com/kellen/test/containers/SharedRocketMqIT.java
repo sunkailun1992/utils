@@ -34,7 +34,7 @@ import static org.awaitility.Awaitility.await;
 
 /**
  * 共用 RocketMQ 的探针：宿主上的客户端经 namesrv 拿到 broker 登记的地址后能收发；
- * 错的密钥被 ACL 2.0 拒绝；容器日志里没有凭据；broker 登记到 namesrv 之后才算就绪。
+ * 错的密钥被 ACL 2.0 拒绝；容器日志里没有凭据；定时消息的进度读得到；broker 登记到 namesrv 之后才算就绪。
  */
 @Testcontainers(disabledWithoutDocker = true)
 class SharedRocketMqIT {
@@ -78,6 +78,16 @@ class SharedRocketMqIT {
         catchThrowable(() -> sendOnce(mq, TestSecrets.password(), TestSecrets.name("it-"), "logs"));
 
         TestSecrets.assertAbsent(SharedRocketMq.logs());
+    }
+
+    /** 定时消息的进度读得到：broker 启动后每 10 秒往 store.log 写一行，延时消息等不到时用例要把它打出来，里面不能有凭据。 */
+    @Test
+    void timerProgressIsReadable() {
+        SharedRocketMq.shared();
+
+        await().atMost(Duration.ofSeconds(30)).until(() -> SharedRocketMq.timerProgress().contains("Timer progress-check"));
+
+        TestSecrets.assertAbsent(SharedRocketMq.timerProgress());
     }
 
     /**

@@ -1,5 +1,6 @@
 package com.kellen.test.containers;
 
+import org.testcontainers.containers.Container;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
 import org.testcontainers.containers.wait.strategy.Wait;
@@ -33,6 +34,11 @@ public final class SharedRocketMq {
     /** broker 登记到 namesrv 成功时写的那一句，只进它自己的日志文件，不进容器标准输出。 */
     private static final String REGISTERED = "Registering current broker to name server completed";
     private static final String BROKER_LOG = "/home/rocketmq/logs/rocketmqlogs/broker.log";
+    /** broker 的存储日志，定时消息服务的进度也写在这里。 */
+    private static final String STORE_LOG = "/home/rocketmq/logs/rocketmqlogs/store.log";
+    /** store.log 里与定时消息有关的行：启动时恢复到的读取时刻、每 10 秒一行的进度、定时服务线程里的报错。 */
+    private static final String TIMER_LINES = "Timer recover ok|Timer progress-check|Error occurred in Timer";
+    private static final int TIMER_LINE_COUNT = 6;
     /** broker 还要占用监听端口加一（主从同步）与减二（VIP 通道），所以监听端口两头都留出余量。 */
     private static final int LOWEST_LISTEN_PORT = 1_026;
     private static final int HIGHEST_LISTEN_PORT = 65_000;
@@ -74,6 +80,27 @@ public final class SharedRocketMq {
     public static synchronized String logs() {
         shared();
         return namesrv.getLogs() + broker.getLogs();
+    }
+
+    /**
+     * broker 定时消息服务的进度，供用例等延时消息超时时诊断；还没启动就先启动。取 store.log 里与定时消息有关的最近几行：
+     * 启动时恢复到的读取时刻、每 10 秒一行的进度（读到哪一秒、落后几秒、各环节排队数），以及定时服务线程里的报错。
+     *
+     * @return 最近几行，一行一条；读不到时是原因
+     */
+    public static synchronized String timerProgress() {
+        shared();
+        try {
+            Container.ExecResult result = broker.execInContainer("sh", "-c",
+                    "grep -E '" + TIMER_LINES + "' " + STORE_LOG + " | tail -n " + TIMER_LINE_COUNT);
+            String lines = result.getStdout().strip();
+            return lines.isEmpty() ? "store.log 里还没有定时消息的进度" : lines;
+        } catch (IOException e) {
+            return "读不到 broker 的 store.log：" + e;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return "读 broker 的 store.log 时被中断";
+        }
     }
 
     private static RocketMqConnection start() {

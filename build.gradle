@@ -344,6 +344,11 @@ testing {
                         shouldRunAfter(tlsTest)
                         // 每次都实际起容器跑：不判 UP-TO-DATE，也不从构建缓存回放（回放出来的是上次的报告，计数照样全绿）。
                         outputs.upToDateWhen { false }
+                        // 关掉 Seata 2.6.0 的表结构定时检查（Seata 先读同名系统属性）：master 与 gray 同库时两个 AT 代理的资源号相同，
+                        // 先登记的刷新线程被后登记的顶掉却不停下，上下文关闭以后它在启动满 60 秒时（已满则一秒内）抛空指针；
+                        // awaitility 等待时会把任何线程未捕获的异常算到正在等待的用例头上（2026-12-16 RocketMqIT 因此失败）。
+                        // 原因与去掉条件见 docs/ai-coding/TESTING_SPEC.md。
+                        systemProperty 'client.rm.tableMetaCheckEnable', 'false'
                         // 测试用 System.out 打的实测值（以“实测 ”开头的行，如 Redis 卡住后多久失败）转到构建日志：
                         // 测试报告只在失败时上传，成功时 CI 日志里也要看得到。其余标准输出照旧只进报告。
                         onOutput { descriptor, event ->

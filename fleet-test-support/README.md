@@ -30,7 +30,7 @@ Spring 上下文测试用 `@DynamicPropertySource` 接连接信息，不要给�
 | --- | --- | --- |
 | `SharedPostgres` | PostgreSQL 18，库名与用户固定，口令随机 | `shared()`：JDBC 地址、用户名、口令；`createDatabase(name)`：另建一个库，返回它的 JDBC 地址 |
 | `PostgresqlSchemaFixture` | 基类，连 `SharedPostgres` | 每个测试独占一个随机 schema，结束时只删自己的 |
-| `SharedRocketMq` | 一个 namesrv 加一个 broker；ACL 2.0、自动建主题、属性过滤（SQL92 订阅要用）都开 | `shared()`：namesrv 地址、访问密钥对 |
+| `SharedRocketMq` | 一个 namesrv 加一个 broker；ACL 2.0、自动建主题、属性过滤（SQL92 订阅要用）都开 | `shared()`：namesrv 地址、访问密钥对；`timerProgress()`：broker 定时消息的最近进度（延时消息等不到时诊断用） |
 | `SharedNacos` | 单机模式，客户端鉴权开，令牌密钥与服务端身份键值随机 | `shared()`：服务地址、gRPC 端口偏移、管理员账号与口令 |
 | `SharedSeata` | Seata TC，镜像自带的 file 模式，不连 Nacos，也不要数据库 | `shared()`：填进 `service.default.grouplist` 的地址 |
 | `SharedRustFs` | RustFS（S3 兼容），网页控制台关 | `shared()`：S3 地址、访问密钥对、区域 |

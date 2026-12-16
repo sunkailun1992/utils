@@ -11,15 +11,21 @@ import com.kellen.utils.mq.MqSendOptions;
 import com.kellen.utils.mq.MqTemplate;
 import org.apache.rocketmq.acl.common.AclClientRPCHook;
 import org.apache.rocketmq.acl.common.SessionCredentials;
+import org.apache.rocketmq.client.consumer.DefaultMQPushConsumer;
+import org.apache.rocketmq.client.consumer.store.ReadOffsetType;
+import org.apache.rocketmq.client.impl.MQAdminImpl;
+import org.apache.rocketmq.client.impl.consumer.ProcessQueue;
 import org.apache.rocketmq.client.impl.consumer.RebalanceImpl;
 import org.apache.rocketmq.client.producer.DefaultMQProducer;
 import org.apache.rocketmq.common.message.Message;
 import org.apache.rocketmq.common.message.MessageQueue;
+import org.apache.rocketmq.remoting.protocol.heartbeat.SubscriptionData;
 import org.apache.rocketmq.spring.annotation.ConsumeMode;
 import org.apache.rocketmq.spring.annotation.RocketMQMessageListener;
 import org.apache.rocketmq.spring.autoconfigure.RocketMQAutoConfiguration;
 import org.apache.rocketmq.spring.core.RocketMQListener;
 import org.apache.rocketmq.spring.support.DefaultRocketMQListenerContainer;
+import org.awaitility.core.ConditionTimeoutException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -33,10 +39,13 @@ import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.IntStream;
@@ -60,6 +69,9 @@ class RocketMqIT {
 
     /** 顺序测试主题，每次运行随机生成。 */
     static final String ORDERLY_TOPIC = TestSecrets.name("utils-it-orderly-");
+
+    /** broker 收下延时消息后先存进这个系统主题，到点再转投原主题（RocketMQ 5.5 的 {@code TimerMessageStore.TIMER_TOPIC}）。 */
+    private static final String TIMER_TOPIC = "rmq_sys_wheel_timer";
 
     /** 本次运行的标记（新加坡时间，到毫秒）。 */
     private static final String RUN = DateTimeFormatter.ofPattern("yyyyMMddHHmmssSSS")
@@ -123,7 +135,7 @@ class RocketMqIT {
                         UserContextHolder.clear();
                     }
 
-                    Received received = awaitReceived(context.getBean(TopicListener.class), id, Duration.ofSeconds(30));
+                    Received received = awaitReceived(context, id, Duration.ofSeconds(30));
                     assertThat(received.tenantId()).isEqualTo("tenant-live");
                     assertThat(received.userId()).isEqualTo("user-live");
                 });
@@ -150,8 +162,8 @@ class RocketMqIT {
                             canary.getBean(MqTemplate.class).send(TOPIC, canaryId);
                             stable.getBean(MqTemplate.class).send(TOPIC, stableId);
 
-                            awaitReceived(canaryListener, canaryId, Duration.ofSeconds(30));
-                            awaitReceived(stableListener, stableId, Duration.ofSeconds(30));
+                            awaitReceived(canary, canaryId, Duration.ofSeconds(30));
+                            awaitReceived(stable, stableId, Duration.ofSeconds(30));
                             // 条件一旦变假就不会再变真（收到的消息不会被移除），所以 atMost 只给轮询留余量，不放宽判定。
                             await().during(Duration.ofSeconds(10)).atMost(Duration.ofSeconds(20))
                                     .until(() -> !stableListener.received.containsKey(canaryId)
@@ -169,10 +181,12 @@ class RocketMqIT {
                     long sentAt = System.nanoTime();
                     context.getBean(MqTemplate.class).send(TOPIC, id, MqSendOptions.none().withDelay(Duration.ofSeconds(5)));
 
-                    Received received = awaitReceived(context.getBean(TopicListener.class), id, Duration.ofSeconds(30));
+                    Received received = awaitReceived(context, id, Duration.ofSeconds(30));
+                    Duration took = Duration.ofNanos(received.at() - sentAt);
+                    System.out.println("实测 RocketMqIT 延时 5 秒的消息 " + took.toMillis() + " 毫秒后收到");
                     // broker 把投递时刻按 timerPrecisionMs（缺省 1 秒）向下取整（RocketMQ 5.5 的 HookUtils.transformTimerMessage），
                     // 所以延时 5 秒的消息最早 4 秒后到；下限照这条规则写，上限由上面 30 秒的等待兜住。
-                    assertThat(Duration.ofNanos(received.at() - sentAt)).isGreaterThanOrEqualTo(Duration.ofSeconds(4));
+                    assertThat(took).isGreaterThanOrEqualTo(Duration.ofSeconds(4));
                 });
     }
 
@@ -227,9 +241,59 @@ class RocketMqIT {
         });
     }
 
-    private static Received awaitReceived(RecordingListener listener, String id, Duration timeout) {
-        await().atMost(timeout).until(() -> listener.received.containsKey(id));
+    /**
+     * 等这个上下文里的普通主题监听器收到本用例发出的消息。等不到时先打出诊断（每行以“实测 ”开头，CI 日志里看得到）再照常失败。
+     */
+    private static Received awaitReceived(ApplicationContext context, String id, Duration timeout) {
+        TopicListener listener = context.getBean(TopicListener.class);
+        try {
+            await().atMost(timeout).until(() -> listener.received.containsKey(id));
+        } catch (ConditionTimeoutException e) {
+            diagnose(context, listener, id, timeout).forEach(line -> System.out.println("实测 RocketMqIT " + line));
+            throw e;
+        }
         return listener.received.get(id);
+    }
+
+    /**
+     * 等不到消息时的诊断：本次运行已收到哪些、订阅表达式、各队列 broker 上的最大位点与本地消费位点、处理队列的状态、
+     * 定时主题的最大位点和 broker 定时消息的进度。据此分得清是 broker 没投到主题（定时进度落后、主题位点没涨），
+     * 还是消息已在主题里而消费者没取走。每一项单独取，取不到就写下原因，诊断本身不掩盖原来的失败。
+     */
+    private static List<String> diagnose(ApplicationContext context, RecordingListener listener, String id, Duration timeout) {
+        List<String> lines = new ArrayList<>();
+        lines.add("等 " + id + " 超过 " + timeout.toSeconds() + " 秒没收到；本次运行已收到 "
+                + listener.order.stream().filter(message -> message.startsWith(RUN)).toList());
+        DefaultMQPushConsumer consumer = context.getBean(DefaultRocketMQListenerContainer.class).getConsumer();
+        RebalanceImpl rebalance = consumer.getDefaultMQPushConsumerImpl().getRebalanceImpl();
+        MQAdminImpl admin = consumer.getDefaultMQPushConsumerImpl().getmQClientFactory().getMQAdminImpl();
+        SubscriptionData subscription = rebalance.getSubscriptionInner().get(TOPIC);
+        lines.add("订阅 " + (subscription == null ? "无" : subscription.getExpressionType() + " " + subscription.getSubString()));
+        List<MessageQueue> queues = rebalance.getTopicSubscribeInfoTable().getOrDefault(TOPIC, Set.of()).stream()
+                .sorted(Comparator.comparingInt(MessageQueue::getQueueId)).toList();
+        long now = System.currentTimeMillis();
+        for (MessageQueue queue : queues) {
+            ProcessQueue process = rebalance.getProcessQueueTable().get(queue);
+            long consumed = consumer.getDefaultMQPushConsumerImpl().getOffsetStore().readOffset(queue, ReadOffsetType.READ_FROM_MEMORY);
+            lines.add("队列 " + queue.getQueueId() + "：broker 最大位点 " + attempt(() -> admin.maxOffset(queue))
+                    + "，本地消费位点 " + consumed
+                    + (process == null ? "，没有处理队列" : "，处理队列积压 " + process.getMsgCount().get() + " 条，上次拉取在 "
+                            + (now - process.getLastPullTimestamp()) + " 毫秒前，上次消费在 " + (now - process.getLastConsumeTimestamp())
+                            + " 毫秒前" + (process.isDropped() ? "，已丢弃" : "")));
+        }
+        queues.stream().findFirst().ifPresent(queue -> lines.add("定时主题最大位点 "
+                + attempt(() -> admin.maxOffset(new MessageQueue(TIMER_TOPIC, queue.getBrokerName(), 0)))));
+        SharedRocketMq.timerProgress().lines().forEach(line -> lines.add("broker 定时进度 " + line));
+        return lines;
+    }
+
+    /** 诊断里的一项：取得到就是值，取不到就是异常。 */
+    private static String attempt(Callable<?> value) {
+        try {
+            return String.valueOf(value.call());
+        } catch (Exception e) {
+            return "取不到（" + e + "）";
+        }
     }
 
     /** 收到一条消息时的时刻（System.nanoTime）与消费线程上的租户、用户。 */
