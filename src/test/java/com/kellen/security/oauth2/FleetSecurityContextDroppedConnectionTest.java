@@ -20,7 +20,9 @@ import org.springframework.beans.factory.support.DefaultListableBeanFactory;
 import org.springframework.security.authentication.AbstractAuthenticationToken;
 import org.springframework.security.oauth2.jwt.Jwt;
 
+import java.io.IOException;
 import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -79,7 +81,7 @@ class FleetSecurityContextDroppedConnectionTest {
         service.setInterface(SecurityContextRpcService.class);
         service.setRef(provider);
         service.setRegistry(new RegistryConfig(RegistryConfig.NO_AVAILABLE));
-        ProtocolConfig protocol = new ProtocolConfig("tri", -1);
+        ProtocolConfig protocol = new ProtocolConfig("tri", freeLoopbackPort());
         protocol.setHost("127.0.0.1");
         service.setProtocol(protocol);
         service.export();
@@ -158,6 +160,19 @@ class FleetSecurityContextDroppedConnectionTest {
     private static SecurityContextResult.Status statusOf(AbstractAuthenticationToken token) {
         assertThat(token).isInstanceOf(FleetAuthenticationToken.class);
         return ((FleetAuthenticationToken) token).getStatus();
+    }
+
+    /**
+     * 给 Dubbo 提供方取端口：在回环地址上取（同 {@code com.kellen.config.dubbo.RetryFixtures#freeLoopbackPort}，见 TESTING_SPEC
+     * 「测试稳定性」）。端口写 {@code -1} 时 Dubbo 在通配地址上找空闲端口，在 macOS 上可能分到别的进程正在 {@code 127.0.0.1}
+     * 上监听的端口。
+     *
+     * @return 回环地址上此刻空闲的端口
+     */
+    private static int freeLoopbackPort() throws IOException {
+        try (ServerSocket socket = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            return socket.getLocalPort();
+        }
     }
 
     private static void awaitUntil(BooleanSupplier condition, Duration limit) {

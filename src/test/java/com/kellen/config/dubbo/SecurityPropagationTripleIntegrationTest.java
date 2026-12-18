@@ -71,7 +71,7 @@ class SecurityPropagationTripleIntegrationTest {
         service.setInterface(RetryProbeService.class);
         service.setRef(provider);
         service.setRegistry(new RegistryConfig(RegistryConfig.NO_AVAILABLE));
-        ProtocolConfig protocol = new ProtocolConfig("tri", -1);
+        ProtocolConfig protocol = new ProtocolConfig("tri", RetryFixtures.freeLoopbackPort());
         protocol.setHost(InetAddress.getLoopbackAddress().getHostAddress());
         service.setProtocol(protocol);
         service.export();

@@ -291,6 +291,8 @@ final class RetryFixtures {
 
         private final List<Long> countdownsSeen = Collections.synchronizedList(new ArrayList<>());
 
+        private final List<Long> deadlinesSeen = Collections.synchronizedList(new ArrayList<>());
+
         private volatile boolean delayed;
 
         private volatile long availableAtNanos;
@@ -342,7 +344,16 @@ final class RetryFixtures {
          * @return 每次被调用时客户端附件里超时倒计时的剩余毫秒数，没有倒计时记 {@code null}
          */
         List<Long> countdownsSeen() {
-            return List.copyOf(countdownsSeen);
+            // List.copyOf 不收 null。
+            return new ArrayList<>(countdownsSeen);
+        }
+
+        /**
+         * @return 每次被调用时客户端附件里超时倒计时的总时长（毫秒，{@link TimeoutCountDown#getTimeoutInMilli}），与调用发生的早晚
+         *         无关；没有倒计时记 {@code null}
+         */
+        List<Long> deadlinesSeen() {
+            return new ArrayList<>(deadlinesSeen);
         }
 
         @Override
@@ -367,6 +378,7 @@ final class RetryFixtures {
             Object countdown = RpcContext.getClientAttachment().getObjectAttachment(CommonConstants.TIME_COUNTDOWN_KEY);
             countdownsSeen.add(countdown instanceof TimeoutCountDown remaining
                     ? remaining.timeRemaining(TimeUnit.MILLISECONDS) : null);
+            deadlinesSeen.add(countdown instanceof TimeoutCountDown total ? total.getTimeoutInMilli() : null);
             Function<Invocation, Result> next;
             synchronized (script) {
                 next = script.pollFirst();

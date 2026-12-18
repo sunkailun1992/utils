@@ -5,6 +5,9 @@ import com.kellen.config.dubbo.RetryFixtures.FakeProvider;
 import com.kellen.config.dubbo.RetryFixtures.Service;
 import com.kellen.traffic.CanaryContext;
 import com.kellen.traffic.CanaryGrant;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Metrics;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.apache.dubbo.common.URL;
 import org.apache.dubbo.common.constants.CommonConstants;
 import org.apache.dubbo.rpc.AsyncRpcResult;
@@ -30,7 +33,6 @@ import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
-import static com.kellen.config.dubbo.RetryFixtures.elapsedMillis;
 import static com.kellen.config.dubbo.RetryFixtures.unavailableAfterSend;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -40,7 +42,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * 其余不重试；每次尝试 Dubbo 自己只试一次。
  *
  * <p>调用端 URL 默认 {@code retries=0}，让 Dubbo 自己的失败转移盖不住要测的行为；不该等、不该重试的用例
- * 在过滤器出现之前就能通过，它们是防止过滤器多做事的护栏。</p>
+ * 在过滤器出现之前就能通过，它们是防止过滤器多做事的护栏。“不等”看重试与放弃重试的计数，不卡墙钟
+ * （TESTING_SPEC「测试稳定性」）：退避等待之后一定再试一次，没有重试就没有等过。</p>
  */
 class ConsumerRetryClusterFilterTest {
 
@@ -54,8 +57,11 @@ class ConsumerRetryClusterFilterTest {
 
     private ModuleModel module;
 
+    private final SimpleMeterRegistry meters = new SimpleMeterRegistry();
+
     @BeforeEach
     void newModel() {
+        Metrics.addRegistry(meters);
         framework = new FrameworkModel();
         application = framework.newApplication();
         module = application.getDefaultModule();
@@ -66,6 +72,8 @@ class ConsumerRetryClusterFilterTest {
         CanaryContext.clear();
         RpcContext.removeContext();
         framework.destroy();
+        Metrics.removeRegistry(meters);
+        meters.close();
     }
 
     @Test
@@ -81,12 +89,12 @@ class ConsumerRetryClusterFilterTest {
     @Test
     void noProviderFailsFast() {
         Invoker<Service> cluster = RetryFixtures.join(new EmptyDirectory(consumer().setScopeModel(module)));
-        long start = System.nanoTime();
 
         assertThatThrownBy(() -> cluster.invoke(RetryFixtures.invocation("read")))
                 .isInstanceOfSatisfying(RpcException.class,
                         failure -> assertThat(failure.getCode()).isEqualTo(RpcException.NO_INVOKER_AVAILABLE_AFTER_FILTER));
-        assertThat(elapsedMillis(start)).isLessThan(500);
+        assertThat(count(ConsumerRetryClusterFilter.RETRIES_METRIC)).as("不等提供方回来、不重试").isZero();
+        assertThat(count(ConsumerRetryClusterFilter.GIVE_UPS_METRIC)).isZero();
     }
 
     /**
@@ -112,12 +120,12 @@ class ConsumerRetryClusterFilterTest {
         FakeProvider stable = new FakeProvider(provider(31001));
         Invoker<Service> cluster = cluster(consumer("traffic.canary.enabled", "true"), stable);
         bindCanary();
-        long start = System.nanoTime();
 
         assertThatThrownBy(() -> cluster.invoke(RetryFixtures.invocation("read")))
                 .isInstanceOfSatisfying(RpcException.class,
                         failure -> assertThat(failure.getCode()).isEqualTo(RpcException.NO_INVOKER_AVAILABLE_AFTER_FILTER));
-        assertThat(elapsedMillis(start)).isLessThan(500);
+        assertThat(count(ConsumerRetryClusterFilter.RETRIES_METRIC)).as("不等灰度提供方出现、不重试").isZero();
+        assertThat(count(ConsumerRetryClusterFilter.GIVE_UPS_METRIC)).isZero();
         assertThat(stable.calls()).isZero();
     }
 
@@ -242,11 +250,12 @@ class ConsumerRetryClusterFilterTest {
         RpcInvocation invocation = RetryFixtures.invocation("read");
         invocation.setInvokeMode(InvokeMode.ASYNC);
         Invoker<Service> cluster = cluster(consumer(), provider);
-        long start = System.nanoTime();
 
         assertThatThrownBy(() -> cluster.invoke(invocation)).isInstanceOf(RpcException.class);
-        assertThat(elapsedMillis(start)).isLessThan(500);
-        assertThat(provider.calls()).isEqualTo(1);
+        assertThat(provider.calls()).as("可重试的失败也只调一次，没有等过").isEqualTo(1);
+        // 异步调用不进重试循环：连放弃重试也不记（进了循环，这里会因为没声明幂等而记一次 not_idempotent）。
+        assertThat(count(ConsumerRetryClusterFilter.RETRIES_METRIC)).isZero();
+        assertThat(count(ConsumerRetryClusterFilter.GIVE_UPS_METRIC)).isZero();
     }
 
     /**
@@ -272,6 +281,10 @@ class ConsumerRetryClusterFilterTest {
         assertThatThrownBy(() -> cluster(withDubboDefaultRetries, provider).invoke(RetryFixtures.invocation("write")))
                 .isInstanceOf(RpcException.class);
         assertThat(provider.calls()).isEqualTo(1);
+    }
+
+    private double count(String metric) {
+        return meters.find(metric).counters().stream().mapToDouble(Counter::count).sum();
     }
 
     private URL consumer(String... keyValues) {
