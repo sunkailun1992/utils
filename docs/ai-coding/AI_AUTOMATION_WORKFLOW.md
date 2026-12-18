@@ -118,7 +118,7 @@ Git 流程以 `AGENTS.md` 与 `BRANCHING_SPEC.md` 为准：最新 main 起完整
 - [ ] 如果修改生产代码、配置、构建脚本或公共示例，`build.gradle` 的 `version` 已在本批未提交改动中提升一次。
 - [ ] 同一批未提交改动没有因为补代码、补测试、补文档或修编译错误重复提升版本号。
 - [ ] 纯 README、AI 规范、注释或说明文档改动未强制提升制品版本。
-- [ ] 公共包版本变化并从 `main` 发布该确定提交时，已执行 `./gradlew publish` 发布远程私有 Maven 制品。
+- [ ] 公共包版本变化并从 `main` 发布该确定提交时，已执行 `./gradlew :publish`（连同版本变了的子制品 `:<子项目>:publish`）发布远程私有 Maven 制品。
 - [ ] 如果不是 `main` 分支或尚未提交，只执行 `./gradlew publishToMavenLocal` 做本地消费者验证。
 ```
 

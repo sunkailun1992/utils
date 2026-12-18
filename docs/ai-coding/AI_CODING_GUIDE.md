@@ -47,7 +47,7 @@ AI 修改本项目时，必须先判断能力归属：
 5. 验证和交付
    - 执行本项目构建。
    - 修改公共 API 或基础配置时发布到本地 Maven 并编译消费者项目。
-   - 公共包版本变化并从 `main` 发布该确定提交时，必须同步执行 `./gradlew publish`，把同版本制品推送到远程私有 Maven 仓库。
+   - 公共包版本变化并从 `main` 发布该确定提交时，必须同步执行 `./gradlew :publish`（连同版本变了的子制品 `:<子项目>:publish`），把同版本制品推送到远程私有 Maven 仓库。
    - 非 `main` 分支或未提交状态默认只执行 `./gradlew publishToMavenLocal` 做消费者本地验证，不推送远程私有 Maven 制品。
    - 输出验证结果、消费者影响、剩余风险和回滚方式。
 
@@ -87,10 +87,10 @@ AI 修改本项目时，必须先判断能力归属：
 bash scripts/check-secrets.sh
 ```
 
-公共包版本变化并从 main 发布该确定提交时的发布验证：
+公共包版本变化并从 main 发布该确定提交时的发布验证（`:publish` 只发 utils，版本变了的子制品各自 `:<子项目>:publish`，见 `VERSIONING_SPEC.md`「子制品」）：
 
 ```bash
-./gradlew publish
+./gradlew :publish
 ```
 
 消费者验证示例：

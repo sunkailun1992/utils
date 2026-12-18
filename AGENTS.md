@@ -102,10 +102,10 @@ cd ../user
 ./gradlew clean compileJava -x test
 ```
 
-公共包版本变化并从 main 发布该确定提交时，还必须发布远程私有 Maven 制品：
+公共包版本变化并从 main 发布该确定提交时，还必须发布远程私有 Maven 制品。按制品分别发：`:publish` 只发 utils，版本变了的子制品各自 `:<子项目>:publish`，版本没变的不要再发（私服回 409），见 `docs/ai-coding/VERSIONING_SPEC.md`「子制品」：
 
 ```bash
-./gradlew publish
+./gradlew :publish
 ```
 
 ## 禁止事项

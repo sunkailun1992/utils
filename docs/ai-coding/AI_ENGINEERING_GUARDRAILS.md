@@ -83,7 +83,7 @@ AI 完成功能后，至少满足以下条件：
 3. 纯 README、AI 规范、注释或说明文档改动不强制提升制品版本；如果同一任务同时改了代码或构建配置，则仍按代码改动规则提升一次。
 4. 版本提升后必须说明消费者项目是否需要升级 `com:utils:<version>`，并按影响范围执行消费者编译验证。
 5. 非 `main` 分支或未提交状态默认只允许 `./gradlew publishToMavenLocal` 做本地消费者验证，不推送远程私有 Maven 制品。
-6. 公共包版本变化并从 `main` 发布该确定提交时，必须同步执行 `./gradlew publish`，把同版本 jar、sourcesJar、javadocJar 和 Maven 元数据推送到远程私有 Maven 仓库。
+6. 公共包版本变化并从 `main` 发布该确定提交时，必须同步执行 `./gradlew :publish`（连同版本变了的子制品 `:<子项目>:publish`），把同版本 jar、sourcesJar、javadocJar 和 Maven 元数据推送到远程私有 Maven 仓库。
 7. 远程发布失败时，不得宣称 Git 推送完成；必须说明失败原因、已完成动作、未完成动作和补救命令。
 
 ## 八、交付说明模板
@@ -99,7 +99,7 @@ AI 完成功能后，至少满足以下条件：
 - <是否涉及代码或构建改动>
 - <是否已提升 build.gradle version，本批未提交改动是否只提升一次>
 - <是否在 main 分支提交并推送>
-- <是否已执行 ./gradlew publishToMavenLocal 或 ./gradlew publish>
+- <是否已执行 ./gradlew publishToMavenLocal 或 ./gradlew :publish（连同版本变了的子制品）>
 
 安全检查：
 - <鉴权、授权、租户、数据权限、敏感字段、SQL、XSS、文件等检查结果>
