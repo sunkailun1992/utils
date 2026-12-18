@@ -253,7 +253,7 @@ class ConsumerRetryClusterFilterTest {
 
         assertThatThrownBy(() -> cluster.invoke(invocation)).isInstanceOf(RpcException.class);
         assertThat(provider.calls()).as("可重试的失败也只调一次，没有等过").isEqualTo(1);
-        // 异步调用不进重试循环：连放弃重试也不记（进了循环，这里会因为没声明幂等而记一次 not_idempotent）。
+        // 异步调用不进重试循环，连放弃重试也不记。进了循环会记一次 not_idempotent：方法声明了幂等，但协议层只给同步调用标幂等。
         assertThat(count(ConsumerRetryClusterFilter.RETRIES_METRIC)).isZero();
         assertThat(count(ConsumerRetryClusterFilter.GIVE_UPS_METRIC)).isZero();
     }

@@ -20,17 +20,13 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
-import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
 
 import static com.kellen.config.dubbo.RetryFixtures.elapsedMillis;
 import static com.kellen.config.dubbo.RetryFixtures.unavailableAfterSend;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.awaitility.Awaitility.await;
 
 /**
  * 集群层过滤器守住这次调用的超时：每次尝试拿到剩余时间，退避不睡过截止时间，上游带来的更短倒计时优先；
@@ -121,7 +117,9 @@ class ConsumerRetryClusterFilterDeadlineTest {
 
         cluster(RetryFixtures.consumerUrl(module, "retries", "0"), provider).invoke(RetryFixtures.invocation("write"));
 
-        assertThat(provider.deadlinesSeen()).containsExactly(3000L);
+        // 与 Dubbo 的通用缺省 1000 毫秒区分开就够，不钉死“一次调用共用一个倒计时”。
+        assertThat(provider.deadlinesSeen()).singleElement()
+                .satisfies(total -> assertThat(total).isGreaterThan(1000L).isLessThanOrEqualTo(3000L));
     }
 
     /**
@@ -133,7 +131,8 @@ class ConsumerRetryClusterFilterDeadlineTest {
 
         cluster(RetryFixtures.consumerUrl(module, "retries", "0"), provider).invoke(RetryFixtures.invocation("write"));
 
-        assertThat(provider.deadlinesSeen()).containsExactly(1000L);
+        assertThat(provider.deadlinesSeen()).singleElement()
+                .satisfies(total -> assertThat(total).isPositive().isLessThanOrEqualTo(1000L));
     }
 
     /**
@@ -166,7 +165,8 @@ class ConsumerRetryClusterFilterDeadlineTest {
 
     /**
      * 截止时间 150 毫秒：睡过第一次退避（100 毫秒起）后剩下不到 50 毫秒，不够第二次退避（160 毫秒起），不再睡，按截止时间放弃。
-     * 要是等时间用完才停、退避前不比剩余时间，就会睡过截止时间、多重试一次。
+     * 退避前不比剩余时间、睡过截止时间还接着试的，会多重试一次；睡过截止时间才放弃的，由
+     * {@link #backoffLongerThanTheRemainingTimeIsNotSlept} 抓。
      */
     @Test
     void backoffNeverOvershootsTheDeadline() {
@@ -178,34 +178,52 @@ class ConsumerRetryClusterFilterDeadlineTest {
     }
 
     /**
-     * 调用在另一线程里跑，等它睡进退避（线程处于 TIMED_WAITING、栈上有本过滤器）再中断，不靠定时去赌它睡没睡
-     * （TESTING_SPEC「测试稳定性」）：按中断放弃，交回最后一次的失败，中断标记留在线程上。截止时间 3000 毫秒，不停的话会一直
-     * 重试到截止时间、按截止时间放弃。
+     * 剩下的时间不够这次退避就不睡，直接按截止时间放弃。截止时间 50 毫秒，比第一次退避的下限 100 毫秒还短，一次也不该睡。
+     * 睡没睡不靠计时：提供方在这次尝试里给调用线程设上中断标记再失败，要是先睡、睡完才看截止时间，{@code Thread.sleep}
+     * 一进去就抛出，放弃的原因就成了中断。
      */
     @Test
-    void interruptDuringBackoffStopsAndKeepsTheFlag() throws InterruptedException {
-        Invoker<Service> cluster = cluster(consumer("timeout", "3000"), neverAvailable());
-        AtomicReference<Throwable> failure = new AtomicReference<>();
-        AtomicBoolean flagKept = new AtomicBoolean();
-        Thread caller = new Thread(() -> {
-            try {
-                cluster.invoke(RetryFixtures.invocation("write"));
-            } catch (Throwable thrown) {
-                failure.set(thrown);
-            }
-            flagKept.set(Thread.currentThread().isInterrupted());
-        }, "retry-backoff-caller");
-        caller.start();
-        await().atMost(5, TimeUnit.SECONDS).pollInterval(Duration.ofMillis(1)).until(() -> inBackoff(caller));
+    void backoffLongerThanTheRemainingTimeIsNotSlept() {
+        FakeProvider provider = new FakeProvider(provider(31001, "write.idempotent", "true")).thenReturn(invocation -> {
+            Thread.currentThread().interrupt();
+            throw unavailableAfterSend();
+        });
+        Invoker<Service> cluster = cluster(consumer("timeout", "50"), provider);
+        try {
+            assertThatThrownBy(() -> cluster.invoke(RetryFixtures.invocation("write"))).isInstanceOf(RpcException.class);
+        } finally {
+            Thread.interrupted();
+        }
+        assertThat(givenUpFor("deadline")).isEqualTo(1.0);
+        assertThat(givenUpFor("interrupted")).as("没有去睡").isZero();
+        assertThat(provider.calls()).isEqualTo(1);
+    }
 
-        caller.interrupt();
-        caller.join(TimeUnit.SECONDS.toMillis(5));
-
-        assertThat(caller.isAlive()).isFalse();
-        assertThat(failure.get()).isInstanceOf(RpcException.class).hasStackTraceContaining("请求未发出");
-        assertThat(flagKept).isTrue();
+    /**
+     * 线程被中断就不等退避：停下，交回最后一次的失败，中断标记留在线程上。中断标记由提供方在这次尝试里设上（如同停机时线程池
+     * 中断工作线程）：退避的 {@code Thread.sleep} 一进去就抛出，与睡到一半被中断走同一段代码，不必另开线程去赌中断落在哪一刻
+     * （TESTING_SPEC「测试稳定性」）。截止时间 3000 毫秒，够睡第一次退避；不停下的话会再试一次，第二次调用成功。
+     */
+    @Test
+    void interruptStopsTheBackoffAndKeepsTheFlag() {
+        RpcException sent = unavailableAfterSend();
+        Throwable sentStatus = sent.getCause().getCause();
+        FakeProvider provider = new FakeProvider(provider(31001, "write.idempotent", "true")).thenReturn(invocation -> {
+            Thread.currentThread().interrupt();
+            throw sent;
+        });
+        Invoker<Service> cluster = cluster(consumer("timeout", "3000"), provider);
+        boolean flagKept;
+        try {
+            // 集群调用器会把这次的失败再包一层，所以按最里层的原因认它。
+            assertThatThrownBy(() -> cluster.invoke(RetryFixtures.invocation("write")))
+                    .isInstanceOf(RpcException.class).rootCause().isSameAs(sentStatus);
+        } finally {
+            flagKept = Thread.interrupted();
+        }
+        assertThat(flagKept).as("中断标记留在线程上").isTrue();
         assertThat(givenUpFor("interrupted")).isEqualTo(1.0);
-        assertThat(givenUpFor("deadline")).isZero();
+        assertThat(provider.calls()).isEqualTo(1);
     }
 
     @Test
@@ -224,23 +242,6 @@ class ConsumerRetryClusterFilterDeadlineTest {
     private static void assertNoRetryAttachments() {
         assertThat(RpcContext.getClientAttachment().getObjectAttachment(CommonConstants.RETRIES_KEY)).isNull();
         assertThat(RpcContext.getClientAttachment().getObjectAttachment(CommonConstants.TIME_COUNTDOWN_KEY)).isNull();
-    }
-
-    /**
-     * @return 调用线程是否正睡在本过滤器的退避里：限时等待，栈顶是 {@code Thread.sleep}，往下第一个不属于 {@link Thread} 的帧是本过滤器
-     */
-    private static boolean inBackoff(Thread caller) {
-        if (caller.getState() != Thread.State.TIMED_WAITING) {
-            return false;
-        }
-        StackTraceElement[] stack = caller.getStackTrace();
-        int first = 0;
-        while (first < stack.length && stack[first].getClassName().equals(Thread.class.getName())) {
-            first++;
-        }
-        return first > 0 && first < stack.length
-                && Arrays.stream(stack, 0, first).anyMatch(frame -> frame.getMethodName().startsWith("sleep"))
-                && stack[first].getClassName().equals(ConsumerRetryClusterFilter.class.getName());
     }
 
     private double retries() {

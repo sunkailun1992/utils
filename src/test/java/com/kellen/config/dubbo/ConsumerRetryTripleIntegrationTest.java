@@ -200,14 +200,15 @@ class ConsumerRetryTripleIntegrationTest {
      */
     @Test
     void providerGoneForGoodFailsAtTheDeadline() throws Exception {
+        RetryProbeService shortTimeout = reference(application.newModule(), 1000).get();
+        assertThat(shortTimeout.write("warm")).isEqualTo("write:warm");
+        Invoker<?> connection = connectionInvoker();
+        proxy.close();
+        awaitUntil(() -> !connection.isAvailable(), Duration.ofSeconds(2));
+        // 预热之后才开始计数：预热时连接要是还没就绪，它自己的重试不算在下面的上限里。
         SimpleMeterRegistry meters = new SimpleMeterRegistry();
         Metrics.addRegistry(meters);
         try {
-            RetryProbeService shortTimeout = reference(application.newModule(), 1000).get();
-            assertThat(shortTimeout.write("warm")).isEqualTo("write:warm");
-            Invoker<?> connection = connectionInvoker();
-            proxy.close();
-            awaitUntil(() -> !connection.isAvailable(), Duration.ofSeconds(2));
             long start = System.nanoTime();
 
             assertThatThrownBy(() -> shortTimeout.write("a")).isInstanceOf(RpcException.class);
