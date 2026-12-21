@@ -1,10 +1,10 @@
 # GitHub 环境配置入口规范
 
-个人项目与美联公司开发环境分别维护。代码使用 main（正式主干）、test（集成测试）、preprod（发布候选）和短功能分支；Git 阶段不自动切换 Spring profile 或 Nacos namespace，也不代表环境已部署。
+个人项目与美联公司开发环境分别维护。代码只用 main（正式主干）和短功能分支，不再建 test、preprod 长期分支（见 `BRANCHING_SPEC.md`）；Git 阶段不自动切换 Spring profile 或 Nacos namespace，也不代表环境已部署。
 
 | profile | 默认 namespace | Nacos 地址变量 |
 |---|---|---|
-| dev | github-dev | GITHUB_NACOS_DEV_SERVER_ADDR → GITHUB_NACOS_SERVER_ADDR → 当前开发服务默认地址 |
+| dev | github-dev | GITHUB_NACOS_DEV_SERVER_ADDR → GITHUB_NACOS_SERVER_ADDR（不带默认地址，两者都缺时启动失败） |
 | test | github-dev | 同 dev |
 | prod | github-dev | 同 dev |
 
@@ -18,7 +18,7 @@ config 与 discovery 共用 custom.nacos-ip/custom.namespace。Dubbo、Nacos AI 
 
 本机直接启动时，Spring Boot 从私有引导文件读取 `GITHUB_NACOS_DEV_SERVER_ADDR`、`GITHUB_NACOS_DEV_NAMESPACE`、`GITHUB_NACOS_GROUP`、`GITHUB_NACOS_USERNAME`、`GITHUB_NACOS_PASSWORD`。IDEA、`bootRun` 或本机直接执行 `java -jar` 时，工作目录使用对应服务仓库根。旧 `config/application-dev.properties` 仍可用。同目录两种格式并存时，同名属性以 properties 为准。迁移后将旧文件备份到 Spring 配置搜索路径之外。直接启动时 OS 环境变量可覆盖私有文件。使用个人工作区观测入口且仅保留 YAML 时，Nacos 地址、group、账号和密码从 YAML 读取，启动器继续固定 `dev` 和 `github-dev`。服务器托管 Jar 继续读取目标服务器的私有 env。
 
-显式启用 `test` 或 `prod` 时，Spring 不读取 `dev` 引导文件，连接仍沿用各 profile 中的个人 Nacos 变量与默认值。地址未覆盖时遵循对应 profile 既有约定。
+显式启用 `test` 或 `prod` 时，Spring 不读取 `dev` 引导文件，连接仍沿用各 profile 中的个人 Nacos 变量（namespace 缺省 `github-dev`）。地址不带默认值：两个地址变量都没提供时启动失败，不回落到 localhost 或任何写在仓库里的地址。
 
 当前个人 Nacos 的控制台使用 18080，Spring Cloud/SDK server-addr 使用 8848，客户端 gRPC 使用 9848；控制台 URL 不能直接作为 server-addr。命名空间 ID 为 github-dev，与显示名一致。真实地址及账号密码只填入上述本机私有文件。
 
