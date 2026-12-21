@@ -1,6 +1,6 @@
 # fleet-observability
 
-轻量 Java 21 / Spring Boot 4 HTTP 观测库，坐标 `com:fleet-observability:0.1.4`。`utils` 通过 `api project` 引入；没有数据库、Redis、Seata、Spring starter 或 Servlet/Reactor 运行时传递依赖，适用于独立的 Servlet 与 WebFlux 服务。消费者提供其实际 Spring Web 栈，条件自动配置只启用对应适配器。
+轻量 Java 21 / Spring Boot 4 HTTP 观测库，坐标 `com:fleet-observability:0.1.6`。`utils` 通过 `api project` 引入；没有数据库、Redis、Seata、Spring starter 或 Servlet/Reactor 运行时传递依赖，适用于独立的 Servlet 与 WebFlux 服务。消费者提供其实际 Spring Web 栈，条件自动配置只启用对应适配器。
 
 ## 服务端配置
 
@@ -29,6 +29,7 @@ logging.structured.json.context.include=false
 - 普通JSON只保留允许类型的安全envelope/分页字段，未知业务键删除。RAG检索控制和模型选择使用固定方法+框架路由模板的声明策略。
 - 超限、重复键、过深、非法JSON、未知编码整体省略，不保存原始前缀。请求仅复制业务实际读取的字节，不主动读取或二次消费。
 - 响应即时透传。SSE、multipart、二进制、文件不聚合正文；保留flush、背压和取消。AI chat/patient/questionnaire路由在HTTP层始终禁止正文捕获。
+- Servlet 异步开始以后，过滤器在接口线程上退出时只记路由，不读响应头（0.1.6 起）：推送的线程这时可能正在提交响应，Tomcat 的响应头不加锁。响应类型在写出或完成时再读。
 - Servlet通过原生async/error dispatch追踪最终响应；WebFlux使用Spring原生 `HttpHandlerDecoratorFactory` 包住包含 `WebExceptionHandler` 的整条传输处理，WebFilter只关联框架路由，不重复发事件。
 - Servlet 在 REQUEST/ASYNC 成功 `sendError` 后等待 ERROR 分派；ERROR 内再次 `sendError` 则在本次分派结束发出唯一终态，不等待不存在的第三次分派。每次成功 `sendError` 都丢弃被容器清空的未提交响应前缀；已经提交而抛错时保留失败终态，不假装已经安排下一次分派。认证及错误响应保持原样，不能通过放行 `/error` 来补日志。
 - 自定义 `FleetEventSink` 可替换默认 SLF4J key/value sink。sink失败被隔离，不改变业务结果，也不回退打印原文。

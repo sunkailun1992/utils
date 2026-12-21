@@ -62,6 +62,7 @@
 - 拦截器必须默认失败关闭，不绕过参数绑定、租户隔离或数据权限。
 - 不得把 `SqlInjector` 描述成 SQL 注入防护，它只是 Mapper 方法扩展点。
 - 新增拦截器必须说明顺序、影响范围和消费者验证方式。
+- Servlet 过滤器在 `chain.doFilter` 返回后先看 `request.isAsyncStarted()`：异步已经开始就不在接口线程上读写响应头，留给完成回调（`AsyncListener`）。推送的线程这时可能正在提交响应，Tomcat 的响应头不加锁，读也会撞上空指针、截断响应（2.5.1 修过 Spring Security 补写安全头与观测过滤器两处）。
 
 ### Factory / Builder
 

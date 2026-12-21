@@ -6,7 +6,7 @@
 
 ## 当前定位
 
-- 发布坐标：`com:utils:2.5.0`（服务身份核心另发 `com:fleet-identity:1.2.0`，服务间熔断与并发上限另发 `com:fleet-resilience:1.0.0`，utils 都以 api 引入；容器集成测试支撑另发 `com:fleet-test-support:1.1.0`，只进测试类路径）
+- 发布坐标：`com:utils:2.5.1`（服务身份核心另发 `com:fleet-identity:1.2.0`，服务间熔断与并发上限另发 `com:fleet-resilience:1.0.0`，utils 都以 api 引入；容器集成测试支撑另发 `com:fleet-test-support:1.1.0`，只进测试类路径）
 - Java 版本：`21`
 - Gradle：`9.9.1`（wrapper 校验官方分发 SHA-256）
 - Spring Boot：`4.1.3`
@@ -328,3 +328,10 @@ ai 随这次改动删 MinIO 类型、S3 兼容改用 AWS SDK v2（ai 2.1.5）；
 公共 API 有一处不兼容：`FleetInternalHttp` 的构造器从 5 个参数变成 7 个（加 `FleetResilience`、`FleetInternalHttpProperties`），自己 new 它的要改（ai 的 `AgentInstances`），用自动配置的 bean 不受影响。行为变化：`restClient(服务)` 原来不限时，现在 5 秒；内部 HTTP 的连接超时由 5 秒改为 2 秒；Redis 卡住时更快失败；Dubbo 调用方不再收到提供方的原异常（类、消息、原因与栈），业务异常只剩一句固定的话，排查按 trace_id 查提供方日志。
 
 升级步骤：先发三个子制品再发 utils，各服务与网关（1.5.0）跟版本；Nacos 发布 `fleet.resilience`（`mode: observe`）与 Redis 超时；逐个重启，ai-agent 先于 ai（新版 ai 靠心跳判断 ai-agent 还活着）；网关先停，再发布 `gateway-spring.yaml`（引用网关 1.5.0 才有的 `userKeyResolver`），再启动；全部服务升到 2.5.0、核对没有“达到阈值”的记录以后，才把 `mode` 改成 enforce（2.4.0 及更早的服务解不出过载状态）。回滚：熔断或并发上限误伤时 `mode` 改 off，立即生效；超时太短就改 Nacos 里的值、重启对应服务；代码退回 2.4.0 之前先把 `mode` 改回 observe 或 off（2.4.0 同样解不出过载状态），再退版本，Nacos 里多出来的键旧版忽略；网关先停，恢复上一版 `gateway-spring.yaml` 与网关版本再启动。提供方异常的整形不设开关，出问题按 utils 版本回滚：退回 2.4.0 即恢复 Dubbo 的 `ExceptionFilter`，传不出去的异常断开整条连接的问题也随之回来。
+
+`2.5.1`（`fleet-observability` 0.1.6）修流式响应偶发截断。异步推送开始以后，接口线程上还有两处在碰响应头，和推送的线程同时改 Tomcat 不加锁的响应头，会出空指针、截断响应，Tomcat 回收这次响应时还会再报一次空指针。2.5.0 的 SSE 心跳一订阅就发第一行，碰上的机会变多：ai 本机全量构建 256 例中出过 1 次。
+- 安全响应头改在请求开头写：新 `FleetSecurityHeadersAutoConfiguration` 打开 Spring Security 自带的 `HeaderWriterFilter#setShouldWriteHeadersEagerly`，以 `Customizer<HttpSecurity>` 应用到每条安全链（utils 的 Actuator 链、资源服务器链与服务自己加的链）。Spring Security 默认等过滤器链返回后在接口线程上补写；spring-security 9175 号的修复只防重复写，管不到这种情况。接口自己设的缓存头照样生效（`ResponseEntity` 与 `setHeader` 都是替换），但安全头带的 `Pragma: no-cache`、`Expires: 0` 会留下（有 `max-age` 时忽略 `Expires`，RFC 9111 §5.3），304 响应也会带上缓存头。
+- `fleet-observability` 0.1.6：Servlet 观测过滤器在异步开始以后退出时只记路由，响应类型留到写出或完成时再读，原来在接口线程上读 `Content-Encoding`。只影响开了 `fleet.observability.enabled` 的服务（Mac 上的运行脚本都开着）。
+- `fleet-resilience` 1.0.0、`fleet-identity` 1.2.0、`fleet-test-support` 1.1.0、`traffic-canary` 0.1.1 没变，不重发。
+
+公共 API 不变。有流式接口的 ai、ai-agent 跟 2.5.1；其余服务没有流式接口，可以留在 2.5.0，下次改到时再跟。发布：子制品先发，`./gradlew :fleet-observability:publish :publish`。回滚：退回 2.5.0，安全头恢复晚写，偶发截断随之回来。

@@ -191,6 +191,32 @@ class ServletLifecycleTest {
             }
         } finally { executor.shutdownNow(); }
     }
+    /** 异步开始后，接口线程退出过滤器时不读响应头：推送的线程这时可能正在提交响应，Tomcat 的响应头不加锁，同时读也会撞上空指针。完成时照样记下响应类型。 */
+    @Test void requestThreadLeavesResponseHeadersAloneOnceAsyncStarted() throws Exception {
+        var request = request(); request.setAsyncSupported(true);
+        var leaving = new java.util.concurrent.atomic.AtomicBoolean();
+        var readsWhileLeaving = new ArrayList<String>();
+        MockHttpServletResponse response = new MockHttpServletResponse() {
+            @Override public String getHeader(String name) { if (leaving.get()) readsWhileLeaving.add(name); return super.getHeader(name); }
+            @Override public java.util.List<String> getHeaders(String name) { if (leaving.get()) readsWhileLeaving.add(name); return super.getHeaders(name); }
+            @Override public java.util.Collection<String> getHeaderNames() { if (leaving.get()) readsWhileLeaving.add("*"); return super.getHeaderNames(); }
+            @Override public boolean containsHeader(String name) { if (leaving.get()) readsWhileLeaving.add(name); return super.containsHeader(name); }
+        };
+        var events = new ArrayList<Map<String, Object>>();
+        var pushing = new java.util.concurrent.atomic.AtomicReference<jakarta.servlet.ServletResponse>();
+        filter(events::add).doFilter(request, response, (req, res) -> {
+            ((jakarta.servlet.http.HttpServletResponse) res).setContentType("application/json");
+            req.startAsync(); pushing.set(res); leaving.set(true);
+        });
+        leaving.set(false);
+        assertThat(readsWhileLeaving).isEmpty();
+        pushing.get().getOutputStream().write("{\"success\":true}".getBytes(StandardCharsets.UTF_8));
+        var context = (org.springframework.mock.web.MockAsyncContext) request.getAsyncContext();
+        var event = new AsyncEvent(context, request, response);
+        for (var listener : List.copyOf(context.getListeners())) listener.onComplete(event);
+        assertThat(events).hasSize(1);
+        assertThat(events.get(0)).containsEntry("response_body", "{\"success\":true}");
+    }
     private MockHttpServletRequest request() {
         var request = new MockHttpServletRequest("POST", "/api/rag/retrievals");
         request.setContentType("application/json"); request.setContent("{\"topK\":3,\"query\":\"SYNTHETIC_SECRET\"}".getBytes(StandardCharsets.UTF_8));

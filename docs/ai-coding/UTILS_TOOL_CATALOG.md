@@ -42,7 +42,7 @@
 - `com.kellen.security.identity`：服务身份（SPIFFE X.509 证书，2.1.3 起；2.2.0 起在子制品 `com:fleet-identity`，utils 以 api 引入，不依赖 Dubbo 与 Servlet）。`FleetWorkloadIdentityAutoConfiguration`（任一链路启动模式不是 off 时做启动检查、起续期的身份来源；信任域读 `fleet.security.trust-domain`）、`SecurityMode`、`SecurityStartupModes`（各链路的 JVM 启动模式）、`IdentityProperties`（配置前缀 `fleet.security.identity`）、`RenewingWorkloadIdentitySource`、`IdentityFileStore`、`WorkloadIdentityValidator`、`openbao.OpenBaoCertificateAuthorityClient`、`openbao.TransitOperations` 与 `openbao.OpenBaoTransit`（fleet-identity 1.0.3 起：按指定版本做 ES256 签名、读各版本公钥，user 的令牌服务用；证书认证登录与换证后重新登录由包内的 `OpenBaoSession` 负责；签名计 `fleet.identity.transit.sign`；测试夹具 `FakeTransit`）。Dubbo 接线是 utils 的 `com.kellen.config.dubbo.tls.FleetDubboIdentityAutoConfiguration`（RPC 启动模式不是 off 时装身份桥、换证后重建消费端 SslContext）。
 - `com.kellen.security.mtls`（`com:fleet-identity`，2.2.0 起）：`SpiffeTrustManager`（按当前信任包做 PKIX、按 SPIFFE ID 核对、不做主机名校验）、`FleetTlsContexts`（`jdkClient`、`nettyClient`、`exactly`、`inTrustDomain`，换证时作废缓存的会话）。
 - `com.kellen.security.http`（`com:fleet-identity`，2.2.0 起）：内部 HTTP 的安全策略（配置前缀 `fleet.security.http`）。`HttpSecurityPolicy`、`HttpSecurityPolicySource`、`HttpAccessPolicy`、`HttpIdentityDecisions`（`fleet.http.identity.decisions`）、`FleetHttpSecurityEnvironmentPostProcessor`（锁定 HTTP 启动模式、设端口 TLS）、`FleetIdentitySslBundleRegistrar`（证书包 `fleet-identity`）。详见 [认证规范](AUTH_SPEC.md)「内部 HTTP mTLS」。
-- `com.kellen.security.http.servlet`（2.2.0 起）：`HttpPeerIdentityFilter`（挂在 Actuator 链与资源服务器链里核对调用方证书身份）、`HttpCallerIdentity`。
+- `com.kellen.security.http.servlet`（2.2.0 起）：`HttpPeerIdentityFilter`（挂在 Actuator 链与资源服务器链里核对调用方证书身份）、`HttpCallerIdentity`。2.5.1 起还有 `FleetSecurityHeadersAutoConfiguration`：每条安全链的安全响应头在请求开头写（Spring Security 自带的 `setShouldWriteHeadersEagerly`），不等过滤器链返回后在接口线程上补写，免得和流式接口推送的线程同时改响应头。
 - `com.kellen.security.rpc`：服务间调用的安全策略。`RpcSecurityProperties`（配置前缀 `fleet.security.rpc`：模式、策略表；信任域 2.2.0 起取共用的 `fleet.security.trust-domain`）、`RpcAccessPolicy`（2.2.5 起另给出接口的 `UserContextRule` 与申请方要的范围 `requesterScope`）、`RpcCallerContext`（提供方读调用方身份）。
 - `com.kellen.config.dubbo.tls`：Dubbo mTLS 接入。`FleetCertProvider`（证书 SPI）、`ServiceIdentityFilter`（提供方放行调用方）、`ServerExpectationFilter` 与 `ServerIdentityClientStreamFactory`（消费方核对服务端），`patch` 子包是四处过渡补丁（各有删除条件与守护测试）。2.2.5 起另有事务令牌的两个过滤器：`TxnTokenConsumerFilter`（消费方给要求用户上下文的接口带上本请求的令牌）、`TxnTokenProviderFilter`（`kellenTxnTokenProvider`，提供方验令牌、核对范围、租户与方法权限码后建立用户上下文）。
 - `com.kellen.security.txn`（2.2.5 起）：用户上下文令牌。
@@ -57,7 +57,7 @@
 - 密钥、token、签名串不得写入普通业务日志。
 
 - `com.kellen.http.internal`（2.2.0 起）：`FleetInternalHttp`（服务之间的内部 HTTP 客户端：`webClient(服务)`、`restClient(服务)`，经 Nacos 加 Spring Cloud LoadBalancer 选实例、灰度不回落、mTLS 按目标服务核对身份；2.5.0 起按“服务 + 泳道”熔断并限制并发，拒绝时抛原因为 `CallRejectedIOException` 的 I/O 失败）、`FleetInternalHttpProperties`（2.5.0 起，各段超时与连接池，前缀 `fleet.http.internal`）、`CanaryTargetResolver`、`InstanceCanaryLane`（本实例所在的灰度泳道，给没有外部请求可跟的内部调用定目标；2.2.6 起）。
-- `com.kellen.http.sse.SseHeartbeat`（2.5.0 起）：`keepAlive(流)` 给 `Flux<ServerSentEvent<T>>` 加心跳，一订阅就发一行注释（`:keep-alive`），之后每 15 秒一行；原来的流结束、报错或被取消时一起停，读得慢时多出来的心跳丢掉。流式对话的接收方据此分清“还在想”和“卡死了”。
+- `com.kellen.http.sse.SseHeartbeat`（2.5.0 起）：`keepAlive(流)` 给 `Flux<ServerSentEvent<T>>` 加心跳，一订阅就发一行注释（`:keep-alive`），之后每 15 秒一行；原来的流结束、报错或被取消时一起停，读得慢时多出来的心跳丢掉。流式对话的接收方据此分清“还在想”和“卡死了”。servlet 服务用它要 2.5.1 起：2.5.0 的第一行偶尔和 Spring Security 补写安全头、观测过滤器读响应头撞在一起，响应被截断。
 
 ## 三、租户、数据源与 MyBatis-Plus
 

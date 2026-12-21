@@ -63,9 +63,9 @@ public final class FleetServletFilter extends OncePerRequestFilter {
             throw failure;
         }
         finally {
-            exchange.refresh();
-            if (exchange.request.isAsyncStarted()) exchange.listen(exchange.request.getAsyncContext());
-            else if (!exchange.errorDispatchExpected) exchange.complete();
+            // 异步开始后，推送的线程可能正在提交响应，Tomcat 的响应头不加锁，同时读也会撞上空指针：这里只记路由，响应类型等写出或完成时再读。
+            if (exchange.request.isAsyncStarted()) { exchange.route(); exchange.listen(exchange.request.getAsyncContext()); }
+            else { exchange.refresh(); if (!exchange.errorDispatchExpected) exchange.complete(); }
         }
     }
     @Override protected void doFilterNestedErrorDispatch(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
@@ -88,9 +88,12 @@ public final class FleetServletFilter extends OncePerRequestFilter {
             if (originalRequest.getContentLengthLong() == 0) log.request.completed();
         }
         void refresh() {
+            route();
+            log.responseType = contentType(response.getContentType(), response.getHeader("Content-Encoding"));
+        }
+        void route() {
             if (request.getDispatcherType() != DispatcherType.ERROR && request.getAttribute(HandlerMapping.BEST_MATCHING_HANDLER_ATTRIBUTE) instanceof org.springframework.web.method.HandlerMethod)
                 log.matchedRoute(request.getAttribute(HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE));
-            log.responseType = contentType(response.getContentType(), response.getHeader("Content-Encoding"));
         }
         synchronized void listen(AsyncContext context) {
             if (registered == context) return;
