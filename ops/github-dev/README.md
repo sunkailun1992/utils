@@ -1,6 +1,6 @@
 # GitHub 独立开发环境
 
-本目录是个人 GitHub 项目族的配置入口。个人服务的配置、服务发现和 AI Registry 使用独立的 `github-dev` namespace，默认 group 为 `DEFAULT_GROUP`。按当前约定，`dev`、`test`、`prod` 三个 profile 都连接个人 dev，统一读取 `GITHUB_NACOS_DEV_*`；Git 的 `main/test/preprod` 不代表部署了三个环境。公司 dev 的配置独立维护，不由这里的发布脚本更新。
+本目录是个人 GitHub 项目族的配置入口。个人服务的配置、服务发现和 AI Registry 使用独立的 `github-dev` namespace，默认 group 为 `DEFAULT_GROUP`。按当前约定，`dev`、`test`、`prod` 三个 profile 都连接个人 dev，统一读取 `GITHUB_NACOS_DEV_*`；Git 只用 `main` 和短功能分支，不再建 `test`、`preprod` 长期分支，分支也不代表部署环境。公司 dev 的配置独立维护，不由这里的发布脚本更新。
 
 当前复核结果见 [2026-11-04 迁移整体验证](audits/2026-11-04.md)。`acceptance.json` 和 `delivery-manifest.json` 保留首次迁移快照，不作为当前运行态或版本依据。
 
@@ -74,7 +74,7 @@ python3 ops/github-dev/scripts/sync_nacos.py
 
 ## 本地启动
 
-本机 IDEA、`bootRun` 和直接执行 `java -jar` 的工作目录统一为对应服务仓库根。默认 profile 为 `dev`，Spring Boot 自动读取私有 `config/application-dev.yml`，也接受 `.yaml`。五个引导键是 `GITHUB_NACOS_DEV_SERVER_ADDR`、`GITHUB_NACOS_DEV_NAMESPACE`（`github-dev`）、`GITHUB_NACOS_GROUP`（`DEFAULT_GROUP`）、`GITHUB_NACOS_USERNAME` 和 `GITHUB_NACOS_PASSWORD`。直接启动时 OS 环境变量优先。显式启用 `test` 或 `prod` 时，Spring 不读取 `dev` 文件，连接仍由对应 profile 的个人 Nacos 变量决定；地址不带默认值，两个地址变量都没提供时启动失败。
+本机 IDEA、`bootRun` 和直接执行 `java -jar` 的工作目录统一为对应服务仓库根。默认 profile 为 `dev`，Spring Boot 自动读取私有 `config/application-dev.yml`，也接受 `.yaml`。五个引导键是 `GITHUB_NACOS_DEV_SERVER_ADDR`、`GITHUB_NACOS_DEV_NAMESPACE`（`github-dev`）、`GITHUB_NACOS_GROUP`（`DEFAULT_GROUP`）、`GITHUB_NACOS_USERNAME` 和 `GITHUB_NACOS_PASSWORD`。直接启动时 OS 环境变量优先。显式启用 `test` 或 `prod` 时，Spring 不读取 `dev` 文件，连接仍由对应 profile 的个人 Nacos 变量决定；地址不带默认值，两个地址变量都没提供时启动失败。变量设成空串不算没提供：不报错、也不再读下一个变量，Nacos 客户端回落到 127.0.0.1:8848，所以私有文件与环境里不要留空的地址键。
 
 旧 `config/application-dev.properties` 仍可用。同目录两种格式并存时，同名属性以 properties 为准。迁移后将旧文件移到 Spring 配置搜索路径之外保留。个人工作区观测入口在仅保留 YAML 时，从 YAML 读取 Nacos 地址、group、账号和密码，并继续固定 `dev`、`github-dev` 和既有观测参数。服务器托管 Jar 继续从目标服务器的私有 env 读取 Nacos 配置。
 
