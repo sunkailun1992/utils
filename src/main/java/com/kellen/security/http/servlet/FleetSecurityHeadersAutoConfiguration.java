@@ -21,9 +21,11 @@ import org.springframework.security.web.header.HeaderWriterFilter;
  * 安全头在请求开头、接口方法运行之前写好，之后只有推送的线程碰响应头。发布成 {@code Customizer<HttpSecurity>}，
  * Spring Security 7 把它应用到每个注入的 {@link HttpSecurity}，utils 的 Actuator 链、资源服务器链与服务自己加的链都覆盖到。</p>
  *
- * <p>先写的影响：接口自己设的缓存头照样生效（Spring 7 的 {@code ResponseEntity} 与 {@code setHeader} 都是替换），
- * 但安全头带的 {@code Pragma: no-cache}、{@code Expires: 0} 会留下，对带 {@code max-age} 的响应无效
- * （RFC 9111 §5.3：有 max-age 时忽略 Expires）；304 响应也会带上缓存头。</p>
+ * <p>先写的代价在缓存头。原来晚写时，接口设了缓存头，安全头就一个缓存头都不写；现在安全头先写，接口用 {@code ResponseEntity}
+ * 或 {@code setHeader} 设的 {@code Cache-Control} 仍替换安全头的值（Spring 7 都是替换），但安全头带的 {@code Pragma: no-cache}、
+ * {@code Expires: 0} 留着。有 {@code max-age} 时 {@code Expires} 不起作用（RFC 9111 §5.3），{@code Pragma: no-cache} 却会让 Chromium
+ * 把响应当作 {@code Cache-Control: no-cache}，不能直接复用。要让浏览器缓存的接口，所在的链关掉缓存头
+ * （{@code headers.cacheControl(cache -> cache.disable())}），缓存头全由接口自己写。304 响应也会带上缓存头。</p>
  */
 @AutoConfiguration
 @ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)

@@ -26,6 +26,7 @@ import org.springframework.context.annotation.Import;
 import org.springframework.core.annotation.Order;
 import org.springframework.http.CacheControl;
 import org.springframework.http.ResponseEntity;
+import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.test.web.servlet.MockMvc;
@@ -48,7 +49,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * 安全响应头在请求开头写好，接口方法运行时就已经在响应上。
  *
  * <p>Spring Security 默认等过滤器链返回后，在接口线程上补写安全头。流式接口这时已经开始异步推送，推送的线程同时在提交响应，
- * 两个线程一起改 Tomcat 不加锁的响应头，会出空指针、截断响应（spring-security 9175 号的修复只防重复写）。
+ * 两个线程一起改 Tomcat 不加锁的响应头，会出空指针、截断响应或丢掉安全头（spring-security 9175 号的修复只防重复写）。
  * 这里不复现竞争本身（取决于线程调度），只断言竞争的前提没了：接口方法运行时安全头已经写好。</p>
  */
 @SpringBootTest(
@@ -94,18 +95,36 @@ class FleetSecurityHeadersTest {
     }
 
     /**
-     * 接口自己设的缓存头照样生效，不会和安全头的缓存头并存。
+     * 接口自己设的 {@code Cache-Control} 替换安全头的值，不并存；安全头带的 {@code Pragma: no-cache}、{@code Expires: 0} 留着
+     * （先写的代价：原来晚写时，接口设了缓存头，安全头就一个缓存头都不写）。
      */
     @Test
     void aHandlersOwnCacheControlStillWins() throws Exception {
-        String[] cacheControl = mockMvc.perform(get("/probe/cached"))
+        MockHttpServletResponse response = mockMvc.perform(get("/probe/cached"))
                 .andExpect(status().isOk())
-                .andReturn().getResponse().getHeaders("Cache-Control").toArray(String[]::new);
-        assertThat(cacheControl).containsExactly("max-age=300");
+                .andReturn().getResponse();
+        assertThat(response.getHeaders("Cache-Control")).containsExactly("max-age=300");
+        assertThat(response.getHeaders("Pragma")).containsExactly("no-cache");
+        assertThat(response.getHeaders("Expires")).containsExactly("0");
     }
 
     /**
-     * 测试应用：Web MVC、Spring Security、Boot 资源服务器、utils 的资源服务器与安全头自动配置，外加一条服务自己的链。
+     * 要让浏览器缓存的接口，所在的链关掉缓存头（{@code headers.cacheControl(cache -> cache.disable())}）：缓存头全由接口自己写，
+     * 其余安全头照样在请求开头写。
+     */
+    @Test
+    void aChainWithoutCacheHeadersLeavesCachingToTheHandler() throws Exception {
+        MockHttpServletResponse response = mockMvc.perform(get("/cacheable/logo"))
+                .andExpect(status().isOk())
+                .andReturn().getResponse();
+        assertThat(response.getHeaders("Cache-Control")).containsExactly("max-age=300");
+        assertThat(response.getHeaderNames()).doesNotContain("Pragma", "Expires");
+        assertThat(response.getHeader("X-Content-Type-Options")).isEqualTo("nosniff");
+    }
+
+    /**
+     * 测试应用：Web MVC、Spring Security、Boot 资源服务器、utils 的资源服务器与安全头自动配置，外加两条服务自己的链
+     * （一条照常写安全头，一条关掉缓存头）。
      */
     @SpringBootConfiguration
     @ImportAutoConfiguration({
@@ -139,6 +158,15 @@ class FleetSecurityHeadersTest {
             http.authorizeHttpRequests(registry -> registry.anyRequest().permitAll());
             return http.build();
         }
+
+        @Bean
+        @Order(2)
+        SecurityFilterChain cacheableChain(HttpSecurity http) throws Exception {
+            http.securityMatcher("/cacheable/**");
+            http.authorizeHttpRequests(registry -> registry.anyRequest().permitAll());
+            http.headers(headers -> headers.cacheControl(cache -> cache.disable()));
+            return http.build();
+        }
     }
 
     /**
@@ -155,7 +183,7 @@ class FleetSecurityHeadersTest {
             return seen;
         }
 
-        @GetMapping("/probe/cached")
+        @GetMapping({"/probe/cached", "/cacheable/logo"})
         ResponseEntity<String> cached() {
             return ResponseEntity.ok().cacheControl(CacheControl.maxAge(Duration.ofMinutes(5))).body("cached");
         }
