@@ -28,8 +28,8 @@ class ResilienceTemplateTest {
 
         ResilienceSettings settings = ResilienceSettings.read(environment);
 
-        // 模板先放 observe，上线核对后（计划 Task 23）改成 enforce，模板与这里一起改
-        assertThat(settings.mode()).isEqualTo(ResilienceMode.OBSERVE);
+        // 上线先用 observe 核对过没有达到阈值的记录，2026-12-23 起模板是 enforce；要退档改 Nacos 里的值，不改这里
+        assertThat(settings.mode()).isEqualTo(ResilienceMode.ENFORCE);
         assertThat(settings.defaults()).isEqualTo(new Limits(WindowType.COUNT, 10, 5, 50f, Duration.ofSeconds(10), 50));
         assertThat(settings.maxConcurrentRequests()).isEqualTo(32);
         assertThat(settings.targets()).isEmpty();

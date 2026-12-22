@@ -49,7 +49,7 @@ dependencies {
 ```yaml
 fleet:
   resilience:
-    mode: observe                  # off | observe | enforce；没有这一段时按 off
+    mode: enforce                  # off | observe | enforce；没有这一段时按 off
     breaker:
       window-type: count           # count（最近若干次）| time（最近若干秒）
       window-size: 10              # 次数；按时间时是秒数，1–1000

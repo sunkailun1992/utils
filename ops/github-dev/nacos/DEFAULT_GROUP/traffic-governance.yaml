@@ -27,7 +27,7 @@ fleet:
   # 熔断与并发上限；没有这一段时按 off。
   resilience:
     # 档位：off 不统计、不拒绝；observe 统计，达到阈值或超出上限只记日志和指标、不拒绝；enforce 熔断与并发上限都生效。空值按 off。
-    mode: observe
+    mode: enforce
     # 熔断阈值：每个目标（Dubbo 接口全名或 HTTP 服务名）在每个泳道各一个熔断器；只计没等到回答、断开、连不上和对方过载，对方答了（含业务异常）不算失败。
     breaker:
       # 统计窗口：count 按最近若干次调用，time 按最近若干秒。
