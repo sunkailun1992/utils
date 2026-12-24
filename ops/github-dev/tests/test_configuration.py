@@ -474,6 +474,28 @@ class NacosCredentialTests(unittest.TestCase):
                 self.profile("${GITHUB_NACOS_USERNAME:nacos}", "${GITHUB_NACOS_PASSWORD}"), "svc/application-dev.yml")
 
 
+class NacosAddressTests(unittest.TestCase):
+    """服务连 Nacos 的地址只从私有配置或进程环境来；两个地址变量都缺时必须启动失败，不能回落到写在仓库里的地址。"""
+
+    @staticmethod
+    def profile(address):
+        return {"custom": {"nacos-ip": address}}
+
+    def test_an_address_that_only_references_the_private_environment_passes(self):
+        configuration.check_nacos_address(
+            self.profile("${GITHUB_NACOS_DEV_SERVER_ADDR:${GITHUB_NACOS_SERVER_ADDR}}"), "svc/application-dev.yml")
+
+    def test_a_built_in_address_fallback_is_rejected(self):
+        with self.assertRaisesRegex(AssertionError, r"svc/application-dev\.yml：custom\.nacos-ip"):
+            configuration.check_nacos_address(
+                self.profile("${GITHUB_NACOS_DEV_SERVER_ADDR:${GITHUB_NACOS_SERVER_ADDR:nacos.invalid:8848}}"),
+                "svc/application-dev.yml")
+
+    def test_dropping_the_shared_address_variable_is_rejected(self):
+        with self.assertRaisesRegex(AssertionError, r"custom\.nacos-ip"):
+            configuration.check_nacos_address(self.profile("${GITHUB_NACOS_DEV_SERVER_ADDR}"), "svc/application-dev.yml")
+
+
 class ResourceServerAudienceTests(unittest.TestCase):
     """配了签发方的服务模板必须写明受众；utils 2.0.6 起漏配时回落到 github-api，但模板仍要显式写出，避免依赖缺省值。"""
 

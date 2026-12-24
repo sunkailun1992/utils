@@ -126,6 +126,9 @@ RETIRED_KEYS = {
 
 # 服务连 Nacos 的账号只引用私有环境、不带默认值：缺值时启动即失败，不能静默回落到默认账号（默认值 nacos 即管理员，CWE-1392）。
 NACOS_CREDENTIALS = {"nacos-username": "${GITHUB_NACOS_USERNAME}", "nacos-password": "${GITHUB_NACOS_PASSWORD}"}
+# 连 Nacos 的地址同样只引用私有配置或进程环境：先读 dev 专用变量，再读共用变量，不带默认地址；两者都缺时启动即失败，
+# 不能静默连到写在仓库里的地址（公开仓库也不该带私网地址）。
+NACOS_ADDRESS = "${GITHUB_NACOS_DEV_SERVER_ADDR:${GITHUB_NACOS_SERVER_ADDR}}"
 
 
 def check_nacos_credentials(value, file):
@@ -136,6 +139,10 @@ def check_nacos_credentials(value, file):
     for kind in ("config", "discovery"):
         assert nacos[kind].get("username") == "${custom.nacos-username}", f"{file}：spring.cloud.nacos.{kind}.username"
         assert nacos[kind].get("password") == "${custom.nacos-password}", f"{file}：spring.cloud.nacos.{kind}.password"
+
+
+def check_nacos_address(value, file):
+    assert value["custom"].get("nacos-ip") == NACOS_ADDRESS, f"{file}：custom.nacos-ip 必须写成 {NACOS_ADDRESS}，不带默认地址"
 
 
 def check_resource_server_audiences(config):
@@ -900,8 +907,7 @@ def check():
             check_local_canary_profile(service, environment, documents)
             value = documents[0]
             assert value["custom"]["namespace"] == "${GITHUB_NACOS_DEV_NAMESPACE:github-dev}", file
-            assert value["custom"]["nacos-ip"].startswith(
-                "${GITHUB_NACOS_DEV_SERVER_ADDR:${GITHUB_NACOS_SERVER_ADDR:"), file
+            check_nacos_address(value, file)
             assert "cfbf4c42-" not in text and "${NACOS_NAMESPACE" not in text, file
             check_nacos_credentials(value, file)
             nacos = value["spring"]["cloud"]["nacos"]
