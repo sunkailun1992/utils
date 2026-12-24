@@ -1,10 +1,10 @@
 {
-  "namespace": "github-dev",
+  "namespace": "${FLEET_ENV}",
   "group": "DEFAULT_GROUP",
   "entries": [
     {
       "dataId": "actuator.yaml",
-      "description": "管理端点访问令牌、暴露范围与健康详情策略；个人 github-dev 配置，凭据由私有环境注入。",
+      "description": "管理端点访问令牌、暴露范围与健康详情策略；个人 ${FLEET_ENV} 配置，凭据由私有环境注入。",
       "category": "安全与可观测性",
       "consumers": [
         "ai",
@@ -20,7 +20,7 @@
     },
     {
       "dataId": "ai-agent-spring.yaml",
-      "description": "Agent 数据源（只放 Seata AT 的 undo_log）、模型、注册、Prompt 同步、Keycloak 资源服务器和 Spring AI 模型实现选择；个人 github-dev 配置，凭据由私有环境注入。",
+      "description": "Agent 数据源（只放 Seata AT 的 undo_log）、模型、注册、Prompt 同步、Keycloak 资源服务器和 Spring AI 模型实现选择；个人 ${FLEET_ENV} 配置，凭据由私有环境注入。",
       "category": "服务配置",
       "consumers": [
         "ai-agent"
@@ -28,7 +28,7 @@
     },
     {
       "dataId": "ai-memory-spring.yaml",
-      "description": "ai-memory 的主/灰度数据源；均引用对应个人独立库；个人 github-dev 配置，凭据由私有环境注入。",
+      "description": "ai-memory 的主/灰度数据源；均引用对应个人独立库；个人 ${FLEET_ENV} 配置，凭据由私有环境注入。",
       "category": "服务配置",
       "consumers": [
         "ai-memory"
@@ -36,7 +36,7 @@
     },
     {
       "dataId": "ai-spring.yaml",
-      "description": "AI 主/灰度数据源、演示种子、Agent 发现与调用 Agent 的令牌交换；个人 github-dev 配置，凭据由私有环境注入。",
+      "description": "AI 主/灰度数据源、演示种子、Agent 发现与调用 Agent 的令牌交换；个人 ${FLEET_ENV} 配置，凭据由私有环境注入。",
       "category": "服务配置",
       "consumers": [
         "ai"
@@ -44,7 +44,7 @@
     },
     {
       "dataId": "dubbo.yaml",
-      "description": "Dubbo Triple 协议和个人 namespace/group 隔离；个人 github-dev 配置，凭据由私有环境注入。",
+      "description": "Dubbo Triple 协议和个人 namespace/group 隔离；个人 ${FLEET_ENV} 配置，凭据由私有环境注入。",
       "category": "共享基础设施",
       "consumers": [
         "ai",
@@ -59,7 +59,7 @@
     },
     {
       "dataId": "gateway-spring.yaml",
-      "description": "网关路由、Redis 限流、浏览器 CORS 白名单与 BFF 登录（Keycloak 登录注册、Bearer 校验、令牌转发、会话）；个人 github-dev 配置，凭据由私有环境注入。",
+      "description": "网关路由、Redis 限流、浏览器 CORS 白名单与 BFF 登录（Keycloak 登录注册、Bearer 校验、令牌转发、会话）；个人 ${FLEET_ENV} 配置，凭据由私有环境注入。",
       "category": "服务配置",
       "consumers": [
         "gateway"
@@ -67,7 +67,7 @@
     },
     {
       "dataId": "logging.yml",
-      "description": "全局日志等级与安全结构化HTTP/AI投影白名单；个人 github-dev 配置，凭据由私有环境注入。",
+      "description": "全局日志等级与安全结构化HTTP/AI投影白名单；个人 ${FLEET_ENV} 配置，凭据由私有环境注入。",
       "category": "安全与可观测性",
       "consumers": [
         "ai",
@@ -83,7 +83,7 @@
     },
     {
       "dataId": "mcp-spring.yaml",
-      "description": "MCP 主/灰度数据源、Agent 注册与 Keycloak 资源服务器；个人 github-dev 配置，凭据由私有环境注入。",
+      "description": "MCP 主/灰度数据源、Agent 注册与 Keycloak 资源服务器；个人 ${FLEET_ENV} 配置，凭据由私有环境注入。",
       "category": "服务配置",
       "consumers": [
         "mcp"
@@ -91,7 +91,7 @@
     },
     {
       "dataId": "message-spring.yaml",
-      "description": "message 的主/灰度数据源；均引用对应个人独立库；个人 github-dev 配置，凭据由私有环境注入。",
+      "description": "message 的主/灰度数据源；均引用对应个人独立库；个人 ${FLEET_ENV} 配置，凭据由私有环境注入。",
       "category": "服务配置",
       "consumers": [
         "message"
@@ -99,7 +99,7 @@
     },
     {
       "dataId": "mybatis-plus.yaml",
-      "description": "MyBatis-Plus 映射、逻辑删除和 MyBatis-Mate 授权；个人 github-dev 配置，凭据由私有环境注入。",
+      "description": "MyBatis-Plus 映射、逻辑删除和 MyBatis-Mate 授权；个人 ${FLEET_ENV} 配置，凭据由私有环境注入。",
       "category": "共享基础设施",
       "consumers": [
         "ai",
@@ -114,7 +114,7 @@
     },
     {
       "dataId": "rag-spring.yaml",
-      "description": "RAG 主/灰度数据源、独立向量集合、嵌入模型和解析/检索引擎；个人 github-dev 配置，凭据由私有环境注入。",
+      "description": "RAG 主/灰度数据源、独立向量集合、嵌入模型和解析/检索引擎；个人 ${FLEET_ENV} 配置，凭据由私有环境注入。",
       "category": "服务配置",
       "consumers": [
         "rag"
@@ -122,7 +122,7 @@
     },
     {
       "dataId": "redis.yaml",
-      "description": "公共 Redis 缓存和 Spring Data Redis 共用连接；个人 github-dev 配置，凭据由私有环境注入。",
+      "description": "公共 Redis 缓存和 Spring Data Redis 共用连接；个人 ${FLEET_ENV} 配置，凭据由私有环境注入。",
       "category": "共享基础设施",
       "consumers": [
         "ai",
@@ -138,7 +138,7 @@
     },
     {
       "dataId": "report-spring.yaml",
-      "description": "report 的主/灰度数据源；均引用对应个人独立库；个人 github-dev 配置，凭据由私有环境注入。",
+      "description": "report 的主/灰度数据源；均引用对应个人独立库；个人 ${FLEET_ENV} 配置，凭据由私有环境注入。",
       "category": "服务配置",
       "consumers": [
         "report"
@@ -146,7 +146,7 @@
     },
     {
       "dataId": "reuse-configuration.yaml",
-      "description": "跨 dataId 引用的基础设施地址与 RPC 分组；个人 github-dev 配置，凭据由私有环境注入。",
+      "description": "跨 dataId 引用的基础设施地址与 RPC 分组；个人 ${FLEET_ENV} 配置，凭据由私有环境注入。",
       "category": "共享变量",
       "consumers": [
         "ai",
@@ -162,7 +162,7 @@
     },
     {
       "dataId": "seata.yaml",
-      "description": "Seata 分布式事务客户端：事务分组、TC 地址与数据源代理方式；个人 github-dev 配置，凭据由私有环境注入。",
+      "description": "Seata 分布式事务客户端：事务分组、TC 地址与数据源代理方式；个人 ${FLEET_ENV} 配置，凭据由私有环境注入。",
       "category": "共享基础设施",
       "consumers": [
         "ai",
@@ -177,7 +177,7 @@
     },
     {
       "dataId": "security-auth.yaml",
-      "description": "数据权限与租户隔离；个人 github-dev 配置，凭据由私有环境注入。",
+      "description": "数据权限与租户隔离；个人 ${FLEET_ENV} 配置，凭据由私有环境注入。",
       "category": "安全与可观测性",
       "consumers": [
         "ai-memory",
@@ -190,7 +190,7 @@
     },
     {
       "dataId": "swagger.yaml",
-      "description": "OpenAPI 文档和 Swagger UI 暴露开关；个人 github-dev 配置，凭据由私有环境注入。",
+      "description": "OpenAPI 文档和 Swagger UI 暴露开关；个人 ${FLEET_ENV} 配置，凭据由私有环境注入。",
       "category": "安全与可观测性",
       "consumers": [
         "ai",
@@ -206,7 +206,7 @@
     },
     {
       "dataId": "traffic-governance.yaml",
-      "description": "灰度治理开关、服务发现泳道元数据与服务间熔断限流；个人 github-dev 配置，凭据由私有环境注入。",
+      "description": "灰度治理开关、服务发现泳道元数据与服务间熔断限流；个人 ${FLEET_ENV} 配置，凭据由私有环境注入。",
       "category": "安全与可观测性",
       "consumers": [
         "ai",
@@ -238,7 +238,7 @@
     },
     {
       "dataId": "user-spring.yaml",
-      "description": "用户服务主/灰度数据源、Keycloak 资源服务器与管理客户端、事务令牌服务；个人 github-dev 配置，凭据由私有环境注入。",
+      "description": "用户服务主/灰度数据源、Keycloak 资源服务器与管理客户端、事务令牌服务；个人 ${FLEET_ENV} 配置，凭据由私有环境注入。",
       "category": "服务配置",
       "consumers": [
         "user"
@@ -247,7 +247,7 @@
     {
       "dataId": "fleet-security-policy.yaml",
       "group": "FLEET_SECURITY",
-      "description": "服务间调用、内部 HTTP 与用户上下文的安全模式、信任域与调用方白名单；个人 github-dev 配置，唯一的跨分组特例，服务账号只读。",
+      "description": "服务间调用、内部 HTTP 与用户上下文的安全模式、信任域与调用方白名单；个人 ${FLEET_ENV} 配置，唯一的跨分组特例，服务账号只读。",
       "category": "安全与可观测性",
       "consumers": [
         "ai",

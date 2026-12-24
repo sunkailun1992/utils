@@ -1,5 +1,5 @@
 # 配置分类：安全与可观测性
-# dataId：security-auth.yaml | group：DEFAULT_GROUP | namespace：github-dev
+# dataId：security-auth.yaml | group：DEFAULT_GROUP | namespace：${FLEET_ENV}
 # 用途：数据权限与租户隔离。
 # 导入服务：ai-memory、mcp、message、rag、report、user。
 # 维护：只整理注释；配置值、占位符、列表顺序保持既有语义，真实凭据不进 Git。

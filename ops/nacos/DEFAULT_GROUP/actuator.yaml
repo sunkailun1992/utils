@@ -1,5 +1,5 @@
 # 配置分类：安全与可观测性
-# dataId：actuator.yaml | group：DEFAULT_GROUP | namespace：github-dev
+# dataId：actuator.yaml | group：DEFAULT_GROUP | namespace：${FLEET_ENV}
 # 用途：管理端点访问令牌、暴露范围与健康详情策略。
 # 导入服务：ai、ai-agent、ai-memory、gateway、mcp、message、rag、report、user。
 # 维护：只整理注释；配置值、占位符、列表顺序保持既有语义，真实凭据不进 Git。
@@ -39,4 +39,4 @@ management:
       # 固定应用标识，禁止使用用户、租户或业务 ID。
       application: ${spring.application.name}
       # 当前个人部署环境；不是 Git 分支名称。
-      environment: github-dev
+      environment: ${FLEET_ENV}

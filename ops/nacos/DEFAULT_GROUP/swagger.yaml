@@ -1,5 +1,5 @@
 # 配置分类：安全与可观测性
-# dataId：swagger.yaml | group：DEFAULT_GROUP | namespace：github-dev
+# dataId：swagger.yaml | group：DEFAULT_GROUP | namespace：${FLEET_ENV}
 # 用途：OpenAPI 文档和 Swagger UI 暴露开关。
 # 导入服务：ai、ai-agent、ai-memory、gateway、mcp、message、rag、report、user。
 # 维护：文档开关只认 springdoc.*，统一由私有变量 GITHUB_SWAGGER_ENABLED 控制，默认关闭；真实凭据不进 Git。

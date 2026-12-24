@@ -1,5 +1,5 @@
 # 配置分类：安全与可观测性
-# dataId：logging.yml | group：DEFAULT_GROUP | namespace：github-dev
+# dataId：logging.yml | group：DEFAULT_GROUP | namespace：${FLEET_ENV}
 # 用途：全局日志等级与安全结构化HTTP/AI投影白名单。
 # 导入服务：ai、ai-agent、ai-memory、gateway、mcp、message、rag、report、user。
 # 维护：白名单与本机runtime及两道Collector边界同步；真实凭据不进Git。
@@ -33,8 +33,8 @@ logging:
         name: ${spring.application.name:unknown}
         # 部署时注入与 OTel service.version 相同的制品版本；缺值明确标为 unknown。
         version: ${spring.application.version:unknown}
-        # 本共享模板只属于 github-dev；环境不能由活动 trace 或业务 MDC 推定。
-        environment: github-dev
+        # 本共享模板只属于 ${FLEET_ENV}；环境不能由活动 trace 或业务 MDC 推定。
+        environment: ${FLEET_ENV}
     # JSON 字段筛选；只输出白名单里的字段。
     json:
       # Boot 自带的 MDC/KVP 上下文合流设置。

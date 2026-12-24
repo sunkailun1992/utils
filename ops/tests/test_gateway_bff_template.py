@@ -10,13 +10,14 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from render_nacos import yaml_json
 from verify_configuration import matching_route
+from fleet_environment import read_template
 
 TEMPLATE = Path(__file__).resolve().parents[1] / "nacos" / "DEFAULT_GROUP" / "gateway-spring.yaml"
 
 
 class GatewayBffTemplateTests(unittest.TestCase):
     def setUp(self):
-        self.config = yaml_json(TEMPLATE.read_text())
+        self.config = yaml_json(read_template(TEMPLATE))
         self.webflux = self.config["spring"]["cloud"]["gateway"]["server"]["webflux"]
 
     def test_default_filters_relay_tokens_and_strip_cookies_after_rate_limiting(self):
@@ -71,7 +72,7 @@ class GatewayResilienceTemplateTests(unittest.TestCase):
     ]
 
     def setUp(self):
-        self.webflux = yaml_json(TEMPLATE.read_text())["spring"]["cloud"]["gateway"]["server"]["webflux"]
+        self.webflux = yaml_json(read_template(TEMPLATE))["spring"]["cloud"]["gateway"]["server"]["webflux"]
         self.routes = {route["id"]: route for route in self.webflux["routes"]}
 
     def test_forwarding_gives_up_before_the_page_does(self):

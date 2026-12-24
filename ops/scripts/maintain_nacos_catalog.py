@@ -17,6 +17,7 @@ import urllib.parse
 import urllib.request
 
 from start_service import private_environment
+from fleet_environment import read_template
 
 NAMESPACE = "github-dev"
 GROUP = "DEFAULT_GROUP"
@@ -313,8 +314,8 @@ def main(argv=None):
     parser.add_argument("--timeout", type=float, default=10, help="每次 HTTP 请求超时秒数，范围 1–60")
     args = parser.parse_args(argv)
     try:
-        catalog = json.loads((CATALOG_ROOT / "catalog.json").read_text())
-        retirement = json.loads((CATALOG_ROOT / "retired-dataids.json").read_text())
+        catalog = json.loads(read_template(CATALOG_ROOT / "catalog.json"))
+        retirement = json.loads(read_template(CATALOG_ROOT / "retired-dataids.json"))
         descriptions, replacements = validate_manifests(catalog, retirement)
         private_text(args.env_file)
         environment = private_environment(args.env_file)

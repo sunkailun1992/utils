@@ -10,6 +10,7 @@ from pathlib import Path
 from migration_inventory import SERVICES as DATABASE_SERVICES, migration_inventory
 from render_nacos import yaml_documents, yaml_json
 from nacos_groups import DEFAULT_GROUP, GROUPS
+from fleet_environment import DEFAULT_ENVIRONMENT, apply_environment_name, read_template
 
 ROOT = Path(__file__).resolve().parents[3]
 SERVICES = ("gateway", "user", "message", "report", "ai", "ai-agent", "ai-memory", "rag", "mcp")
@@ -430,8 +431,8 @@ def effective_configuration(imports, templates):
 def check_consolidation_baseline(baseline_file):
     """核对 Git 外的整理前模板快照；不接触真实 Nacos 值，不连接服务。"""
     before = json.loads(baseline_file.read_text())
-    after = {file.name: file.read_text() for file in CONFIG.iterdir()}
-    retired = json.loads((CONFIG.parent / "retired-dataids.json").read_text())["retired"]
+    after = {file.name: read_template(file) for file in CONFIG.iterdir()}
+    retired = json.loads(read_template(CONFIG.parent / "retired-dataids.json"))["retired"]
     removed = {item["dataId"] for item in retired}
     expected_profiles = {f"{service}/src/main/resources/application-{environment}.yml"
                          for service in SERVICES for environment in ("dev", "test", "prod")}
@@ -887,6 +888,20 @@ def check_entity_tables(root, inventory):
         assert used <= tables, (service, sorted(used - tables))
 
 
+ENVIRONMENT_LITERAL = re.compile(r"github[-_]dev", re.I)
+
+
+def check_environment_tokens(files):
+    """模板与清单里的环境名只能写成记号：写死了就建不出第二个环境。记号写错（换不掉）同样算错。"""
+    for file in files:
+        text = Path(file).read_text()
+        assert not ENVIRONMENT_LITERAL.search(text), f"{Path(file).name}：环境名要写成 ${{FLEET_ENV}} 这类记号，不能写死"
+        try:
+            apply_environment_name(text, DEFAULT_ENVIRONMENT)
+        except ValueError as error:
+            raise AssertionError(f"{Path(file).name}：{error}") from None
+
+
 def check():
     imported = set()
     consumers = {}
@@ -894,8 +909,9 @@ def check():
     for group in GROUPS:
         for file in sorted((NACOS / group).iterdir()):
             assert file.name not in templates, file.name + " 在多个分组里重复"
-            templates[file.name] = file.read_text()
+            templates[file.name] = read_template(file)
             template_groups[file.name] = group
+    check_environment_tokens(file for file in sorted(NACOS.rglob("*")) if file.suffix in (".yaml", ".yml", ".json"))
     for service in SERVICES:
         resources = ROOT / service / "src/main/resources"
         main = yaml_json((resources / "application.yml").read_text())
@@ -928,27 +944,27 @@ def check():
         yaml_json(text)
         check_parameter_comments(text)
         assert not re.search(r"cfbf4c42-|meilianshuke\.com|hz2y\.com", text), name
-    check_local_canary_template((CONFIG / LOCAL_CANARY_DATA_ID).read_text())
+    check_local_canary_template(read_template(CONFIG / LOCAL_CANARY_DATA_ID))
     check_catalog(templates,
-                  json.loads((CONFIG.parent / "catalog.json").read_text()),
-                  json.loads((CONFIG.parent / "retired-dataids.json").read_text()), consumers, template_groups)
+                  json.loads(read_template(CONFIG.parent / "catalog.json")),
+                  json.loads(read_template(CONFIG.parent / "retired-dataids.json")), consumers, template_groups)
     check_model_credential_scope(templates,
-                                 json.loads((CONFIG.parent / "catalog.json").read_text()),
-                                 json.loads((CONFIG.parent / "retired-dataids.json").read_text()))
-    gateway = yaml_json((CONFIG / "gateway-spring.yaml").read_text())
+                                 json.loads(read_template(CONFIG.parent / "catalog.json")),
+                                 json.loads(read_template(CONFIG.parent / "retired-dataids.json")))
+    gateway = yaml_json(read_template(CONFIG / "gateway-spring.yaml"))
     routes = gateway["spring"]["cloud"]["gateway"]["server"]["webflux"]["routes"]
     frontend_paths = check_frontend_routes(ROOT, routes)
     check_storage_credential_scope(templates,
-                                   json.loads((CONFIG.parent / "catalog.json").read_text()),
-                                   json.loads((CONFIG.parent / "retired-dataids.json").read_text()))
+                                   json.loads(read_template(CONFIG.parent / "catalog.json")),
+                                   json.loads(read_template(CONFIG.parent / "retired-dataids.json")))
     check_retired_keys(templates)
     check_resource_server_audiences(templates)
-    policy = yaml_json((NACOS / "FLEET_SECURITY" / "fleet-security-policy.yaml").read_text())
+    policy = yaml_json(read_template(NACOS / "FLEET_SECURITY" / "fleet-security-policy.yaml"))
     check_fleet_security_policy(policy)
-    user = yaml_json((CONFIG / "user-spring.yaml").read_text())
+    user = yaml_json(read_template(CONFIG / "user-spring.yaml"))
     check_tts_registry(policy, dig(user, "fleet", "security", "tts"), resource_server_audiences(templates))
     check_user_permit_paths(user)
-    auth = yaml_json((CONFIG / "security-auth.yaml").read_text())
+    auth = yaml_json(read_template(CONFIG / "security-auth.yaml"))
     assert auth["tenant"]["ignore-without-tenant"] is False
     inventory = migration_inventory(ROOT)
     sql = "\n".join(file.read_text() for service in DATABASE_SERVICES

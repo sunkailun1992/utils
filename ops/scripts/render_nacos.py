@@ -7,6 +7,7 @@ import re
 import subprocess
 from start_service import private_environment
 from nacos_groups import DEFAULT_GROUP, GROUPS, RENDERED
+from fleet_environment import DEFAULT_ENVIRONMENT, apply_environment_name
 
 
 def yaml_json(text):
@@ -194,9 +195,11 @@ def overlay_document(rendered, remote_text, drops=()):
     return result
 
 
-def render_directory(source, output, environment, remote=None, keep_remote=(), drops=()):
+def render_directory(source, output, environment, remote=None, keep_remote=(), drops=(),
+                     environment_name=DEFAULT_ENVIRONMENT):
     """渲染全部模板；keep_remote 中的 dataId 按 remote 目录的远端原文保值渲染。
 
+    模板里的环境名记号先按 environment_name 整篇替换（注释与键也换），再替换私有占位符。
     全部算完才写文件；输出目录只能含当前模板同名文件，避免已退役的 dataId 随发布被重新写回。"""
     names = sorted(file.name for file in source.iterdir())
     keep = set(keep_remote)
@@ -217,7 +220,7 @@ def render_directory(source, output, environment, remote=None, keep_remote=(), d
             raise ValueError("输出目录含非当前模板的文件，发布时会被一并写入：" + "、".join(stale))
     results = {}
     for name in names:
-        result = render_document((source / name).read_text(), environment)
+        result = render_document(apply_environment_name((source / name).read_text(), environment_name), environment)
         if name in keep:
             current = remote / name
             if not current.is_file():

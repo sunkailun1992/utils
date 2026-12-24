@@ -1,5 +1,5 @@
 # 配置分类：服务配置
-# dataId：message-spring.yaml | group：DEFAULT_GROUP | namespace：github-dev
+# dataId：message-spring.yaml | group：DEFAULT_GROUP | namespace：${FLEET_ENV}
 # 用途：message 的主/灰度数据源；均引用对应个人独立库。
 # 导入服务：message。
 # 维护：本轮迁移个人 PostgreSQL 数据源；其它业务值和顺序保持，凭据只在私有配置。
@@ -15,7 +15,7 @@ spring:
         # message 主库。
         master:
           # 个人 PostgreSQL JDBC URL，库名与服务匹配；不带 connectTimeout、socketTimeout（Druid 初始化时会把其中的秒数当毫秒），连接与读取超时由 application.yml 的 druid 毫秒参数提供。
-          url: jdbc:postgresql://${custom.infra-postgresql-host}:${custom.infra-postgresql-port}/github_dev_message?tcpKeepAlive=true
+          url: jdbc:postgresql://${custom.infra-postgresql-host}:${custom.infra-postgresql-port}/${FLEET_ENV_UNDERSCORE}_message?tcpKeepAlive=true
           # 主库数据库账号；仅授予对应个人独立库所需权限。
           username: ${GITHUB_POSTGRESQL_MESSAGE_USERNAME}
           # 主库数据库密码；真实值仅在私有配置中。
@@ -53,7 +53,7 @@ rocketmq:
   name-server: ${custom.infra-rocketmq-host}:${custom.infra-rocketmq-port}
   # 消费者配置。
   consumer:
-    # message 的 RocketMQ 账号（ACL 2.0），只授权订阅账号已创建事件与 github-dev-message-* 消费组。
+    # message 的 RocketMQ 账号（ACL 2.0），只授权订阅账号已创建事件与 ${FLEET_ENV}-message-* 消费组。
     access-key: ${GITHUB_ROCKETMQ_MESSAGE_ACCESS_KEY}
     # message 的 RocketMQ 口令；真实值仅在私有配置中。
     secret-key: ${GITHUB_ROCKETMQ_MESSAGE_SECRET_KEY}
@@ -65,8 +65,8 @@ fleet:
     # 订阅的主题。
     topic:
       # 账号已创建事件的主题，由 user 发送。
-      user-account-created: github-dev-user-account-created
+      user-account-created: ${FLEET_ENV}-user-account-created
     # 本服务的消费组。
     group:
       # 收账号已创建事件、发欢迎站内信；非稳定实例由消息模块自动加泳道后缀。
-      user-account-created: github-dev-message-user-account-created
+      user-account-created: ${FLEET_ENV}-message-user-account-created

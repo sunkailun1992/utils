@@ -1,5 +1,5 @@
 # 配置分类：服务配置
-# dataId：ai-spring.yaml | group：DEFAULT_GROUP | namespace：github-dev
+# dataId：ai-spring.yaml | group：DEFAULT_GROUP | namespace：${FLEET_ENV}
 # 用途：AI 主/灰度数据源、演示种子、Agent 发现与调用 Agent 的令牌交换。
 # 导入服务：ai。
 # 维护：本轮迁移个人 PostgreSQL 数据源；其它业务值和顺序保持，凭据只在私有配置。
@@ -15,7 +15,7 @@ spring:
         # ai 主库。
         master:
           # 个人 PostgreSQL JDBC URL，库名与服务匹配；不带 connectTimeout、socketTimeout（Druid 初始化时会把其中的秒数当毫秒），连接与读取超时由 application.yml 的 druid 毫秒参数提供。
-          url: jdbc:postgresql://${custom.infra-postgresql-host}:${custom.infra-postgresql-port}/github_dev_ai?tcpKeepAlive=true
+          url: jdbc:postgresql://${custom.infra-postgresql-host}:${custom.infra-postgresql-port}/${FLEET_ENV_UNDERSCORE}_ai?tcpKeepAlive=true
           # 主库数据库账号；仅授予对应个人独立库所需权限。
           username: ${GITHUB_POSTGRESQL_AI_USERNAME}
           # 主库数据库密码；真实值仅在私有配置中。
@@ -50,7 +50,7 @@ spring:
       client:
         # 令牌端点所在的提供方；只配 token-uri、不配 issuer-uri，免得启动时做发现、Keycloak 不可达就起不来。
         provider:
-          # Keycloak（github-dev 域）。
+          # Keycloak（${FLEET_ENV} 域）。
           keycloak:
             # 令牌端点，由签发方拼出。
             token-uri: ${custom.keycloak-issuer-uri}/protocol/openid-connect/token

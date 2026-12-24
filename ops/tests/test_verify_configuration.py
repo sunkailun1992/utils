@@ -11,6 +11,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import verify_configuration as configuration
 from render_nacos import yaml_json
+from fleet_environment import read_template
 
 TEMPLATE = configuration.NACOS / "FLEET_SECURITY" / "fleet-security-policy.yaml"
 OAUTH2_PROPERTIES = (Path(__file__).resolve().parents[2]
@@ -72,14 +73,14 @@ class FleetSecurityPolicyTests(unittest.TestCase):
 
     def test_valid_policy_and_the_template_pass(self):
         configuration.check_fleet_security_policy(self.policy())
-        configuration.check_fleet_security_policy(yaml_json(TEMPLATE.read_text()))
+        configuration.check_fleet_security_policy(yaml_json(read_template(TEMPLATE)))
 
     def test_shared_trust_domain_key_is_present(self):
         policy = self.policy()
         del policy["fleet"]["security"]["trust-domain"]
         with self.assertRaisesRegex(AssertionError, "fleet.security.trust-domain"):
             configuration.check_fleet_security_policy(policy)
-        self.assertEqual(yaml_json(TEMPLATE.read_text())["fleet"]["security"]["trust-domain"], "github-dev")
+        self.assertEqual(yaml_json(read_template(TEMPLATE))["fleet"]["security"]["trust-domain"], "github-dev")
 
     def test_http_policy_callers_must_be_valid_spiffe_names(self):
         for where, mutate in (
@@ -232,7 +233,7 @@ class TxnTokenServiceRegistryTests(unittest.TestCase):
                                          AUDIENCES if audiences is None else audiences)
 
     def test_the_templates_pass(self):
-        templates = {file.name: file.read_text() for group in configuration.GROUPS
+        templates = {file.name: read_template(file) for group in configuration.GROUPS
                      for file in (configuration.NACOS / group).iterdir()}
         user = yaml_json(templates["user-spring.yaml"])
         configuration.check_tts_registry(yaml_json(templates["fleet-security-policy.yaml"]), user["fleet"]["security"]["tts"],
@@ -369,12 +370,12 @@ class CatalogTemplateHeaderTests(unittest.TestCase):
     def test_every_template_header_matches_the_catalog(self):
         # 完整的 check() 还要九个服务仓库，核对实际导入；单仓 CI 用 catalog 自己登记的消费者，至少核对文件头（用途、导入服务）与 catalog 同步
         manifests = configuration.NACOS
-        catalog = json.loads((manifests / "catalog.json").read_text())
-        retired = json.loads((manifests / "retired-dataids.json").read_text())
+        catalog = json.loads(read_template(manifests / "catalog.json"))
+        retired = json.loads(read_template(manifests / "retired-dataids.json"))
         templates, groups = {}, {}
         for group in configuration.GROUPS:
             for file in sorted((manifests / group).iterdir()):
-                templates[file.name] = file.read_text()
+                templates[file.name] = read_template(file)
                 groups[file.name] = group
         consumers = {entry["dataId"]: set(entry["consumers"]) for entry in catalog["entries"]}
         configuration.check_catalog(templates, catalog, retired, consumers, groups)

@@ -1,5 +1,5 @@
 # 配置分类：服务配置
-# dataId：ai-memory-spring.yaml | group：DEFAULT_GROUP | namespace：github-dev
+# dataId：ai-memory-spring.yaml | group：DEFAULT_GROUP | namespace：${FLEET_ENV}
 # 用途：ai-memory 的主/灰度数据源；均引用对应个人独立库。
 # 导入服务：ai-memory。
 # 维护：本轮迁移个人 PostgreSQL 数据源；其它业务值和顺序保持，凭据只在私有配置。
@@ -15,7 +15,7 @@ spring:
         # ai-memory 主库。
         master:
           # 个人 PostgreSQL JDBC URL，库名与服务匹配；不带 connectTimeout、socketTimeout（Druid 初始化时会把其中的秒数当毫秒），连接与读取超时由 application.yml 的 druid 毫秒参数提供。
-          url: jdbc:postgresql://${custom.infra-postgresql-host}:${custom.infra-postgresql-port}/github_dev_ai_memory?tcpKeepAlive=true
+          url: jdbc:postgresql://${custom.infra-postgresql-host}:${custom.infra-postgresql-port}/${FLEET_ENV_UNDERSCORE}_ai_memory?tcpKeepAlive=true
           # 主库数据库账号；仅授予对应个人独立库所需权限。
           username: ${GITHUB_POSTGRESQL_AI_MEMORY_USERNAME}
           # 主库数据库密码；真实值仅在私有配置中。

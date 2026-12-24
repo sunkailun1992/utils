@@ -1,5 +1,5 @@
 # 配置分类：服务配置
-# dataId：ai-agent-spring.yaml | group：DEFAULT_GROUP | namespace：github-dev
+# dataId：ai-agent-spring.yaml | group：DEFAULT_GROUP | namespace：${FLEET_ENV}
 # 用途：Agent 数据源（只放 Seata AT 的 undo_log）、模型、注册、Prompt 同步、Keycloak 资源服务器和 Spring AI 模型实现选择。
 # 导入服务：ai-agent。
 # 维护：DeepSeek/Qwen 走 LiteLLM 网关，网关地址与 ${GITHUB_*_API_KEY} 运行期占位符以远端为准，发布须用 render_nacos.py --remote/--keep-remote 保值渲染；真实凭据不进 Git。
@@ -15,7 +15,7 @@ spring:
         # ai-agent 主库；只有 Flyway 建的 Seata AT undo_log，不放业务表。
         master:
           # 个人 PostgreSQL JDBC URL，库名与服务匹配；不带 connectTimeout、socketTimeout（Druid 初始化时会把其中的秒数当毫秒），连接与读取超时由 application.yml 设定。
-          url: jdbc:postgresql://${custom.infra-postgresql-host}:${custom.infra-postgresql-port}/github_dev_ai_agent?tcpKeepAlive=true
+          url: jdbc:postgresql://${custom.infra-postgresql-host}:${custom.infra-postgresql-port}/${FLEET_ENV_UNDERSCORE}_ai_agent?tcpKeepAlive=true
           # 主库数据库账号；只拥有本服务独立库。
           username: ${GITHUB_POSTGRESQL_AI_AGENT_USERNAME}
           # 主库数据库密码；真实值仅在私有配置中。
@@ -87,25 +87,25 @@ ai:
   agent:
     # Agent 执行模型提供方；应与所选模型及其凭据配套。
     provider: google
-    # DeepSeek 兼容接口；github-dev 经 LiteLLM 网关调用。
+    # DeepSeek 兼容接口；${FLEET_ENV} 经 LiteLLM 网关调用。
     deepseek:
       # 生成参数来源，无单位；SERVICE 保留服务参数，DEPLOYMENT 省略服务覆盖并继承网关原生默认值。
       # 切换前先在对应 deployment 保值配置并读回输出上限/思考参数；ai-agent >= 0.3.1 受控重启后生效，不支持热切换。
       generation-defaults-source: DEPLOYMENT
-      # 访问密钥；github-dev 远端保留 ${GITHUB_DEEPSEEK_API_KEY} 原样，由 ai-agent 进程 OS 环境在运行期解析为本服务 LiteLLM virtual key。
+      # 访问密钥；${FLEET_ENV} 远端保留 ${GITHUB_DEEPSEEK_API_KEY} 原样，由 ai-agent 进程 OS 环境在运行期解析为本服务 LiteLLM virtual key。
       api-key: ${GITHUB_DEEPSEEK_API_KEY}
-      # 模型服务 API 基址，保留版本路径；github-dev 远端指向 LiteLLM 网关，模板默认值为提供方官方入口。
+      # 模型服务 API 基址，保留版本路径；${FLEET_ENV} 远端指向 LiteLLM 网关，模板默认值为提供方官方入口。
       base-url: ${GITHUB_DEEPSEEK_BASE_URL:https://api.deepseek.com}
       # 实际调用的模型 ID，需在所选提供方和账号中可用。
       model: ${GITHUB_DEEPSEEK_MODEL:deepseek-chat}
-    # 通义千问兼容接口；github-dev 经 LiteLLM 网关调用。
+    # 通义千问兼容接口；${FLEET_ENV} 经 LiteLLM 网关调用。
     qwen:
       # 生成参数来源，无单位；SERVICE 保留服务参数，DEPLOYMENT 省略服务覆盖并继承网关原生默认值。
       # 切换前先在对应 deployment 保值配置并读回采样/输出上限；ai-agent >= 0.3.1 受控重启后生效，不支持热切换。
       generation-defaults-source: DEPLOYMENT
-      # 访问密钥；github-dev 远端保留 ${GITHUB_QWEN_API_KEY} 原样，由 ai-agent 进程 OS 环境在运行期解析为本服务 LiteLLM virtual key。
+      # 访问密钥；${FLEET_ENV} 远端保留 ${GITHUB_QWEN_API_KEY} 原样，由 ai-agent 进程 OS 环境在运行期解析为本服务 LiteLLM virtual key。
       api-key: ${GITHUB_QWEN_API_KEY}
-      # 模型服务 API 基址，保留版本路径；github-dev 远端指向 LiteLLM 网关，模板默认值为提供方官方入口。
+      # 模型服务 API 基址，保留版本路径；${FLEET_ENV} 远端指向 LiteLLM 网关，模板默认值为提供方官方入口。
       base-url: ${GITHUB_QWEN_BASE_URL:https://dashscope.aliyuncs.com/compatible-mode/v1}
       # 实际调用的模型 ID，需在所选提供方和账号中可用。
       model: ${GITHUB_QWEN_CHAT_MODEL:qwen-plus}

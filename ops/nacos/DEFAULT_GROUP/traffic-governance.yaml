@@ -1,5 +1,5 @@
 # 配置分类：安全与可观测性
-# dataId：traffic-governance.yaml | group：DEFAULT_GROUP | namespace：github-dev
+# dataId：traffic-governance.yaml | group：DEFAULT_GROUP | namespace：${FLEET_ENV}
 # 用途：灰度治理开关、服务发现泳道元数据与服务间熔断限流。
 # 导入服务：ai、ai-agent、ai-memory、gateway、mcp、message、rag、report、user。
 # 维护：只整理注释；配置值、占位符、列表顺序保持既有语义，真实凭据不进 Git。
@@ -21,7 +21,7 @@ spring:
         # 注册到 Nacos 的实例元数据，网关和 Dubbo 选路时读取。
         metadata:
           # 服务实例的个人开发泳道标签，不接受公网请求随意指定实例权重。
-          traffic.lane: github-dev
+          traffic.lane: ${FLEET_ENV}
 # 服务间熔断与并发上限，由 utils fleet-resilience 读取（Dubbo 调用、内部 HTTP 调用与网关共用）；整组校验通过才换上，不合法时保留旧值并记 ERROR，改了不用重启。
 fleet:
   # 熔断与并发上限；没有这一段时按 off。

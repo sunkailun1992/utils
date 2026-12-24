@@ -1,5 +1,5 @@
 {
-  "namespace": "github-dev",
+  "namespace": "${FLEET_ENV}",
   "group": "DEFAULT_GROUP",
   "retired": [
     {

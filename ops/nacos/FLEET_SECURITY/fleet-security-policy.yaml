@@ -1,5 +1,5 @@
 # 配置分类：安全与可观测性
-# dataId：fleet-security-policy.yaml | group：FLEET_SECURITY | namespace：github-dev
+# dataId：fleet-security-policy.yaml | group：FLEET_SECURITY | namespace：${FLEET_ENV}
 # 用途：服务间调用、内部 HTTP 与用户上下文的安全模式、信任域与调用方白名单。
 # 导入服务：ai、ai-agent、ai-memory、gateway、mcp、message、rag、report、user。
 # 维护：唯一的跨分组特例，服务账号只读、只由维护者账号发布，受它约束的服务改不了它；不放凭据。
@@ -9,7 +9,7 @@ fleet:
   # 安全相关。
   security:
     # 信任域：证书 SPIFFE ID 的主机部分（spiffe://<信任域>/<服务名>），与 OpenBao 的签发角色一致；服务间 RPC 与内部 HTTP 共用（utils 2.2.0 起读它）。
-    trust-domain: github-dev
+    trust-domain: ${FLEET_ENV}
     # 用户上下文（utils 2.2.5 起读它）：要求用户上下文的接口由调用方带 user 签发的事务令牌，说明见 utils 的 docs/ai-coding/AUTH_SPEC.md「用户上下文令牌」。
     user-context:
       # 模式：off（照旧按用户 ID 取业务上下文，不申请、不带、不验事务令牌）、permissive（凭事务令牌，不符只记“本该拒绝”）、strict（拒绝）。

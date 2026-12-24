@@ -1,5 +1,5 @@
 # 配置分类：共享变量
-# dataId：reuse-configuration.yaml | group：DEFAULT_GROUP | namespace：github-dev
+# dataId：reuse-configuration.yaml | group：DEFAULT_GROUP | namespace：${FLEET_ENV}
 # 用途：跨 dataId 引用的基础设施地址与 RPC 分组。
 # 导入服务：ai、ai-agent、ai-memory、gateway、mcp、message、rag、report、user。
 # 维护：个人业务数据库迁移至 NAS PostgreSQL；其它共享变量保持既有语义，真实凭据不进 Git。
@@ -23,6 +23,6 @@ custom:
   # RocketMQ NameServer 端口，默认 9876。
   infra-rocketmq-port: ${GITHUB_ROCKETMQ_PORT:9876}
   # 个人 RPC 分组，所有 provider/consumer 必须使用同一值。
-  dubbo-group: GITHUB_DEV_DUBBO
-  # Keycloak 签发方（github-dev 域，HTTPS，证书由 mkcert 签发）；各服务的资源服务器与出站令牌端点由它拼出，真实地址只在私有配置中。
+  dubbo-group: ${FLEET_ENV_UPPER}_DUBBO
+  # Keycloak 签发方（${FLEET_ENV} 域，HTTPS，证书由 mkcert 签发）；各服务的资源服务器与出站令牌端点由它拼出，真实地址只在私有配置中。
   keycloak-issuer-uri: ${GITHUB_KEYCLOAK_ISSUER_URI}

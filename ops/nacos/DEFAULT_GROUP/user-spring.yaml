@@ -1,5 +1,5 @@
 # 配置分类：服务配置
-# dataId：user-spring.yaml | group：DEFAULT_GROUP | namespace：github-dev
+# dataId：user-spring.yaml | group：DEFAULT_GROUP | namespace：${FLEET_ENV}
 # 用途：用户服务主/灰度数据源、Keycloak 资源服务器与管理客户端、事务令牌服务。
 # 导入服务：user。
 # 维护：本轮迁移个人 PostgreSQL 数据源；其它业务值和顺序保持，凭据只在私有配置。
@@ -15,7 +15,7 @@ spring:
         # user 主库。
         master:
           # 个人 PostgreSQL JDBC URL，库名与服务匹配；不带 connectTimeout、socketTimeout（Druid 初始化时会把其中的秒数当毫秒），连接与读取超时由 application.yml 的 druid 毫秒参数提供。
-          url: jdbc:postgresql://${custom.infra-postgresql-host}:${custom.infra-postgresql-port}/github_dev_user?tcpKeepAlive=true
+          url: jdbc:postgresql://${custom.infra-postgresql-host}:${custom.infra-postgresql-port}/${FLEET_ENV_UNDERSCORE}_user?tcpKeepAlive=true
           # 主库数据库账号；仅授予对应个人独立库所需权限。
           username: ${GITHUB_POSTGRESQL_USER_USERNAME}
           # 主库数据库密码；真实值仅在私有配置中。
@@ -50,7 +50,7 @@ spring:
       client:
         # 令牌端点所在的提供方；只配 token-uri、不配 issuer-uri，免得启动时做发现、Keycloak 不可达就起不来。
         provider:
-          # Keycloak（github-dev 域）。
+          # Keycloak（${FLEET_ENV} 域）。
           keycloak:
             # 令牌端点，由签发方拼出。
             token-uri: ${custom.keycloak-issuer-uri}/protocol/openid-connect/token
@@ -74,8 +74,8 @@ rocketmq:
   name-server: ${custom.infra-rocketmq-host}:${custom.infra-rocketmq-port}
   # 生产者配置。
   producer:
-    # 生产者组，命名 github-dev-<服务>-producer。
-    group: github-dev-user-producer
+    # 生产者组，命名 ${FLEET_ENV}-<服务>-producer。
+    group: ${FLEET_ENV}-user-producer
     # user 的 RocketMQ 账号（ACL 2.0），只授权发送账号已创建事件。
     access-key: ${GITHUB_ROCKETMQ_USER_ACCESS_KEY}
     # user 的 RocketMQ 口令；真实值仅在私有配置中。
@@ -88,7 +88,7 @@ fleet:
     # 本服务发送的主题。
     topic:
       # 账号已创建事件的主题，message 订阅。
-      user-account-created: github-dev-user-account-created
+      user-account-created: ${FLEET_ENV}-user-account-created
   # Keycloak 账号同步：第5阶段起 user 经 Admin REST API 建、改、停用、删除账号。
   keycloak:
     # 管理接口。

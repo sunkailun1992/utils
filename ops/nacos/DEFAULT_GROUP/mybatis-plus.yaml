@@ -1,5 +1,5 @@
 # 配置分类：共享基础设施
-# dataId：mybatis-plus.yaml | group：DEFAULT_GROUP | namespace：github-dev
+# dataId：mybatis-plus.yaml | group：DEFAULT_GROUP | namespace：${FLEET_ENV}
 # 用途：MyBatis-Plus 映射、逻辑删除和 MyBatis-Mate 授权。
 # 导入服务：ai、ai-agent、ai-memory、mcp、message、rag、report、user。
 # 维护：个人业务库使用 PostgreSQL Boolean 逻辑删除字段；其它参数保持既有语义。

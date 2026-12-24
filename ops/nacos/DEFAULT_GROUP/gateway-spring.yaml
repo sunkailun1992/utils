@@ -1,5 +1,5 @@
 # 配置分类：服务配置
-# dataId：gateway-spring.yaml | group：DEFAULT_GROUP | namespace：github-dev
+# dataId：gateway-spring.yaml | group：DEFAULT_GROUP | namespace：${FLEET_ENV}
 # 用途：网关路由、Redis 限流、浏览器 CORS 白名单与 BFF 登录（Keycloak 登录注册、Bearer 校验、令牌转发、会话）。
 # 导入服务：gateway。
 # 维护：只整理注释；配置值、占位符、列表顺序保持既有语义，真实凭据不进 Git。
@@ -228,7 +228,7 @@ spring:
       client:
         # 客户端注册；键名 keycloak 即登录入口 /oauth2/authorization/keycloak 与回调 /login/oauth2/code/keycloak 里的注册名。
         registration:
-          # Keycloak github-dev 域的网关客户端。
+          # Keycloak ${FLEET_ENV} 域的网关客户端。
           keycloak:
             # 对应下面的 provider.keycloak。
             provider: keycloak
@@ -242,7 +242,7 @@ spring:
             scope: openid
         # 身份提供方。
         provider:
-          # Keycloak github-dev 域。
+          # Keycloak ${FLEET_ENV} 域。
           keycloak:
             # 签发方地址；网关启动时读发现文档（授权、令牌、JWKS、注销端点），Keycloak 不可达时网关起不来。
             issuer-uri: ${custom.keycloak-issuer-uri}
@@ -250,7 +250,7 @@ spring:
       resourceserver:
         # JWT 访问令牌。
         jwt:
-          # 签发方，必须是 Keycloak github-dev 域。
+          # 签发方，必须是 Keycloak ${FLEET_ENV} 域。
           issuer-uri: ${custom.keycloak-issuer-uri}
           # 只收 RS256 签名（网关代码让它在 issuer-uri 方式下也生效）。
           jws-algorithms: RS256

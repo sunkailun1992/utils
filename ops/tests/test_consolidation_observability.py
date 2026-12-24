@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import verify_configuration as verifier
+from fleet_environment import read_template
 
 
 class StructuredLoggingBaselineTests(unittest.TestCase):
@@ -22,7 +23,7 @@ class StructuredLoggingBaselineTests(unittest.TestCase):
         self.config.mkdir(parents=True)
         templates = {}
         for name in ('actuator.yaml', 'logging.yml'):
-            text = (verifier.CONFIG / name).read_text()
+            text = read_template(verifier.CONFIG / name)
             (self.config / name).write_text(text)
             templates[name] = verifier.yaml_json(text)
         (self.config.parent / 'retired-dataids.json').write_text(json.dumps({'retired': []}))

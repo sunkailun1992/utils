@@ -1,9 +1,9 @@
-# dataId：local-canary.yaml | group：DEFAULT_GROUP | namespace：github-dev
+# dataId：local-canary.yaml | group：DEFAULT_GROUP | namespace：${FLEET_ENV}
 # 配置分类：安全与可观测性
 # 用途：个人本地 dev 的灰度标签、就绪标记和短时授权配置。
 # 导入服务：ai、ai-agent、ai-memory、gateway、mcp、message、rag、report、user。
 
-# 本地灰度实例的公共参数。仅供 个人 github-dev 中明确引入此文件的 dev 进程使用。
+# 本地灰度实例的公共参数。仅供 个人 ${FLEET_ENV} 中明确引入此文件的 dev 进程使用。
 # Nacos 分组为 DEFAULT_GROUP。每个服务自行设置注册名、授权要求和后台任务开关。
 local-canary:
   # 服务以此确认公共文件已加载，缺省时不注册灰度实例。

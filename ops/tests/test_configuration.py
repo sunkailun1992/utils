@@ -11,6 +11,7 @@ from verify_configuration import (check_route, route_destination, check_catalog,
                                   check_parameter_comments, effective_configuration)
 import verify_configuration as configuration
 from render_nacos import yaml_json, render_document
+from fleet_environment import read_template
 
 
 class RouteContractTests(unittest.TestCase):
@@ -298,7 +299,7 @@ class NacosOrganizationTests(unittest.TestCase):
     def test_shared_model_configuration_is_retired_and_cannot_return(self):
         directory = Path(__file__).resolve().parents[1] / "nacos"
         active = {file.name: file.read_text() for file in (directory / "DEFAULT_GROUP").iterdir()}
-        catalog = json.loads((directory / "catalog.json").read_text())
+        catalog = json.loads(read_template(directory / "catalog.json"))
         retired = json.loads((directory / "retired-dataids.json").read_text())
         self.assertNotIn("ai-model-secrets.yaml", set(active))
         self.assertNotIn("ai-model-secrets.yaml", {entry["dataId"] for entry in catalog["entries"]})
@@ -309,8 +310,8 @@ class NacosOrganizationTests(unittest.TestCase):
 
     def test_storage_connections_are_console_owned_and_old_storage_is_retired(self):
         directory = configuration.CONFIG.parent
-        active = {file.name: file.read_text() for file in configuration.CONFIG.iterdir()}
-        catalog = json.loads((directory / "catalog.json").read_text())
+        active = {file.name: read_template(file) for file in configuration.CONFIG.iterdir()}
+        catalog = json.loads(read_template(directory / "catalog.json"))
         retired = json.loads((directory / "retired-dataids.json").read_text())
         self.assertNotIn("storage.yaml", set(active))
         self.assertNotIn("storage.yaml", {entry["dataId"] for entry in catalog["entries"]})
@@ -328,7 +329,7 @@ class NacosOrganizationTests(unittest.TestCase):
                 configuration.check_storage_credential_scope(changed, changed_catalog, changed_retired)
 
     def test_agent_model_template_renders_its_google_credentials_and_optional_native_origin(self):
-        source = (configuration.CONFIG / "ai-agent-spring.yaml").read_text()
+        source = read_template(configuration.CONFIG / "ai-agent-spring.yaml")
         template = yaml_json(source)
         self.assertIn("google", template["spring"]["ai"])
         google = template["spring"]["ai"]["google"]["genai"]
@@ -351,7 +352,7 @@ class NacosOrganizationTests(unittest.TestCase):
         self.assertEqual(proxied["ai"]["agent"]["google"]["base-url"], "http://127.0.0.1:4567/gemini")
 
     def test_shared_model_scope_guard_rejects_reactivation_and_missing_retirement(self):
-        active = {"ai-agent-spring.yaml": (configuration.CONFIG / "ai-agent-spring.yaml").read_text()}
+        active = {"ai-agent-spring.yaml": read_template(configuration.CONFIG / "ai-agent-spring.yaml")}
         catalog = {"entries": [{"dataId": "ai-agent-spring.yaml"}]}
         retired = {"retired": [{"dataId": "ai-model-secrets.yaml", "replacement": None}]}
         configuration.check_model_credential_scope(active, catalog, retired)
@@ -408,7 +409,7 @@ class NacosOrganizationTests(unittest.TestCase):
             check_catalog({"policy.yaml": header}, catalog, retired, {"policy.yaml": {"service"}}, {"policy.yaml": "OTHER_GROUP"})
 
     def test_fleet_security_policy_template_matches_the_design(self):
-        text = (configuration.NACOS / "FLEET_SECURITY" / "fleet-security-policy.yaml").read_text()
+        text = read_template(configuration.NACOS / "FLEET_SECURITY" / "fleet-security-policy.yaml")
         check_parameter_comments(text)
         security = yaml_json(text)["fleet"]["security"]
         # 共用的信任域（第二期起 RPC 与 HTTP 都读它）
@@ -500,7 +501,7 @@ class ResourceServerAudienceTests(unittest.TestCase):
     """配了签发方的服务模板必须写明受众；utils 2.0.6 起漏配时回落到 github-api，但模板仍要显式写出，避免依赖缺省值。"""
 
     def test_templates_with_an_issuer_declare_their_audiences(self):
-        templates = {file.name: file.read_text() for file in configuration.CONFIG.iterdir()}
+        templates = {file.name: read_template(file) for file in configuration.CONFIG.iterdir()}
         configuration.check_resource_server_audiences(templates)
 
     def test_an_issuer_without_audiences_is_reported_by_data_id(self):
@@ -519,7 +520,7 @@ class RetiredKeyTests(unittest.TestCase):
     """第5阶段退役的键（自签令牌、共享密钥、服务签名与旧 OAuth 设置）不得留在模板里。"""
 
     def test_phase5_retired_keys_are_absent_from_the_templates(self):
-        templates = {file.name: file.read_text() for group in configuration.GROUPS
+        templates = {file.name: read_template(file) for group in configuration.GROUPS
                      for file in (configuration.NACOS / group).iterdir()}
         configuration.check_retired_keys(templates)
 
