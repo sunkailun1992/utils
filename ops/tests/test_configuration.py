@@ -336,7 +336,7 @@ class NacosOrganizationTests(unittest.TestCase):
         self.assertEqual(google["api-key"], "${GITHUB_GOOGLE_API_KEY}")
         self.assertEqual(google["chat"]["model"], "${GITHUB_GOOGLE_CHAT_MODEL:gemini-3.1-flash-lite}")
         self.assertNotIn("options", google["chat"])
-        self.assertEqual(template["ai"]["agent"]["google"], {"base-url": "${GITHUB_GOOGLE_BASE_URL:}"})
+        self.assertEqual(template["ai"]["agent"]["google"], {"base-url": "${custom.model-google-base-url}"})
         environment = {"GITHUB_GOOGLE_API_KEY": "SYNTHETIC_GOOGLE_KEY", "GITHUB_DEEPSEEK_API_KEY": "SYNTHETIC_DEEPSEEK_KEY", "GITHUB_QWEN_API_KEY": "SYNTHETIC_QWEN_KEY",
                        "GITHUB_POSTGRESQL_AI_AGENT_USERNAME": "synthetic_agent_user", "GITHUB_POSTGRESQL_AI_AGENT_PASSWORD": "SYNTHETIC_AGENT_DB"}
         rendered = yaml_json(render_document(source, environment))
@@ -345,14 +345,19 @@ class NacosOrganizationTests(unittest.TestCase):
         self.assertTrue(master["url"].endswith("/github_dev_ai_agent?tcpKeepAlive=true"))
         self.assertEqual((master["username"], master["password"]), ("synthetic_agent_user", "SYNTHETIC_AGENT_DB"))
         self.assertEqual(rendered["spring"]["datasource"]["dynamic"]["datasource"]["gray"]["url"], "${spring.datasource.dynamic.datasource.master.url}")
-        self.assertEqual(rendered["spring"]["ai"]["google"]["genai"]["api-key"], "SYNTHETIC_GOOGLE_KEY")
+        # 模型 key 只在服务进程里解析，环境文件里有直连凭据也不写进 Nacos。
+        self.assertEqual(rendered["spring"]["ai"]["google"]["genai"]["api-key"], "${GITHUB_GOOGLE_API_KEY}")
         self.assertEqual(rendered["spring"]["ai"]["google"]["genai"]["chat"]["model"], "gemini-3.1-flash-lite")
-        self.assertEqual(rendered["ai"]["agent"]["google"]["base-url"], "")
-        proxied = yaml_json(render_document(source, {**environment, "GITHUB_GOOGLE_BASE_URL": "http://127.0.0.1:4567/gemini"}))
-        self.assertEqual(proxied["ai"]["agent"]["google"]["base-url"], "http://127.0.0.1:4567/gemini")
+        table = read_template(configuration.CONFIG / configuration.ADDRESS_TABLE)
+        required = {f"GITHUB_{name}": "synthetic" for name in (
+            "POSTGRESQL_HOST", "REDIS_HOST", "SEATA_HOST", "ROCKETMQ_HOST", "QDRANT_HOST", "KEYCLOAK_ISSUER_URI",
+            "OPENBAO_URI", "GATEWAY_PUBLIC_URL", "ADMIN_WEB_ORIGINS")}
+        self.assertEqual(yaml_json(render_document(table, required))["custom"]["model-google-base-url"], "")
+        proxied = yaml_json(render_document(table, {**required, "GITHUB_GOOGLE_BASE_URL": "http://127.0.0.1:4567/gemini"}))
+        self.assertEqual(proxied["custom"]["model-google-base-url"], "http://127.0.0.1:4567/gemini")
 
     def test_shared_model_scope_guard_rejects_reactivation_and_missing_retirement(self):
-        active = {"ai-agent-spring.yaml": read_template(configuration.CONFIG / "ai-agent-spring.yaml")}
+        active = {name: read_template(configuration.CONFIG / name) for name in ("ai-agent-spring.yaml", configuration.ADDRESS_TABLE)}
         catalog = {"entries": [{"dataId": "ai-agent-spring.yaml"}]}
         retired = {"retired": [{"dataId": "ai-model-secrets.yaml", "replacement": None}]}
         configuration.check_model_credential_scope(active, catalog, retired)

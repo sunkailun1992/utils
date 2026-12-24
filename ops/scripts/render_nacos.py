@@ -49,9 +49,9 @@ def yaml_documents(text):
     return json.loads(result.stdout)
 
 
-# Keycloak 的签发方与客户端密钥只由各服务运行时的环境变量解析（kellen-workspace 按服务限定分发），
+# 只属于某一个服务的私有值：Keycloak 客户端密钥、模型虚拟 key。由部署方按服务给到进程环境变量，运行时才解析；
 # 渲染时保留占位符，不以明文写进 Nacos。
-RUNTIME_ONLY_PREFIXES = ("GITHUB_KEYCLOAK_",)
+RUNTIME_ONLY = re.compile(r"GITHUB_KEYCLOAK_[A-Z0-9_]+_CLIENT_SECRET|GITHUB_(?:GOOGLE|DEEPSEEK|QWEN|RAG_QWEN)_API_KEY")
 
 
 def render(value, environment):
@@ -63,7 +63,7 @@ def render(value, environment):
         return value
     def replace(match):
         key, separator, default = match.group(1).partition(":")
-        if key.startswith(RUNTIME_ONLY_PREFIXES):
+        if RUNTIME_ONLY.fullmatch(key):
             return match.group(0)
         if key in environment:
             return environment[key]

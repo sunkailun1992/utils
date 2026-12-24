@@ -216,7 +216,9 @@ def check_model_credential_scope(config, catalog, retired):
     assert google["api-key"] == "${GITHUB_GOOGLE_API_KEY}", "Agent Google 凭据须由本服务私有占位符提供"
     assert google["chat"]["model"] == "${GITHUB_GOOGLE_CHAT_MODEL:gemini-3.1-flash-lite}", "Agent Google 模型占位符或默认值改变"
     assert "options" not in google["chat"], "Spring AI 2.0 弃用 chat.options.*，改用 chat.model"
-    assert agent["ai"]["agent"]["google"]["base-url"] == "${GITHUB_GOOGLE_BASE_URL:}", "Agent Google 原生基址必须可选且默认空值"
+    assert agent["ai"]["agent"]["google"]["base-url"] == "${custom.model-google-base-url}", "Agent Google 原生基址须引用共享地址表"
+    addresses = yaml_json(config[ADDRESS_TABLE])["custom"]
+    assert addresses["model-google-base-url"] == "${GITHUB_GOOGLE_BASE_URL:}", "Agent Google 原生基址必须可选且默认空值"
 
 
 def check_storage_credential_scope(config, catalog, retired):
@@ -255,6 +257,9 @@ def dig(value, *path):
     return value
 
 
+IDENTITY_SECTION = {"openbao": {"uri": "${custom.openbao-uri}"}}
+
+
 def check_fleet_security_policy(policy):
     """服务身份与用户上下文策略：共用信任域；RPC、内部 HTTP 与用户上下文的模式；RPC 部分的提供方与调用方、内部 HTTP 部分的调用方
     （都要能与信任域构成合法 SPIFFE ID）；RPC 每行的用户上下文三列；HTTP 路由名唯一且不占保留名、路径模式。用户上下文模式不是 off 时，
@@ -266,6 +271,10 @@ def check_fleet_security_policy(policy):
     security = policy["fleet"]["security"]
     trust_domain = security.get("trust-domain")
     assert isinstance(trust_domain, str) and TRUST_DOMAIN.fullmatch(trust_domain), "fleet.security.trust-domain 缺失或不合法"
+
+    # 私有目录、信任包与指纹、取证方式都由部署方给进程环境变量：它们是信任根，不能让能写 Nacos 的人换掉
+    assert "identity" not in security or security["identity"] == IDENTITY_SECTION, \
+        "fleet.security.identity 只许放 openbao.uri，并引用共享地址表的 custom.openbao-uri"
 
     def mode_of(part):
         section = security.get(part)
@@ -927,15 +936,48 @@ def check_environment_tokens(files):
             raise AssertionError(f"{Path(file).name}：{error}") from None
 
 
-def check():
-    imported = set()
-    consumers = {}
-    templates, template_groups = {}, {}
+ADDRESS_TABLE = "reuse-configuration.yaml"
+# 地址表里不是地址的键：RPC 分组只是跟着共用。
+NOT_ADDRESSES = {"dubbo-group"}
+ADDRESS_PLACEHOLDER = re.compile(r"\$\{GITHUB_[A-Z0-9_]*_(?:HOST|PORT|URL|URI|ADDR|ENDPOINT|ORIGINS)(?::[^}]*)?\}")
+HOST_LITERAL = re.compile(r"\blocalhost\b|(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?![\d.])")
+# lb:// 后面是服务发现名；协议后面直接接 ${custom.*} 的是拼接，都不算写死。
+URL_LITERAL = re.compile(r"\b(?!lb://)[a-z][a-z0-9+.\-]*://(?!\$\{custom\.)")
+ADDRESS_TABLE_VALUE = re.compile(r"\$\{GITHUB_[A-Z0-9_]+(?::(?:\d{1,5}|https://[^}]+)?)?\}")
+
+
+def check_addresses_centralized(templates):
+    """地址与端口只写在共享地址表一份里，其余模板用 ${custom.*} 引用；换服务器、换 IP 或端口时只有这一份变。"""
+    for name, text in sorted(templates.items()):
+        if name == ADDRESS_TABLE:
+            continue
+        for number, line in enumerate(text.splitlines(), 1):
+            if line.lstrip().startswith("#"):
+                continue
+            assert not any(pattern.search(line) for pattern in (ADDRESS_PLACEHOLDER, HOST_LITERAL, URL_LITERAL)), \
+                f"{name}:{number} 里有地址或端口，应写进 {ADDRESS_TABLE} 再用 ${{custom.*}} 引用"
+    for key, value in yaml_json(templates[ADDRESS_TABLE])["custom"].items():
+        if key in NOT_ADDRESSES:
+            continue
+        assert isinstance(value, str) and ADDRESS_TABLE_VALUE.fullmatch(value) and not HOST_LITERAL.search(value), \
+            f"{ADDRESS_TABLE} 的 custom.{key} 要整个取自 ${{GITHUB_*}}；缺省值只许为空、标准端口或 https 公开入口"
+
+
+def load_templates():
+    """全部 Nacos 模板（dataId → 正文，环境记号按开发环境替换）与各自的分组。"""
+    templates, groups = {}, {}
     for group in GROUPS:
         for file in sorted((NACOS / group).iterdir()):
             assert file.name not in templates, file.name + " 在多个分组里重复"
             templates[file.name] = read_template(file)
-            template_groups[file.name] = group
+            groups[file.name] = group
+    return templates, groups
+
+
+def check():
+    imported = set()
+    consumers = {}
+    templates, template_groups = load_templates()
     check_environment_tokens(file for file in sorted(NACOS.rglob("*")) if file.suffix in (".yaml", ".yml", ".json"))
     for service in SERVICES:
         resources = ROOT / service / "src/main/resources"
@@ -969,6 +1011,7 @@ def check():
         yaml_json(text)
         check_parameter_comments(text)
         assert not re.search(r"cfbf4c42-|meilianshuke\.com|hz2y\.com", text), name
+    check_addresses_centralized(templates)
     check_local_canary_template(read_template(CONFIG / LOCAL_CANARY_DATA_ID))
     check_catalog(templates,
                   json.loads(read_template(CONFIG.parent / "catalog.json")),

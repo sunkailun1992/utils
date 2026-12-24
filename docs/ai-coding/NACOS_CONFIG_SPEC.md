@@ -17,13 +17,14 @@
 - 当前 import 同时存在 `optional:nacos:` 与必需的 `nacos:` 项。是否 optional、`refreshEnabled`、group 和顺序均属于运行契约，注释整理不得改变。
 - 默认 group 由 `custom.nacos-group` 与 `spring.cloud.nacos.config.group` 控制，跨 group 特例才在 import URL 显式声明。
 - 共享值通过 Spring `${custom.*}` 引用；`GITHUB_*` 是私有渲染/本地引导输入。不要把两类占位符相互替换，不将真实凭据复制进模板。
+- **地址与端口只写在 `reuse-configuration.yaml` 一份里**（中间件、Keycloak、OpenBao、RAG 引擎、模型接口、网关对外地址、管理台来源都算），值整个取自 `${GITHUB_*}`；缺省值只许为空、组件的标准端口或公开的 https 入口，不许是 `localhost`、IP 或内网名。其它 dataId 与服务仓库里的配置只引用 `${custom.*}`。换服务器、换 IP 或端口因此只改这一份，步骤见 [运维说明](../../ops/README.md)「换服务器、换 IP 或端口」。`verify_configuration.py` 会拦住写在别处的地址；`lb://<服务名>` 与服务自己监听的端口不算。
 
 ## 2. 职责分类
 
 | 分类 | dataId / 入口 | 维护边界 |
 |---|---|---|
 | 本地引导 | `application*.yml`，私有 `config/application-dev.yml` | 连接 Nacos 前需要的服务与环境入口。私有文件已忽略且未跟踪，兼容旧 `.properties` |
-| 共享变量 | `reuse-configuration.yaml` | 跨文件引用的中间件地址（含 RocketMQ 的 `custom.infra-rocketmq-host`、`custom.infra-rocketmq-port`）、Dubbo 分组等 `custom.*` 变量 |
+| 共享变量 | `reuse-configuration.yaml` | 共享地址表：全部中间件、认证、模型与对外入口的地址和端口，另有 Dubbo 分组；别处用 `${custom.*}` 引用 |
 | 共享基础设施 | `redis.yaml`、`dubbo.yaml`、`mybatis-plus.yaml`、`seata.yaml` | 中间件连接、隔离边界及模块开关 |
 | 安全与可观测性 | `security-auth.yaml`、`actuator.yaml`、`logging.yml`、`traffic-governance.yaml`、`local-canary.yaml`、`swagger.yaml` | 数据权限/租户、管理端点、日志、流量治理和本地灰度授权 |
 | 服务配置 | `{service}-spring.yaml` | 同一服务的数据源地址与账号（`spring.datasource.dynamic.datasource.master/gray` 的 `url`、`username`、`password`、`driver-class-name`；连接池与 Seata 参数在服务 `application.yml`）、模型选择、路由及服务专属参数；Google 凭据、模型与可选原生代理入口由 `ai-agent-spring.yaml` 显式维护 |
@@ -42,7 +43,7 @@
 - `catalog.json` 维护 dataId 描述、分类和消费者，`retired-dataids.json` 维护明确的旧项与替代清单；二者位于唯一模板目录的上层。Dubbo 自动 metadata/mapping 不属于人工配置，不在清理清单内。
 - `ai-agent 0.3.0`、RAG Java `1.2.6`、`ai-memory 1.1.3` 起主干源码不再导入 `ai-model-secrets.yaml`，该项已退役删除，不得重新进入活跃模板或 catalog。Agent 的 Google api-key/model 沿用原私有占位符，可选 `ai.agent.google.base-url` 仅供原生 Developer 路由，代理基址与 scoped vkey 必须配套。
 - main 提交或模板移出活跃目录不等于部署、Nacos 发布或密钥迁移。旧制品回滚先从 Git 外私有快照恢复已退役的 dataId，再恢复其旧 import；不能用当前模板渲染结果覆盖远端值。
-- `ai-agent-spring.yaml`、`rag-spring.yaml` 里 LiteLLM 地址、运行期 `${GITHUB_*_API_KEY}` 占位符与 RAG 引擎参数以远端为准，发布时用 `render_nacos.py --remote --keep-remote` 保值渲染，详见分类索引。
+- 只属于某一个服务的私有值（`${GITHUB_KEYCLOAK_*_CLIENT_SECRET}`、四个模型虚拟 key `${GITHUB_*_API_KEY}`）渲染时保留占位符，由服务进程的环境变量在运行期解析。除此以外，Nacos 里的值都能由模板加环境的私有输入文件完整渲染出来，不许有只存在于远端的值，详见分类索引。
 
 ## 4. import 顺序与消费者
 

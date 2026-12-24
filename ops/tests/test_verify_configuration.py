@@ -412,13 +412,84 @@ class CatalogTemplateHeaderTests(unittest.TestCase):
         manifests = configuration.NACOS
         catalog = json.loads(read_template(manifests / "catalog.json"))
         retired = json.loads(read_template(manifests / "retired-dataids.json"))
-        templates, groups = {}, {}
-        for group in configuration.GROUPS:
-            for file in sorted((manifests / group).iterdir()):
-                templates[file.name] = read_template(file)
-                groups[file.name] = group
+        templates, groups = configuration.load_templates()
         consumers = {entry["dataId"]: set(entry["consumers"]) for entry in catalog["entries"]}
         configuration.check_catalog(templates, catalog, retired, consumers, groups)
+
+
+class IdentitySectionTests(unittest.TestCase):
+    """策略文件里的工作负载身份只许放 OpenBao 地址：能写 Nacos 的人不能换掉信任根。"""
+
+    def policy(self, identity):
+        policy = yaml_json(POLICY)
+        policy["fleet"]["security"]["identity"] = identity
+        return policy
+
+    def test_template_takes_the_openbao_address_from_the_table(self):
+        policy = yaml_json(read_template(TEMPLATE))
+        self.assertEqual(policy["fleet"]["security"]["identity"], {"openbao": {"uri": "${custom.openbao-uri}"}})
+
+    def test_reference_to_the_table_is_accepted(self):
+        configuration.check_fleet_security_policy(self.policy({"openbao": {"uri": "${custom.openbao-uri}"}}))
+
+    def test_trust_root_bootstrap_settings_and_literal_addresses_are_rejected(self):
+        reference = {"uri": "${custom.openbao-uri}"}
+        for identity in ({"openbao": reference, "directory": "/x"}, {"openbao": reference, "bundle": {"sha256": "0" * 64}},
+                         {"openbao": {**reference, "bootstrap": "kubernetes"}}, {"openbao": {"uri": "https://bao.example.com"}},
+                         {"openbao": {}}, {}):
+            with self.subTest(identity=identity), self.assertRaisesRegex(AssertionError, "fleet.security.identity"):
+                configuration.check_fleet_security_policy(self.policy(identity))
+
+
+class AddressTableTests(unittest.TestCase):
+    """地址与端口只写在 reuse-configuration.yaml 一份里：换服务器、换 IP 或端口时只有这一份 dataId 变。"""
+
+    TABLE = ("custom:\n"
+             "  # 主机。\n"
+             "  infra-redis-host: ${GITHUB_REDIS_HOST}\n"
+             "  # 端口。\n"
+             "  infra-redis-port: ${GITHUB_REDIS_PORT:6379}\n"
+             "  # 可以不配。\n"
+             "  rag-engine-url: ${GITHUB_RAG_ENGINE_URL:}\n"
+             "  # 公开入口。\n"
+             "  model-qwen-base-url: ${GITHUB_QWEN_BASE_URL:https://dashscope.example.com/v1}\n"
+             "  # 分组不是地址。\n"
+             "  dubbo-group: ${FLEET_ENV_UPPER}_DUBBO\n")
+
+    def templates(self, body, table=None):
+        return {"reuse-configuration.yaml": self.TABLE if table is None else table, "x-spring.yaml": body}
+
+    def test_repository_templates_keep_every_address_in_one_file(self):
+        templates, _ = configuration.load_templates()
+        configuration.check_addresses_centralized(templates)
+
+    def test_address_placeholder_outside_the_table_is_rejected(self):
+        for name in ("GITHUB_QDRANT_HOST", "GITHUB_REDIS_PORT:6379", "GITHUB_RAG_ENGINE_URL:", "GITHUB_KEYCLOAK_ISSUER_URI",
+                     "GITHUB_NACOS_SERVER_ADDR", "GITHUB_OSS_ENDPOINT", "GITHUB_ADMIN_WEB_ORIGINS"):
+            with self.subTest(name=name), self.assertRaisesRegex(AssertionError, r"x-spring\.yaml:1.*reuse-configuration\.yaml"):
+                configuration.check_addresses_centralized(self.templates("a: ${" + name + "}\n"))
+
+    def test_literal_address_outside_the_table_is_rejected(self):
+        for value in ("http://localhost:8000", "https://example.com/v1", "192.0.2.7", "redis://cache:6379", "localhost"):
+            with self.subTest(value=value), self.assertRaisesRegex(AssertionError, r"x-spring\.yaml:1"):
+                configuration.check_addresses_centralized(self.templates(f"a: {value}\n"))
+
+    def test_references_discovery_names_own_ports_and_comments_are_allowed(self):
+        configuration.check_addresses_centralized(self.templates(
+            "# 控制台在 http://localhost:8080，这一行只是说明。\n"
+            "url: http://${custom.infra-redis-host}:${custom.infra-redis-port}\n"
+            "jdbc: jdbc:postgresql://${custom.infra-redis-host}:${custom.infra-redis-port}/x\n"
+            "uri: lb://user\n"
+            "port: 17100\n"
+            "random: -1\n"
+            "username: ${GITHUB_POSTGRESQL_REPORT_USERNAME}\n"
+            "token: ${GITHUB_IMPORTANT_TOKEN}\n"))
+
+    def test_table_values_must_come_from_the_environment(self):
+        for value in ("192.0.2.7", "redis.internal", "${GITHUB_X_HOST:localhost}", "${GITHUB_X_HOST:192.0.2.7}",
+                      "${GITHUB_X_URL:http://localhost:7100}", "http://${GITHUB_X_HOST}:1", "${custom.other}"):
+            with self.subTest(value=value), self.assertRaisesRegex(AssertionError, "infra-x"):
+                configuration.check_addresses_centralized(self.templates("a: 1\n", f"custom:\n  # 说明。\n  infra-x: {value}\n"))
 
 
 if __name__ == "__main__":

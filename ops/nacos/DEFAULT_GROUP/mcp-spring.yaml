@@ -63,8 +63,8 @@ mcp:
       username: ${custom.nacos-username:}
       # 连接认证密码；真实值由私有环境注入或引用，禁止写入 Git 和日志。
       password: ${custom.nacos-password:}
-      # 注册信息对调用方暴露的基址；必须是调用方可达的网关入口。
-      public-base-url: ${GITHUB_GATEWAY_PUBLIC_URL:http://localhost:7100}
+      # 注册信息对调用方暴露的基址，引用共享地址表；必须是调用方可达的网关入口。
+      public-base-url: ${custom.gateway-public-url}
   # MCP 作为 A2A Agent 的注册。
   agent:
     # 向 Nacos AI Registry 发布 AgentCard。

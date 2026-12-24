@@ -94,8 +94,8 @@ ai:
       generation-defaults-source: DEPLOYMENT
       # 访问密钥；${FLEET_ENV} 远端保留 ${GITHUB_DEEPSEEK_API_KEY} 原样，由 ai-agent 进程 OS 环境在运行期解析为本服务 LiteLLM virtual key。
       api-key: ${GITHUB_DEEPSEEK_API_KEY}
-      # 模型服务 API 基址，保留版本路径；${FLEET_ENV} 远端指向 LiteLLM 网关，模板默认值为提供方官方入口。
-      base-url: ${GITHUB_DEEPSEEK_BASE_URL:https://api.deepseek.com}
+      # 模型服务 API 基址，引用共享地址表；${FLEET_ENV} 远端指向 LiteLLM 网关。
+      base-url: ${custom.model-deepseek-base-url}
       # 实际调用的模型 ID，需在所选提供方和账号中可用。
       model: ${GITHUB_DEEPSEEK_MODEL:deepseek-chat}
     # 通义千问兼容接口；${FLEET_ENV} 经 LiteLLM 网关调用。
@@ -105,8 +105,8 @@ ai:
       generation-defaults-source: DEPLOYMENT
       # 访问密钥；${FLEET_ENV} 远端保留 ${GITHUB_QWEN_API_KEY} 原样，由 ai-agent 进程 OS 环境在运行期解析为本服务 LiteLLM virtual key。
       api-key: ${GITHUB_QWEN_API_KEY}
-      # 模型服务 API 基址，保留版本路径；${FLEET_ENV} 远端指向 LiteLLM 网关，模板默认值为提供方官方入口。
-      base-url: ${GITHUB_QWEN_BASE_URL:https://dashscope.aliyuncs.com/compatible-mode/v1}
+      # 模型服务 API 基址，引用共享地址表；${FLEET_ENV} 远端指向 LiteLLM 网关。
+      base-url: ${custom.model-qwen-base-url}
       # 实际调用的模型 ID，需在所选提供方和账号中可用。
       model: ${GITHUB_QWEN_CHAT_MODEL:qwen-plus}
     # 向 Nacos AI Registry 发布本服务的 AgentCard。
@@ -121,13 +121,13 @@ ai:
       username: ${custom.nacos-username:}
       # 连接认证密码；真实值由私有环境注入或引用，禁止写入 Git 和日志。
       password: ${custom.nacos-password:}
-      # 注册信息对调用方暴露的基址；必须是调用方可达的网关入口。
-      public-base-url: ${GITHUB_GATEWAY_PUBLIC_URL:http://localhost:7100}
+      # 注册信息对调用方暴露的基址，引用共享地址表；必须是调用方可达的网关入口。
+      public-base-url: ${custom.gateway-public-url}
     # Google 原生接口的 Agent 专属参数，由 ai-agent 的 Google 流式传输配置读取。
     google:
-      # 可选 Google Developer 原生 HTTP(S) 基址，无单位；代理路径止于 /gemini、不带 /v1beta，空值保持 SDK 官方入口。
+      # 可选 Google Developer 原生 HTTP(S) 基址，引用共享地址表；代理路径止于 /gemini、不带 /v1beta，空值保持 SDK 官方入口。
       # 仅供 ai-agent；非空时须配套本服务 scoped vkey，恢复直连必须同时恢复对应密钥，不支持 Vertex 代理。
-      base-url: ${GITHUB_GOOGLE_BASE_URL:}
+      base-url: ${custom.model-google-base-url}
 
 # utils 资源服务器与出站 OAuth2 的扩展配置（第5阶段起由 utils 2.0.0 读取）。
 fleet:

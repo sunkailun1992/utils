@@ -18,7 +18,11 @@
 | 服务器、容器（systemd、`docker run`、Compose） | 进程环境变量；环境文件由部署流水线或运维放到目标机，不进镜像 |
 | Kubernetes | chart 的 values 与集群里已有的 Secret，经 `env`、`envFrom` 成为进程环境变量 |
 
-地址写主机名、服务名还是 IP，由那一次部署自己定，换一台机器或换一个机房不用改代码、不用重新打包。`GITHUB_NACOS_DEV_SERVER_ADDR`、`GITHUB_NACOS_DEV_NAMESPACE` 从 2.6.0 起不再读、不留别名，更早的 `NACOS_NAMESPACE` 同样不读。`test`、`prod` profile 名称不代表已经建立或部署对应环境；不得指向公司 dev 临时替代。新建一个环境照 `ops/README.md` 置备，不用改服务仓库。
+地址写主机名、服务名还是 IP，由那一次部署自己定，换一台机器或换一个机房不用改代码、不用重新打包。Nacos 里的地址也只有一处（共享地址表 `reuse-configuration.yaml`），换服务器、换 IP 或端口的步骤见 [运维说明](../../ops/README.md)。
+
+这五个以外，部署方还要给两类变量，都不写进 Nacos：工作负载身份的信任根（`FLEET_SECURITY_IDENTITY_DIRECTORY`、`FLEET_SECURITY_IDENTITY_BUNDLE_SHA256`，Kubernetes 上另有下文的开关）；只属于某一个服务的私有值（Keycloak 客户端密钥 `GITHUB_KEYCLOAK_*_CLIENT_SECRET`、模型虚拟 key `GITHUB_*_API_KEY`、存储控制台的主密钥 `AI_STORAGE_KEK_*`），按服务分发。其中只有 `AI_STORAGE_ALLOWED_ORIGINS` 与地址有关：它是存储控制台允许连接的对象存储来源，属于安全边界，有意只认 ai 的进程环境变量，不能让能写 Nacos 的人放宽。
+
+`GITHUB_NACOS_DEV_SERVER_ADDR`、`GITHUB_NACOS_DEV_NAMESPACE` 从 2.6.0 起不再读、不留别名，更早的 `NACOS_NAMESPACE` 同样不读。`test`、`prod` profile 名称不代表已经建立或部署对应环境；不得指向公司 dev 临时替代。新建一个环境照 `ops/README.md` 置备，不用改服务仓库。
 
 application.yml 仅保留端口、服务名、默认 APP_ENV=dev 与 GITHUB_NACOS_GROUP。application-*.yml 同时声明连接地址、namespace、config/discovery 绑定和本 profile 的 spring.config.import。真实中间件、业务开关和密钥仍在对应 Nacos；不将业务配置搬回本地 profile。
 

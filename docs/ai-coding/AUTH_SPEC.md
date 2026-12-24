@@ -20,7 +20,7 @@ spring:
     oauth2:
       resourceserver:
         jwt:
-          issuer-uri: ${custom.keycloak-issuer-uri}   # reuse-configuration.yaml 里取 GITHUB_KEYCLOAK_ISSUER_URI
+          issuer-uri: ${custom.keycloak-issuer-uri}   # 共享地址表 reuse-configuration.yaml，渲染时取 GITHUB_KEYCLOAK_ISSUER_URI
           jws-algorithms: RS256
           audiences: github-api                       # ai-agent 为 github-ai-agent，mcp 为 github-mcp
 fleet:
@@ -101,7 +101,7 @@ fleet:
 
 服务之间在传输层互相证明“我是哪个服务”，与用户令牌互补：用户令牌说明“替谁办事”，服务身份说明“谁在调用”。做法按 SPIFFE：每个服务一张 X.509 证书，URI SAN 是 `spiffe://<信任域>/<服务名>`，由 OpenBao 的 PKI 签发，寿命 24 小时，进程内自动续期；Dubbo Triple 连接两端都出示证书（mTLS）。
 
-- 接入：维护者为服务登记（私有目录里写入本环境的信任包 `bundle.pem` 与本服务的 `approle.json`，目录 0700、文件 0600）；服务环境变量给出私有目录、信任包指纹与 OpenBao 地址（`FLEET_SECURITY_IDENTITY_DIRECTORY`、`FLEET_SECURITY_IDENTITY_BUNDLE_SHA256`、`FLEET_SECURITY_IDENTITY_OPENBAO_URI`）；Nacos 配 `fleet.security.trust-domain`（2.2.0 起 RPC 与 HTTP 共用；2.1.x 读 `fleet.security.rpc.trust-domain`） 与策略表 `fleet.security.rpc.services`；`fleet.security.rpc.mode` 先 `permissive`，看 `fleet.rpc.identity.decisions{result=would_reject}` 一段时间为 0，再改 `strict`。
+- 接入：维护者为服务登记（私有目录里写入本环境的信任包 `bundle.pem` 与本服务的 `approle.json`，目录 0700、文件 0600）；服务环境变量给出私有目录与信任包指纹（`FLEET_SECURITY_IDENTITY_DIRECTORY`、`FLEET_SECURITY_IDENTITY_BUNDLE_SHA256`，它们是信任根，不许放进 Nacos）；OpenBao 地址取自 Nacos（共享地址表的 `custom.openbao-uri`，由策略文件的 `fleet.security.identity.openbao.uri` 引用），环境变量 `FLEET_SECURITY_IDENTITY_OPENBAO_URI` 有值时以它为准；Nacos 配 `fleet.security.trust-domain`（2.2.0 起 RPC 与 HTTP 共用；2.1.x 读 `fleet.security.rpc.trust-domain`） 与策略表 `fleet.security.rpc.services`；`fleet.security.rpc.mode` 先 `permissive`，看 `fleet.rpc.identity.decisions{result=would_reject}` 一段时间为 0，再改 `strict`。
 - 启动：证书缺失、过期，或私钥与证书不是一对（换证书在两次改名之间中断，2.1.7 起）时用 AppRole 取新证书；私钥与证书配对、链到信任包、信任包指纹与配置一致、恰好一个 SPIFFE ID 且等于本服务、目录与文件权限，任一不满足就启动失败，失败分析给出原因与做法。换证书时先私钥后证书，各自写临时文件并刷盘、原子改名后刷目录（2.1.7 起）。运行中证书过期改用 AppRole 时，先按配置的指纹核对从磁盘重读的信任包，不符就不连 OpenBao（2.1.7 起）。
 - Kubernetes 取证（2.6.0 起，`fleet-identity` 1.3.0）：`fleet.security.identity.openbao.bootstrap=kubernetes` 时不用 AppRole。证书缺失、过期或不成对时，读 Pod 的投射令牌（`fleet.security.identity.openbao.kubernetes.token-file`，必填、不设缺省；受众写 OpenBao、由 kubelet 轮换，每次取证重读、不留在内存里），经 OpenBao 的 Kubernetes 认证登录（`auth/<kubernetes.mount，缺省 kubernetes>/login`，角色 `kubernetes.role`，不填为服务名），之后续期照旧用证书。私有目录是每个 Pod 的内存盘，里面没有长期凭据，两层目录由服务自己建（0700；AppRole 方式不建，路径写错照旧报缺文件）。信任包从目录外读（`fleet.security.identity.bundle.file`，由 ConfigMap 挂进来；它不是秘密，照旧按 `bundle.sha256` 核对），Dubbo 的 `dubbo.ssl.*` 也指向它。几个环境共用一个 OpenBao 实例时用命名空间分开：`fleet.security.identity.openbao.namespace` 给登录、签发、吊销与 Transit 的每个请求加 `X-Vault-Namespace`。环境变量依次是 `FLEET_SECURITY_IDENTITY_OPENBAO_BOOTSTRAP`、`FLEET_SECURITY_IDENTITY_OPENBAO_KUBERNETES_TOKENFILE`、`…_KUBERNETES_MOUNT`、`…_KUBERNETES_ROLE`、`FLEET_SECURITY_IDENTITY_BUNDLE_FILE`、`FLEET_SECURITY_IDENTITY_OPENBAO_NAMESPACE`。只写了 `kubernetes.*` 而没把 `bootstrap` 设成 `kubernetes`，取证方式不变。启动失败的做法两种方式都写在失败分析里。
 - 判定：提供方从握手验过的对端证书得知调用方，按接口的 `callers` 放行，调用方身份在本次调用里由 `RpcCallerContext.current()` 读取；消费方建流前核对服务端身份等于接口的 `provider`（期望由消费方过滤器放在调用线程上；Dubbo 取提供方元数据时自己建的引用不带过滤器链，建流工厂只认 `MetadataService`、`MetadataServiceV2` 这两个接口名，按框架接口的规则求期望，其余不经过滤器链的调用一律按“没有期望”拒绝，2.1.5 起）。表里没有的接口两边都拒绝；`org.apache.dubbo.` 开头的框架接口在信任域内互通。宽松模式只记“本该拒绝”，严格模式拒绝；服务端身份不符两种模式都拒绝。injvm 调用不出进程：提供方记“放行（本地）”、调用方是本服务自己，消费方不求期望；消费方引用不是 Triple 协议族（`tri`、`grpc`）的远程协议（如 `dubbo`）时两种模式都按 `no_tls` 拒绝，只有 Triple 协议族在建流前核对服务端证书；没写协议的引用由守卫限定为 `tri,grpc`，提供方同时导出别的协议时不会被随机选到（2.1.7 起）。

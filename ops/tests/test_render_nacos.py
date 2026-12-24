@@ -53,25 +53,28 @@ class NacosRenderTests(unittest.TestCase):
         source = '# 已有中文说明\n---\nvalue: "${custom.namespace}"\nlist: [a, b]\n'
         self.assertEqual(render_document(source, {}), source)
 
-    def test_keycloak_placeholders_stay_for_runtime_resolution(self):
-        # Keycloak 的客户端密钥与签发方只由各服务运行时的环境变量解析（按服务限定分发），不以明文写进 Nacos；渲染时环境里有值也不替换。
-        source = ('custom:\n'
-                  '  # 签发方\n'
-                  '  keycloak-issuer-uri: ${GITHUB_KEYCLOAK_ISSUER_URI}\n'
-                  '  # 客户端密钥\n'
-                  '  client-secret: ${GITHUB_KEYCLOAK_AI_CLIENT_SECRET}\n'
-                  '  # 其它私有值照常渲染\n'
-                  '  host: ${GITHUB_POSTGRESQL_HOST}\n')
-        environment = {'GITHUB_KEYCLOAK_ISSUER_URI': 'https://issuer.invalid/realms/x',
-                       'GITHUB_KEYCLOAK_AI_CLIENT_SECRET': 'must-not-appear', 'GITHUB_POSTGRESQL_HOST': 'db.invalid'}
-        actual = render_document(source, environment)
-        self.assertIn('keycloak-issuer-uri: ${GITHUB_KEYCLOAK_ISSUER_URI}\n', actual)
-        self.assertIn('client-secret: ${GITHUB_KEYCLOAK_AI_CLIENT_SECRET}\n', actual)
-        self.assertNotIn('must-not-appear', actual)
-        self.assertEqual(yaml_json(actual)['custom']['host'], 'db.invalid')
+    # 只在服务进程里解析的私有值：Keycloak 客户端密钥与各服务自己的模型虚拟 key。
+    RUNTIME_ONLY = ('GITHUB_KEYCLOAK_AI_CLIENT_SECRET', 'GITHUB_KEYCLOAK_USER_ADMIN_CLIENT_SECRET', 'GITHUB_GOOGLE_API_KEY',
+                    'GITHUB_DEEPSEEK_API_KEY', 'GITHUB_QWEN_API_KEY', 'GITHUB_RAG_QWEN_API_KEY')
 
-    def test_runtime_placeholders_need_no_private_value(self):
-        self.assertIn('${GITHUB_KEYCLOAK_RAG_CLIENT_SECRET}', render_document('secret: ${GITHUB_KEYCLOAK_RAG_CLIENT_SECRET}\n', {}))
+    def test_private_values_of_a_single_service_stay_for_runtime_resolution(self):
+        # 按服务限定分发，不以明文写进 Nacos：渲染时环境里有值也不替换，没有值也不报缺键。
+        for name in self.RUNTIME_ONLY:
+            with self.subTest(name=name):
+                source = 'secret: ${' + name + '}\nhost: ${GITHUB_POSTGRESQL_HOST}\n'
+                actual = render_document(source, {name: 'must-not-appear', 'GITHUB_POSTGRESQL_HOST': 'db.invalid'})
+                self.assertIn('secret: ${' + name + '}\n', actual)
+                self.assertNotIn('must-not-appear', actual)
+                self.assertEqual(yaml_json(actual)['host'], 'db.invalid')
+                self.assertIn('${' + name + '}', render_document('secret: ${' + name + '}\n', {}))
+
+    def test_keycloak_issuer_is_an_address_and_is_rendered(self):
+        # 签发方是地址不是秘密：写进共享地址表，换服务器时不用逐个服务改环境变量。
+        source = 'keycloak-issuer-uri: ${GITHUB_KEYCLOAK_ISSUER_URI}\n'
+        actual = render_document(source, {'GITHUB_KEYCLOAK_ISSUER_URI': 'https://issuer.invalid/realms/x'})
+        self.assertEqual(yaml_json(actual), {'keycloak-issuer-uri': 'https://issuer.invalid/realms/x'})
+        with self.assertRaisesRegex(ValueError, '^缺少私有配置键：GITHUB_KEYCLOAK_ISSUER_URI$'):
+            render_document(source, {})
 
     def test_duplicate_keys_fail_instead_of_silently_overwriting_a_value(self):
         with self.assertRaisesRegex(ValueError, '重复键'):

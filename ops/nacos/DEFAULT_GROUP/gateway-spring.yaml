@@ -274,12 +274,8 @@ spring:
 gateway:
   # 浏览器跨域访问控制。
   cors:
-    # 浏览器跨域来源白名单；携带认证时必须使用精确 Origin，不能改成通配符。
-    allowed-origins:
-      # 允许携带凭据的浏览器 Origin，必须精确匹配协议、主机、端口，不使用 *。
-      - http://localhost:8000
-      # 允许携带凭据的浏览器 Origin，必须精确匹配协议、主机、端口，不使用 *。
-      - http://127.0.0.1:8000
+    # 浏览器跨域来源白名单，引用共享地址表，多个用逗号分隔；携带认证时必须是精确 Origin（协议、主机、端口都要对上），不能改成通配符。
+    allowed-origins: ${custom.admin-web-origins}
 # Springdoc（网关自身的 Swagger UI）。
 springdoc:
   # Swagger UI。

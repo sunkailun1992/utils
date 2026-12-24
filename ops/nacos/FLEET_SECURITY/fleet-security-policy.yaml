@@ -10,6 +10,12 @@ fleet:
   security:
     # 信任域：证书 SPIFFE ID 的主机部分（spiffe://<信任域>/<服务名>），与 OpenBao 的签发角色一致；服务间 RPC 与内部 HTTP 共用（utils 2.2.0 起读它）。
     trust-domain: ${FLEET_ENV}
+    # 工作负载身份：这里只放 OpenBao 的地址。私有目录、信任包与它的指纹是信任根，由部署方给进程环境变量，不放进 Nacos。
+    identity:
+      # 签发证书的 OpenBao。
+      openbao:
+        # OpenBao 的 https 基址，引用共享地址表；进程环境变量 FLEET_SECURITY_IDENTITY_OPENBAO_URI 有值时以它为准。
+        uri: ${custom.openbao-uri}
     # 用户上下文（utils 2.2.5 起读它）：要求用户上下文的接口由调用方带 user 签发的事务令牌，说明见 utils 的 docs/ai-coding/AUTH_SPEC.md「用户上下文令牌」。
     user-context:
       # 模式：off（照旧按用户 ID 取业务上下文，不申请、不带、不验事务令牌）、permissive（凭事务令牌，不符只记“本该拒绝”）、strict（拒绝）。

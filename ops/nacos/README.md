@@ -45,30 +45,28 @@
 | [report-spring.yaml](DEFAULT_GROUP/report-spring.yaml) | report 的主/灰度数据源；均引用个人 schema | report |
 | [user-spring.yaml](DEFAULT_GROUP/user-spring.yaml) | 用户服务主/灰度数据源、Keycloak 资源服务器与管理客户端 | user |
 
-## 远端值以远端为准的项
+## 只在服务进程里解析的项
 
-`ai-agent-spring.yaml` 与 `rag-spring.yaml` 的部分值在 LiteLLM 接入、RAG 引擎启用后直接维护在远端，私有 `dev.env` 复现不了（RAG 引擎内部密钥只在远端与引擎侧）：
+下面这些只属于某一个服务，渲染时一律保留占位符，由服务进程的环境变量在运行期解析；私有输入文件里即使有同名的值也不写进 Nacos：
 
-- `ai.agent.deepseek/qwen.base-url`、`rag.vector.qwen-base-url` 指向 LiteLLM 网关；`generation-defaults-source` 为 `DEPLOYMENT`。
-- `${GITHUB_GOOGLE_API_KEY}`、`${GITHUB_DEEPSEEK_API_KEY}`、`${GITHUB_QWEN_API_KEY}`、`${GITHUB_RAG_QWEN_API_KEY}` 在远端保持原样，由服务进程的 OS 环境在运行期解析为各自的 virtual key。
-- `rag.engine.base-url`、`rag.vector.hybrid-write-enabled`、`rag.vector.default-knowledge-base` 取远端值。
+- Keycloak 客户端密钥：`${GITHUB_KEYCLOAK_AI_CLIENT_SECRET}`、`${GITHUB_KEYCLOAK_GATEWAY_CLIENT_SECRET}`、`${GITHUB_KEYCLOAK_RAG_CLIENT_SECRET}`、`${GITHUB_KEYCLOAK_USER_ADMIN_CLIENT_SECRET}`。
+- 模型虚拟 key：`${GITHUB_GOOGLE_API_KEY}`、`${GITHUB_DEEPSEEK_API_KEY}`、`${GITHUB_QWEN_API_KEY}`（ai-agent），`${GITHUB_RAG_QWEN_API_KEY}`（rag）。
 
-这两个文件不能用普通渲染发布，必须按下面的保值渲染发布，否则会把模板默认值或私有 env 里的直连凭据写回远端。
+其余的值都能由模板加私有输入文件完整渲染出来，没有只存在于远端的值，换一个环境照样渲染即可。2.6.0 之前模型网关与 RAG 引擎的地址、`rag.vector.hybrid-write-enabled`、`rag.vector.default-knowledge-base` 只维护在远端，现在都写进私有输入文件。
 
 ## 发布步骤
 
-1. **只读盘点并备份**：读取远端 `github-dev/DEFAULT_GROUP` 全部 dataId，在 Git 外 0700 目录保存 JSON 快照，另存一份远端原文目录（文件名即 dataId，0600）。日志只打印 dataId 与数量。
-2. **保值渲染**：渲染到新的空目录（输出目录含非当前模板的文件会直接报错，避免已退役 dataId 随发布被重新写回）：
+1. **只读盘点并备份**：读取远端 `<环境名>/DEFAULT_GROUP` 全部 dataId，在 Git 外 0700 目录保存 JSON 快照，另存一份远端原文目录（文件名即 dataId，0600）。日志只打印 dataId 与数量。
+2. **渲染**：渲染到新的空目录（输出目录含非当前模板的文件会直接报错，避免已退役 dataId 随发布被重新写回）：
 
    ```bash
-   python3 scripts/render_nacos.py --output <Git 外空目录> --remote <远端原文目录> \
-     --keep-remote ai-agent-spring.yaml --keep-remote rag-spring.yaml
+   python3 scripts/render_nacos.py --env <环境名> --output <Git 外空目录>
    ```
 
-   `--keep-remote` 的文件只取模板的注释、键序与结构，同路径的值取远端；远端多出的键必须用 `--drop <dataId>:<键路径>` 显式声明才会删除，否则报错并只列键路径。
+   远端有而渲染结果没有的值，先补进私有输入文件或模板，不留在远端。`--keep-remote <dataId>`（配合 `--remote <远端原文目录>`）只用于一次性整理：该文件只取模板的注释、键序与结构，同路径的值取远端；远端多出的键必须用 `--drop <dataId>:<键路径>` 显式声明才会删除，否则报错并只列键路径。
 3. **证明等价**：逐 dataId 比较候选与远端的解析结果，键、类型、列表顺序一致；差异只能是计划内的删除与有意变更。
-4. **CAS 发布并读回**：`python3 scripts/sync_nacos.py --directory <候选目录> --publish --previous <远端原文目录>`。远端在盘点后被改过会拒绝发布。
-5. **同步描述并退役旧项**：`scripts/maintain_nacos_catalog.py --directory <候选目录> --backup-directory <Git 外目录> --apply` 先核对远端内容等于候选，再把配置描述同步为 catalog 的说明；退役项加 `--retire --previous <远端原文目录>`，只要求仍在远端的旧项有快照，删除前逐项核对未漂移，删除后读回不存在。
+4. **CAS 发布并读回**：`python3 scripts/sync_nacos.py --env <环境名> --directory <候选目录> --publish --previous <远端原文目录>`。远端在盘点后被改过会拒绝发布。
+5. **同步描述并退役旧项**：`scripts/maintain_nacos_catalog.py --env <环境名> --directory <候选目录> --backup-directory <Git 外目录> --apply` 先核对远端内容等于候选，再把配置描述同步为 catalog 的说明；退役项加 `--retire --previous <远端原文目录>`，只要求仍在远端的旧项有快照，删除前逐项核对未漂移，删除后读回不存在。
 6. **验证运行态**：重启受影响服务，健康为 UP，启动日志无缺少配置的报错。
 
 `FLEET_SECURITY` 分组照同样步骤单独做一遍：`render_nacos.py --group FLEET_SECURITY`、`sync_nacos.py --group FLEET_SECURITY`（目录缺省 `nacos-rendered/FLEET_SECURITY`，目录名必须与分组一致）。服务账号对这个分组只有读权限，发布用维护者的管理员账号。

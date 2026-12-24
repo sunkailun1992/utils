@@ -2,27 +2,47 @@
 # dataId：reuse-configuration.yaml | group：DEFAULT_GROUP | namespace：${FLEET_ENV}
 # 用途：跨 dataId 引用的基础设施地址与 RPC 分组。
 # 导入服务：ai、ai-agent、ai-memory、gateway、mcp、message、rag、report、user。
-# 维护：个人业务数据库迁移至 NAS PostgreSQL；其它共享变量保持既有语义，真实凭据不进 Git。
+# 维护：地址与端口只写在这一份里；换服务器、换 IP 或端口时改私有输入文件里对应的变量，再渲染、发布这一份。真实地址与凭据不进 Git。
 
-# 共享变量：其它 dataId 用 ${custom.*} 引用，代码不直接读取；改值会同时影响所有引用方。
+# 共享变量：其它 dataId 用 ${custom.*} 引用，代码不直接读取；改值会同时影响所有引用方。主机写主机名、服务名或 IP 都行，要从服务所在的机器连得上。
 custom:
-  # 开发 PostgreSQL 主机；具体个人独立库 在各服务 -spring.yaml 中声明。
+  # PostgreSQL 主机；各服务自己的库在各自的 -spring.yaml 里声明。
   infra-postgresql-host: ${GITHUB_POSTGRESQL_HOST}
   # PostgreSQL TCP 端口，默认 5432。
   infra-postgresql-port: ${GITHUB_POSTGRESQL_PORT:5432}
-  # 开发 Redis 主机；个人逻辑库在 redis.yaml 中声明。
+  # Redis 主机；逻辑库号在 redis.yaml 中声明。
   infra-redis-host: ${GITHUB_REDIS_HOST}
   # Redis TCP 端口，默认 6379。
   infra-redis-port: ${GITHUB_REDIS_PORT:6379}
-  # 开发 Seata Server（TC）主机，与其它共享中间件同在 NAS。
+  # Seata Server（TC）主机。
   infra-seata-host: ${GITHUB_SEATA_HOST}
-  # Seata 客户端协议端口，默认 7091；NAS 上的 2.7.0 在 7091 同时提供健康检查与客户端协议，8091 不可连。
+  # Seata 客户端协议端口，默认 7091；2.7.0 在 7091 同时提供健康检查与客户端协议，8091 不可连。
   infra-seata-port: ${GITHUB_SEATA_PORT:7091}
-  # 开发 RocketMQ NameServer 主机，与其它共享中间件同在 NAS；发送、消费服务在各自 -spring.yaml 里拼 rocketmq.name-server。
+  # RocketMQ NameServer 主机；发送、消费服务在各自 -spring.yaml 里拼 rocketmq.name-server。
   infra-rocketmq-host: ${GITHUB_ROCKETMQ_HOST}
   # RocketMQ NameServer 端口，默认 9876。
   infra-rocketmq-port: ${GITHUB_ROCKETMQ_PORT:9876}
+  # Qdrant 主机；只有 rag 直连。
+  infra-qdrant-host: ${GITHUB_QDRANT_HOST}
+  # Qdrant 的 HTTP REST 端口，默认 6333。
+  infra-qdrant-port: ${GITHUB_QDRANT_PORT:6333}
   # 个人 RPC 分组，所有 provider/consumer 必须使用同一值。
   dubbo-group: ${FLEET_ENV_UPPER}_DUBBO
-  # Keycloak 签发方（${FLEET_ENV} 域，HTTPS，证书由 mkcert 签发）；各服务的资源服务器与出站令牌端点由它拼出，真实地址只在私有配置中。
+  # Keycloak 签发方（${FLEET_ENV} 域，HTTPS）；各服务的资源服务器与出站令牌端点由它拼出，真实地址只在私有输入中。
   keycloak-issuer-uri: ${GITHUB_KEYCLOAK_ISSUER_URI}
+  # OpenBao 的 https 基址；服务取证与续期用，fleet-security-policy.yaml 引用它。
+  openbao-uri: ${GITHUB_OPENBAO_URI}
+  # 网关对调用方公开的基址，格式 http(s)://host:port；mcp 与 ai-agent 登记到 AI Registry 的调用地址由它拼出，不带缺省值。
+  gateway-public-url: ${GITHUB_GATEWAY_PUBLIC_URL}
+  # 管理台的浏览器来源，多个用逗号分隔；要写完整的协议、主机、端口，不能用通配符。网关的跨域白名单引用它，不带缺省值。
+  admin-web-origins: ${GITHUB_ADMIN_WEB_ORIGINS}
+  # RAG 的 Python 引擎根地址，格式 http(s)://host:port，不含路径；空值表示没有引擎，rag 明确降级或报错。
+  rag-engine-url: ${GITHUB_RAG_ENGINE_URL:}
+  # 嵌入模型的 OpenAI 兼容 API 基址，保留 /v1 路径；缺省是提供方官方入口，走自建模型网关时在私有输入里给。
+  rag-embedding-base-url: ${GITHUB_RAG_QWEN_BASE_URL:https://dashscope.aliyuncs.com/compatible-mode/v1}
+  # DeepSeek 的 API 基址，保留版本路径；缺省是提供方官方入口，走自建模型网关时在私有输入里给。
+  model-deepseek-base-url: ${GITHUB_DEEPSEEK_BASE_URL:https://api.deepseek.com}
+  # 通义千问的 OpenAI 兼容 API 基址，保留 /v1 路径；缺省是提供方官方入口，走自建模型网关时在私有输入里给。
+  model-qwen-base-url: ${GITHUB_QWEN_BASE_URL:https://dashscope.aliyuncs.com/compatible-mode/v1}
+  # Google 原生接口的 HTTP(S) 基址，只给 ai-agent 用；空值保持 SDK 官方入口。
+  model-google-base-url: ${GITHUB_GOOGLE_BASE_URL:}

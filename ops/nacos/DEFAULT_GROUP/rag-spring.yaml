@@ -77,8 +77,8 @@ rag:
     graph-timeout-millis: 7000
     # 异步图构建状态查询 HTTP 总超时，毫秒；失败由前端明确显示，不解释为构建完成。
     graph-status-timeout-millis: 3500
-    # Python 引擎根地址，格式 http(s)://host:port，不含路径；${FLEET_ENV} 远端为 NAS 上的引擎，空值将明确降级/报错，不转回旧实现。
-    base-url: ${GITHUB_RAG_ENGINE_URL:}
+    # Python 引擎根地址，引用共享地址表；空值将明确降级/报错，不转回旧实现。
+    base-url: ${custom.rag-engine-url}
     # 解析总超时，毫秒，1000–120000；应略大于引擎的解析总预算。
     parse-timeout-millis: 65000
     # 检索 HTTP 总超时，毫秒，100–3500；上游 Dubbo 为 5000 毫秒。
@@ -95,11 +95,11 @@ rag:
     hybrid-write-enabled: ${GITHUB_RAG_HYBRID_WRITE_ENABLED:false}
     # 启用 RAG 向量能力；实际检索和嵌入仍需 Qdrant 与模型服务可用。
     enabled: true
-    # RAG 直连 Qdrant 的 HTTP REST 入口，端口 6333；其它服务不直接访问 Qdrant。
-    qdrant-url: http://${GITHUB_QDRANT_HOST}:6333
+    # RAG 直连 Qdrant 的 HTTP REST 入口，主机与端口引用共享地址表；其它服务不直接访问 Qdrant。
+    qdrant-url: http://${custom.infra-qdrant-host}:${custom.infra-qdrant-port}
     # 个人文档向量集合名，避免读取或覆盖公司集合。
     collection-name: ${FLEET_ENV_UNDERSCORE}_rag
-    # 嵌入模型的 OpenAI 兼容 API 基址，保留 /v1 路径；${FLEET_ENV} 远端指向 LiteLLM 网关。
-    qwen-base-url: ${GITHUB_RAG_QWEN_BASE_URL:https://dashscope.aliyuncs.com/compatible-mode/v1}
+    # 嵌入模型的 OpenAI 兼容 API 基址，引用共享地址表；${FLEET_ENV} 远端指向 LiteLLM 网关。
+    qwen-base-url: ${custom.rag-embedding-base-url}
     # 嵌入模型密钥；${FLEET_ENV} 远端保留 ${GITHUB_RAG_QWEN_API_KEY} 原样，由 rag 进程 OS 环境在运行期解析。
     qwen-api-key: ${GITHUB_RAG_QWEN_API_KEY}
