@@ -36,7 +36,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("service", choices=SERVICES)
     parser.add_argument("--env-file", type=Path, default=Path.home() / ".config/kellen-github/dev.env")
-    parser.add_argument("--repos-root", type=Path, default=Path(__file__).resolve().parents[4])
+    parser.add_argument("--repos-root", type=Path, default=Path(__file__).resolve().parents[3])
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     values = private_environment(args.env_file)

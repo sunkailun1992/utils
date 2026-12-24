@@ -37,7 +37,7 @@ Spring 上下文测试用 `@DynamicPropertySource` 接连接信息，不要给�
 | `SharedRedis` | Redis 7.4，口令随机；同一 Docker 网络里前面挡一个 Toxiproxy | `shared()`：主机、直连端口、经代理的端口、口令与代理；在 `proxy()` 上造卡住（`timeout` toxic，回复全丢、连接不断）或断开（`disable()`），每个用例结束调 `heal()` 去掉全部故障 |
 | `SharedKeycloak` | Keycloak（`start-dev`），导入 realm 模板 `github-dev` | `shared()`：签发方，网关、ai、user 管理三个机密客户端的密钥，测试用户；`startTls(证书, 私钥)`：另起一个走 HTTPS 的，用完 `close()` |
 
-Keycloak 的 realm 模板在类路径 `/fleet-test-support/keycloak/github-dev-realm.json`，与 `ops/github-dev/keycloak/terraform` 一致（`RealmTemplateTest` 逐项核对 user 管理客户端）。三个客户端密钥与测试口令写成 `${REALM_…}` 占位符，导入时由环境变量填入本次现生成的值；不建 master 域的引导管理员。
+Keycloak 的 realm 模板在类路径 `/fleet-test-support/keycloak/github-dev-realm.json`，与 `ops/keycloak/terraform` 一致（`RealmTemplateTest` 逐项核对 user 管理客户端）。三个客户端密钥与测试口令写成 `${REALM_…}` 占位符，导入时由环境变量填入本次现生成的值；不建 master 域的引导管理员。
 
 ## 镜像目录
 

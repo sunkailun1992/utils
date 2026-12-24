@@ -60,10 +60,10 @@ AI 上传策略、完成登记和展示下载都调用统一门面；小程序�
 在 `utils` 仓库执行：
 
 ```bash
-python3 ops/github-dev/scripts/verify_configuration.py
-python3 -m unittest discover -s ops/github-dev/tests -v
-python3 ops/github-dev/scripts/render_nacos.py
-python3 ops/github-dev/scripts/sync_nacos.py
+python3 ops/scripts/verify_configuration.py
+python3 -m unittest discover -s ops/tests -v
+python3 ops/scripts/render_nacos.py
+python3 ops/scripts/sync_nacos.py
 ```
 
 配置检查需要同级 Java 服务与 `admin-web`，会检查 27 个 profile、dataId 覆盖、实体表清单，以及前端 service 前缀、网关路由优先级、StripPrefix 与后端 Controller 根路径。它不是完整 API 方法/参数校验，也不能替代在线验证。路由反例测试不需要同级仓库，已接入 CI。
@@ -87,8 +87,8 @@ python3 ops/github-dev/scripts/sync_nacos.py
 先构建目标服务，再从 `utils` 启动：
 
 ```bash
-python3 ops/github-dev/scripts/start_service.py user --dry-run
-python3 ops/github-dev/scripts/start_service.py user
+python3 ops/scripts/start_service.py user --dry-run
+python3 ops/scripts/start_service.py user
 ```
 
 启动器只解析私有环境文件中的 `GITHUB_*`，不执行 shell 内容，固定 `APP_ENV=dev` 与 `github-dev`。其它服务名为 `gateway`、`message`、`report`、`ai`、`ai-agent`、`ai-memory`、`rag`、`mcp`。网关端口 `7100`；管理端前端沿用 `http://localhost:7100`。允许浏览器 Origin 明确列在 `gateway.cors.allowed-origins`，默认仅本机 `8000` 开发前端；需要其它地址时显式更新，不放开 `*`。

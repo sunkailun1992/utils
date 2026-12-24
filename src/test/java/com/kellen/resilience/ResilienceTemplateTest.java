@@ -24,7 +24,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 class ResilienceTemplateTest {
 
-    private static final String TEMPLATES = "ops/github-dev/nacos/DEFAULT_GROUP/";
+    private static final String TEMPLATES = "ops/nacos/DEFAULT_GROUP/";
 
     @Test
     void deployedTemplateReadsAsTheDesignSays() throws IOException {

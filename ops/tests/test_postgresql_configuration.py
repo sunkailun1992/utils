@@ -8,8 +8,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from render_nacos import yaml_json
 from verify_configuration import check_parameter_comments
 
-ROOT = Path(__file__).resolve().parents[4]
-CONFIG = ROOT / "utils/ops/github-dev/nacos/DEFAULT_GROUP"
+ROOT = Path(__file__).resolve().parents[3]
+CONFIG = ROOT / "utils/ops/nacos/DEFAULT_GROUP"
 SERVICES = ("ai", "ai-memory", "mcp", "message", "rag", "report", "user")
 
 

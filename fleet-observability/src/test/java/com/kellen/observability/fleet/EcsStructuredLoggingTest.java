@@ -164,7 +164,7 @@ class EcsStructuredLoggingTest {
     }
 
     private JsonNode capture(String name, Runnable invocation, boolean enabled, boolean includeContext) throws Exception {
-        String template = Files.readString(Path.of("../ops/github-dev/nacos/DEFAULT_GROUP/logging.yml"));
+        String template = Files.readString(Path.of("../ops/nacos/DEFAULT_GROUP/logging.yml"));
         String include = template.lines().map(String::strip).filter(line -> line.startsWith("include: \"")).findFirst().orElseThrow()
                 .substring("include:".length()).strip().replace("\"", "");
         MockEnvironment environment = new MockEnvironment().withProperty("logging.structured.json.include", include)

@@ -76,7 +76,7 @@ jobs:
           retention-days: 7
 
       - name: Migration route contract tests
-        run: python3 -m unittest discover -s ops/github-dev/tests -v
+        run: python3 -m unittest discover -s ops/tests -v
 
       - name: Secret warning scan
         run: bash scripts/check-secrets.sh

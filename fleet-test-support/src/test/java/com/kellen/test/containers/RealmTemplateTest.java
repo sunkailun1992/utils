@@ -21,7 +21,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * 容器 Keycloak 导入的测试 realm 模板：密钥与口令只写占位符，导入时由容器的环境变量填入本次运行现生成的值；
- * user 服务的账号管理客户端照 {@code ops/github-dev/keycloak/terraform} 的定义抄。
+ * user 服务的账号管理客户端照 {@code ops/keycloak/terraform} 的定义抄。
  */
 class RealmTemplateTest {
 
@@ -39,8 +39,8 @@ class RealmTemplateTest {
     private static final Pattern REALM_PLACEHOLDER = Pattern.compile("\\$\\{(REALM_[^}]*)}");
 
     /** 测试任务的工作目录是本模块目录，与其他读 ops 目录的测试同一写法。 */
-    private static final Path TERRAFORM_CLIENTS = Path.of("../ops/github-dev/keycloak/terraform/clients.tf");
-    private static final Path TERRAFORM_REALM = Path.of("../ops/github-dev/keycloak/terraform/realm.tf");
+    private static final Path TERRAFORM_CLIENTS = Path.of("../ops/keycloak/terraform/clients.tf");
+    private static final Path TERRAFORM_REALM = Path.of("../ops/keycloak/terraform/realm.tf");
 
     private static final String TEMPLATE = template();
 

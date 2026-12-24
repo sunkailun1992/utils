@@ -311,9 +311,9 @@ tasks.named('test') {
     useJUnitPlatform { excludeTags 'tls' }
     // 这几个测试直接读运维文件（看板、告警、Nacos 模板）：声明成输入，只改它们时测试也重跑。
     // DashboardMetricContractTest、StructuredLogPrivacyTest、ResilienceTemplateTest、ResilienceMetricContractTest。
-    inputs.files('ops/github-dev/observability/grafana/dashboards/fleet.json', 'ops/github-dev/observability/alerts.yaml',
-            'ops/github-dev/nacos/DEFAULT_GROUP/logging.yml', 'ops/github-dev/nacos/DEFAULT_GROUP/traffic-governance.yaml',
-            'ops/github-dev/nacos/DEFAULT_GROUP/redis.yaml', 'ops/github-dev/nacos/DEFAULT_GROUP/rag-spring.yaml')
+    inputs.files('ops/observability/grafana/dashboards/fleet.json', 'ops/observability/alerts.yaml',
+            'ops/nacos/DEFAULT_GROUP/logging.yml', 'ops/nacos/DEFAULT_GROUP/traffic-governance.yaml',
+            'ops/nacos/DEFAULT_GROUP/redis.yaml', 'ops/nacos/DEFAULT_GROUP/rag-spring.yaml')
             .withPropertyName('opsFiles').withPathSensitivity(PathSensitivity.RELATIVE)
 }
 

@@ -30,7 +30,7 @@ if __name__ == "__main__":
         raise SystemExit(str(error)) from None
     env = {**os.environ, **private_environment(args.env_file)}
     scripts = Path(__file__).resolve().parent
-    gateway = scripts.parents[3] / "gateway"
+    gateway = scripts.parents[2] / "gateway"
     with tempfile.TemporaryDirectory(prefix="github-nacos-") as temporary:
         init = Path(temporary) / "classpath.gradle"
         init.write_text("allprojects { tasks.register('githubNacosClasspath') { "

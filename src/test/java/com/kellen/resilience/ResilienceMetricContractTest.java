@@ -33,9 +33,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  */
 class ResilienceMetricContractTest {
 
-    private static final Path ALERTS = Path.of("ops/github-dev/observability/alerts.yaml");
+    private static final Path ALERTS = Path.of("ops/observability/alerts.yaml");
 
-    private static final Path DASHBOARD = Path.of("ops/github-dev/observability/grafana/dashboards/fleet.json");
+    private static final Path DASHBOARD = Path.of("ops/observability/grafana/dashboards/fleet.json");
 
     private static final List<String> ALERT_NAMES = List.of("FleetCircuitBreakerOpened", "FleetProviderConcurrencyLimited");
 

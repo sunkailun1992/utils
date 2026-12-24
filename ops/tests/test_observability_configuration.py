@@ -72,7 +72,7 @@ class ObservabilityConfigurationTests(unittest.TestCase):
             first_seen = [check for check in cases[f'{name}_first_seen_above_zero']['alert_rule_test']
                           if check['alertname'] == name]
             self.assertFalse(first_seen[-1]['exp_alerts'])
-        workflow = (ROOT.parents[1] / '.github/workflows/observability-config.yml').read_text()
+        workflow = (ROOT.parents[0] / '.github/workflows/observability-config.yml').read_text()
         self.assertIn('alerts-promql-tests.json', workflow)
 
     def test_retired_monitoring_has_no_template_or_active_catalog_entry(self):

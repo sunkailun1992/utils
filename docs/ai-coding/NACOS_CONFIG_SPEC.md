@@ -6,9 +6,9 @@
 
 个人服务为 `gateway`、`user`、`message`、`report`、`ai`、`ai-agent`、`ai-memory`、`rag`、`mcp`；`utils` 提供公共配置绑定与唯一模板目录，本身不作为 Nacos 服务启动。
 
-`dev`、`test`、`prod` 三个 profile 当前均连接个人 `github-dev / DEFAULT_GROUP`，统一使用 `GITHUB_NACOS_DEV_*` 引导变量，Git 分支不切换环境，也不回落美联 dev。具体地址、控制台和 SDK 端口的区别见 [个人环境说明](../../ops/github-dev/README.md)。Yudao 与美联实际配置不在个人目录维护范围。
+`dev`、`test`、`prod` 三个 profile 当前均连接个人 `github-dev / DEFAULT_GROUP`，统一使用 `GITHUB_NACOS_DEV_*` 引导变量，Git 分支不切换环境，也不回落美联 dev。具体地址、控制台和 SDK 端口的区别见 [个人环境说明](../../ops/README.md)。Yudao 与美联实际配置不在个人目录维护范围。
 
-当前 21 个活跃 dataId 的职责和消费者清单见 [配置分类索引](../../ops/github-dev/nacos/README.md)。它来自九个服务的实际 `application-dev.yml` import，不能继续沿用早期五服务清单或公司 `aliyun.yaml` 配置清单。远端生效值仍以目标 Nacos 的当前读回为准，仓库只保存默认值和占位符。
+当前 21 个活跃 dataId 的职责和消费者清单见 [配置分类索引](../../ops/nacos/README.md)。它来自九个服务的实际 `application-dev.yml` import，不能继续沿用早期五服务清单或公司 `aliyun.yaml` 配置清单。远端生效值仍以目标 Nacos 的当前读回为准，仓库只保存默认值和占位符。
 
 ## 1. 引导与导入机制
 
@@ -48,7 +48,7 @@
 
 各服务当前 import 清单及顺序以其三个 profile 文件为准。分类索引只说明谁导入，不要求按表格顺序重排。重复键覆盖、optional 与动态刷新语义均须单独评估，不能只用 YAML 可解析证明重排安全。
 
-在同级 `utils` 中运行 `python3 ops/github-dev/scripts/verify_configuration.py`，检查九个服务的 27 个 profile、21 个活跃 dataId、环境隔离和网关路径契约；活跃模板、catalog 和实际消费者必须严格相等，已退役的历史共享模型及存储项不能重新激活。新增或删除 import 时同步更新分类索引和受影响消费者。
+在同级 `utils` 中运行 `python3 ops/scripts/verify_configuration.py`，检查九个服务的 27 个 profile、21 个活跃 dataId、环境隔离和网关路径契约；活跃模板、catalog 和实际消费者必须严格相等，已退役的历史共享模型及存储项不能重新激活。新增或删除 import 时同步更新分类索引和受影响消费者。
 
 ## 5. 修改与发布
 

@@ -44,7 +44,7 @@ dependencies {
 
 ## 开关与配置
 
-放在 Nacos `DEFAULT_GROUP/traffic-governance.yaml`（各服务都已导入并开了热刷新），模板见 [ops/github-dev/nacos](../ops/github-dev/nacos/DEFAULT_GROUP/traffic-governance.yaml)：
+放在 Nacos `DEFAULT_GROUP/traffic-governance.yaml`（各服务都已导入并开了热刷新），模板见 [ops/nacos](../ops/nacos/DEFAULT_GROUP/traffic-governance.yaml)：
 
 ```yaml
 fleet:
@@ -99,7 +99,7 @@ fleet:
 | `resilience4j_circuitbreaker_calls_seconds_{count,sum}` | `name`、`target`、`lane`、`kind` | Resilience4j 自带：记进熔断的每次尝试的次数与耗时（整个调用没发出去时记一次，耗时是它等了多久；试探名额留给同一调用后面的尝试时，由登记的那次记一次，耗时从拿到名额算起，含中间的退避），`kind` 是 `successful` 或 `failed`；另有一条 `ignored` 恒为 0：不计的尝试直接还掉名额，不登记 |
 | `resilience4j_circuitbreaker_state` | `name`、`target`、`lane`、`state` | 当前状态，值为 1 的那一行是当前状态 |
 
-熔断名是 `<目标>@<泳道>`。计数器在目标第一次用到时、每次换配置后都先以 0 登记，告警才算得出第一次的增量。看板 `fleet.json` 的“服务间调用”一行（调用量、平均耗时、失败率、熔断状态与拒绝）和三条告警（`FleetCircuitBreakerOpened`、`FleetProviderConcurrencyLimited`、`FleetGatewayRedisUnavailable`）见 [观测配置](../ops/github-dev/observability/README.md)。
+熔断名是 `<目标>@<泳道>`。计数器在目标第一次用到时、每次换配置后都先以 0 登记，告警才算得出第一次的增量。看板 `fleet.json` 的“服务间调用”一行（调用量、平均耗时、失败率、熔断状态与拒绝）和三条告警（`FleetCircuitBreakerOpened`、`FleetProviderConcurrencyLimited`、`FleetGatewayRedisUnavailable`）见 [观测配置](../ops/observability/README.md)。
 
 ## 怎么读日志
 

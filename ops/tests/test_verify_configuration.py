@@ -13,7 +13,7 @@ import verify_configuration as configuration
 from render_nacos import yaml_json
 
 TEMPLATE = configuration.NACOS / "FLEET_SECURITY" / "fleet-security-policy.yaml"
-OAUTH2_PROPERTIES = (Path(__file__).resolve().parents[3]
+OAUTH2_PROPERTIES = (Path(__file__).resolve().parents[2]
                      / "src/main/java/com/kellen/security/oauth2/FleetOAuth2Properties.java")
 CONTEXT = "[com.kellen.security.oauth2.UserContextRpcService]"
 RAG = "[com.kellen.rpc.rag.RagRetrievalRpcService]"

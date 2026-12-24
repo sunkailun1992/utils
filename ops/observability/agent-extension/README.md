@@ -7,7 +7,7 @@
 在 utils 根目录使用已有 wrapper：
 
 ```bash
-./gradlew -p ops/github-dev/observability/agent-extension clean test runtimeChecksums --no-daemon
+./gradlew -p ops/observability/agent-extension clean test runtimeChecksums --no-daemon
 ```
 
 `build/runtime/` 只含官方 `opentelemetry-javaagent-2.33.1.jar`、`fleet-privacy-extension-0.1.3.jar` 和 `SHA256SUMS`。构建校验 agent 的官方 SHA-256 `e43a270df53c6f423e0ab157be9c27ccc01d5dc3232e162fe54777573db2f149`（[Maven Central 发布摘要](https://repo.maven.apache.org/maven2/io/opentelemetry/javaagent/opentelemetry-javaagent/2.33.1/opentelemetry-javaagent-2.33.1.jar.sha256)）；扩展摘要来自本次确定源码的可重复薄 Jar。复制到 Git 外固定运行目录后重新核对两个摘要，保存源码 commit 与校验回执。不能给旧扩展重新命名来冒充新版本。

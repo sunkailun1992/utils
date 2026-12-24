@@ -135,13 +135,13 @@ Grafana 的 ES 数据源通过私有 `GITHUB_ES_READ_AUTHORIZATION` 提供完整
 本机检查：
 
 ```bash
-python3 -m unittest discover -s ops/github-dev/observability -p 'test_*.py' -v
+python3 -m unittest discover -s ops/observability -p 'test_*.py' -v
 ```
 
 采集状态、缺失目标与空业务序列的PromQL语义使用Prometheus原生工具回放：
 
 ```bash
-promtool test rules ops/github-dev/observability/dashboard-promql-tests.json ops/github-dev/observability/alerts-promql-tests.json
+promtool test rules ops/observability/dashboard-promql-tests.json ops/observability/alerts-promql-tests.json
 ```
 
 该JSON文件也是合法YAML输入，覆盖正常、采集失败、缺失及stale目标、重复实例失败，以及无业务样本时保持空序列；还覆盖Collector仍在线但成功计数器已stale时不复用旧样本补零、真实错误仍可显示，以及服务间调用一行在有调用、闲着、没有样本时的取值。`alerts-promql-tests.json`按真实`alerts.yaml`回放熔断限流的三条告警：计数不变不响、增加就响、第一次被抓到就大于0也响。`fuzzy_compare: true`仅容许Prometheus官方定义的浮点最后一位差异，避免`rate`外推结果的ULP差异误报，不设置业务误差阈值。Python检查会核对夹具使用当前看板查询；原生回放仍需目标固定版本的`promtool`，没有执行时不能用Python检查代替。
@@ -149,7 +149,7 @@ promtool test rules ops/github-dev/observability/dashboard-promql-tests.json ops
 固定镜像的原生行为回放（需要已可用的 Docker，不由本仓安装）：
 
 ```bash
-python3 ops/github-dev/observability/verify_collector_native.py
+python3 ops/observability/verify_collector_native.py
 ```
 
 CI 还原生校验主机 Collector 配置。回放只覆盖实际配置的处理链，替换合成输入/本地 file exporter，容器 `--network none`，不会连接 ES、Jaeger、NAS 或业务服务；覆盖真实 filelog JSON parser、同一个原始 ResourceLogs 的两服务与无 trace 日志、正文/秘密清理和 RAG/MCP 实际结果属性。普通 Python 单测只验证 fixture/断言器，不代表该原生回放已执行；没有 Docker 时保留这一验收缺口。

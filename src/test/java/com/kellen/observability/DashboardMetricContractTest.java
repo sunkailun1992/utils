@@ -28,7 +28,7 @@ class DashboardMetricContractTest {
                         .register(registry).record(Duration.ofMillis(5));
             }
             Map<String, Object> dashboard = JsonMapper.builder().build().readValue(
-                    Path.of("ops/github-dev/observability/grafana/dashboards/fleet.json").toFile(), Map.class);
+                    Path.of("ops/observability/grafana/dashboards/fleet.json").toFile(), Map.class);
             List<Map<String, Object>> panels = (List<Map<String, Object>>) dashboard.get("panels");
             Map<String, Object> panel = panels.stream().filter(item -> item.get("id").equals(8)).findFirst().orElseThrow();
             List<Map<String, Object>> targets = (List<Map<String, Object>>) panel.get("targets");

@@ -11,7 +11,7 @@ from migration_inventory import SERVICES as DATABASE_SERVICES, migration_invento
 from render_nacos import yaml_documents, yaml_json
 from nacos_groups import DEFAULT_GROUP, GROUPS
 
-ROOT = Path(__file__).resolve().parents[4]
+ROOT = Path(__file__).resolve().parents[3]
 SERVICES = ("gateway", "user", "message", "report", "ai", "ai-agent", "ai-memory", "rag", "mcp")
 NACOS = Path(__file__).resolve().parents[1] / "nacos"
 CONFIG = NACOS / DEFAULT_GROUP

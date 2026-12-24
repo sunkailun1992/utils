@@ -45,7 +45,7 @@ dependencies {
 tasks.named('test') {
     useJUnitPlatform()
     // EcsStructuredLoggingTest 直接读这个文件：声明成输入，只改它时测试也重跑。
-    inputs.file('../ops/github-dev/nacos/DEFAULT_GROUP/logging.yml')
+    inputs.file('../ops/nacos/DEFAULT_GROUP/logging.yml')
             .withPropertyName('loggingConfig').withPathSensitivity(PathSensitivity.RELATIVE)
 }
 

@@ -4,7 +4,7 @@
 
 ## 定位
 
-- 个人项目的消息队列是 NAS 上的 RocketMQ 5.5（NameServer、单 broker、dashboard，开 ACL 2.0），编排与账号见 [个人环境说明](../../ops/github-dev/README.md)。
+- 个人项目的消息队列是 NAS 上的 RocketMQ 5.5（NameServer、单 broker、dashboard，开 ACL 2.0），编排与账号见 [个人环境说明](../../ops/README.md)。
 - utils 的消息模块基于 rocketmq-spring 2.3.6（`rocketmq-spring-boot-starter`），客户端锁 5.5.1，与服务端同一版本线；做法照芋道的 `TenantRocketMQInitializer`。
 - 模块提供三样东西：发送工具 `MqTemplate`；收发钩子（租户、操作人、数据源标记随消息传递）；按实例泳道隔离消费组与订阅。消费直接用 rocketmq-spring 的 `@RocketMQMessageListener`。
 - 只在服务配置了 `rocketmq.name-server` 时生效。没配的服务不建任何 RocketMQ Bean，也不连 RocketMQ。

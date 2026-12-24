@@ -3,12 +3,12 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
-      - ops/github-dev/observability/**
+      - ops/observability/**
       - .github/workflows/observability-config.yml
   push:
     branches: [main]
     paths:
-      - ops/github-dev/observability/**
+      - ops/observability/**
       - .github/workflows/observability-config.yml
 permissions:
   contents: read
@@ -23,7 +23,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Render and validate private-free fixtures
-        working-directory: ops/github-dev/observability
+        working-directory: ops/observability
         run: |
           python3 -m unittest discover -s . -p 'test_*.py' -v
           mkdir -m 700 .private
@@ -43,7 +43,7 @@ jobs:
           python3 render.py .private/targets.json --output generated/prometheus.json
           docker compose config --quiet
       - name: Validate pinned component configurations
-        working-directory: ops/github-dev/observability
+        working-directory: ops/observability
         run: |
           docker compose run --rm --no-deps collector validate --config=/etc/otelcol/collector.yaml
           docker compose run --rm --no-deps --entrypoint promtool prometheus check config /etc/prometheus/prometheus.json
@@ -55,7 +55,7 @@ jobs:
           docker compose run --rm --no-deps jaeger validate --config=/etc/jaeger/config.yaml
           docker run --rm --network none --tmpfs /tmp:rw,nosuid,nodev,noexec,size=8m,mode=1777 -e FLEET_LOG_DIR=/tmp -e FLEET_LOG_STATE_DIR=/tmp -e OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:9 -e FLEET_OTLP_TOKEN=synthetic -v "$PWD:/config:ro" otel/opentelemetry-collector-contrib:0.164.0 validate --config=/config/collector-agent.yaml
       - name: Replay privacy and service grouping through pinned Collector
-        working-directory: ops/github-dev/observability
+        working-directory: ops/observability
         run: python3 verify_collector_native.py
 
   java-privacy:
@@ -71,11 +71,11 @@ jobs:
           distribution: temurin
           java-version: '21'
       - name: Test pinned agent, API bridge and pre-Collector OTLP bytes
-        run: ./gradlew -p ops/github-dev/observability/agent-extension clean test runtimeChecksums --no-daemon
+        run: ./gradlew -p ops/observability/agent-extension clean test runtimeChecksums --no-daemon
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: java-privacy-egress-evidence
           path: |
-            ops/github-dev/observability/agent-extension/build/test-results/test/
-            ops/github-dev/observability/agent-extension/build/egress-evidence/
-            ops/github-dev/observability/agent-extension/build/runtime/SHA256SUMS
+            ops/observability/agent-extension/build/test-results/test/
+            ops/observability/agent-extension/build/egress-evidence/
+            ops/observability/agent-extension/build/runtime/SHA256SUMS

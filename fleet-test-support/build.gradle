@@ -74,7 +74,7 @@ dependencies {
 tasks.named('test') {
     useJUnitPlatform()
     // RealmTemplateTest 拿这两个文件与测试 realm 模板比对：声明成输入，只改 Terraform 时测试也重跑。
-    inputs.files('../ops/github-dev/keycloak/terraform/clients.tf', '../ops/github-dev/keycloak/terraform/realm.tf')
+    inputs.files('../ops/keycloak/terraform/clients.tf', '../ops/keycloak/terraform/realm.tf')
             .withPropertyName('terraformFiles').withPathSensitivity(PathSensitivity.RELATIVE)
 }
 

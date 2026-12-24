@@ -41,7 +41,7 @@
 独立数据库连接成功、容器 health 通过和模型目录可读，只证明各自的局部状态。provider 出口须在目标容器实际 namespace 内先执行无凭据的 DNS/TLS 检查，再按每个 provider 的真实协议做受限次数的验证；native Gemini、OpenAI-compatible、Embedding 和 Rerank 不能相互代替。涉及真实请求的预算、密钥与权限、取消、隐私及费用继续分别验收。超时或未知结果不自动重放。
 
 ```bash
-python3 -m unittest discover -s ops/github-dev/ai-gateway -p 'test_*.py'
+python3 -m unittest discover -s ops/ai-gateway -p 'test_*.py'
 ```
 
 该命令只验证 callback 的白名单、去重、错误与并发行为；不会访问 NAS、真实模型、数据库或运行中的 LiteLLM，也不证明实际互联网可达。固定镜像内真实 SDK/loader、完整 stdout/DB/原始 OTLP 需单独验收。

@@ -47,7 +47,7 @@ class StructuredLogPrivacyTest {
     private String format(Map<String, Object> properties, boolean traced) throws Exception {
         var environment = new StandardEnvironment();
         environment.getPropertySources().addFirst(new MapPropertySource("fixture", properties));
-        var resource = new FileSystemResource("ops/github-dev/nacos/DEFAULT_GROUP/logging.yml");
+        var resource = new FileSystemResource("ops/nacos/DEFAULT_GROUP/logging.yml");
         new YamlPropertySourceLoader().load("logging-template", resource)
                 .forEach(environment.getPropertySources()::addFirst);
         var factory = new StructuredLogFormatterFactory<ILoggingEvent>(ILoggingEvent.class, environment,
