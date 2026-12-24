@@ -90,7 +90,7 @@
 
 ## 维护与验收
 
-- 统一规则见 [Nacos 注释与归类规范](../../../docs/ai-coding/NACOS_COMMENT_SPEC.md)。
+- 统一规则见 [Nacos 注释与归类规范](../../docs/ai-coding/NACOS_COMMENT_SPEC.md)。
 - 渲染必须保留说明，不能用普通 YAML dump 丢弃注释。
 - 注释不赋予修改真实值的权限；凭据只在私有文件及目标 Nacos 中处理，不写入本文。
 - 指标使用受令牌保护的 Prometheus 端点，链路由服务 JVM 专用 OpenTelemetry agent 上报；`admin.yaml`、`zipkin.yaml` 早已退役。调度使用 NAS 上独立的 Conductor OSS，不存在对应的 Java 配置 dataId。

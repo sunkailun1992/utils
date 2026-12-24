@@ -1,15 +1,15 @@
 # GitHub 独立开发环境
 
-本目录是个人 GitHub 项目族的配置入口。个人服务的配置、服务发现和 AI Registry 使用独立的 `github-dev` namespace，默认 group 为 `DEFAULT_GROUP`。按当前约定，`dev`、`test`、`prod` 三个 profile 都连接个人 dev，统一读取 `GITHUB_NACOS_DEV_*`；Git 只用 `main` 和短功能分支，不再建 `test`、`preprod` 长期分支，分支也不代表部署环境。公司 dev 的配置独立维护，不由这里的发布脚本更新。
+本目录是个人 GitHub 项目族的配置入口。个人服务的配置、服务发现和 AI Registry 按环境隔离：环境名就是 Nacos 命名空间 ID，默认 group 为 `DEFAULT_GROUP`；现在只有开发环境 `github-dev`，下文的库名、分组名等都是它的写法。模板里的环境名写成记号（`${FLEET_ENV}`、`${FLEET_ENV_UNDERSCORE}`、`${FLEET_ENV_UPPER}`），渲染时换成 `--env` 给的环境名。服务连哪个环境只看进程拿到的 `GITHUB_NACOS_SERVER_ADDR` 与 `GITHUB_NACOS_NAMESPACE`，三个 profile 写法相同，仓库里不写地址和环境名（见 [环境配置入口规范](../docs/ai-coding/ENVIRONMENT_CONFIG_SPEC.md)）。Git 只用 `main` 和短功能分支，不再建 `test`、`preprod` 长期分支，分支也不代表部署环境。公司 dev 的配置独立维护，不由这里的发布脚本更新。
 
 当前复核结果见 [2026-11-04 迁移整体验证](audits/2026-11-04.md)。`acceptance.json` 和 `delivery-manifest.json` 保留首次迁移快照，不作为当前运行态或版本依据。
 
 ## 配置与凭据
 
-- `nacos/DEFAULT_GROUP/`：25 个可提交模板。职责、消费者与参数注释见 [配置分类索引](nacos/README.md)。新增/修改时必须遵循 [Nacos 注释与归类规范](../../docs/ai-coding/NACOS_COMMENT_SPEC.md)。
-- `~/.config/kellen-github/dev.env`：本机私有配置，普通文件、权限 `0600`，不进 Git。
-- 各 Java 服务根目录的 `config/application-dev.yml`：本机私有 Nacos 引导配置。写入前在本机 Git 排除规则中加入对应路径并核对已忽略、未跟踪。使用当前用户持有的 `0600` 普通文件。保存 Nacos dev 地址、命名空间、group、账号及密码；模型、数据库和业务配置仍使用各自入口。
-- `~/.config/kellen-github/nacos-rendered/DEFAULT_GROUP/`：包含真实连接值及通用模型密钥的私有渲染结果，文件权限 `0600`。禁止复制到仓库或 Wiki。
+- `nacos/DEFAULT_GROUP/`：25 个可提交模板。职责、消费者与参数注释见 [配置分类索引](nacos/README.md)。新增/修改时必须遵循 [Nacos 注释与归类规范](../docs/ai-coding/NACOS_COMMENT_SPEC.md)。
+- 环境的私有输入文件：每个环境一份，普通文件、权限 `0600`，不进 Git；里面是这个环境的中间件地址、账号与口令，并写明 `GITHUB_NACOS_NAMESPACE=<环境名>`。脚本用 `--env-file` 指到任意位置；不给时取 `~/.config/kellen-github/<环境名去掉 github- 前缀>.env`（开发环境是 `dev.env`）。
+- 各 Java 服务根目录的 `config/application-dev.yml`：开发机上的私有 Nacos 引导配置，只是给本机进程提供五个引导变量的一种方式；服务器、容器与 Kubernetes 用进程环境变量。写入前在本机 Git 排除规则中加入对应路径并核对已忽略、未跟踪。使用当前用户持有的 `0600` 普通文件。保存 Nacos 地址、命名空间、group、账号及密码；模型、数据库和业务配置仍使用各自入口。
+- 渲染结果：缺省在 `~/.config/kellen-github/nacos-rendered/<环境名>/<分组>/`（`--output` 可改），包含真实连接值及通用模型密钥，文件权限 `0600`。禁止复制到仓库或 Wiki。
 - 模型密钥经用户明确确认沿用其通用自有密钥；没有复制医院、患者、问卷、报告模板、企微或设备业务配置。微信应用身份未因模型密钥授权而复制。
 - Nacos 引导只接受 `GITHUB_NACOS_*`，不再回落到旧 `NACOS_NAMESPACE`。Spring discovery/config、Dubbo 与未来启用的 AI SDK namespace 都引用同一个 `custom.namespace`。
 - Nacos 开启客户端鉴权（第5阶段）后两类账号分开：服务用 `GITHUB_NACOS_USERNAME`/`GITHUB_NACOS_PASSWORD`（`github-dev-app`，只对 `github-dev` 命名空间读写）；本目录的盘点、目录维护与配置同步脚本只用 `GITHUB_NACOS_ADMIN_USERNAME`/`GITHUB_NACOS_ADMIN_PASSWORD`，不回退到服务账号，`start_service.py` 也不把管理员账号传给服务进程。Seata 服务端另有只对 public 命名空间 `SEATA_GROUP` 读写的 `seata-server` 账号。口令都只在私有文件里。
@@ -32,7 +32,7 @@
 
 表数是各服务 Flyway 迁移执行完后的结果，共 38 张，含七个库各一张 Seata `undo_log`；旧 `ddl_history` 由各服务 `V2__drop_ddl_history.sql` 删除。表结构只由各服务自己的 `src/main/resources/db/migration` 管理，新库保持空库，服务首次启动时由 Flyway 建表；`scripts/migration_inventory.py` 按迁移目录汇总表清单（只读文件），`verify_configuration.py` 核对每个实体的表都由迁移建出、迁移不预置人员账号。`ai-agent`、gateway 不使用业务 JDBC 数据库。RAG 正文和向量继续由 Qdrant 保存，可重建图谱继续由 Neo4j 保存；不恢复旧关系库 RAG / 图谱表。历史 MySQL 建表 SQL 已随 Flyway 改造删除（Git 历史可查）。
 
-NAS 独立 Conductor OSS 的 PostgreSQL、隔离锁 Redis、UI/API 认证、安全观测和真实合成工作流验收，见 [Conductor 运维说明](../../docs/conductor-operations.md)。HTTP、404 重试、Cron、WAIT 恢复与日志链路对账已分别验证；旧 XXL-JOB 服务退役，原 MySQL 调度数据完整保留。完整私有 Compose 不进入本目录。
+NAS 独立 Conductor OSS 的 PostgreSQL、隔离锁 Redis、UI/API 认证、安全观测和真实合成工作流验收，见 [Conductor 运维说明](../docs/conductor-operations.md)。HTTP、404 重试、Cron、WAIT 恢复与日志链路对账已分别验证；旧 XXL-JOB 服务退役，原 MySQL 调度数据完整保留。完整私有 Compose 不进入本目录。
 
 迁移已有 MySQL 数据前，停止个人业务写入，确认所有 `undo_log` 为空；新库由 NAS 管理流程建好数据库与独立角色后保持空库，不提前启动应用。受控迁移工具先只读生成计划，执行时核对计划摘要、逐表行数与指纹、数据类型和自增序列；全部通过后才发布 PostgreSQL 连接配置并启动应用。原 MySQL 数据继续保留用于核对和回退，不因迁移成功自动删除。运行态切换状态以本轮实际验收回执为准，不能仅凭本文件判断已经切换。
 
@@ -40,7 +40,7 @@ user 的 `V1__baseline.sql` 种子段只建立通用租户、管理员角色及�
 
 ## 消息队列
 
-个人服务的消息队列是 NAS 上的 RocketMQ 5.5，用法与规则见 [消息队列规范](../../docs/ai-coding/MQ_SPEC.md)。RabbitMQ 已于 2026-11-20 退役（数据与定义备份在 NAS 编排目录的 `backups/` 下）。
+个人服务的消息队列是 NAS 上的 RocketMQ 5.5，用法与规则见 [消息队列规范](../docs/ai-coding/MQ_SPEC.md)。RabbitMQ 已于 2026-11-20 退役（数据与定义备份在 NAS 编排目录的 `backups/` 下）。
 
 - 容器：`orb-rocketmq-namesrv`（9876）、`orb-rocketmq-broker`（10911，单 broker、异步刷盘、文件保留 48 小时）、`orb-rocketmq-dashboard`（宿主 18082，须登录）；`orb-rocketmq-prepare` 与 `orb-rocketmq-init` 是一次性任务，分别准备数据卷与写入主题、账号和授权，可重复执行。镜像按摘要固定。
 - broker 开 ACL 2.0 认证与授权、关自动建主题、开属性过滤（SQL92 订阅要用）。新主题与账号写进初始化任务后重跑它，不在 dashboard 上手工建。
@@ -62,21 +62,23 @@ AI 上传策略、完成登记和展示下载都调用统一门面；小程序�
 ```bash
 python3 ops/scripts/verify_configuration.py
 python3 -m unittest discover -s ops/tests -v
-python3 ops/scripts/render_nacos.py
-python3 ops/scripts/sync_nacos.py
+python3 ops/scripts/render_nacos.py --env github-dev
+python3 ops/scripts/sync_nacos.py --env github-dev
 ```
+
+渲染、发布与目录维护脚本都用 `--env <环境名>` 选环境：只读时不给按 `github-dev`，带 `--publish`、`--apply` 这类会改远端的开关时必须显式给。私有输入文件里的 `GITHUB_NACOS_NAMESPACE` 与 `--env` 不一致、或还留着 `GITHUB_NACOS_DEV_*` 旧键，脚本直接报错。
 
 配置检查需要同级 Java 服务与 `admin-web`，会检查 27 个 profile、dataId 覆盖、实体表清单，以及前端 service 前缀、网关路由优先级、StripPrefix 与后端 Controller 根路径。它不是完整 API 方法/参数校验，也不能替代在线验证。路由反例测试不需要同级仓库，已接入 CI。
 
 `render_nacos.py` 只替换 YAML 标量中的 `GITHUB_*` 占位符，保留注释、分组与 Spring `${custom.*}` 引用，并与原语义渲染结果比较；凭据通过字符串序列化转义，不能拼成额外字段。渲染成功只证明本地产物已生成，发布前仍需读回当前 Nacos 配置。加 `--remote <远端原文目录> --keep-remote <dataId>` 时，该 dataId 只取模板的注释、键序与结构，值取远端（`ai-agent-spring.yaml`、`rag-spring.yaml` 必须这样发布，见 [Nacos 配置目录](nacos/README.md)）；远端多出的键须用 `--drop <dataId>:<键路径>` 声明才会删除。输出目录含非当前模板的文件时直接报错。
 
-`sync_nacos.py` 默认只读，使用仓库现有 Gradle 依赖中的官方 Nacos SDK，逐 dataId 读回核对，日志只在私有目录。目录结构和说明使用 `nacos/catalog.json`，合并/删除清单见 `nacos/retired-dataids.json`。渲染时使用新的空私有输出目录，避免已退役的旧文件残留被当作候选重复发布；发布前比对输出文件集合与 catalog。新建配置需显式 `--publish`；更新已有配置还需 `--previous <已复核的旧配置目录>`，程序比对旧内容并通过 CAS 发布，遇到漂移拒绝覆盖。真实配置只发到固定的 `github-dev/DEFAULT_GROUP`，不写 Nacos 数据库。
+`sync_nacos.py` 默认只读，使用仓库现有 Gradle 依赖中的官方 Nacos SDK，逐 dataId 读回核对，日志只在私有目录。目录结构和说明使用 `nacos/catalog.json`，合并/删除清单见 `nacos/retired-dataids.json`。渲染时使用新的空私有输出目录，避免已退役的旧文件残留被当作候选重复发布；发布前比对输出文件集合与 catalog。新建配置需显式 `--publish`；更新已有配置还需 `--previous <已复核的旧配置目录>`，程序比对旧内容并通过 CAS 发布，遇到漂移拒绝覆盖。真实配置只发到 `--env` 所选环境的命名空间、渲染目录名对应的分组，发布前按每份渲染结果的文件头再核对一遍环境与分组；不写 Nacos 数据库。
 
 ## 本地启动
 
-本机 IDEA、`bootRun` 和直接执行 `java -jar` 的工作目录统一为对应服务仓库根。默认 profile 为 `dev`，Spring Boot 自动读取私有 `config/application-dev.yml`，也接受 `.yaml`。五个引导键是 `GITHUB_NACOS_DEV_SERVER_ADDR`、`GITHUB_NACOS_DEV_NAMESPACE`（`github-dev`）、`GITHUB_NACOS_GROUP`（`DEFAULT_GROUP`）、`GITHUB_NACOS_USERNAME` 和 `GITHUB_NACOS_PASSWORD`。直接启动时 OS 环境变量优先。显式启用 `test` 或 `prod` 时，Spring 不读取 `dev` 文件，连接仍由对应 profile 的个人 Nacos 变量决定；地址不带默认值，两个地址变量都没提供时启动失败。变量设成空串不算没提供：不报错、也不再读下一个变量，Nacos 客户端回落到 127.0.0.1:8848，所以私有文件与环境里不要留空的地址键。
+本机 IDEA、`bootRun` 和直接执行 `java -jar` 的工作目录统一为对应服务仓库根。默认 profile 为 `dev`，Spring Boot 自动读取私有 `config/application-dev.yml`，也接受 `.yaml`。五个引导键是 `GITHUB_NACOS_SERVER_ADDR`、`GITHUB_NACOS_NAMESPACE`（环境名，开发环境是 `github-dev`）、`GITHUB_NACOS_GROUP`（`DEFAULT_GROUP`）、`GITHUB_NACOS_USERNAME` 和 `GITHUB_NACOS_PASSWORD`。直接启动时 OS 环境变量优先。显式启用 `test` 或 `prod` 时，Spring 不读取 `dev` 文件，这五个键由进程环境给出；地址与命名空间都不带默认值，没提供时服务起不来，不会连到写在仓库里的地址或别的环境。变量设成空串不算没提供：不报错，Nacos 客户端把空地址回落到 127.0.0.1:8848、把空命名空间当成 public，所以私有文件与环境里不要留空的键。
 
-旧 `config/application-dev.properties` 仍可用。同目录两种格式并存时，同名属性以 properties 为准。迁移后将旧文件移到 Spring 配置搜索路径之外保留。个人工作区观测入口在仅保留 YAML 时，从 YAML 读取 Nacos 地址、group、账号和密码，并继续固定 `dev`、`github-dev` 和既有观测参数。服务器托管 Jar 继续从目标服务器的私有 env 读取 Nacos 配置。
+旧 `config/application-dev.properties` 仍可用。同目录两种格式并存时，同名属性以 properties 为准。迁移后将旧文件移到 Spring 配置搜索路径之外保留。个人工作区观测入口在仅保留 YAML 时，从 YAML 读取 Nacos 地址、命名空间、group、账号和密码，profile 固定 `dev`，观测参数照旧。服务器、容器与 Kubernetes 上不用这些本机文件，五个键由进程环境变量给。
 
 本机 Nacos 控制台端口是 `18080`，应用端 `server-addr` 使用 `8848`，gRPC 使用 `9848`。命名空间显示名和真实 ID 均为 `github-dev`。控制台 URL 与 SDK 地址分别配置，不能把控制台地址直接填进应用。
 
@@ -91,7 +93,7 @@ python3 ops/scripts/start_service.py user --dry-run
 python3 ops/scripts/start_service.py user
 ```
 
-启动器只解析私有环境文件中的 `GITHUB_*`，不执行 shell 内容，固定 `APP_ENV=dev` 与 `github-dev`。其它服务名为 `gateway`、`message`、`report`、`ai`、`ai-agent`、`ai-memory`、`rag`、`mcp`。网关端口 `7100`；管理端前端沿用 `http://localhost:7100`。允许浏览器 Origin 明确列在 `gateway.cors.allowed-origins`，默认仅本机 `8000` 开发前端；需要其它地址时显式更新，不放开 `*`。
+启动器只解析私有输入文件中的 `GITHUB_*`，不执行 shell 内容；环境用 `--env` 选（不给按 `github-dev`），profile 用 `--profile` 选（不给按 `dev`），并把 `APP_ENV` 与 `GITHUB_NACOS_NAMESPACE` 交给服务进程。其它服务名为 `gateway`、`message`、`report`、`ai`、`ai-agent`、`ai-memory`、`rag`、`mcp`。网关端口 `7100`；管理端前端沿用 `http://localhost:7100`。允许浏览器 Origin 明确列在 `gateway.cors.allowed-origins`，默认仅本机 `8000` 开发前端；需要其它地址时显式更新，不放开 `*`。
 
 ## 2026-11-04 首次迁移历史快照
 

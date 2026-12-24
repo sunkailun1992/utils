@@ -2,13 +2,23 @@
 
 个人项目与美联公司开发环境分别维护。代码只用 main（正式主干）和短功能分支，不再建 test、preprod 长期分支（见 `BRANCHING_SPEC.md`）；Git 阶段不自动切换 Spring profile 或 Nacos namespace，也不代表环境已部署。
 
-| profile | 默认 namespace | Nacos 地址变量 |
-|---|---|---|
-| dev | github-dev | GITHUB_NACOS_DEV_SERVER_ADDR → GITHUB_NACOS_SERVER_ADDR（不带默认地址，两者都缺时启动失败） |
-| test | github-dev | 同 dev |
-| prod | github-dev | 同 dev |
+环境与 profile 是两回事（2.6.0 起）。环境名（例如 `github-dev`）决定连哪一套资源：Nacos 命名空间、信任域、Keycloak 域、库名与消息队列名的前缀都由它派生，见 [GitHub 独立开发环境](../../ops/README.md)。profile（`APP_ENV`，缺省 `dev`）只决定加载哪个 `application-<profile>.yml`。三个 profile 的连接写法相同：
 
-按用户当前决定，三个 profile 均连接个人 `github-dev`，统一接受 `GITHUB_NACOS_DEV_NAMESPACE` 显式覆盖，不再接受旧 `NACOS_NAMESPACE` 回退。`test`、`prod` profile 名称不代表已经建立或部署对应环境；不得指向公司 dev 临时替代。未来建立独立环境时，需同时调整 profile、契约测试与本规范。
+| 配置键 | 取值 | 说明 |
+|---|---|---|
+| `custom.nacos-ip` | `${GITHUB_NACOS_SERVER_ADDR}` | 不带默认地址，缺了启动失败 |
+| `custom.namespace` | `${GITHUB_NACOS_NAMESPACE}` | 命名空间 ID，也就是环境名；不带默认值，缺了连不进任何环境、启动失败 |
+| `custom.nacos-username`、`custom.nacos-password` | `${GITHUB_NACOS_USERNAME}`、`${GITHUB_NACOS_PASSWORD}` | 不带默认值 |
+
+仓库、镜像与部署清单里都不写地址和环境名。连哪个 Nacos、哪个环境，只看进程拿到的五个变量：`GITHUB_NACOS_SERVER_ADDR`、`GITHUB_NACOS_NAMESPACE`、`GITHUB_NACOS_GROUP`、`GITHUB_NACOS_USERNAME`、`GITHUB_NACOS_PASSWORD`；其余中间件的地址都在该环境的 Nacos 里。变量由部署方给，哪种部署用的都是同一份制品：
+
+| 部署方式 | 五个变量由谁给 |
+|---|---|
+| 本机 IDEA、`bootRun`、`java -jar` | 服务仓库根目录下被 Git 忽略的 `config/application-dev.yml`（只在 `dev` profile 读），或进程环境变量 |
+| 服务器、容器（systemd、`docker run`、Compose） | 进程环境变量；环境文件由部署流水线或运维放到目标机，不进镜像 |
+| Kubernetes | chart 的 values 与集群里已有的 Secret，经 `env`、`envFrom` 成为进程环境变量 |
+
+地址写主机名、服务名还是 IP，由那一次部署自己定，换一台机器或换一个机房不用改代码、不用重新打包。`GITHUB_NACOS_DEV_SERVER_ADDR`、`GITHUB_NACOS_DEV_NAMESPACE` 从 2.6.0 起不再读、不留别名，更早的 `NACOS_NAMESPACE` 同样不读。`test`、`prod` profile 名称不代表已经建立或部署对应环境；不得指向公司 dev 临时替代。新建一个环境照 `ops/README.md` 置备，不用改服务仓库。
 
 application.yml 仅保留端口、服务名、默认 APP_ENV=dev 与 GITHUB_NACOS_GROUP。application-*.yml 同时声明连接地址、namespace、config/discovery 绑定和本 profile 的 spring.config.import。真实中间件、业务开关和密钥仍在对应 Nacos；不将业务配置搬回本地 profile。
 
@@ -16,13 +26,24 @@ config 与 discovery 共用 custom.nacos-ip/custom.namespace。Dubbo、Nacos AI 
 
 个人环境的可提交模板、私有渲染、CAS 发布、数据库与统一 X File Storage 入口见 [GitHub 独立开发环境](../../ops/README.md)。本机 dev 引导首选各服务仓库根目录的私有 `config/application-dev.yml`（也可用 `.yaml`）。写入前先在服务仓库设置 Git 忽略规则，确认路径已忽略且未跟踪，再保存为当前用户持有的 `0600` 普通文件。`~/.config/kellen-github/` 下的私有输入同样不进 Git。前端通过 `http://localhost:7100` 访问后端。
 
-本机直接启动时，Spring Boot 从私有引导文件读取 `GITHUB_NACOS_DEV_SERVER_ADDR`、`GITHUB_NACOS_DEV_NAMESPACE`、`GITHUB_NACOS_GROUP`、`GITHUB_NACOS_USERNAME`、`GITHUB_NACOS_PASSWORD`。IDEA、`bootRun` 或本机直接执行 `java -jar` 时，工作目录使用对应服务仓库根。旧 `config/application-dev.properties` 仍可用。同目录两种格式并存时，同名属性以 properties 为准。迁移后将旧文件备份到 Spring 配置搜索路径之外。直接启动时 OS 环境变量可覆盖私有文件。使用个人工作区观测入口且仅保留 YAML 时，Nacos 地址、group、账号和密码从 YAML 读取，启动器继续固定 `dev` 和 `github-dev`。服务器托管 Jar 继续读取目标服务器的私有 env。
+本机直接启动时，Spring Boot 从私有引导文件读取 `GITHUB_NACOS_SERVER_ADDR`、`GITHUB_NACOS_NAMESPACE`、`GITHUB_NACOS_GROUP`、`GITHUB_NACOS_USERNAME`、`GITHUB_NACOS_PASSWORD`。IDEA、`bootRun` 或本机直接执行 `java -jar` 时，工作目录使用对应服务仓库根。旧 `config/application-dev.properties` 仍可用。同目录两种格式并存时，同名属性以 properties 为准。迁移后将旧文件备份到 Spring 配置搜索路径之外。直接启动时 OS 环境变量可覆盖私有文件。使用个人工作区观测入口且仅保留 YAML 时，Nacos 地址、命名空间、group、账号和密码从 YAML 读取，启动器固定 `dev` profile。服务器托管 Jar 继续读取目标服务器的私有 env。
 
-显式启用 `test` 或 `prod` 时，Spring 不读取 `dev` 引导文件，连接仍沿用各 profile 中的个人 Nacos 变量（namespace 缺省 `github-dev`）。地址不带默认值：两个地址变量都没提供时启动失败，不会连到 localhost 或任何写在仓库里的地址。变量设成空串不算没提供：不报错、也不再读下一个变量，Nacos 客户端回落到 127.0.0.1:8848，所以私有文件与环境里不要留空的地址键。
+显式启用 `test` 或 `prod` 时，Spring 不读取 `dev` 引导文件，这五个变量要由进程环境或对应 profile 的私有文件给出。地址与命名空间都不带默认值，没提供时不会连到 localhost、写在仓库里的地址或别的环境：Nacos 连接属性拿到的是没解析的占位符，地址缺了解析即失败，命名空间缺了取配置被拒绝（应用账号只对自己那个命名空间有权限），服务都起不来。变量设成空串不算没提供：不报错，Nacos 客户端把空地址回落到 127.0.0.1:8848、把空命名空间当成 public，所以私有文件与环境里不要留空的键。
 
-当前个人 Nacos 的控制台使用 18080，Spring Cloud/SDK server-addr 使用 8848，客户端 gRPC 使用 9848；控制台 URL 不能直接作为 server-addr。命名空间 ID 为 github-dev，与显示名一致。真实地址及账号密码只填入上述本机私有文件。
+当前个人 Nacos 的控制台使用 18080，Spring Cloud/SDK server-addr 使用 8848，客户端 gRPC 使用 9848；控制台 URL 不能直接作为 server-addr。命名空间 ID 与环境名相同（开发环境是 github-dev），与显示名一致。真实地址及账号密码只放在部署方的私有输入里（本机私有文件、目标机的环境文件或集群 Secret），不进仓库。
 
-只读校验：在 utils 运行 python3 ops/scripts/verify_configuration.py。发布前读回旧配置，已有内容更新必须 CAS；发布后逐项读回，不能以命令成功代替运行验收。
+只读校验：在 utils 运行 python3 ops/scripts/verify_configuration.py。渲染、发布与维护脚本用 `--env <环境名>` 选环境，写操作必须显式给出；私有环境文件要自己写明 `GITHUB_NACOS_NAMESPACE` 并与 `--env` 一致。发布前读回旧配置，已有内容更新必须 CAS；发布后逐项读回，不能以命令成功代替运行验收。
+
+## Kubernetes 上的开关（2.6.0 起）
+
+下面两组只在部署到 Kubernetes 的环境里设，开发环境不设、行为不变。说明见 [认证规范](AUTH_SPEC.md)「服务身份」「内部 HTTP mTLS」。
+
+| 键 | 在哪 | 没配时 | 改后 |
+|---|---|---|---|
+| `fleet.security.http.anonymous-probes`（没有证书的存活、就绪探针是否放行） | `FLEET_SECURITY/fleet-security-policy.yaml`，模板值 `${GITHUB_FLEET_HTTP_ANONYMOUS_PROBES:false}` | false | 不用重启 |
+| `fleet.security.identity.openbao.bootstrap`、`kubernetes.token-file`、`kubernetes.mount`、`kubernetes.role` | 进程环境变量（部署清单） | `approle`；令牌文件无缺省 | 重启 |
+| `fleet.security.identity.bundle.file`（信任包放在私有目录之外） | 同上 | 私有目录里的 `bundle.pem` | 重启 |
+| `fleet.security.identity.openbao.namespace`（共用 OpenBao 实例时的命名空间） | 同上 | 不带命名空间头 | 重启 |
 
 ## 服务间熔断与超时（2.5.0 起）
 
