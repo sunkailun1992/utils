@@ -16,6 +16,12 @@ logging:
     org.springframework.ai.chat.model.MessageAggregator: "OFF"
     # 禁止观察处理器重复输出模型正文/原始异常，失败由安全结果指标表达。
     org.springframework.ai.model.observation.ErrorLoggingObservationHandler: "OFF"
+    # 网关的 FailClosedRedisRateLimiter 沿用官方 RedisRateLimiter 的日志器（名字取子类）：限流用的 Redis 出错时，
+    # 官方每个请求记一条带整段堆栈和 Redis 地址的 ERROR。"OFF" 关掉这个日志器的全部输出（两处 ERROR、一处 DEBUG）。
+    # 关掉后还看得到：GatewayErrorHandler 的 WARN（只有“限流用的 Redis 不可用”和路由，没有异常类型）、
+    # 计数 fleet_gateway_redis_unavailable_total 与告警。要看具体异常，改成 INFO 再发布，热刷新生效；
+    # 只删掉这一行要等 gateway 重启才恢复。只对 gateway 起作用。只关这一个类，不写成包名；类改名或换包时同步改。
+    com.kellen.config.resilience.FailClosedRedisRateLimiter: "OFF"
   # Boot 4 结构化日志：落盘文件由运行环境的 LOGGING_FILE_NAME 与 LOGGING_STRUCTURED_FORMAT_FILE=ecs 开启 ECS JSON，供本机 Collector 采集；
   # 控制台不设结构化格式，按 Spring Boot 默认文本输出（含异常堆栈），只在本机查看、不被采集。
   structured:
