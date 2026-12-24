@@ -152,12 +152,17 @@ public class RenewingWorkloadIdentitySource implements WorkloadIdentitySource, A
     private WorkloadIdentity bootstrapAtStart(InvalidWorkloadIdentityException.Reason reason) {
         try {
             WorkloadIdentity identity = obtain(true, null);
-            log.info("服务身份 {} 已用 AppRole 取得证书（启动时{}），到期 {}", expected, describe(reason), identity.notAfter());
+            log.info("服务身份 {} 已用 {} 取得证书（启动时{}），到期 {}", expected, bootstrapName(), describe(reason), identity.notAfter());
             return identity;
         } catch (RuntimeException e) {
             throw new InvalidWorkloadIdentityException(reason,
-                    "服务身份 " + expected + " 启动时" + describe(reason) + "，用 AppRole 取证失败：" + e.getMessage(), e);
+                    "服务身份 " + expected + " 启动时" + describe(reason) + "，用 " + bootstrapName() + " 取证失败：" + e.getMessage(), e);
         }
+    }
+
+    /** 不凭证书取证时用的是哪种登录，写日志用：签发方客户端说是 kubernetes 就是 Pod 的服务账号令牌，否则是 AppRole。 */
+    private String bootstrapName() {
+        return "kubernetes".equals(authority.bootstrapMethod()) ? "Kubernetes 服务账号令牌" : "AppRole";
     }
 
     private static String describe(InvalidWorkloadIdentityException.Reason reason) {
@@ -177,7 +182,7 @@ public class RenewingWorkloadIdentitySource implements WorkloadIdentitySource, A
         boolean expired = !clock.instant().isBefore(old.notAfter());
         try {
             WorkloadIdentity renewed = obtain(expired, old);
-            log.info("服务身份 {} 已续期（{}），新证书到期 {}", expected, expired ? "证书已过期，用 AppRole" : "证书认证",
+            log.info("服务身份 {} 已续期（{}），新证书到期 {}", expected, expired ? "证书已过期，用 " + bootstrapName() : "证书认证",
                     renewed.notAfter());
             notifyListeners(renewed);
         } catch (Throwable e) {
@@ -201,11 +206,11 @@ public class RenewingWorkloadIdentitySource implements WorkloadIdentitySource, A
     }
 
     /** 本机生成新密钥换证，校验后原子写盘并设为当前身份；失败时当前身份不变。 */
-    private WorkloadIdentity obtain(boolean useAppRole, WorkloadIdentity old) {
-        String method = useAppRole ? "approle" : "cert";
+    private WorkloadIdentity obtain(boolean withoutCertificate, WorkloadIdentity old) {
+        String method = withoutCertificate ? authority.bootstrapMethod() : "cert";
         try {
             KeyPair next = CertificateSigningRequests.newKeyPair();
-            WorkloadIdentity issued = useAppRole ? authority.bootstrap(next) : authority.renew(old, next);
+            WorkloadIdentity issued = withoutCertificate ? authority.bootstrap(next) : authority.renew(old, next);
             validator.validate(issued, expected, clock.instant());
             store.store(issued);
             accept(issued);

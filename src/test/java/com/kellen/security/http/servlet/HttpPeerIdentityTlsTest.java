@@ -189,6 +189,56 @@ class HttpPeerIdentityTlsTest {
                 .isEqualTo(403);
     }
 
+    /**
+     * Kubernetes 的 kubelet 探针不带客户端证书：策略开了 anonymous-probes 时只放行 GET 的存活与就绪两个路径，记 anonymous_probe；
+     * 其余没有证书的请求照旧 403。
+     */
+    @Test
+    void strictLetsAnonymousProbesThroughWhenThePolicyTurnsThemOn() throws Exception {
+        start("strict", "fleet.security.http.anonymous-probes=true", "management.endpoint.health.probes.enabled=true");
+
+        assertThat(get(noClientCert(), "/actuator/health/liveness").status()).isEqualTo(200);
+        assertThat(get(noClientCert(), "/actuator/health/readiness").status()).isEqualTo(200);
+        assertThat(decisions("allowed", "anonymous_probe")).isEqualTo(2.0);
+        assertThat(get(noClientCert(), "/actuator/health").status()).as("不是探针路径").isEqualTo(403);
+        assertThat(get(noClientCert(), "/actuator/env", "actuatorReq", ACTUATOR_TOKEN).status()).isEqualTo(403);
+        assertThat(get(noClientCert(), "/api/probe", bearer()).status()).isEqualTo(403);
+        assertThat(decisions("rejected", "no_identity")).isEqualTo(3.0);
+    }
+
+    @Test
+    void strictRejectsAnonymousProbesByDefault() throws Exception {
+        start("strict", "management.endpoint.health.probes.enabled=true");
+
+        assertThat(get(noClientCert(), "/actuator/health/liveness").status()).isEqualTo(403);
+        assertThat(get(noClientCert(), "/actuator/health/readiness").status()).isEqualTo(403);
+        assertThat(get(clientCert("prometheus"), "/actuator/health/liveness").status()).as("探针端点本身开着，拦下的是没有证书").isEqualTo(200);
+        assertThat(decisions("allowed", "anonymous_probe")).isZero();
+    }
+
+    /** 出示了证书就按调用方身份核对，不因为路径是探针而放宽：不在管理路由名单里的调用方照旧 403。 */
+    @Test
+    void aCallerWithACertificateIsStillCheckedOnTheProbePaths() throws Exception {
+        start("strict", "fleet.security.http.anonymous-probes=true", "management.endpoint.health.probes.enabled=true");
+
+        assertThat(get(clientCert("gateway"), "/actuator/health/liveness").status()).isEqualTo(403);
+        assertThat(get(clientCert("prometheus"), "/actuator/health/liveness").status()).isEqualTo(200);
+        assertThat(decisions("allowed", "anonymous_probe")).isZero();
+    }
+
+    /** gateway、ai-agent 的管理端口是独立的：探针打在那个端口上，同样只放行两个探针路径。 */
+    @Test
+    void anonymousProbesAlsoWorkOnASeparateManagementPort() throws Exception {
+        int managementPort = freePort();
+        start("strict", "management.server.port=" + managementPort, "fleet.security.http.anonymous-probes=true",
+                "management.endpoint.health.probes.enabled=true");
+        String management = "https://" + HOST + ":" + managementPort;
+
+        assertThat(get(noClientCert(), URI.create(management + "/actuator/health/readiness")).status()).isEqualTo(200);
+        assertThat(get(noClientCert(), URI.create(management + "/actuator/health")).status()).isEqualTo(403);
+        assertThat(get(noClientCert(), URI.create(management + "/not-an-endpoint")).status()).isEqualTo(403);
+    }
+
     @Test
     void callerIdentityIsAvailableToTheApplication() throws Exception {
         start("strict");
@@ -346,10 +396,13 @@ class HttpPeerIdentityTlsTest {
         }
     }
 
+    /**
+     * 本用例里某个结果与原因的判定次数，各条路由合计。不能只取第一个计数器：全局注册表里别的用例建过的计数器（同一结果与原因、
+     * 另一条路由）也会挂到本用例的注册表上，计数是 0，取到它就读成了没发生。
+     */
     private double decisions(String result, String reason) {
-        Counter counter = registry.find("fleet.http.identity.decisions").tags("side", "server", "result", result, "reason", reason)
-                .counter();
-        return counter == null ? 0 : counter.count();
+        return registry.find("fleet.http.identity.decisions").tags("side", "server", "result", result, "reason", reason)
+                .counters().stream().mapToDouble(Counter::count).sum();
     }
 
     private record Response(int status, String body, Optional<SSLSession> session) {

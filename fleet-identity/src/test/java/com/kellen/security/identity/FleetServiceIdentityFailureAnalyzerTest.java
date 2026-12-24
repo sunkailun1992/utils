@@ -32,6 +32,26 @@ class FleetServiceIdentityFailureAnalyzerTest {
         assertThat(analysis.getAction()).contains("approle.json").contains("登记");
     }
 
+    /** Kubernetes 里没有 approle.json，凭据是 Pod 挂进来的投射令牌：做法要说到它由哪一项配置指向。 */
+    @Test
+    void missingBootstrapCredentialAlsoCoversTheKubernetesToken() {
+        FailureAnalysis analysis = analyzer.analyze(new InvalidWorkloadIdentityException(
+                InvalidWorkloadIdentityException.Reason.MISSING, "没有证书",
+                new CertificateAuthorityException(CertificateAuthorityException.Reason.NO_BOOTSTRAP_CREDENTIAL, "读不到 Kubernetes 服务账号令牌")));
+
+        assertThat(analysis.getAction()).contains("Kubernetes").contains("token-file");
+    }
+
+    /** 登录被拒时两种取证方式的原因不同：AppRole 是 secret_id 失效，Kubernetes 是 OpenBao 里的角色没绑这个服务账号。 */
+    @Test
+    void deniedLoginCoversBothBootstrapMethods() {
+        FailureAnalysis analysis = analyzer.analyze(new InvalidWorkloadIdentityException(
+                InvalidWorkloadIdentityException.Reason.MISSING, "没有证书",
+                new CertificateAuthorityException(CertificateAuthorityException.Reason.LOGIN_DENIED, "OpenBao 拒绝登录")));
+
+        assertThat(analysis.getAction()).contains("secret_id").contains("服务账号");
+    }
+
     @Test
     void expiredWithUnreachableAuthorityPointsAtOpenBao() {
         FailureAnalysis analysis = analyzer.analyze(new InvalidWorkloadIdentityException(

@@ -28,14 +28,18 @@ import java.util.Set;
  *     ai-agent-api: {service: ai-agent, paths: ["/api/agents/**"], callers: [gateway, ai, dev-tools]}
  * </pre>
  *
+ * <p>另有一项 {@code anonymous-probes}（缺省 false）：为 true 时，没有客户端证书的 GET 存活与就绪探针放行，其余照旧。
+ * 只给 Kubernetes 用——kubelet 的探针不带客户端证书。</p>
+ *
  * @param mode              当前配置里的模式（生效模式另按启动模式算）
  * @param trustDomain       信任域（共用的 {@code fleet.security.trust-domain}）
  * @param managementCallers 管理路由允许的调用方
  * @param defaultCallers    默认路由允许的调用方
  * @param routes            具名路由，按配置顺序
+ * @param anonymousProbes   没有客户端证书的存活与就绪探针是否放行
  */
 public record HttpSecurityPolicy(SecurityMode mode, String trustDomain, Set<String> managementCallers,
-                                 Set<String> defaultCallers, List<HttpRoute> routes) {
+                                 Set<String> defaultCallers, List<HttpRoute> routes, boolean anonymousProbes) {
 
     /** 配置前缀。 */
     public static final String PREFIX = "fleet.security.http";
@@ -53,6 +57,20 @@ public record HttpSecurityPolicy(SecurityMode mode, String trustDomain, Set<Stri
         managementCallers = copy(managementCallers);
         defaultCallers = copy(defaultCallers);
         routes = routes == null ? List.of() : Collections.unmodifiableList(new ArrayList<>(routes));
+    }
+
+    /**
+     * 不放行匿名探针的策略。
+     *
+     * @param mode              当前配置里的模式
+     * @param trustDomain       信任域
+     * @param managementCallers 管理路由允许的调用方
+     * @param defaultCallers    默认路由允许的调用方
+     * @param routes            具名路由，按配置顺序
+     */
+    public HttpSecurityPolicy(SecurityMode mode, String trustDomain, Set<String> managementCallers,
+                              Set<String> defaultCallers, List<HttpRoute> routes) {
+        this(mode, trustDomain, managementCallers, defaultCallers, routes, false);
     }
 
     /**
@@ -82,7 +100,9 @@ public record HttpSecurityPolicy(SecurityMode mode, String trustDomain, Set<Stri
         List<HttpRoute> routes = new ArrayList<>();
         configured.forEach((name, route) -> routes.add(new HttpRoute(name, route.service(), route.paths(),
                 route.callers() == null ? null : new LinkedHashSet<>(route.callers()))));
-        return new HttpSecurityPolicy(mode, trustDomain, management, defaults, routes);
+        // 不是布尔值（例如写成一段文字）时绑定抛异常：启动时按策略不合法处理，运行中的推送按无效处理、继续用上一份
+        boolean anonymousProbes = binder.bind(PREFIX + ".anonymous-probes", Boolean.class).orElse(false);
+        return new HttpSecurityPolicy(mode, trustDomain, management, defaults, routes, anonymousProbes);
     }
 
     /**

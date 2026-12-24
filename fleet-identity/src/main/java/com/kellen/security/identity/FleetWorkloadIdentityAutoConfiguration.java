@@ -101,10 +101,20 @@ public class FleetWorkloadIdentityAutoConfiguration {
             if (!"https".equalsIgnoreCase(openBao.getUri().getScheme())) {
                 throw new IllegalStateException("fleet.security.identity.openbao.uri 必须是 https：" + openBao.getUri());
             }
+            boolean kubernetes = openBao.getBootstrap() == IdentityProperties.Bootstrap.KUBERNETES;
+            if (kubernetes && openBao.getKubernetes().getTokenFile() == null) {
+                throw missing("fleet.security.identity.openbao.kubernetes.token-file");
+            }
 
-            IdentityFileStore store = new IdentityFileStore(identity.getDirectory(), trustDomain, serviceName);
+            IdentityFileStore store = new IdentityFileStore(identity.getDirectory(), trustDomain, serviceName,
+                    identity.getBundle().getFile());
             WorkloadIdentityValidator validator = new WorkloadIdentityValidator();
             validator.validateBundle(store.loadBundle(), bundleSha256);
+            if (kubernetes) {
+                // Kubernetes 里私有目录是每个 Pod 新建的内存盘，两层目录由服务自己建。AppRole 取证不建：目录与凭据由登记步骤放好，
+                // 路径写错要报缺文件，不能悄悄建一个空的出来。
+                store.createPrivateDirectories();
+            }
             validator.validatePermissions(store);
 
             SpiffeId self = SpiffeId.forService(trustDomain, serviceName);

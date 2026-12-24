@@ -69,6 +69,38 @@ class HttpAccessPolicyTest {
                 .isEqualTo(FOREIGN_TRUST_DOMAIN);
     }
 
+    /** 缺省不放行没有证书的探针：本机与测试环境的调用方都有证书，开关只给 Kubernetes 的 kubelet 探针用。 */
+    @Test
+    void anonymousProbesAreOffUnlessThePolicyTurnsThemOn() {
+        assertThat(HttpSecurityPolicy.bind(policyEnvironment("strict")).anonymousProbes()).isFalse();
+        assertThat(HttpSecurityPolicy.off().anonymousProbes()).isFalse();
+        assertThat(policy.anonymousProbe("GET", "/actuator/health/liveness")).isFalse();
+        assertThat(policy.anonymousProbe("GET", "/actuator/health/readiness")).isFalse();
+    }
+
+    /** 开了以后也只认 GET 加两个路径本身：多一段、带参数、别的方法、别的端点都不算探针，照旧按调用方身份核对。 */
+    @Test
+    void anAnonymousProbeIsOnlyAGetOfTheLivenessOrReadinessPath() {
+        HttpAccessPolicy open = new HttpAccessPolicy(new HttpSecurityPolicySource(HttpSecurityPolicy.bind(
+                policyEnvironment("strict").withProperty("fleet.security.http.anonymous-probes", "true")), SecurityMode.STRICT));
+
+        assertThat(open.anonymousProbe("GET", "/actuator/health/liveness")).isTrue();
+        assertThat(open.anonymousProbe("GET", "/actuator/health/readiness")).isTrue();
+        assertThat(open.anonymousProbe("POST", "/actuator/health/liveness")).isFalse();
+        assertThat(open.anonymousProbe("HEAD", "/actuator/health/readiness")).isFalse();
+        assertThat(open.anonymousProbe("get", "/actuator/health/liveness")).isFalse();
+        assertThat(open.anonymousProbe("GET", "/actuator/health")).isFalse();
+        assertThat(open.anonymousProbe("GET", "/actuator/health/")).isFalse();
+        assertThat(open.anonymousProbe("GET", "/actuator/health/liveness/")).isFalse();
+        assertThat(open.anonymousProbe("GET", "/actuator/health/liveness/extra")).isFalse();
+        assertThat(open.anonymousProbe("GET", "/actuator/health/liveness;x=1")).isFalse();
+        assertThat(open.anonymousProbe("GET", "/actuator/health/%6civeness")).isFalse();
+        assertThat(open.anonymousProbe("GET", "/actuator/prometheus")).isFalse();
+        assertThat(open.anonymousProbe("GET", "/api/users/1")).isFalse();
+        assertThat(open.anonymousProbe(null, "/actuator/health/liveness")).isFalse();
+        assertThat(open.anonymousProbe("GET", null)).isFalse();
+    }
+
     @Test
     void effectiveModeFollowsTheHttpStartupMode() {
         assertThat(policy.effectiveMode()).as("没记启动模式按 off").isEqualTo(SecurityMode.OFF);

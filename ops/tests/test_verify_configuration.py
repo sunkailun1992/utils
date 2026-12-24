@@ -10,7 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import verify_configuration as configuration
-from render_nacos import yaml_json
+from render_nacos import render_document, yaml_json
 from fleet_environment import read_template
 
 TEMPLATE = configuration.NACOS / "FLEET_SECURITY" / "fleet-security-policy.yaml"
@@ -111,6 +111,46 @@ class FleetSecurityPolicyTests(unittest.TestCase):
         policy["fleet"]["security"]["http"]["mode"] = "stirct"
         with self.assertRaisesRegex(AssertionError, "mode"):
             configuration.check_fleet_security_policy(policy)
+
+    def test_anonymous_probes_is_a_boolean_or_the_default_off_placeholder(self):
+        """匿名探针开关：手写的布尔值、渲染器写回的 "true"/"false"、模板里缺省关的占位符；别的写法（缺省开的占位符、yes、数字）都拒绝。"""
+        for good in (True, False, "true", "false", configuration.ANONYMOUS_PROBES):
+            policy = self.policy()
+            policy["fleet"]["security"]["http"]["anonymous-probes"] = good
+            with self.subTest(good=good):
+                configuration.check_fleet_security_policy(policy)
+        for bad in ("True", "yes", "", 1, 0, None, "${GITHUB_FLEET_HTTP_ANONYMOUS_PROBES:true}",
+                    "${GITHUB_FLEET_HTTP_ANONYMOUS_PROBES}"):
+            policy = self.policy()
+            policy["fleet"]["security"]["http"]["anonymous-probes"] = bad
+            with self.subTest(bad=bad), self.assertRaisesRegex(AssertionError, "anonymous-probes"):
+                configuration.check_fleet_security_policy(policy)
+
+    def test_the_template_keeps_anonymous_probes_off_behind_a_placeholder(self):
+        """模板各环境共用：开关只能是缺省关的占位符，哪个环境要开由它自己的私有环境文件给 true。"""
+        self.assertEqual(configuration.ANONYMOUS_PROBES, "${GITHUB_FLEET_HTTP_ANONYMOUS_PROBES:false}")
+        template = yaml_json(read_template(TEMPLATE))
+        configuration.check_anonymous_probes_template(template)
+        http = template["fleet"]["security"]["http"]
+        for bad in (True, False, "${GITHUB_FLEET_HTTP_ANONYMOUS_PROBES:true}"):
+            http["anonymous-probes"] = bad
+            with self.subTest(bad=bad), self.assertRaisesRegex(AssertionError, "anonymous-probes"):
+                configuration.check_anonymous_probes_template(template)
+        del http["anonymous-probes"]
+        with self.assertRaisesRegex(AssertionError, "anonymous-probes"):
+            configuration.check_anonymous_probes_template(template)
+
+    def test_rendering_gives_the_switch_off_unless_the_environment_file_turns_it_on(self):
+        """私有环境文件没有这一项时渲染成 false，给了 true 才开。渲染器把占位符标量写回成带引号的字符串（与 swagger.enabled
+        等既有布尔占位符一样），服务绑定时转成布尔；渲染结果要过得了策略校验。"""
+        source = read_template(TEMPLATE)
+        base = {"GITHUB_NACOS_NAMESPACE": "github-dev"}
+        off = yaml_json(render_document(source, base))
+        on = yaml_json(render_document(source, base | {"GITHUB_FLEET_HTTP_ANONYMOUS_PROBES": "true"}))
+        self.assertEqual(off["fleet"]["security"]["http"]["anonymous-probes"], "false")
+        self.assertEqual(on["fleet"]["security"]["http"]["anonymous-probes"], "true")
+        configuration.check_fleet_security_policy(off)
+        configuration.check_fleet_security_policy(on)
 
     def test_route_paths_must_be_absolute_patterns(self):
         policy = self.policy()

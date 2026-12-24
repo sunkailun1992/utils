@@ -26,10 +26,12 @@ import org.springframework.vault.support.VaultSignCertificateRequestResponse;
 import org.springframework.vault.support.VaultToken;
 
 import javax.net.ssl.SSLException;
+import java.io.IOException;
 import java.net.ConnectException;
 import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.security.KeyPair;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
@@ -38,6 +40,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 import static com.kellen.security.identity.CertificateAuthorityException.Reason.BAD_RESPONSE;
 import static com.kellen.security.identity.CertificateAuthorityException.Reason.LOGIN_DENIED;
@@ -46,11 +49,12 @@ import static com.kellen.security.identity.CertificateAuthorityException.Reason.
 import static com.kellen.security.identity.CertificateAuthorityException.Reason.UNREACHABLE;
 
 /**
- * OpenBao 签发方客户端（设计第一期第 2 节），只用 Vault 与 OpenBao 都有的接口：证书认证、AppRole、PKI 的 {@code sign}。
+ * OpenBao 签发方客户端（设计第一期第 2 节），只用 Vault 与 OpenBao 都有的接口：证书认证、AppRole、Kubernetes 认证、PKI 的 {@code sign}。
  *
  * <ul>
  *   <li>{@link #renew}：用当前证书做 mTLS，经证书认证登录（角色名为服务名），提交新密钥的证书请求。</li>
- *   <li>{@link #bootstrap}：用私有目录里的 AppRole 凭据登录，提交新密钥的证书请求。</li>
+ *   <li>{@link #bootstrap}：用私有目录里的 AppRole 凭据登录；连接参数里配了 Kubernetes 取证时，改用 Pod 的投射令牌经 Kubernetes 认证
+ *   登录（私有目录里不放长期凭据）。然后提交新密钥的证书请求。</li>
  *   <li>签发用 {@code pki/sign/<服务名>}，不用 {@code issue}：私钥只在服务本机产生。令牌只用这一次，用完即吊销。</li>
  * </ul>
  */
@@ -106,7 +110,7 @@ public class OpenBaoCertificateAuthorityClient implements CertificateAuthorityCl
         boolean exposed = LoggerFactory.getLogger("org.apache.hc.client5.http.wire").isDebugEnabled()
                 || LoggerFactory.getLogger("org.apache.hc.client5.http.headers").isDebugEnabled();
         if (exposed && warnedAboutHttpDebugLogging.compareAndSet(false, true)) {
-            log.warn("org.apache.hc.client5.http 的 DEBUG 日志开着：它会把 OpenBao 的令牌与 AppRole 的 secret_id 原样写进日志，"
+            log.warn("org.apache.hc.client5.http 的 DEBUG 日志开着：它会把 OpenBao 的令牌与 AppRole 的 secret_id、Kubernetes 的服务账号令牌原样写进日志，"
                     + "请调回 INFO。排查 OpenBao 连接看本类的日志、fleet.identity.renewals 指标与 OpenBao 的审计日志");
         }
     }
@@ -128,18 +132,53 @@ public class OpenBaoCertificateAuthorityClient implements CertificateAuthorityCl
     @Override
     public WorkloadIdentity bootstrap(KeyPair next) {
         warnIfHttpDebugLoggingExposesSecrets();
-        AppRoleCredential credential = store.loadAppRole().orElseThrow(() -> new CertificateAuthorityException(
-                NO_BOOTSTRAP_CREDENTIAL, "私有目录里没有 AppRole 凭据：" + store.appRoleFile()));
+        OpenBaoSettings.KubernetesLogin kubernetes = settings.kubernetes();
+        String mount = kubernetes == null ? settings.appRoleMount() : kubernetes.mount();
+        MaskedLoginBody credential = kubernetes == null ? appRoleCredential() : serviceAccountToken(kubernetes);
         List<X509Certificate> bundle = store.loadBundle();
-        // 信任包是这条连接唯一的信任锚，每次从磁盘重读：先按配置的指纹核对，不符就不连，免得把 AppRole 凭据交给换过根证书的一端。
+        // 信任包是这条连接唯一的信任锚，每次从磁盘重读：先按配置的指纹核对，不符就不连，免得把 AppRole 凭据或服务账号令牌
+        // 交给换过根证书的一端。
         new WorkloadIdentityValidator().validateBundle(bundle, bundleSha256);
         HttpComponentsClientHttpRequestFactory factory = OpenBaoTlsClients.anonymous(settings, bundle);
         try {
-            VaultToken token = login(() -> appRoleLogin(VaultClients.createRestTemplate(endpoint(), factory), credential));
+            VaultToken token = login(() -> credentialLogin(VaultClients.createRestTemplate(endpoint(), factory), mount, credential));
             return sign(factory, token, next, bundle);
         } finally {
             close(factory);
         }
+    }
+
+    @Override
+    public String bootstrapMethod() {
+        return settings.kubernetes() == null ? "approle" : "kubernetes";
+    }
+
+    private MaskedLoginBody appRoleCredential() {
+        AppRoleCredential credential = store.loadAppRole().orElseThrow(() -> new CertificateAuthorityException(
+                NO_BOOTSTRAP_CREDENTIAL, "私有目录里没有 AppRole 凭据：" + store.appRoleFile()));
+        MaskedLoginBody body = new MaskedLoginBody();
+        body.put("role_id", credential.roleId());
+        body.put("secret_id", credential.secretId());
+        return body;
+    }
+
+    /** Kubernetes 认证的登录体：角色名不填为服务名；投射令牌由 kubelet 轮换，每次取证都从文件重读，不留在内存里。 */
+    private MaskedLoginBody serviceAccountToken(OpenBaoSettings.KubernetesLogin kubernetes) {
+        String jwt;
+        try {
+            jwt = Files.readString(kubernetes.tokenFile(), StandardCharsets.UTF_8).strip();
+        } catch (IOException e) {
+            throw new CertificateAuthorityException(NO_BOOTSTRAP_CREDENTIAL,
+                    "读不到 Kubernetes 服务账号令牌（" + e.getClass().getSimpleName() + "）：" + kubernetes.tokenFile(), e);
+        }
+        if (jwt.isEmpty()) {
+            throw new CertificateAuthorityException(NO_BOOTSTRAP_CREDENTIAL,
+                    "Kubernetes 服务账号令牌文件是空的：" + kubernetes.tokenFile());
+        }
+        MaskedLoginBody body = new MaskedLoginBody();
+        body.put("role", kubernetes.role() == null ? self.serviceName() : kubernetes.role());
+        body.put("jwt", jwt);
+        return body;
     }
 
     private WorkloadIdentity sign(HttpComponentsClientHttpRequestFactory factory, VaultToken token, KeyPair next,
@@ -183,15 +222,15 @@ public class OpenBaoCertificateAuthorityClient implements CertificateAuthorityCl
     }
 
     /**
-     * AppRole 登录（POST auth/&lt;挂载点&gt;/login）。不用 Spring Vault 的 AppRoleAuthentication：Spring 的 HTTP 客户端在 DEBUG 下会把
-     * 请求体写进日志，登录体里有 secret_id。这里的请求体打印出来只有打码后的内容，序列化成 JSON 时仍是原值。
+     * 凭据登录（POST auth/&lt;挂载点&gt;/login），AppRole 与 Kubernetes 认证共用。不用 Spring Vault 的 AppRoleAuthentication、
+     * KubernetesAuthentication：Spring 的 HTTP 客户端在 DEBUG 下会把请求体写进日志，登录体里有 secret_id 或服务账号令牌。
+     * 这里的请求体打印出来只有打码后的内容，序列化成 JSON 时仍是原值。
      */
-    private VaultToken appRoleLogin(RestOperations rest, AppRoleCredential credential) {
-        VaultResponse response = rest.postForObject("auth/{mount}/login", new MaskedLoginBody(credential), VaultResponse.class,
-                settings.appRoleMount());
+    private VaultToken credentialLogin(RestOperations rest, String mount, MaskedLoginBody credential) {
+        VaultResponse response = rest.postForObject("auth/{mount}/login", credential, VaultResponse.class, mount);
         Object token = response == null || response.getAuth() == null ? null : response.getAuth().get("client_token");
         if (!(token instanceof String value) || value.isBlank()) {
-            throw new CertificateAuthorityException(BAD_RESPONSE, "AppRole 登录没有返回令牌");
+            throw new CertificateAuthorityException(BAD_RESPONSE, "登录 OpenBao（" + mount + "）没有返回令牌");
         }
         return VaultToken.of(value);
     }
@@ -249,17 +288,12 @@ public class OpenBaoCertificateAuthorityClient implements CertificateAuthorityCl
         return new CertificateAuthorityException(denied, what + "：" + e.getMessage(), e);
     }
 
-    /** AppRole 登录体：打印出来是打码的（日志不带凭据），Jackson 序列化时用的是原值。 */
+    /** 登录体（AppRole 的 role_id、secret_id，或 Kubernetes 的 role、jwt）：打印出来各项都是打码的，Jackson 序列化时用的是原值。 */
     private static final class MaskedLoginBody extends LinkedHashMap<String, String> {
-
-        private MaskedLoginBody(AppRoleCredential credential) {
-            put("role_id", credential.roleId());
-            put("secret_id", credential.secretId());
-        }
 
         @Override
         public String toString() {
-            return "{role_id=<redacted>, secret_id=<redacted>}";
+            return keySet().stream().map(key -> key + "=<redacted>").collect(Collectors.joining(", ", "{", "}"));
         }
     }
 

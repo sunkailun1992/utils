@@ -163,6 +163,145 @@ class OpenBaoCertificateAuthorityClientTest {
         assertThat(server.getRequestCount()).isZero();
     }
 
+    /** Kubernetes 里首次取证：读 Pod 的投射令牌，经 kubernetes 认证登录（角色名缺省为服务名），不出示客户端证书，也不碰 AppRole。 */
+    @Test
+    void bootstrapLogsInWithTheProjectedServiceAccountTokenWhenConfigured() throws Exception {
+        writeAppRole("r-1", "s-1");
+        Path token = serviceAccountToken("jwt-1\n");
+
+        WorkloadIdentity issued = kubernetesClient(token).bootstrap(CertificateSigningRequests.newKeyPair());
+
+        assertThat(openBao.paths()).containsExactly("/v1/auth/kubernetes/login", "/v1/pki/sign/user", "/v1/auth/token/revoke-self");
+        RecordedRequest login = openBao.request("/v1/auth/kubernetes/login");
+        assertThat(login.getHandshake().peerCertificates()).isEmpty();
+        assertThat(json(login).path("role").asString()).isEqualTo("user");
+        assertThat(json(login).path("jwt").asString()).isEqualTo("jwt-1");
+        assertThat(openBao.request("/v1/pki/sign/user").getHeaders().get("X-Vault-Token")).isEqualTo("t-kubernetes");
+        assertThat(issued.trustBundle()).containsExactly(pki.root());
+    }
+
+    @Test
+    void kubernetesBootstrapUsesTheConfiguredMountAndRole() throws Exception {
+        Path token = serviceAccountToken("jwt-1");
+
+        client(null, new OpenBaoSettings.KubernetesLogin("k8s-ci", "user-ci", token)).bootstrap(CertificateSigningRequests.newKeyPair());
+
+        assertThat(json(openBao.request("/v1/auth/k8s-ci/login")).path("role").asString()).isEqualTo("user-ci");
+    }
+
+    /** 投射令牌由 kubelet 轮换：每次取证都从文件重读，不留在内存里。 */
+    @Test
+    void kubernetesBootstrapReadsTheTokenFileEveryTime() throws Exception {
+        Path token = serviceAccountToken("jwt-1");
+        OpenBaoCertificateAuthorityClient client = kubernetesClient(token);
+        client.bootstrap(CertificateSigningRequests.newKeyPair());
+        Files.writeString(token, "jwt-2");
+
+        client.bootstrap(CertificateSigningRequests.newKeyPair());
+
+        assertThat(openBao.requests("/v1/auth/kubernetes/login")).extracting(request -> json(request).path("jwt").asString())
+                .containsExactly("jwt-1", "jwt-2");
+    }
+
+    @Test
+    void kubernetesBootstrapWithoutTheTokenFileFailsWithReasonBeforeConnecting() {
+        Path missing = root.resolve("no-such-token");
+
+        assertThatThrownBy(() -> kubernetesClient(missing).bootstrap(CertificateSigningRequests.newKeyPair()))
+                .isInstanceOf(CertificateAuthorityException.class).hasMessageContaining(missing.toString())
+                .extracting("reason").isEqualTo(NO_BOOTSTRAP_CREDENTIAL);
+        assertThat(server.getRequestCount()).isZero();
+    }
+
+    @Test
+    void kubernetesBootstrapWithAnEmptyTokenFileFailsWithReasonBeforeConnecting() throws Exception {
+        Path empty = serviceAccountToken(" \n");
+
+        assertThatThrownBy(() -> kubernetesClient(empty).bootstrap(CertificateSigningRequests.newKeyPair()))
+                .isInstanceOf(CertificateAuthorityException.class).hasMessageContaining(empty.toString())
+                .extracting("reason").isEqualTo(NO_BOOTSTRAP_CREDENTIAL);
+        assertThat(server.getRequestCount()).isZero();
+    }
+
+    /** 同 AppRole：信任包与配置的指纹不符就不连，免得把服务账号令牌交给换过根证书的一端。 */
+    @Test
+    void kubernetesBootstrapRefusesABundleThatDoesNotMatchTheFingerprintBeforeSendingTheToken() throws Exception {
+        Path token = serviceAccountToken("jwt-1");
+        pki.otherRoot().writeBundle(store.bundleFile());
+
+        assertThatThrownBy(() -> kubernetesClient(token).bootstrap(CertificateSigningRequests.newKeyPair()))
+                .isInstanceOf(InvalidWorkloadIdentityException.class).extracting("reason")
+                .isEqualTo(InvalidWorkloadIdentityException.Reason.BUNDLE_FINGERPRINT_MISMATCH);
+        assertThat(server.getRequestCount()).isZero();
+    }
+
+    @Test
+    void deniedKubernetesLoginIsLoginDeniedAndDoesNotLeakTheToken() throws Exception {
+        Path token = serviceAccountToken("jwt-secret-1");
+        openBao.denyLogin = true;
+
+        CertificateAuthorityException error = catchThrowableOfType(CertificateAuthorityException.class,
+                () -> kubernetesClient(token).bootstrap(CertificateSigningRequests.newKeyPair()));
+
+        assertThat(error.reason()).isEqualTo(LOGIN_DENIED);
+        for (Throwable t = error; t != null; t = t.getCause()) {
+            assertThat(String.valueOf(t.getMessage())).doesNotContain("jwt-secret-1");
+        }
+    }
+
+    @Test
+    void kubernetesTokenNeverReachesDebugLogs() throws Exception {
+        Path token = serviceAccountToken("jwt-secret-debug");
+        ch.qos.logback.classic.Logger spring = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger("org.springframework");
+        ch.qos.logback.classic.Level previous = spring.getLevel();
+        ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent> appender =
+                new ch.qos.logback.core.read.ListAppender<>();
+        appender.start();
+        spring.setLevel(ch.qos.logback.classic.Level.DEBUG);
+        spring.addAppender(appender);
+        try {
+            kubernetesClient(token).bootstrap(CertificateSigningRequests.newKeyPair());
+        } finally {
+            spring.detachAppender(appender);
+            spring.setLevel(previous);
+        }
+
+        assertThat(appender.list).extracting(ch.qos.logback.classic.spi.ILoggingEvent::getFormattedMessage)
+                .anyMatch(line -> line.contains("Writing"))
+                .noneMatch(line -> line.contains("jwt-secret-debug"));
+    }
+
+    /** 共用一台 OpenBao 的第二个环境放在自己的命名空间里：证书登录、签发、吊销都带 X-Vault-Namespace。 */
+    @Test
+    void namespaceIsSentOnCertificateLoginSigningAndRevocation() throws Exception {
+        WorkloadIdentity current = identity(pki.issue("user", Duration.ofHours(24)));
+
+        client("github-test", null).renew(current, CertificateSigningRequests.newKeyPair());
+
+        assertThat(openBao.paths()).containsExactly("/v1/auth/cert/login", "/v1/pki/sign/user", "/v1/auth/token/revoke-self");
+        assertThat(openBao.headers("X-Vault-Namespace")).containsExactly("github-test", "github-test", "github-test");
+    }
+
+    @Test
+    void namespaceIsSentOnBootstrapToo() throws Exception {
+        Path token = serviceAccountToken("jwt-1");
+
+        client("github-test", new OpenBaoSettings.KubernetesLogin("kubernetes", null, token))
+                .bootstrap(CertificateSigningRequests.newKeyPair());
+
+        assertThat(openBao.paths()).containsExactly("/v1/auth/kubernetes/login", "/v1/pki/sign/user", "/v1/auth/token/revoke-self");
+        assertThat(openBao.headers("X-Vault-Namespace")).containsExactly("github-test", "github-test", "github-test");
+    }
+
+    @Test
+    void noNamespaceHeaderUnlessConfigured() throws Exception {
+        writeAppRole("r-1", "s-1");
+
+        client().bootstrap(CertificateSigningRequests.newKeyPair());
+
+        assertThat(openBao.headers("X-Vault-Namespace")).hasSize(3).containsOnlyNulls();
+    }
+
     @Test
     void deniedLoginIsLoginDeniedAndDoesNotLeakSecrets() throws Exception {
         writeAppRole("r-1", "s-secret-1");
@@ -322,6 +461,20 @@ class OpenBaoCertificateAuthorityClientTest {
         return new OpenBaoCertificateAuthorityClient(settings, store, USER, "user.github-dev.internal", "user", rootSha256());
     }
 
+    private OpenBaoCertificateAuthorityClient kubernetesClient(Path tokenFile) {
+        return client(null, new OpenBaoSettings.KubernetesLogin("kubernetes", null, tokenFile));
+    }
+
+    private OpenBaoCertificateAuthorityClient client(String namespace, OpenBaoSettings.KubernetesLogin kubernetes) {
+        OpenBaoSettings settings = new OpenBaoSettings(URI.create("https://127.0.0.1:" + server.getPort()), namespace, "pki", "cert",
+                "approle", kubernetes, SpiffeId.parse("spiffe://github-dev/openbao"), Duration.ofSeconds(5), Duration.ofSeconds(10));
+        return new OpenBaoCertificateAuthorityClient(settings, store, USER, "user.github-dev.internal", "user", rootSha256());
+    }
+
+    private Path serviceAccountToken(String content) throws Exception {
+        return Files.writeString(root.resolve("token"), content);
+    }
+
     private String rootSha256() {
         try {
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(pki.root().getEncoded()));
@@ -396,6 +549,8 @@ class OpenBaoCertificateAuthorityClientTest {
                         ? error(500, "failed to verify client's certificate: x509: certificate has expired or is not yet valid")
                         : denyLogin ? error(400, "invalid certificate") : login("t-cert");
                 case "/v1/auth/approle/login" -> denyLogin ? error(400, "invalid role or secret ID") : login("t-approle");
+                case "/v1/auth/kubernetes/login", "/v1/auth/k8s-ci/login" -> denyLogin ? error(403, "permission denied")
+                        : login("t-kubernetes");
                 case "/v1/pki/sign/user" -> denySign ? error(403, "permission denied")
                         : sign(request).newBuilder().headersDelay(signDelay.toMillis(), TimeUnit.MILLISECONDS).build();
                 case "/v1/auth/token/revoke-self" -> new MockResponse.Builder().code(204).build();
@@ -409,6 +564,15 @@ class OpenBaoCertificateAuthorityClientTest {
 
         RecordedRequest request(String path) {
             return requests.stream().filter(r -> r.getUrl().encodedPath().equals(path)).findFirst().orElseThrow();
+        }
+
+        List<RecordedRequest> requests(String path) {
+            return requests.stream().filter(r -> r.getUrl().encodedPath().equals(path)).toList();
+        }
+
+        /** 每个请求里这个请求头的值，按到达顺序；没带的是 null。 */
+        List<String> headers(String name) {
+            return requests.stream().map(r -> r.getHeaders().get(name)).toList();
         }
 
         private MockResponse login(String token) {

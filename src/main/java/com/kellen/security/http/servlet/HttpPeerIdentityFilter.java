@@ -2,7 +2,9 @@ package com.kellen.security.http.servlet;
 
 import com.kellen.security.http.HttpAccessDecision;
 import com.kellen.security.http.HttpAccessPolicy;
+import com.kellen.security.http.HttpAccessReason;
 import com.kellen.security.http.HttpIdentityDecisions;
+import com.kellen.security.http.HttpSecurityPolicy;
 import com.kellen.security.identity.SecurityMode;
 import com.kellen.security.identity.SpiffeId;
 import jakarta.servlet.FilterChain;
@@ -32,6 +34,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  *   <li>路由：Actuator 端点与独立管理端口上的请求为管理路由；其余按服务名与路径取具名路由，都不中为默认路由。</li>
  *   <li>放行：记 {@code allowed}，身份放进请求属性（{@link HttpCallerIdentity}）。不放行时按实时生效的模式：strict 交给统一的
  *   403 处理，permissive 记 {@code would_reject} 后照常往下走。</li>
+ *   <li>匿名探针：策略开了 {@code anonymous-probes} 时，没有客户端证书的 GET 存活、就绪探针（Actuator 端点）在第 2 步之前放行，
+ *   记 {@code allowed} 与原因 {@code anonymous_probe}；出示了证书的照旧按上面核对。缺省关，只给 Kubernetes 的 kubelet 探针用。</li>
  * </ol>
  *
  * <p>原有的应用层认证（访问令牌、运维令牌）都在它之后照旧，mTLS 是在它们之下多加的一层。HTTP 启动模式是 off 时不注册。</p>
@@ -65,7 +69,16 @@ public class HttpPeerIdentityFilter extends OncePerRequestFilter implements Appl
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
             throws ServletException, IOException {
         Optional<SpiffeId> peer = peer(request);
-        String route = policy.routeOf(serviceName, path(request), isManagement(request));
+        String path = path(request);
+        boolean management = isManagement(request);
+        if (peer.isEmpty() && management && policy.anonymousProbe(request.getMethod(), path)) {
+            // Kubernetes 的 kubelet 探针不带客户端证书：策略开了才放行，只认 Actuator 的存活与就绪两个路径；请求属性里不放调用方身份。
+            HttpIdentityDecisions.record("server", new HttpAccessDecision(HttpSecurityPolicy.MANAGEMENT_ROUTE,
+                    HttpAccessReason.ANONYMOUS_PROBE, peer), "allowed");
+            chain.doFilter(request, response);
+            return;
+        }
+        String route = policy.routeOf(serviceName, path, management);
         HttpAccessDecision decision = policy.check(route, peer);
         if (decision.allowed()) {
             HttpIdentityDecisions.record("server", decision, "allowed");

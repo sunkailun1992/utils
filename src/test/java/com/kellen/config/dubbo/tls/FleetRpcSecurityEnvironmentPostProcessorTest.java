@@ -92,6 +92,20 @@ class FleetRpcSecurityEnvironmentPostProcessorTest {
         assertThat(sources.get(sources.size() - 1).getName()).isEqualTo("fleetDubboSsl");
     }
 
+    /** 信任包挂在私有目录之外时（Kubernetes 里的 fleet.security.identity.bundle.file），Dubbo 的信任集合指向它，证书与私钥仍在私有目录。 */
+    @Test
+    void dubboSslTrustsTheExternalBundleFileWhenConfigured() {
+        Map<String, Object> properties = identity("permissive");
+        properties.put("fleet.security.identity.bundle.file", "/etc/fleet/trust/bundle.pem");
+        StandardEnvironment environment = environment(properties);
+        processor().postProcessEnvironment(environment, new SpringApplication());
+
+        assertThat(environment.getProperty("dubbo.ssl.server-trust-cert-collection-path")).isEqualTo("/etc/fleet/trust/bundle.pem");
+        assertThat(environment.getProperty("dubbo.ssl.client-trust-cert-collection-path")).isEqualTo("/etc/fleet/trust/bundle.pem");
+        assertThat(environment.getProperty("dubbo.ssl.server-key-cert-chain-path")).isEqualTo(root.resolve("github-dev/user/cert.pem").toString());
+        assertThat(environment.getProperty("dubbo.ssl.client-private-key-path")).isEqualTo(root.resolve("github-dev/user/key.pem").toString());
+    }
+
     @Test
     void explicitDubboSslSettingsWinOverTheGeneratedOnes() {
         Map<String, Object> properties = identity("strict");

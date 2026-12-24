@@ -135,6 +135,53 @@ class IdentityFileStoreTest {
         });
     }
 
+    /** Kubernetes 里信任包由 ConfigMap 挂在私有目录之外：读它，证书与私钥仍在私有目录。 */
+    @Test
+    void anExternalBundleFileReplacesTheOneInThePrivateDirectory(@TempDir Path root, @TempDir Path mounted) {
+        Path bundle = mounted.resolve("bundle.pem");
+        pki.writeBundle(bundle);
+        IdentityFileStore store = new IdentityFileStore(root, "github-dev", "user", bundle);
+        WorkloadIdentity identity = identity(pki.issue("user", Duration.ofHours(24)));
+
+        store.store(identity);
+
+        assertThat(store.bundleFile()).isEqualTo(bundle);
+        assertThat(store.loadBundle()).containsExactly(pki.root());
+        assertThat(store.load(id("user")).trustBundlePem()).isEqualTo(identity.trustBundlePem());
+        assertThat(store.certificateFile()).isEqualTo(root.resolve("github-dev/user/cert.pem"));
+        assertThat(Files.exists(root.resolve("github-dev/bundle.pem"))).isFalse();
+    }
+
+    @Test
+    void noExternalBundleFileKeepsTheOneInThePrivateDirectory(@TempDir Path root) {
+        IdentityFileStore store = new IdentityFileStore(root, "github-dev", "user", (Path) null);
+
+        assertThat(store.bundleFile()).isEqualTo(root.resolve("github-dev/bundle.pem"));
+    }
+
+    /** Kubernetes 里私有目录是 Pod 新建的内存盘，启动时还没有信任域与服务两层：建成 0700，已有的不动。 */
+    @Test
+    void createsThePrivateDirectoriesWhenAsked(@TempDir Path root) throws Exception {
+        IdentityFileStore store = new IdentityFileStore(root, "github-dev", "user");
+
+        store.createPrivateDirectories();
+        store.createPrivateDirectories();
+
+        assertThat(permissions(root.resolve("github-dev"))).isEqualTo("rwx------");
+        assertThat(permissions(root.resolve("github-dev/user"))).isEqualTo("rwx------");
+    }
+
+    @Test
+    void creatingThePrivateDirectoriesLeavesAnExistingLooseOneForTheValidatorToRefuse(@TempDir Path root) throws Exception {
+        Files.createDirectories(root.resolve("github-dev"), PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwxr-xr-x")));
+        IdentityFileStore store = new IdentityFileStore(root, "github-dev", "user");
+
+        store.createPrivateDirectories();
+
+        assertThat(permissions(root.resolve("github-dev"))).isEqualTo("rwxr-xr-x");
+        assertThat(permissions(root.resolve("github-dev/user"))).isEqualTo("rwx------");
+    }
+
     @Test
     void identityToStringDoesNotPrintThePrivateKey() {
         WorkloadIdentity identity = identity(pki.issue("user", Duration.ofHours(24)));

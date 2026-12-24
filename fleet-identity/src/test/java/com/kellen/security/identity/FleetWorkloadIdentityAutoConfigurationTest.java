@@ -157,6 +157,62 @@ class FleetWorkloadIdentityAutoConfigurationTest {
     }
 
     /**
+     * Kubernetes 里的启动：私有目录是 Pod 新建的空内存盘，信任包从外面挂进来，凭投射令牌取证。两层私有目录由服务自己建成 0700，
+     * 然后去连 OpenBao（这里指向不监听的端口，所以原因是取不到证书，签发方一侧是连不上，不是缺凭据）。
+     */
+    @Test
+    void kubernetesBootstrapStartsFromAnEmptyPrivateDirectoryAndAnExternalBundle() throws Exception {
+        Path identityDirectory = Files.createDirectory(root.resolve("identity"));
+        Path bundle = Files.createDirectory(root.resolve("mounted")).resolve("bundle.pem");
+        pki.writeBundle(bundle);
+        Path token = Files.writeString(root.resolve("token"), "jwt-1");
+        SecurityStartupModes.record("http", SecurityMode.STRICT);
+
+        runner.withPropertyValues("fleet.security.identity.directory=" + identityDirectory,
+                        "fleet.security.identity.bundle.file=" + bundle,
+                        "fleet.security.identity.bundle.sha256=" + rootSha256(),
+                        "fleet.security.identity.openbao.uri=https://127.0.0.1:" + closedPort(),
+                        "fleet.security.identity.openbao.connect-timeout=2s",
+                        "fleet.security.identity.openbao.bootstrap=kubernetes",
+                        "fleet.security.identity.openbao.kubernetes.token-file=" + token)
+                .run(context -> {
+                    assertThat(context).hasFailed();
+                    assertThat(reason(context.getStartupFailure())).isEqualTo(InvalidWorkloadIdentityException.Reason.MISSING);
+                    assertThat(authorityReason(context.getStartupFailure())).isEqualTo(CertificateAuthorityException.Reason.UNREACHABLE);
+                    assertThat(context.getStartupFailure()).hasStackTraceContaining("Kubernetes 服务账号令牌");
+                });
+
+        assertThat(PosixFilePermissions.toString(Files.getPosixFilePermissions(identityDirectory.resolve("github-dev"))))
+                .isEqualTo("rwx------");
+        assertThat(PosixFilePermissions.toString(Files.getPosixFilePermissions(identityDirectory.resolve("github-dev/user"))))
+                .isEqualTo("rwx------");
+    }
+
+    @Test
+    void kubernetesBootstrapWithoutATokenFileSettingFailsStartupNamingTheKey() throws Exception {
+        store();
+        SecurityStartupModes.record("rpc", SecurityMode.STRICT);
+
+        runner.withPropertyValues(identityProperties("https://127.0.0.1:" + closedPort()))
+                .withPropertyValues("fleet.security.identity.openbao.bootstrap=kubernetes").run(context -> {
+                    assertThat(context).hasFailed();
+                    assertThat(context.getStartupFailure()).hasStackTraceContaining("fleet.security.identity.openbao.kubernetes.token-file");
+                });
+    }
+
+    /** AppRole 取证（缺省）不替人建私有目录：目录与凭据由登记步骤放好，路径写错要报缺文件，不能悄悄建一个空的出来。 */
+    @Test
+    void appRoleBootstrapDoesNotCreateThePrivateDirectories() throws Exception {
+        store();
+        SecurityStartupModes.record("rpc", SecurityMode.STRICT);
+
+        runner.withPropertyValues(identityProperties("https://127.0.0.1:" + closedPort())).run(context ->
+                assertThat(context).hasFailed());
+
+        assertThat(Files.exists(root.resolve("github-dev/user"))).isFalse();
+    }
+
+    /**
      * 第一期计划 Review Focus 5：证书过期、OpenBao 不可达（地址指向不监听的端口），私有目录里有 AppRole 凭据：快速启动失败，原因 EXPIRED。
      */
     @Test
@@ -236,6 +292,57 @@ class FleetWorkloadIdentityAutoConfigurationTest {
         assertThat(properties.getOpenbao().getTransit().getReadTimeout()).isEqualTo(Duration.ofMillis(1500));
         assertThat(properties.getOpenbao().getConnectTimeout()).isEqualTo(Duration.ofSeconds(5));
         assertThat(properties.getOpenbao().getReadTimeout()).isEqualTo(Duration.ofSeconds(10));
+    }
+
+    /**
+     * Kubernetes 取证、命名空间与外部信任包的几项按属性名绑上；环境变量名是把点换成下划线、去掉连字符后大写
+     * （{@code token-file} 对应 {@code TOKENFILE}），部署清单照这几个名字写。
+     */
+    @Test
+    void bindsTheKubernetesBootstrapNamespaceAndExternalBundleFromEnvironmentVariables() {
+        StandardEnvironment environment = new StandardEnvironment();
+        MutablePropertySources sources = environment.getPropertySources();
+        sources.replace(StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME, new SystemEnvironmentPropertySource(
+                StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME, Map.of(
+                        "FLEET_SECURITY_IDENTITY_BUNDLE_FILE", "/etc/fleet/trust/bundle.pem",
+                        "FLEET_SECURITY_IDENTITY_OPENBAO_NAMESPACE", "github-test",
+                        "FLEET_SECURITY_IDENTITY_OPENBAO_BOOTSTRAP", "kubernetes",
+                        "FLEET_SECURITY_IDENTITY_OPENBAO_KUBERNETES_MOUNT", "k8s-ci",
+                        "FLEET_SECURITY_IDENTITY_OPENBAO_KUBERNETES_ROLE", "user-ci",
+                        "FLEET_SECURITY_IDENTITY_OPENBAO_KUBERNETES_TOKENFILE", "/var/run/secrets/fleet/openbao/token")));
+
+        IdentityProperties properties = Binder.get(environment).bind("fleet.security.identity", IdentityProperties.class).get();
+
+        assertThat(properties.getBundle().getFile()).isEqualTo(Path.of("/etc/fleet/trust/bundle.pem"));
+        assertThat(properties.getOpenbao().getNamespace()).isEqualTo("github-test");
+        assertThat(properties.getOpenbao().getBootstrap()).isEqualTo(IdentityProperties.Bootstrap.KUBERNETES);
+        assertThat(properties.getOpenbao().getKubernetes().getMount()).isEqualTo("k8s-ci");
+        assertThat(properties.getOpenbao().getKubernetes().getRole()).isEqualTo("user-ci");
+        assertThat(properties.getOpenbao().getKubernetes().getTokenFile()).isEqualTo(Path.of("/var/run/secrets/fleet/openbao/token"));
+    }
+
+    @Test
+    void bootstrapsWithAppRoleUnlessToldOtherwise() {
+        IdentityProperties properties = new IdentityProperties();
+
+        assertThat(properties.getOpenbao().getBootstrap()).isEqualTo(IdentityProperties.Bootstrap.APPROLE);
+        assertThat(properties.getOpenbao().getKubernetes().getMount()).isEqualTo("kubernetes");
+        assertThat(properties.getOpenbao().getKubernetes().getTokenFile()).isNull();
+        assertThat(properties.getOpenbao().getNamespace()).isNull();
+        assertThat(properties.getBundle().getFile()).isNull();
+    }
+
+    private String rootSha256() throws Exception {
+        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(pki.root().getEncoded()));
+    }
+
+    private static CertificateAuthorityException.Reason authorityReason(Throwable failure) {
+        for (Throwable current = failure; current != null; current = current.getCause()) {
+            if (current instanceof CertificateAuthorityException authority) {
+                return authority.reason();
+            }
+        }
+        throw new AssertionError("启动失败的原因链里没有 CertificateAuthorityException", failure);
     }
 
     private IdentityFileStore store() throws IOException {

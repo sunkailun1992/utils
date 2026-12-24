@@ -231,6 +231,9 @@ TRUST_DOMAIN = re.compile(r"[a-z0-9._-]+")
 SERVICE_NAME = re.compile(r"[A-Za-z0-9._-]+")
 MODES = ("off", "permissive", "strict")
 RESERVED_HTTP_ROUTES = ("management", "default")
+# 匿名探针开关在模板里的写法：缺省关。模板各环境共用，哪个环境要开（Kubernetes 的 kubelet 探针不带客户端证书）由它自己的
+# 私有环境文件给 GITHUB_FLEET_HTTP_ANONYMOUS_PROBES=true，渲染后是带引号的 "true"，服务绑定时转成布尔。
+ANONYMOUS_PROBES = "${GITHUB_FLEET_HTTP_ANONYMOUS_PROBES:false}"
 # 用户上下文（第三期）：策略表一行标 user-context: required 才要求事务令牌；scope 不写就是 fleet.rpc（它包含 fleet.context）。
 USER_CONTEXT_REQUIRED = "required"
 SCOPE_RPC = "fleet.rpc"
@@ -300,6 +303,12 @@ def check_fleet_security_policy(policy):
     for key in ("management-callers", "default-callers"):
         for caller in http.get(key, []):
             service(caller, f"http.{key}")
+    if "anonymous-probes" in http:
+        # 运行时按布尔绑定（HttpSecurityPolicy#bind）。收三种写法：手写的布尔值、渲染器写回的 "true"/"false"（占位符标量渲染后带引号，
+        # 与 swagger.enabled 等一样）、模板里缺省关的占位符。yes、数字、缺省开的占位符都不收，免得开关被悄悄打开或绑定失败。
+        probes = http["anonymous-probes"]
+        assert isinstance(probes, bool) or probes in ("true", "false", ANONYMOUS_PROBES), \
+            f"fleet.security.http.anonymous-probes 只能是 true 或 false，模板里写成 {ANONYMOUS_PROBES}：{probes!r}"
     for name, route in (http.get("routes") or {}).items():
         assert name not in RESERVED_HTTP_ROUTES, f"fleet.security.http.routes.{name} 占用了保留的路由名 {name}"
         service(route.get("service"), f"http.routes.{name}.service")
@@ -308,6 +317,13 @@ def check_fleet_security_policy(policy):
             f"fleet.security.http.routes.{name}.paths 必须是非空的、以 / 开头的路径模式"
         for caller in route.get("callers", []):
             service(caller, f"http.routes.{name}.callers")
+
+
+def check_anonymous_probes_template(policy):
+    """模板里的匿名探针开关只能是缺省关的占位符：写死 true 会让每个环境都放行没有证书的探针，写死 false 则哪个环境都开不了。"""
+    probes = dig(policy, "fleet", "security", "http", "anonymous-probes")
+    assert probes == ANONYMOUS_PROBES and not isinstance(probes, bool), \
+        f"fleet.security.http.anonymous-probes 在模板里必须写成 {ANONYMOUS_PROBES}：{probes!r}"
 
 
 def check_user_context_columns(where, rule):
@@ -970,6 +986,7 @@ def check():
     check_resource_server_audiences(templates)
     policy = yaml_json(read_template(NACOS / "FLEET_SECURITY" / "fleet-security-policy.yaml"))
     check_fleet_security_policy(policy)
+    check_anonymous_probes_template(policy)
     user = yaml_json(read_template(CONFIG / "user-spring.yaml"))
     check_tts_registry(policy, dig(user, "fleet", "security", "tts"), resource_server_audiences(templates))
     check_user_permit_paths(user)

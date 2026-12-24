@@ -12,8 +12,11 @@ import com.kellen.security.identity.WorkloadIdentityValidator;
 import com.kellen.test.containers.TestImages;
 import com.nimbusds.jose.JWSAlgorithm;
 import com.nimbusds.jose.JWSHeader;
+import com.nimbusds.jose.crypto.ECDSASigner;
 import com.nimbusds.jose.crypto.ECDSAVerifier;
 import com.nimbusds.jose.util.Base64URL;
+import com.nimbusds.jwt.JWTClaimsSet;
+import com.nimbusds.jwt.SignedJWT;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Tag;
@@ -47,9 +50,14 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.interfaces.ECPrivateKey;
 import java.security.interfaces.ECPublicKey;
+import java.security.spec.ECGenParameterSpec;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Base64;
+import java.util.Date;
 import java.util.List;
 import java.util.Map;
 
@@ -60,7 +68,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * 对真实 OpenBao 跑证书认证、AppRole 与 PKI 签发（设计第一期“测试”第 8 项的本地版）。本机没有 Docker 时跳过，以 CI 为准。
+ * 对真实 OpenBao 跑证书认证、AppRole、Kubernetes 式取证与 PKI 签发（设计第一期“测试”第 8 项的本地版）。本机没有 Docker 时跳过，以 CI 为准。
  *
  * <p>镜像按摘要锁定，Task 13 的部署用同一个。容器以非开发模式启动：内存存储、TLS 监听（证书是 TestPki 签的
  * {@code spiffe://github-dev/openbao}），测试里初始化、解封，再按设计配好角色、认证与策略。
@@ -77,6 +85,12 @@ class OpenBaoContainerIT {
     static final TestPki PKI = TestPki.create("github-dev");
 
     static final TestPki.IssuedIdentity SERVER = PKI.issue("openbao", Duration.ofDays(1));
+
+    /** 充当集群的令牌签发方：服务账号令牌用它签名，公钥配给 OpenBao 验签。 */
+    static final KeyPair SERVICE_ACCOUNT_SIGNER = newSignerKeys();
+
+    /** 投射令牌的受众：部署清单里写的就是 OpenBao 自己，不用集群 API 的缺省受众。 */
+    static final String TOKEN_AUDIENCE = "openbao";
 
     static final String CONFIG = """
             storage "inmem" {}
@@ -146,6 +160,14 @@ class OpenBaoContainerIT {
         userRoleId = String.valueOf(admin.read("auth/approle/role/user/role-id").getRequiredData().get("role_id"));
         userSecretId = String.valueOf(admin.write("auth/approle/role/user/secret-id", Map.of())
                 .getRequiredData().get("secret_id"));
+
+        // Kubernetes 式取证。这里没有集群，在 kubernetes 路径上挂 jwt 认证、用静态公钥验签：登录请求（POST auth/<挂载>/login，请求体
+        // role 与 jwt）与 Kubernetes 认证相同，验的是客户端这一侧；真集群上的 TokenReview 由临时集群里的整套验证覆盖。
+        admin.opsForSys().authMount("kubernetes", VaultMount.create("jwt"));
+        admin.write("auth/kubernetes/config", Map.of("jwt_validation_pubkeys", List.of(publicKeyPem(SERVICE_ACCOUNT_SIGNER))));
+        admin.write("auth/kubernetes/role/user", Map.of("role_type", "jwt", "user_claim", "sub",
+                "bound_audiences", List.of(TOKEN_AUDIENCE), "bound_subject", "system:serviceaccount:fleet:user",
+                "token_policies", "user-sign", "token_ttl", "5m"));
 
         admin.opsForSys().mount("transit", VaultMount.create("transit"));
         admin.write("transit/keys/fleet-txn-token", Map.of("type", "ecdsa-p256"));
@@ -231,6 +253,39 @@ class OpenBaoContainerIT {
         assertThat(second.leaf().getSerialNumber()).isNotEqualTo(first.leaf().getSerialNumber());
     }
 
+    /** Kubernetes 取证：私有目录里没有 AppRole 凭据，凭令牌文件里的服务账号令牌登录、签出证书，之后照常用证书续期。 */
+    @Test
+    void kubernetesBootstrapLogsInWithTheServiceAccountTokenThenRenewsWithTheCertificate() throws Exception {
+        IdentityFileStore store = store("user", false);
+        Path tokenFile = root.resolve("token");
+        Files.writeString(tokenFile, serviceAccountToken("system:serviceaccount:fleet:user", TOKEN_AUDIENCE) + "\n");
+        OpenBaoCertificateAuthorityClient client = client(store, "user", kubernetesSettings(tokenFile));
+
+        WorkloadIdentity first = client.bootstrap(CertificateSigningRequests.newKeyPair());
+        new WorkloadIdentityValidator().validate(first, SpiffeId.forService("github-dev", "user"), Instant.now());
+        WorkloadIdentity second = client.renew(first, CertificateSigningRequests.newKeyPair());
+        new WorkloadIdentityValidator().validate(second, SpiffeId.forService("github-dev", "user"), Instant.now());
+
+        assertThat(client.bootstrapMethod()).isEqualTo("kubernetes");
+        assertThat(second.leaf().getSerialNumber()).isNotEqualTo(first.leaf().getSerialNumber());
+    }
+
+    /** 别的服务账号的令牌、受众不是 OpenBao 的令牌都登不上 user 这个角色：归为登录被拒，说明里不带令牌。 */
+    @Test
+    void kubernetesBootstrapWithAnotherServiceAccountOrAudienceIsDenied() throws Exception {
+        IdentityFileStore store = store("user", false);
+        Path tokenFile = root.resolve("token");
+        for (String token : List.of(serviceAccountToken("system:serviceaccount:fleet:rag", TOKEN_AUDIENCE),
+                serviceAccountToken("system:serviceaccount:fleet:user", "https://kubernetes.default.svc"))) {
+            Files.writeString(tokenFile, token);
+
+            assertThatThrownBy(() -> client(store, "user", kubernetesSettings(tokenFile))
+                    .bootstrap(CertificateSigningRequests.newKeyPair()))
+                    .isInstanceOf(CertificateAuthorityException.class).hasMessageNotContaining(token)
+                    .extracting("reason").isEqualTo(LOGIN_DENIED);
+        }
+    }
+
     @Test
     void cannotSignAnotherServicesRole() throws Exception {
         IdentityFileStore ragStore = store("rag", true);
@@ -313,6 +368,40 @@ class OpenBaoContainerIT {
     private static OpenBaoSettings settings(SpiffeId serverIdentity) {
         return new OpenBaoSettings(URI.create("https://" + OPENBAO.getHost() + ":" + OPENBAO.getMappedPort(8200)), "pki",
                 "cert", "approle", serverIdentity, Duration.ofSeconds(5), Duration.ofSeconds(10));
+    }
+
+    /** 同 {@link #settings}，取证改用 Kubernetes 方式：挂载路径 kubernetes，角色名不填（取服务名）。 */
+    private static OpenBaoSettings kubernetesSettings(Path tokenFile) {
+        return new OpenBaoSettings(settings.uri(), null, "pki", "cert", "approle",
+                new OpenBaoSettings.KubernetesLogin("kubernetes", null, tokenFile), settings.serverIdentity(),
+                Duration.ofSeconds(5), Duration.ofSeconds(10));
+    }
+
+    /** 像集群签发的投射令牌那样的 JWT：主体是服务账号，受众是 OpenBao，十分钟有效，由 {@link #SERVICE_ACCOUNT_SIGNER} 签名。 */
+    private static String serviceAccountToken(String subject, String audience) throws Exception {
+        Instant now = Instant.now();
+        SignedJWT jwt = new SignedJWT(new JWSHeader(JWSAlgorithm.ES256), new JWTClaimsSet.Builder()
+                .issuer("https://kubernetes.default.svc.cluster.local").subject(subject).audience(audience)
+                .issueTime(Date.from(now)).notBeforeTime(Date.from(now.minusSeconds(5)))
+                .expirationTime(Date.from(now.plusSeconds(600))).build());
+        jwt.sign(new ECDSASigner((ECPrivateKey) SERVICE_ACCOUNT_SIGNER.getPrivate()));
+        return jwt.serialize();
+    }
+
+    private static KeyPair newSignerKeys() {
+        try {
+            KeyPairGenerator generator = KeyPairGenerator.getInstance("EC");
+            generator.initialize(new ECGenParameterSpec("secp256r1"));
+            return generator.generateKeyPair();
+        } catch (java.security.GeneralSecurityException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static String publicKeyPem(KeyPair keys) {
+        return "-----BEGIN PUBLIC KEY-----\n"
+                + Base64.getMimeEncoder(64, new byte[]{'\n'}).encodeToString(keys.getPublic().getEncoded())
+                + "\n-----END PUBLIC KEY-----\n";
     }
 
     private static String pem(List<java.security.cert.X509Certificate> certificates) {

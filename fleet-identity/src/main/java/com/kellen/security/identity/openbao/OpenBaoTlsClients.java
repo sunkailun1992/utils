@@ -5,12 +5,14 @@ import com.kellen.security.identity.WorkloadIdentity;
 import org.apache.hc.client5.http.config.ConnectionConfig;
 import org.apache.hc.client5.http.config.RequestConfig;
 import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
+import org.apache.hc.client5.http.impl.classic.HttpClientBuilder;
 import org.apache.hc.client5.http.impl.classic.HttpClients;
 import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManager;
 import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManagerBuilder;
 import org.apache.hc.client5.http.ssl.ClientTlsStrategyBuilder;
 import org.apache.hc.client5.http.ssl.HostnameVerificationPolicy;
 import org.apache.hc.client5.http.ssl.NoopHostnameVerifier;
+import org.apache.hc.core5.http.message.BasicHeader;
 import org.apache.hc.core5.util.Timeout;
 import org.springframework.http.client.HttpComponentsClientHttpRequestFactory;
 
@@ -27,6 +29,9 @@ import java.util.List;
  */
 public final class OpenBaoTlsClients {
 
+    /** OpenBao（与 Vault）的命名空间请求头；配了 {@link OpenBaoSettings#namespace()} 时每个请求都带。 */
+    static final String NAMESPACE_HEADER = "X-Vault-Namespace";
+
     private OpenBaoTlsClients() {
     }
 
@@ -42,7 +47,7 @@ public final class OpenBaoTlsClients {
     }
 
     /**
-     * AppRole 登录用：不出示客户端证书。
+     * AppRole 与 Kubernetes 登录用：不出示客户端证书。
      *
      * @param settings    连接参数
      * @param trustBundle 信任包
@@ -68,13 +73,17 @@ public final class OpenBaoTlsClients {
                             .setSocketTimeout(Timeout.of(settings.readTimeout()))
                             .build())
                     .build();
-            CloseableHttpClient client = HttpClients.custom()
+            HttpClientBuilder builder = HttpClients.custom()
                     .setConnectionManager(connections)
                     .setDefaultRequestConfig(RequestConfig.custom()
                             .setConnectionRequestTimeout(Timeout.of(settings.connectTimeout()))
                             .build())
-                    .disableAutomaticRetries()
-                    .build();
+                    .disableAutomaticRetries();
+            if (settings.namespace() != null) {
+                // 命名空间放在客户端的缺省请求头上：登录、签发、吊销与 Transit 签名都经这里建的客户端，不用各处各加一遍
+                builder.setDefaultHeaders(List.of(new BasicHeader(NAMESPACE_HEADER, settings.namespace())));
+            }
+            CloseableHttpClient client = builder.build();
             return new HttpComponentsClientHttpRequestFactory(client);
         } catch (GeneralSecurityException e) {
             throw new IllegalStateException("无法建立连 OpenBao 的 TLS 上下文", e);

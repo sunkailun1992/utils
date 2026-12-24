@@ -126,9 +126,12 @@ public class FleetRpcSecurityEnvironmentPostProcessor implements EnvironmentPost
     }
 
     private static Map<String, Object> dubboSsl(ConfigurableEnvironment environment) {
+        // 信任包可以挂在私有目录之外（Kubernetes 里的 fleet.security.identity.bundle.file），与身份来源读的是同一个文件
+        String bundleFile = environment.getProperty("fleet.security.identity.bundle.file");
         IdentityFileStore store = new IdentityFileStore(Path.of(required(environment, "fleet.security.identity.directory")),
                 required(environment, FleetWorkloadIdentityAutoConfiguration.TRUST_DOMAIN),
-                required(environment, "spring.application.name"));
+                required(environment, "spring.application.name"),
+                bundleFile == null || bundleFile.isBlank() ? null : Path.of(bundleFile));
         Map<String, Object> ssl = new LinkedHashMap<>();
         ssl.put("dubbo.ssl.server-key-cert-chain-path", store.certificateFile().toString());
         ssl.put("dubbo.ssl.server-private-key-path", store.privateKeyFile().toString());

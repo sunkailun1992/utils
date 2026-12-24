@@ -27,7 +27,8 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
  * 身份文件：{@code <根目录>/<信任域>/bundle.pem}，{@code <根目录>/<信任域>/<服务名>/} 下的 {@code cert.pem}、
- * {@code key.pem} 与 {@code approle.json}。目录 0700、文件 0600。
+ * {@code key.pem} 与 {@code approle.json}。目录 0700、文件 0600。信任包也可以另给一个私有目录之外的文件（它不是秘密，
+ * 每次用之前按配置的指纹核对）；Kubernetes 里没有 {@code approle.json}，凭 Pod 的投射令牌取证。
  *
  * <p>换证书时先写同目录临时文件并刷盘，再原子改名并刷目录，先私钥后证书。两次改名之间读的人可能拿到新私钥配旧证书，所以同一进程里
  * 按服务目录加读写锁：读写这两个文件都经本类，读到的总是一对。进程外的读者（Spring Boot 证书包重载）有静默期，
@@ -50,6 +51,8 @@ public class IdentityFileStore {
 
     private final Path serviceDirectory;
 
+    private final Path bundleFile;
+
     private final ReadWriteLock lock;
 
     private final FileSync sync;
@@ -62,12 +65,29 @@ public class IdentityFileStore {
      * @param serviceName 服务名
      */
     public IdentityFileStore(Path root, String trustDomain, String serviceName) {
-        this(root, trustDomain, serviceName, IdentityFileStore::fsync);
+        this(root, trustDomain, serviceName, null, IdentityFileStore::fsync);
+    }
+
+    /**
+     * 同上，信任包可以放在私有目录之外（Kubernetes 里由 ConfigMap 挂进来）。
+     *
+     * @param root        私有目录
+     * @param trustDomain 信任域
+     * @param serviceName 服务名
+     * @param bundleFile  信任包文件；{@code null} 为私有目录里的 {@code <信任域>/bundle.pem}
+     */
+    public IdentityFileStore(Path root, String trustDomain, String serviceName, Path bundleFile) {
+        this(root, trustDomain, serviceName, bundleFile, IdentityFileStore::fsync);
     }
 
     IdentityFileStore(Path root, String trustDomain, String serviceName, FileSync sync) {
+        this(root, trustDomain, serviceName, null, sync);
+    }
+
+    private IdentityFileStore(Path root, String trustDomain, String serviceName, Path bundleFile, FileSync sync) {
         this.trustDomainDirectory = root.resolve(trustDomain).toAbsolutePath().normalize();
         this.serviceDirectory = trustDomainDirectory.resolve(serviceName);
+        this.bundleFile = bundleFile == null ? trustDomainDirectory.resolve("bundle.pem") : bundleFile.toAbsolutePath().normalize();
         this.lock = LOCKS.computeIfAbsent(serviceDirectory, key -> new ReentrantReadWriteLock());
         this.sync = sync;
     }
@@ -80,12 +100,12 @@ public class IdentityFileStore {
     }
 
     /**
-     * 信任包文件 {@code <根目录>/<信任域>/bundle.pem}。
+     * 信任包文件：{@code <根目录>/<信任域>/bundle.pem}，或构造时另给的那个。
      *
      * @return 信任包文件
      */
     public Path bundleFile() {
-        return trustDomainDirectory.resolve("bundle.pem");
+        return bundleFile;
     }
 
     /**
@@ -177,6 +197,15 @@ public class IdentityFileStore {
                     "AppRole 凭据缺少 role_id 或 secret_id：" + appRoleFile());
         }
         return Optional.of(new AppRoleCredential(roleId, secretId));
+    }
+
+    /**
+     * 建好信任域与服务两层私有目录（0700）；已有的不动，权限另由 {@link WorkloadIdentityValidator#validatePermissions} 检查。
+     * 给 Kubernetes 用：那里私有目录是每个 Pod 新建的内存盘，启动时还没有这两层。
+     */
+    public void createPrivateDirectories() {
+        createPrivateDirectory(trustDomainDirectory);
+        createPrivateDirectory(serviceDirectory);
     }
 
     List<Path> privateDirectories() {

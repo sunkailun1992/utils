@@ -6,7 +6,7 @@
 
 ## 当前定位
 
-- 发布坐标：`com:utils:2.5.1`（服务身份核心另发 `com:fleet-identity:1.2.0`，服务间熔断与并发上限另发 `com:fleet-resilience:1.0.0`，utils 都以 api 引入；容器集成测试支撑另发 `com:fleet-test-support:1.1.0`，只进测试类路径）
+- 发布坐标：`com:utils:2.6.0`（服务身份核心另发 `com:fleet-identity:1.3.0`，服务间熔断与并发上限另发 `com:fleet-resilience:1.0.0`，utils 都以 api 引入；容器集成测试支撑另发 `com:fleet-test-support:1.1.0`，只进测试类路径）
 - Java 版本：`21`
 - Gradle：`9.9.1`（wrapper 校验官方分发 SHA-256）
 - Spring Boot：`4.1.3`
@@ -335,3 +335,11 @@ ai 随这次改动删 MinIO 类型、S3 兼容改用 AWS SDK v2（ai 2.1.5）；
 - `fleet-resilience` 1.0.0、`fleet-identity` 1.2.0、`fleet-test-support` 1.1.0、`traffic-canary` 0.1.1 没变，不重发。
 
 公共 API 不变。有流式接口的 ai、ai-agent 跟 2.5.1；其余服务没有流式接口，可以留在 2.5.0，下次改到时再跟。发布：子制品先发，`./gradlew :fleet-observability:publish :publish`。回滚：退回 2.5.0，安全头恢复晚写，偶发截断随之回来。
+
+`2.6.0`（`fleet-identity` 1.3.0）按环境参数化运维配置，并让服务能在 Kubernetes 上取证、过探针。现在没有集群，开发环境的行为不变：新开关都缺省关。
+- 环境：运维目录从 `ops/github-dev/` 上移到 `ops/`；Nacos 模板与清单里的环境名改成记号 `${FLEET_ENV}`、`${FLEET_ENV_UNDERSCORE}`、`${FLEET_ENV_UPPER}`，渲染时整篇替换；渲染、发布、维护与启动脚本用 `--env <环境名>` 选环境，写操作必须显式给，只读缺省 `github-dev`。私有环境文件要自己写明 `GITHUB_NACOS_NAMESPACE` 并与 `--env` 一致，留着 `GITHUB_NACOS_DEV_*` 旧键会被拒绝；渲染结果放 `nacos-rendered/<环境名>/<分组>/`。服务引导配置改读 `GITHUB_NACOS_SERVER_ADDR` 与 `GITHUB_NACOS_NAMESPACE`，都不带默认值，`GITHUB_NACOS_DEV_SERVER_ADDR`、`GITHUB_NACOS_DEV_NAMESPACE` 不再读、不留别名。
+- Kubernetes 取证：`fleet.security.identity.openbao.bootstrap=kubernetes` 时凭 Pod 的投射令牌经 OpenBao 的 Kubernetes 认证登录，不用 AppRole；令牌文件 `kubernetes.token-file` 必填，角色 `kubernetes.role` 不填为服务名；私有目录由服务自己建；信任包可从目录外读（`fleet.security.identity.bundle.file`）；`fleet.security.identity.openbao.namespace` 给每个请求加命名空间头。指标 `fleet.identity.renewals` 的 `method` 多一个取值 `kubernetes`。
+- 匿名探针：策略开关 `fleet.security.http.anonymous-probes`（缺省 false）为 true 时，没有客户端证书的 `GET /actuator/health/liveness` 与 `/actuator/health/readiness` 放行，其余请求照旧；模板里是 `${GITHUB_FLEET_HTTP_ANONYMOUS_PROBES:false}`。
+- `fleet-observability` 0.1.6、`fleet-resilience` 1.0.0、`fleet-test-support` 1.1.0、`traffic-canary` 0.1.1 没变，不重发。
+
+公共 API 向后兼容：`OpenBaoSettings` 与 `HttpSecurityPolicy` 两个记录各多了组件，原来的构造器都留着；`CertificateAuthorityClient` 多一个带缺省实现的 `bootstrapMethod()`；`HttpAccessReason` 多一个 `ANONYMOUS_PROBE`。升级步骤：先发 `fleet-identity` 再发 utils（`./gradlew :fleet-identity:publish :publish`），各服务与网关跟版本并把三个 profile 的引导配置改成新变量名；本机私有引导文件与 `dev.env` 先改键名、补 `GITHUB_NACOS_NAMESPACE`，再统一重启；开发环境的策略文件多一个值为 false 的键，CAS 发布后读回。回滚：各仓退回上一版，私有文件用改名前的备份恢复；Nacos 里多出来的 `anonymous-probes` 旧版忽略，不用删。

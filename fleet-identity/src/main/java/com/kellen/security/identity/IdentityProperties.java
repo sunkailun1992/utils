@@ -12,6 +12,10 @@ import java.time.Duration;
  * 服务身份的配置（{@code fleet.security.identity}）。三个每台机器不同的值走 OS 环境变量（Spring 宽松绑定，下划线当层级）：
  * {@code FLEET_SECURITY_IDENTITY_DIRECTORY}、{@code FLEET_SECURITY_IDENTITY_BUNDLE_SHA256}、
  * {@code FLEET_SECURITY_IDENTITY_OPENBAO_URI}。安全模式不是 off 时三者都必填。
+ *
+ * <p>Kubernetes 里另给三项：{@code FLEET_SECURITY_IDENTITY_BUNDLE_FILE}（信任包挂在私有目录之外）、
+ * {@code FLEET_SECURITY_IDENTITY_OPENBAO_BOOTSTRAP=kubernetes} 与
+ * {@code FLEET_SECURITY_IDENTITY_OPENBAO_KUBERNETES_TOKENFILE}（投射令牌；环境变量名要去掉属性名里的连字符）。</p>
  */
 @Getter
 @Setter
@@ -36,6 +40,12 @@ public class IdentityProperties {
 
         /** 根证书 DER 的 SHA-256（64 位十六进制），启动时核对。 */
         private String sha256;
+
+        /**
+         * 信任包文件；不填为私有目录里的 {@code <信任域>/bundle.pem}。Kubernetes 里私有目录是每个 Pod 新建的内存盘，信任包由
+         * ConfigMap 挂在别处，用这一项指过去。它不是秘密，可以只读、别人可读；每次用之前都按 {@link #sha256} 核对。
+         */
+        private Path file;
     }
 
     /**
@@ -47,6 +57,18 @@ public class IdentityProperties {
 
         /** 地址，必须是 https。 */
         private URI uri;
+
+        /**
+         * OpenBao 命名空间（请求头 {@code X-Vault-Namespace}）；不填不带。几个环境共用一台 OpenBao 时，开发环境之外的各放在自己的
+         * 命名空间里，下面几个挂载点在各命名空间内同名。
+         */
+        private String namespace;
+
+        /** 手里没有可用证书时（首次启动、证书过期、私钥与证书不成对）凭什么登录取证，缺省 AppRole。 */
+        private Bootstrap bootstrap = Bootstrap.APPROLE;
+
+        /** {@link Bootstrap#KUBERNETES} 取证的参数。 */
+        private final Kubernetes kubernetes = new Kubernetes();
 
         /** PKI 挂载点。 */
         private String pkiMount = "pki";
@@ -71,6 +93,44 @@ public class IdentityProperties {
 
         /** Transit 签名会话的超时；领证书和续期用上面两个。 */
         private final Transit transit = new Transit();
+    }
+
+    /**
+     * 手里没有可用证书时的登录方式。
+     */
+    public enum Bootstrap {
+
+        /** 私有目录里的 {@code approle.json}，由登记步骤放进去。 */
+        APPROLE,
+
+        /** Pod 的投射服务账号令牌，经 OpenBao 的 Kubernetes 认证换令牌；私有目录里不放任何长期凭据。 */
+        KUBERNETES
+    }
+
+    /**
+     * Kubernetes 取证的参数（{@code fleet.security.identity.openbao.kubernetes}）。
+     */
+    @Getter
+    @Setter
+    public static class Kubernetes {
+
+        /** Kubernetes 认证的挂载点。 */
+        private String mount = "kubernetes";
+
+        /** OpenBao 里的角色名；不填为服务名。 */
+        private String role;
+
+        /**
+         * 投射令牌文件：受众是 OpenBao 的那一个，不是 Pod 缺省的服务账号令牌。Kubernetes 取证时必填；kubelet 会轮换它，
+         * 所以每次取证都重读。
+         */
+        private Path tokenFile;
+
+        /**
+         * 创建带缺省值的参数，由 Spring Boot 按前缀绑定。
+         */
+        public Kubernetes() {
+        }
     }
 
     /**

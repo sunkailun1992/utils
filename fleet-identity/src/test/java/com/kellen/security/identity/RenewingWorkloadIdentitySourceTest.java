@@ -193,6 +193,20 @@ class RenewingWorkloadIdentitySourceTest {
         assertThat(counter("approle", "success")).isEqualTo(1);
     }
 
+    /** 首次取证走哪种登录由签发方客户端说了算：Kubernetes 里是服务账号令牌，指标的 method 标签与日志都照实写。 */
+    @Test
+    void missingAtStartBootstrapsWithTheAuthoritysOwnMethod() {
+        authority.bootstrapMethod = "kubernetes";
+        RenewingWorkloadIdentitySource source = source();
+        source.start();
+
+        assertThat(authority.calls).containsExactly("bootstrap");
+        assertThat(counter("kubernetes", "success")).isEqualTo(1);
+        assertThat(counter("approle", "success")).isZero();
+        assertThat(events(Level.INFO)).extracting(ILoggingEvent::getFormattedMessage)
+                .anyMatch(line -> line.contains("Kubernetes 服务账号令牌") && !line.contains("AppRole"));
+    }
+
     /** 换证书先换私钥后换证书：两次改名之间崩溃会留下新私钥配旧证书。启动时与缺失、过期一样用 AppRole 重新取一对。 */
     @Test
     void keyLeftWithoutItsCertificateByACrashAtStartBootstrapsWithAppRole() throws Exception {
@@ -336,6 +350,13 @@ class RenewingWorkloadIdentitySourceTest {
         private boolean noCredential;
 
         private String issueFor = "user";
+
+        private String bootstrapMethod = "approle";
+
+        @Override
+        public String bootstrapMethod() {
+            return bootstrapMethod;
+        }
 
         @Override
         public WorkloadIdentity renew(WorkloadIdentity current, KeyPair next) {
