@@ -10,15 +10,22 @@ import org.springframework.boot.env.YamlPropertySourceLoader;
 import org.springframework.boot.logging.structured.StructuredLogFormatterFactory;
 import org.springframework.core.env.StandardEnvironment;
 import org.springframework.core.env.MapPropertySource;
-import org.springframework.core.io.FileSystemResource;
+import org.springframework.core.io.ByteArrayResource;
 import tools.jackson.databind.json.JsonMapper;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** 运行 Boot 的真实 ECS formatter，验证共享配置不会导出任意 MDC 或原始错误。 */
 class StructuredLogPrivacyTest {
+    private static final String ENVIRONMENT_TOKEN = "${FLEET_ENV}";
+    /** 故意不用任何真实环境名：日志里的环境只该来自渲染时给的那一个。 */
+    private static final String ENVIRONMENT = "fixture-env";
+
     @Test
     void templateDisablesUntrustedContextBeforeFleetCustomizer() throws Exception {
         String json = format(Map.of("spring.application.name", "fixture-java",
@@ -28,14 +35,14 @@ class StructuredLogPrivacyTest {
         assertThat(json).contains("WARN");
         assertThat(json).doesNotContain("trace_id", "span_id", "SYNTHETIC_PRIVATE", "private_field");
         assertThat(service(json)).containsEntry("name", "fixture-java")
-                .containsEntry("version", "1.2.3").containsEntry("environment", "github-dev");
+                .containsEntry("version", "1.2.3").containsEntry("environment", ENVIRONMENT);
     }
 
     @Test
     void missingVersionIsExplicitUnknownAndStartupLogNeedsNoTrace() throws Exception {
         String json = format(Map.of("spring.application.name", "fixture-startup"), false);
         assertThat(service(json)).containsEntry("name", "fixture-startup")
-                .containsEntry("version", "unknown").containsEntry("environment", "github-dev");
+                .containsEntry("version", "unknown").containsEntry("environment", ENVIRONMENT);
         assertThat(json).doesNotContain("trace_id", "span_id", "SYNTHETIC_PRIVATE");
     }
 
@@ -47,7 +54,12 @@ class StructuredLogPrivacyTest {
     private String format(Map<String, Object> properties, boolean traced) throws Exception {
         var environment = new StandardEnvironment();
         environment.getPropertySources().addFirst(new MapPropertySource("fixture", properties));
-        var resource = new FileSystemResource("ops/nacos/DEFAULT_GROUP/logging.yml");
+        // 模板里的环境名是记号，发布前由渲染脚本整篇替换；这里按同一条规则换成夹具环境名再加载。
+        String template = Files.readString(Path.of("ops/nacos/DEFAULT_GROUP/logging.yml"));
+        assertThat(template).contains(ENVIRONMENT_TOKEN);
+        String rendered = template.replace(ENVIRONMENT_TOKEN, ENVIRONMENT);
+        assertThat(rendered).doesNotContain("${FLEET_ENV");
+        var resource = new ByteArrayResource(rendered.getBytes(StandardCharsets.UTF_8));
         new YamlPropertySourceLoader().load("logging-template", resource)
                 .forEach(environment.getPropertySources()::addFirst);
         var factory = new StructuredLogFormatterFactory<ILoggingEvent>(ILoggingEvent.class, environment,
