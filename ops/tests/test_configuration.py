@@ -476,25 +476,49 @@ class NacosCredentialTests(unittest.TestCase):
 
 
 class NacosAddressTests(unittest.TestCase):
-    """服务连 Nacos 的地址只从私有配置或进程环境来；两个地址变量都缺时必须启动失败，不能回落到写在仓库里的地址。"""
+    """服务连 Nacos 的地址只从私有配置或进程环境来；缺了必须启动失败，不能回落到写在仓库里的地址。"""
 
     @staticmethod
     def profile(address):
         return {"custom": {"nacos-ip": address}}
 
     def test_an_address_that_only_references_the_private_environment_passes(self):
-        configuration.check_nacos_address(
-            self.profile("${GITHUB_NACOS_DEV_SERVER_ADDR:${GITHUB_NACOS_SERVER_ADDR}}"), "svc/application-dev.yml")
+        configuration.check_nacos_address(self.profile("${GITHUB_NACOS_SERVER_ADDR}"), "svc/application-dev.yml")
 
     def test_a_built_in_address_fallback_is_rejected(self):
         with self.assertRaisesRegex(AssertionError, r"svc/application-dev\.yml：custom\.nacos-ip"):
             configuration.check_nacos_address(
-                self.profile("${GITHUB_NACOS_DEV_SERVER_ADDR:${GITHUB_NACOS_SERVER_ADDR:nacos.invalid:8848}}"),
-                "svc/application-dev.yml")
+                self.profile("${GITHUB_NACOS_SERVER_ADDR:nacos.invalid:8848}"), "svc/application-dev.yml")
 
-    def test_dropping_the_shared_address_variable_is_rejected(self):
+    def test_the_old_development_only_variable_is_rejected(self):
         with self.assertRaisesRegex(AssertionError, r"custom\.nacos-ip"):
-            configuration.check_nacos_address(self.profile("${GITHUB_NACOS_DEV_SERVER_ADDR}"), "svc/application-dev.yml")
+            configuration.check_nacos_address(
+                self.profile("${GITHUB_NACOS_DEV_SERVER_ADDR:${GITHUB_NACOS_SERVER_ADDR}}"), "svc/application-dev.yml")
+
+
+class NacosNamespaceTests(unittest.TestCase):
+    """命名空间就是环境名，只从私有配置或进程环境来：服务代码里没有任何环境名，缺了启动失败。"""
+
+    @staticmethod
+    def profile(namespace):
+        return {"custom": {"namespace": namespace}}
+
+    def test_a_namespace_taken_from_the_environment_passes(self):
+        configuration.check_nacos_namespace(self.profile("${GITHUB_NACOS_NAMESPACE}"),
+                                            "namespace: ${GITHUB_NACOS_NAMESPACE}", "svc/application-test.yml")
+
+    def test_a_default_namespace_is_rejected(self):
+        for value in ("${GITHUB_NACOS_NAMESPACE:github-dev}", "${GITHUB_NACOS_DEV_NAMESPACE:github-dev}", "github-dev"):
+            with self.subTest(value=value), self.assertRaisesRegex(
+                    AssertionError, r"svc/application-test\.yml：custom\.namespace"):
+                configuration.check_nacos_namespace(self.profile(value), "", "svc/application-test.yml")
+
+    def test_old_variables_and_environment_names_in_the_profile_text_are_rejected(self):
+        ok = self.profile("${GITHUB_NACOS_NAMESPACE}")
+        with self.assertRaisesRegex(AssertionError, "GITHUB_NACOS_DEV_"):
+            configuration.check_nacos_namespace(ok, "# 先读 GITHUB_NACOS_DEV_SERVER_ADDR", "svc/application-dev.yml")
+        with self.assertRaisesRegex(AssertionError, "不写环境名"):
+            configuration.check_nacos_namespace(ok, "# 仅在 github-dev 启动时读取", "svc/application-dev.yml")
 
 
 class ResourceServerAudienceTests(unittest.TestCase):

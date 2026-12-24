@@ -127,9 +127,12 @@ RETIRED_KEYS = {
 
 # 服务连 Nacos 的账号只引用私有环境、不带默认值：缺值时启动即失败，不能静默回落到默认账号（默认值 nacos 即管理员，CWE-1392）。
 NACOS_CREDENTIALS = {"nacos-username": "${GITHUB_NACOS_USERNAME}", "nacos-password": "${GITHUB_NACOS_PASSWORD}"}
-# 连 Nacos 的地址同样只引用私有配置或进程环境：先读 dev 专用变量，再读共用变量，不带默认地址；两者都缺时启动即失败，
+# 连 Nacos 的地址同样只引用私有配置或进程环境，不带默认地址：缺了启动即失败，
 # 不能静默连到写在仓库里的地址（公开仓库也不该带私网地址）。
-NACOS_ADDRESS = "${GITHUB_NACOS_DEV_SERVER_ADDR:${GITHUB_NACOS_SERVER_ADDR}}"
+NACOS_ADDRESS = "${GITHUB_NACOS_SERVER_ADDR}"
+# 命名空间就是环境名，同样只引用私有配置或进程环境、不带默认值：服务代码不认识任何环境，
+# 缺了启动即失败，不会悄悄连进开发环境。
+NACOS_NAMESPACE = "${GITHUB_NACOS_NAMESPACE}"
 
 
 def check_nacos_credentials(value, file):
@@ -144,6 +147,12 @@ def check_nacos_credentials(value, file):
 
 def check_nacos_address(value, file):
     assert value["custom"].get("nacos-ip") == NACOS_ADDRESS, f"{file}：custom.nacos-ip 必须写成 {NACOS_ADDRESS}，不带默认地址"
+
+
+def check_nacos_namespace(value, text, file):
+    assert value["custom"].get("namespace") == NACOS_NAMESPACE, f"{file}：custom.namespace 必须写成 {NACOS_NAMESPACE}，不带默认值"
+    assert "GITHUB_NACOS_DEV_" not in text, f"{file}：不再读 GITHUB_NACOS_DEV_* 旧变量"
+    assert not ENVIRONMENT_LITERAL.search(text), f"{file}：引导配置里不写环境名，环境由 GITHUB_NACOS_NAMESPACE 给"
 
 
 def check_resource_server_audiences(config):
@@ -175,7 +184,7 @@ def check_retired_keys(config):
 def check_catalog(config, catalog, retired, consumers, groups=None):
     """groups 是 dataId → 模板所在分组目录；没给的按 DEFAULT_GROUP。条目不写 group 的按清单顶层的 DEFAULT_GROUP。"""
     groups = groups or {}
-    assert catalog["namespace"] == retired["namespace"] == "github-dev"
+    assert catalog["namespace"] == retired["namespace"] == DEFAULT_ENVIRONMENT
     assert catalog["group"] == retired["group"] == "DEFAULT_GROUP"
     entries = {entry["dataId"]: entry for entry in catalog["entries"]}
     assert len(entries) == len(catalog["entries"]), "catalog 存在重复 dataId"
@@ -190,7 +199,7 @@ def check_catalog(config, catalog, retired, consumers, groups=None):
         assert group in GROUPS and groups.get(name, DEFAULT_GROUP) == group, name + " 的分组不允许或与模板目录不一致"
         assert set(entry["consumers"]) == consumers[name], name + " 消费者说明未同步"
         assert entry["description"].strip() and entry["category"].strip(), name + " 缺少分类或说明"
-        assert f"# dataId：{name} | group：{group} | namespace：github-dev" in text, name
+        assert f"# dataId：{name} | group：{group} | namespace：{DEFAULT_ENVIRONMENT}" in text, name
         assert f"# 配置分类：{entry['category']}" in text, name
         purpose = re.search(r"^# 用途：(.+)$", text, re.M)
         assert purpose and entry["description"].startswith(purpose[1].rstrip("。")), name + " 说明与注释未同步"
@@ -486,7 +495,7 @@ def check_consolidation_baseline(baseline_file):
         assert new_management["endpoints"]["web"]["exposure"]["include"] == "health,info,prometheus"
         new_management["endpoints"]["web"]["exposure"]["include"] = "health,info"
         approved_metrics = {
-            "tags": {"application": "${spring.application.name}", "environment": "github-dev"},
+            "tags": {"application": "${spring.application.name}", "environment": DEFAULT_ENVIRONMENT},
             "distribution": {"percentiles-histogram": {"http.server.requests": True}},
         }
         # 精确叶子与 JSON 类型匹配：拒绝全局 histogram、其它 meter 和 1/字符串冒充布尔值。
@@ -498,7 +507,7 @@ def check_consolidation_baseline(baseline_file):
         approved_logging = {
             "ecs": {"service": {"name": "${spring.application.name:unknown}",
                                   "version": "${spring.application.version:unknown}",
-                                  "environment": "github-dev"}},
+                                  "environment": DEFAULT_ENVIRONMENT}},
             "json": {"include": APPROVED_STRUCTURED_INCLUDE,
                      "context": {"include": False}},
         }
@@ -922,7 +931,7 @@ def check():
             documents = yaml_documents(text)
             check_local_canary_profile(service, environment, documents)
             value = documents[0]
-            assert value["custom"]["namespace"] == "${GITHUB_NACOS_DEV_NAMESPACE:github-dev}", file
+            check_nacos_namespace(value, text, file)
             check_nacos_address(value, file)
             assert "cfbf4c42-" not in text and "${NACOS_NAMESPACE" not in text, file
             check_nacos_credentials(value, file)

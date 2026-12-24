@@ -7,7 +7,8 @@ import re
 import subprocess
 from start_service import private_environment
 from nacos_groups import DEFAULT_GROUP, GROUPS, RENDERED
-from fleet_environment import DEFAULT_ENVIRONMENT, apply_environment_name
+from fleet_environment import (DEFAULT_ENVIRONMENT, add_environment_argument, apply_environment_name,
+                               check_private_environment, default_env_file, resolve_environment)
 
 
 def yaml_json(text):
@@ -249,10 +250,10 @@ def group_source(group):
     return NACOS / group
 
 
-def default_output(group):
-    """缺省渲染目录 nacos-rendered/<分组>，sync_nacos.py 按目录名决定发布到哪个分组。"""
+def default_output(group, environment_name=DEFAULT_ENVIRONMENT):
+    """缺省渲染目录 nacos-rendered/<环境名>/<分组>，sync_nacos.py 按目录名决定发布到哪个分组。"""
     group_source(group)
-    return RENDERED / group
+    return RENDERED / environment_name / group
 
 
 def outside_git(path):
@@ -264,22 +265,25 @@ def outside_git(path):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--env-file", type=Path, default=Path.home() / ".config/kellen-github/dev.env")
+    add_environment_argument(parser)
+    parser.add_argument("--env-file", type=Path, help="私有环境文件，缺省按环境名取（github-dev 用 dev.env）")
     parser.add_argument("--group", choices=GROUPS, default=DEFAULT_GROUP, help="要渲染的分组，模板取 nacos/<分组>")
-    parser.add_argument("--output", type=Path, help="渲染目录，缺省 nacos-rendered/<分组>")
+    parser.add_argument("--output", type=Path, help="渲染目录，缺省 nacos-rendered/<环境名>/<分组>")
     parser.add_argument("--remote", type=Path, help="Git 外的远端原文目录，文件名即 dataId；可与 sync_nacos.py 的 --previous 共用")
     parser.add_argument("--keep-remote", action="append", default=[], metavar="DATAID",
                         help="该 dataId 的值以远端为准，模板只提供注释、键序与结构；可重复")
     parser.add_argument("--drop", action="append", default=[], metavar="DATAID:键路径",
                         help="保值渲染时允许删除的远端键，例如 rag-spring.yaml:rag.engine.graph-enabled；可重复")
     args = parser.parse_args()
-    args.output = args.output or default_output(args.group)
+    name = resolve_environment(args, parser)
+    args.output = args.output or default_output(args.group, name)
     outside_git(args.output)
     if args.remote:
         outside_git(args.remote)
     source = group_source(args.group)
-    names = render_directory(source, args.output, private_environment(args.env_file), args.remote,
-                             args.keep_remote, args.drop)
-    print(f"已渲染 {args.group} 的 {len(names)} 个 dataId 到私有目录，其中 {len(set(args.keep_remote))} 个按远端值保值渲染；配置值不输出")
+    environment = private_environment(args.env_file or default_env_file(name))
+    check_private_environment(environment, name)
+    names = render_directory(source, args.output, environment, args.remote, args.keep_remote, args.drop, name)
+    print(f"已渲染 {name}/{args.group} 的 {len(names)} 个 dataId 到私有目录，其中 {len(set(args.keep_remote))} 个按远端值保值渲染；配置值不输出")
     for item in sorted(args.drop):
         print("已删除远端键 " + item)

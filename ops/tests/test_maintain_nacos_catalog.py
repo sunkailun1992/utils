@@ -129,7 +129,8 @@ class CatalogMaintenanceTests(unittest.TestCase):
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         # 与私有 dev.env 一致：服务账号与管理员账号并存，运维脚本只能用管理员账号。
-        self.environment = {"GITHUB_NACOS_DEV_SERVER_ADDR": f"http://127.0.0.1:{self.server.server_port}",
+        self.environment = {"GITHUB_NACOS_SERVER_ADDR": f"http://127.0.0.1:{self.server.server_port}",
+                            "GITHUB_NACOS_NAMESPACE": "github-dev",
                             "GITHUB_NACOS_USERNAME": "unit-app", "GITHUB_NACOS_PASSWORD": "unit-app-password",
                             "GITHUB_NACOS_ADMIN_USERNAME": "unit-user", "GITHUB_NACOS_ADMIN_PASSWORD": "unit-password"}
 
@@ -262,10 +263,28 @@ class CatalogMaintenanceTests(unittest.TestCase):
 
     def test_scope_mismatch_fails_before_any_login(self):
         with self.assertRaises(maintenance.MaintenanceError):
-            maintenance.NacosClient({**self.environment, "GITHUB_NACOS_DEV_NAMESPACE": "company"})
+            maintenance.NacosClient({**self.environment, "GITHUB_NACOS_NAMESPACE": "company"})
         with self.assertRaises(maintenance.MaintenanceError):
             maintenance.NacosClient({**self.environment, "GITHUB_NACOS_GROUP": "OTHER"})
+        # 拿 dev 的私有文件去维护另一个环境：文件里写的命名空间对不上，登录之前就拒绝。
+        with self.assertRaises(maintenance.MaintenanceError):
+            maintenance.NacosClient(self.environment, namespace="github-test")
+        undeclared = {key: value for key, value in self.environment.items() if key != "GITHUB_NACOS_NAMESPACE"}
+        with self.assertRaises(maintenance.MaintenanceError):
+            maintenance.NacosClient(undeclared)
+        with self.assertRaises(maintenance.MaintenanceError):
+            maintenance.NacosClient({**self.environment, "GITHUB_NACOS_DEV_SERVER_ADDR": "http://127.0.0.1:1"})
         self.assertEqual(self.calls, [])
+
+    def test_another_environment_is_addressed_by_its_own_namespace(self):
+        client = maintenance.NacosClient({**self.environment, "GITHUB_NACOS_NAMESPACE": "github-test"},
+                                         namespace="github-test")
+        self.assertEqual(client.scope("active.yaml")["namespaceId"], "github-test")
+        manifest = {"namespace": "github-test", "group": "DEFAULT_GROUP"}
+        catalog = {**manifest, "entries": [{"dataId": "a.yaml", "description": "说明"}]}
+        maintenance.validate_manifests(catalog, {**manifest, "retired": []}, "github-test")
+        with self.assertRaises(maintenance.MaintenanceError):
+            maintenance.validate_manifests(catalog, {**manifest, "retired": []})
 
     def test_null_missing_response_and_empty_tags_are_preserved(self):
         self.configs["secondary.yaml"]["configTags"] = ""

@@ -15,7 +15,9 @@ class NacosRenderTests(unittest.TestCase):
         from render_nacos import default_output, group_source
         self.assertEqual(nacos_groups.GROUPS, ("DEFAULT_GROUP", "FLEET_SECURITY"))
         self.assertEqual(group_source("FLEET_SECURITY").parts[-2:], ("nacos", "FLEET_SECURITY"))
-        self.assertEqual(default_output("FLEET_SECURITY").parts[-2:], ("nacos-rendered", "FLEET_SECURITY"))
+        self.assertEqual(default_output("FLEET_SECURITY").parts[-3:], ("nacos-rendered", "github-dev", "FLEET_SECURITY"))
+        self.assertEqual(default_output("DEFAULT_GROUP", "github-test").parts[-3:],
+                         ("nacos-rendered", "github-test", "DEFAULT_GROUP"))
         with self.assertRaises(ValueError):
             group_source("OTHER_GROUP")
         self.assertEqual(sync_nacos.checked_directory(Path("/private/nacos-rendered/FLEET_SECURITY"), "FLEET_SECURITY"),

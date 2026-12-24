@@ -17,9 +17,9 @@ import urllib.parse
 import urllib.request
 
 from start_service import private_environment
-from fleet_environment import read_template
+from fleet_environment import (DEFAULT_ENVIRONMENT, add_environment_argument, default_env_file, read_template,
+                               resolve_environment)
 
-NAMESPACE = "github-dev"
 GROUP = "DEFAULT_GROUP"
 # 条目可写 "group": "FLEET_SECURITY"（唯一的跨分组特例，见 nacos_groups.py），缺省 DEFAULT_GROUP。
 GROUPS = ("DEFAULT_GROUP", "FLEET_SECURITY")
@@ -69,11 +69,11 @@ def valid_dataid(value):
     return value
 
 
-def validate_manifests(catalog, retirement):
+def validate_manifests(catalog, retirement, namespace=DEFAULT_ENVIRONMENT):
     require(isinstance(catalog, dict) and isinstance(retirement, dict), "配置清单格式不合法")
     for manifest in (catalog, retirement):
-        require(manifest.get("namespace") == NAMESPACE and manifest.get("group") == GROUP,
-                "仅允许 github-dev/DEFAULT_GROUP")
+        require(manifest.get("namespace") == namespace and manifest.get("group") == GROUP,
+                "清单的 namespace 必须是所选环境，group 必须是 DEFAULT_GROUP")
     entries, retired = catalog.get("entries"), retirement.get("retired")
     require(isinstance(entries, list) and entries and isinstance(retired, list), "配置清单缺少条目")
     descriptions, replacements = {}, {}
@@ -108,12 +108,16 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class NacosClient:
-    def __init__(self, environment, timeout=10):
+    def __init__(self, environment, timeout=10, namespace=DEFAULT_ENVIRONMENT):
         require(1 <= timeout <= 60, "HTTP 超时必须为 1–60 秒")
-        for key in ("GITHUB_NACOS_DEV_NAMESPACE", "GITHUB_NACOS_NAMESPACE"):
-            require(environment.get(key, NAMESPACE) == NAMESPACE, "仅允许 github-dev namespace")
+        # 私有环境文件自己写明属于哪个环境；对不上就不登录，免得拿一个环境的账号去改另一个环境。
+        require(environment.get("GITHUB_NACOS_NAMESPACE") == namespace,
+                "私有环境文件的 GITHUB_NACOS_NAMESPACE 必须写明，并与所选环境一致")
+        require(not any(key.startswith("GITHUB_NACOS_DEV_") for key in environment),
+                "私有环境文件还留着 GITHUB_NACOS_DEV_* 旧键")
         require(environment.get("GITHUB_NACOS_GROUP", GROUP) == GROUP, "仅允许 DEFAULT_GROUP")
-        address = environment.get("GITHUB_NACOS_DEV_SERVER_ADDR") or environment.get("GITHUB_NACOS_SERVER_ADDR", "")
+        self.namespace = namespace
+        address = environment.get("GITHUB_NACOS_SERVER_ADDR", "")
         if address and "://" not in address:
             address = "http://" + address
         parsed = urllib.parse.urlsplit(address)
@@ -169,7 +173,7 @@ class NacosClient:
             raise MaintenanceError("Nacos 连接或响应解析失败；连接信息和响应原文不输出") from None
 
     def scope(self, name):
-        return {"namespaceId": NAMESPACE, "groupName": self.groups.get(name, GROUP), "dataId": valid_dataid(name)}
+        return {"namespaceId": self.namespace, "groupName": self.groups.get(name, GROUP), "dataId": valid_dataid(name)}
 
     @staticmethod
     def data(response):
@@ -184,7 +188,7 @@ class NacosClient:
         value = self.data(result)
         if value is None:
             return None
-        require(isinstance(value, dict) and value.get("namespaceId") == NAMESPACE
+        require(isinstance(value, dict) and value.get("namespaceId") == self.namespace
                 and value.get("groupName") == self.groups.get(name, GROUP) and value.get("dataId") == name,
                 name + ": 远端配置身份不匹配")
         require(isinstance(value.get("content"), str) and isinstance(value.get("md5"), str)
@@ -305,7 +309,8 @@ def maintain(client, descriptions, replacements, directory, backup_directory,
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, epilog="删除不是回收站操作；恢复旧配置需要使用 Git 外快照重新发布。接口不提供原子 CAS，维护期间避免其他写入。")
-    parser.add_argument("--env-file", type=Path, default=Path.home() / ".config/kellen-github/dev.env")
+    add_environment_argument(parser, writes=("apply",))
+    parser.add_argument("--env-file", type=Path, help="私有环境文件，缺省按环境名取（github-dev 用 dev.env）")
     parser.add_argument("--directory", type=Path, required=True, help="已发布并读回、恰好包含 catalog 全部当前项的私有候选目录")
     parser.add_argument("--backup-directory", type=Path, required=True, help="Git 外 0700 备份根目录，每次新建独立快照子目录")
     parser.add_argument("--previous", type=Path, help="旧 dataId 原始内容快照目录，文件名与 dataId 相同")
@@ -313,10 +318,12 @@ def main(argv=None):
     parser.add_argument("--retire", action="store_true", help="同时处理明确列出的旧项；必须配 --previous，配 --apply 才删除")
     parser.add_argument("--timeout", type=float, default=10, help="每次 HTTP 请求超时秒数，范围 1–60")
     args = parser.parse_args(argv)
+    name = resolve_environment(args, parser, writing=args.apply)
+    args.env_file = args.env_file or default_env_file(name)
     try:
-        catalog = json.loads(read_template(CATALOG_ROOT / "catalog.json"))
-        retirement = json.loads(read_template(CATALOG_ROOT / "retired-dataids.json"))
-        descriptions, replacements = validate_manifests(catalog, retirement)
+        catalog = json.loads(read_template(CATALOG_ROOT / "catalog.json", name))
+        retirement = json.loads(read_template(CATALOG_ROOT / "retired-dataids.json", name))
+        descriptions, replacements = validate_manifests(catalog, retirement, name)
         private_text(args.env_file)
         environment = private_environment(args.env_file)
         # 私有路径先验证，避免发现仓库内候选时才拒绝已发出的登录。
@@ -325,7 +332,7 @@ def main(argv=None):
         if args.previous:
             private_directory(args.previous)
         require(not args.retire or args.previous is not None, "--retire 必须提供 --previous")
-        client = NacosClient(environment, args.timeout)
+        client = NacosClient(environment, args.timeout, name)
         client.groups = entry_groups(catalog)
         summary = maintain(client, descriptions, replacements, args.directory, args.backup_directory,
                            args.previous, args.apply, args.retire)

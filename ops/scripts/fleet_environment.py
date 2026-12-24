@@ -51,6 +51,14 @@ def default_env_file(name):
     return PRIVATE_ROOT / (name.removeprefix("github-") + ".env")
 
 
+def check_private_environment(values, name):
+    """私有环境文件自己写明属于哪个环境，并且就是所选的这个：免得拿一个环境的值去渲染、发布或启动另一个环境。"""
+    if any(key.startswith("GITHUB_NACOS_DEV_") for key in values):
+        raise ValueError("私有环境文件还留着 GITHUB_NACOS_DEV_* 旧键，改成 GITHUB_NACOS_SERVER_ADDR 与 GITHUB_NACOS_NAMESPACE")
+    if values.get("GITHUB_NACOS_NAMESPACE") != name:
+        raise ValueError(f"私有环境文件要写明 GITHUB_NACOS_NAMESPACE={name}，与 --env 一致")
+
+
 def add_environment_argument(parser, writes=()):
     """给命令行加 --env。writes 列出会改远端的开关名（如 "publish"），用于帮助文字。"""
     note = "；带 --" + "、--".join(writes) + " 时必须显式给" if writes else ""
