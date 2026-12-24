@@ -23,10 +23,6 @@ import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.ModuleModel;
 import org.apache.dubbo.rpc.model.ScopeModel;
 
-import java.io.IOException;
-import java.io.UncheckedIOException;
-import java.net.InetAddress;
-import java.net.ServerSocket;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -161,21 +157,6 @@ final class RetryFixtures {
     static RpcException unavailableAfterSend() {
         return new RpcException(RpcException.UNKNOWN_EXCEPTION, "wrapped",
                 new ExecutionException(TriRpcStatus.UNAVAILABLE.asException()));
-    }
-
-    /**
-     * 给 Dubbo 提供方取端口：在回环地址上取（规则同 {@code tls.TlsDubboHarness#freePort}，见 TESTING_SPEC「测试稳定性」）。Dubbo 把
-     * {@code 127.*} 当作任意地址、绑在通配地址上；端口写 {@code -1} 时它也在通配地址上找空闲端口，在 macOS 上可能分到别的进程正在
-     * {@code 127.0.0.1} 上监听的端口。
-     *
-     * @return 回环地址上此刻空闲的端口
-     */
-    static int freeLoopbackPort() {
-        try (ServerSocket socket = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
-            return socket.getLocalPort();
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
-        }
     }
 
     /**

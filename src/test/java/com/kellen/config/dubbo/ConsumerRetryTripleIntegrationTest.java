@@ -79,7 +79,7 @@ class ConsumerRetryTripleIntegrationTest {
         service.setInterface(RetryProbeService.class);
         service.setRef(provider);
         service.setRegistry(new RegistryConfig(RegistryConfig.NO_AVAILABLE));
-        ProtocolConfig protocol = new ProtocolConfig("tri", RetryFixtures.freeLoopbackPort());
+        ProtocolConfig protocol = new ProtocolConfig("tri", DubboTestPorts.free());
         protocol.setHost(InetAddress.getLoopbackAddress().getHostAddress());
         service.setProtocol(protocol);
         service.export();
