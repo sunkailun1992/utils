@@ -30,7 +30,7 @@ config 与 discovery 共用 custom.nacos-ip/custom.namespace。Dubbo、Nacos AI 
 
 | 键 | 在哪 | 没配时 | 模板值 | 改后 |
 |---|---|---|---|---|
-| `fleet.resilience.mode` | `DEFAULT_GROUP/traffic-governance.yaml` | off | observe | 不用重启 |
+| `fleet.resilience.mode` | `DEFAULT_GROUP/traffic-governance.yaml` | off | enforce（2026-12-23 起；上线时先 observe） | 不用重启 |
 | `fleet.resilience.breaker.window-type`、`window-size`、`minimum-calls`、`failure-rate`、`open-duration` | 同上 | count、10、5、50、10s | 同左 | 不用重启 |
 | `fleet.resilience.max-concurrent-calls`（调用方，每个目标、每个泳道；Dubbo 与内部 HTTP 的 `restClient`） | 同上 | 50 | 50 | 不用重启 |
 | `fleet.resilience.max-concurrent-requests`（Dubbo 提供方，每个进程） | 同上 | 32 | 32 | 不用重启 |
