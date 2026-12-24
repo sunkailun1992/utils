@@ -6,14 +6,14 @@
 
 ## 配置与凭据
 
-- `nacos/DEFAULT_GROUP/`：25 个可提交模板。职责、消费者与参数注释见 [配置分类索引](nacos/README.md)。新增/修改时必须遵循 [Nacos 注释与归类规范](../docs/ai-coding/NACOS_COMMENT_SPEC.md)。
-- 环境的私有输入文件：每个环境一份，普通文件、权限 `0600`，不进 Git；里面是这个环境的中间件地址、账号与口令，并写明 `GITHUB_NACOS_NAMESPACE=<环境名>`。脚本用 `--env-file` 指到任意位置；不给时取 `~/.config/kellen-github/<环境名去掉 github- 前缀>.env`（开发环境是 `dev.env`）。
+- `nacos/DEFAULT_GROUP/` 与 `nacos/FLEET_SECURITY/`：21 个可提交模板（20 个加 1 个）。职责、消费者与参数注释见 [配置分类索引](nacos/README.md)。新增/修改时必须遵循 [Nacos 注释与归类规范](../docs/ai-coding/NACOS_COMMENT_SPEC.md)。
+- 环境的私有输入文件：每个环境一份，普通文件、权限 `0600`，不进 Git；里面是这个环境的中间件地址、账号与口令，并写明 `GITHUB_NACOS_NAMESPACE=<环境名>` 与 `GITHUB_REDIS_DATABASE=<Redis 逻辑库号>`。库号必填：它从环境名派生不出来，模板里也没有缺省，漏给时渲染失败；几个环境共用一个 Redis 实例时各用不同的号。脚本用 `--env-file` 指到任意位置；不给时取 `~/.config/kellen-github/<环境名去掉 github- 前缀>.env`（开发环境是 `dev.env`）。
 - 各 Java 服务根目录的 `config/application-dev.yml`：开发机上的私有 Nacos 引导配置，只是给本机进程提供五个引导变量的一种方式；服务器、容器与 Kubernetes 用进程环境变量。写入前在本机 Git 排除规则中加入对应路径并核对已忽略、未跟踪。使用当前用户持有的 `0600` 普通文件。保存 Nacos 地址、命名空间、group、账号及密码；模型、数据库和业务配置仍使用各自入口。
-- 渲染结果：缺省在 `~/.config/kellen-github/nacos-rendered/<环境名>/<分组>/`（`--output` 可改），包含真实连接值及通用模型密钥，文件权限 `0600`。禁止复制到仓库或 Wiki。
+- 渲染结果：缺省在 `~/.config/kellen-github/nacos-rendered/<环境名>/<分组>/`（`--output` 可改），包含真实连接值与口令（模型 key 与 Keycloak 客户端密钥仍是占位符），文件权限 `0600`。禁止复制到仓库或 Wiki。
 - 模型密钥经用户明确确认沿用其通用自有密钥；没有复制医院、患者、问卷、报告模板、企微或设备业务配置。微信应用身份未因模型密钥授权而复制。
 - Nacos 引导只接受 `GITHUB_NACOS_*`，不再回落到旧 `NACOS_NAMESPACE`。Spring discovery/config、Dubbo 与未来启用的 AI SDK namespace 都引用同一个 `custom.namespace`。
 - Nacos 开启客户端鉴权（第5阶段）后两类账号分开：服务用 `GITHUB_NACOS_USERNAME`/`GITHUB_NACOS_PASSWORD`（`github-dev-app`，只对 `github-dev` 命名空间读写）；本目录的盘点、目录维护与配置同步脚本只用 `GITHUB_NACOS_ADMIN_USERNAME`/`GITHUB_NACOS_ADMIN_PASSWORD`，不回退到服务账号，`start_service.py` 也不把管理员账号传给服务进程。Seata 服务端另有只对 public 命名空间 `SEATA_GROUP` 读写的 `seata-server` 账号。口令都只在私有文件里。
-- Dubbo 使用独立 `GITHUB_DEV_DUBBO` 分组；Redis 使用独立逻辑库 `12`；RocketMQ 的主题、消费组、生产者组与账号统一用 `github-dev-` 前缀；RAG 使用 `github_dev_rag` collection。
+- Dubbo 使用独立 `GITHUB_DEV_DUBBO` 分组；Redis 使用独立逻辑库，库号由私有输入文件的 `GITHUB_REDIS_DATABASE` 给，开发环境是 `12`；RocketMQ 的主题、消费组、生产者组与账号统一用 `github-dev-` 前缀；RAG 使用 `github_dev_rag` collection。
 - ES 请求日志由 `elasticsearch.request-log-index=github_dev_request_log` 隔离，要求消费者使用 `com:utils:1.6.0` 并重启载入实体映射；仅切换 Nacos namespace 不会自动隔离 ES 索引。单节点开发索引使用零副本，既有 `request_log` 和 Kibana 系统索引保持原样。
 
 ## 数据库
@@ -62,9 +62,13 @@ AI 上传策略、完成登记和展示下载都调用统一门面；小程序�
 ```bash
 python3 ops/scripts/verify_configuration.py
 python3 -m unittest discover -s ops/tests -v
-python3 ops/scripts/render_nacos.py --env github-dev
-python3 ops/scripts/sync_nacos.py --env github-dev
+python3 ops/scripts/render_nacos.py --env github-dev --group DEFAULT_GROUP
+python3 ops/scripts/render_nacos.py --env github-dev --group FLEET_SECURITY
+python3 ops/scripts/sync_nacos.py --env github-dev --group DEFAULT_GROUP
+python3 ops/scripts/sync_nacos.py --env github-dev --group FLEET_SECURITY
 ```
+
+渲染与同步脚本一次只处理一个分组，不给 `--group` 只有 `DEFAULT_GROUP`，所以两个分组各跑一次。最后两条只读比对，不发布。
 
 渲染、发布与目录维护脚本都用 `--env <环境名>` 选环境：只读时不给按 `github-dev`，带 `--publish`、`--apply` 这类会改远端的开关时必须显式给。私有输入文件里的 `GITHUB_NACOS_NAMESPACE` 与 `--env` 不一致、或还留着 `GITHUB_NACOS_DEV_*` 旧键，脚本直接报错。
 
@@ -72,15 +76,17 @@ python3 ops/scripts/sync_nacos.py --env github-dev
 
 `render_nacos.py` 只替换 YAML 标量中的 `GITHUB_*` 占位符，保留注释、分组与 Spring `${custom.*}` 引用，并与原语义渲染结果比较；凭据通过字符串序列化转义，不能拼成额外字段。渲染成功只证明本地产物已生成，发布前仍需读回当前 Nacos 配置。只属于某一个服务的私有值（Keycloak 客户端密钥、模型虚拟 key）保留占位符，由服务进程的环境变量在运行期解析。其余的值都由模板加私有输入文件渲染出来；发现只存在于远端的值，先补进私有输入文件或模板再发布（见 [Nacos 配置目录](nacos/README.md)）。输出目录含非当前模板的文件时直接报错。
 
-`sync_nacos.py` 默认只读，使用仓库现有 Gradle 依赖中的官方 Nacos SDK，逐 dataId 读回核对，日志只在私有目录。目录结构和说明使用 `nacos/catalog.json`，合并/删除清单见 `nacos/retired-dataids.json`。渲染时使用新的空私有输出目录，避免已退役的旧文件残留被当作候选重复发布；发布前比对输出文件集合与 catalog。新建配置需显式 `--publish`；更新已有配置还需 `--previous <已复核的旧配置目录>`，程序比对旧内容并通过 CAS 发布，遇到漂移拒绝覆盖。真实配置只发到 `--env` 所选环境的命名空间、渲染目录名对应的分组，发布前按每份渲染结果的文件头再核对一遍环境与分组；不写 Nacos 数据库。
+`sync_nacos.py` 默认只读，使用同级 `gateway` 仓库 Gradle 依赖中的官方 Nacos SDK，逐 dataId 读回核对，遇到第一份不同就停；日志只在私有目录，每次运行盖掉上一次的。目录结构和说明使用 `nacos/catalog.json`，合并/删除清单见 `nacos/retired-dataids.json`。新建配置需显式 `--publish`；更新已有配置还需 `--previous <发布前的远端快照目录>/<分组>`（文件名即 dataId），程序比对旧内容并通过 CAS 发布，遇到漂移拒绝覆盖。真实配置只发到 `--env` 所选环境的命名空间、渲染目录名对应的分组，发布前按每份渲染结果的文件头再核对一遍环境与分组，但不核对文件是否齐全，所以候选只用刚渲染出来的目录；不写 Nacos 数据库。
+
+发布按文件逐份进行，不是事务：停在中间时不要启动服务，原命令重跑可以接着发，两个分组都读回一致才启动。完整步骤与回滚见 [Nacos 配置目录](nacos/README.md)「发布步骤」「回滚」。
 
 ## 换服务器、换 IP 或端口
 
-Nacos 里的地址与端口只有一处：共享地址表 `nacos/DEFAULT_GROUP/reuse-configuration.yaml`，值全部来自环境的私有输入文件；其它 dataId 用 `${custom.*}` 引用，写在别处的地址会被 `verify_configuration.py` 拦住。
+Nacos 里的地址与端口只有一处：共享地址表 `nacos/DEFAULT_GROUP/reuse-configuration.yaml`，值全部来自环境的私有输入文件；其它 dataId 用 `${custom.*}` 引用，写在别处的地址会被 `verify_configuration.py` 拦住。开发机上各服务的私有运行环境文件里若还留着 `FLEET_SECURITY_IDENTITY_OPENBAO_URI`，它会盖过地址表里的 OpenBao 地址，换地址时要一并删掉或改掉。
 
 1. 改私有输入文件里对应的变量：`GITHUB_<组件>_HOST`、`GITHUB_<组件>_PORT`（PostgreSQL、Redis、Seata、RocketMQ、Qdrant），或带协议的 `GITHUB_KEYCLOAK_ISSUER_URI`、`GITHUB_OPENBAO_URI`、`GITHUB_RAG_ENGINE_URL`、`GITHUB_GATEWAY_PUBLIC_URL`、`GITHUB_ADMIN_WEB_ORIGINS`、各模型的 `GITHUB_*_BASE_URL`。
-2. 渲染并与远端只读比对：`render_nacos.py --env <环境名>`、`sync_nacos.py --env <环境名>`。应当只有 `reuse-configuration.yaml` 一份不同。
-3. 发布：`sync_nacos.py --env <环境名> --publish --previous <远端原文目录>`，发布后逐项读回。
+2. 给远端留快照（见 [Nacos 配置目录](nacos/README.md)「发布步骤」第 1 步），再渲染：`render_nacos.py --env <环境名> --group DEFAULT_GROUP`。用 `diff -rq <快照目录>/DEFAULT_GROUP <渲染目录>/DEFAULT_GROUP` 比对（渲染目录缺省是 `~/.config/kellen-github/nacos-rendered/<环境名>`），它只列文件名；应当只有 `reuse-configuration.yaml` 一份不同。`sync_nacos.py` 的只读比对遇到第一份不同就停，看不出是不是只有这一份。`FLEET_SECURITY` 的策略文件只引用地址表里的 OpenBao 地址，换地址不用重发。
+3. 发布：`sync_nacos.py --env <环境名> --group DEFAULT_GROUP --publish --previous <快照目录>/DEFAULT_GROUP`，发布后逐项读回。
 4. 重启服务：数据库、Redis、消息队列的连接在启动时建立。
 
 Nacos 自己换地址时，改的是各部署给进程的 `GITHUB_NACOS_SERVER_ADDR`（开发机的私有引导文件、服务器的环境文件、Kubernetes 的 values），Nacos 里的配置不用动。Keycloak 换地址后签发方跟着变，已经签出去的令牌全部失效，用户要重新登录；Keycloak 与 OpenBao 的服务器证书也要覆盖新的主机名。对象存储的入口在存储控制台（数据库）里改，并把新来源加进 ai 进程的 `AI_STORAGE_ALLOWED_ORIGINS`。
@@ -89,7 +95,7 @@ Nacos 自己换地址时，改的是各部署给进程的 `GITHUB_NACOS_SERVER_A
 
 本机 IDEA、`bootRun` 和直接执行 `java -jar` 的工作目录统一为对应服务仓库根。默认 profile 为 `dev`，Spring Boot 自动读取私有 `config/application-dev.yml`，也接受 `.yaml`。五个引导键是 `GITHUB_NACOS_SERVER_ADDR`、`GITHUB_NACOS_NAMESPACE`（环境名，开发环境是 `github-dev`）、`GITHUB_NACOS_GROUP`（`DEFAULT_GROUP`）、`GITHUB_NACOS_USERNAME` 和 `GITHUB_NACOS_PASSWORD`。直接启动时 OS 环境变量优先。显式启用 `test` 或 `prod` 时，Spring 不读取 `dev` 文件，这五个键由进程环境给出；地址与命名空间都不带默认值，没提供时服务起不来，不会连到写在仓库里的地址或别的环境。变量设成空串不算没提供：不报错，Nacos 客户端把空地址回落到 127.0.0.1:8848、把空命名空间当成 public，所以私有文件与环境里不要留空的键。
 
-旧 `config/application-dev.properties` 仍可用。同目录两种格式并存时，同名属性以 properties 为准。迁移后将旧文件移到 Spring 配置搜索路径之外保留。个人工作区观测入口在仅保留 YAML 时，从 YAML 读取 Nacos 地址、命名空间、group、账号和密码，profile 固定 `dev`，观测参数照旧。服务器、容器与 Kubernetes 上不用这些本机文件，五个键由进程环境变量给。
+旧 `config/application-dev.properties` 仍可用。同目录两种格式并存时，同名属性以 properties 为准。迁移后将旧文件移到 Spring 配置搜索路径之外保留。个人工作区观测入口在仅保留 YAML 时，从 YAML 读取 Nacos 地址、命名空间、group、账号和密码，profile 固定 `dev`，观测参数照旧。服务器、容器与 Kubernetes 上不用这些本机文件，五个键由进程环境变量给，并且必须另给 `APP_ENV=test` 或 `prod`：缺省的 `dev` 只适合开发机，原因见 [环境配置入口规范](../docs/ai-coding/ENVIRONMENT_CONFIG_SPEC.md)。
 
 本机 Nacos 控制台端口是 `18080`，应用端 `server-addr` 使用 `8848`，gRPC 使用 `9848`。命名空间显示名和真实 ID 均为 `github-dev`。控制台 URL 与 SDK 地址分别配置，不能把控制台地址直接填进应用。
 

@@ -1,6 +1,6 @@
 # 个人 Nacos 配置目录
 
-本目录维护 `github-dev` 的 21 个活跃模板：20 个在 `DEFAULT_GROUP/`，1 个在 `FLEET_SECURITY/`。`FLEET_SECURITY` 是唯一的跨分组特例，只放服务间调用的安全策略，服务账号只读、只由维护者账号发布，受它约束的服务改不了它；其余分组一律拒绝。渲染与发布都按分组进行（`--group`，缺省 `DEFAULT_GROUP`），渲染结果放 `nacos-rendered/<分组>/`，发布时按目录名决定分组。按职责分类，共享配置独立维护；服务自身和框架参数统一放在 `{service}-spring.yaml`。group、namespace 及保留项的 import 顺序不变。Yudao 与美联实际配置不在本目录维护范围。
+本目录维护 21 个活跃模板，各环境共用：20 个在 `DEFAULT_GROUP/`，1 个在 `FLEET_SECURITY/`。`FLEET_SECURITY` 是唯一的跨分组特例，只放服务间调用的安全策略，服务账号只读、只由维护者账号发布，受它约束的服务改不了它；其余分组一律拒绝。渲染与发布一次只处理一个分组（`--group`，缺省 `DEFAULT_GROUP`），两个分组各跑一次；渲染结果缺省放 `nacos-rendered/<环境名>/<分组>/`，发布时目录名必须等于分组名。按职责分类，共享配置独立维护；服务自身和框架参数统一放在 `{service}-spring.yaml`。group、namespace 及保留项的 import 顺序不变。Yudao 与美联实际配置不在本目录维护范围。
 
 每个文件开头写明 dataId、分类、用途与导入服务，此后每一行配置（含分组键和列表项）都紧贴一行注释或带行尾注释，由 `tests/test_nacos_comments.py` 检查。`GITHUB_*` 由私有环境渲染，Spring `${custom.*}` 等引用留给应用解析。[目录清单](catalog.json) 记录 dataId 说明、分类和消费者，供 Nacos 配置描述同步与一致性校验。Dubbo 自动生成的 metadata/mapping 不属于人工配置模板，不因数量多而删除。
 
@@ -15,9 +15,9 @@
 | dataId | 用途 | 当前 dev 导入服务 |
 |---|---|---|
 | [dubbo.yaml](DEFAULT_GROUP/dubbo.yaml) | Dubbo Triple 协议和个人 namespace/group 隔离 | ai、ai-agent、ai-memory、mcp、message、rag、report、user |
-| [mybatis-plus.yaml](DEFAULT_GROUP/mybatis-plus.yaml) | MyBatis-Plus 映射、逻辑删除和 MyBatis-Mate 授权 | ai、ai-memory、mcp、message、rag、report、user |
-| [redis.yaml](DEFAULT_GROUP/redis.yaml) | 公共 Redis 缓存和 Spring Data Redis 共用连接 | ai、ai-memory、gateway、mcp、message、rag、report、user |
-| [seata.yaml](DEFAULT_GROUP/seata.yaml) | Seata 客户端：事务分组、TC 地址与数据源代理方式 | ai、ai-memory、mcp、message、rag、report、user |
+| [mybatis-plus.yaml](DEFAULT_GROUP/mybatis-plus.yaml) | MyBatis-Plus 映射、逻辑删除和 MyBatis-Mate 授权 | ai、ai-agent、ai-memory、mcp、message、rag、report、user |
+| [redis.yaml](DEFAULT_GROUP/redis.yaml) | 公共 Redis 缓存和 Spring Data Redis 共用连接 | ai、ai-agent、ai-memory、gateway、mcp、message、rag、report、user |
+| [seata.yaml](DEFAULT_GROUP/seata.yaml) | Seata 客户端：事务分组、TC 地址与数据源代理方式 | ai、ai-agent、ai-memory、mcp、message、rag、report、user |
 
 ## 安全与可观测性
 
@@ -29,7 +29,7 @@
 | [security-auth.yaml](DEFAULT_GROUP/security-auth.yaml) | 数据权限与租户隔离 | ai-memory、mcp、message、rag、report、user |
 | [swagger.yaml](DEFAULT_GROUP/swagger.yaml) | OpenAPI 文档和 Swagger UI 暴露开关 | ai、ai-agent、ai-memory、gateway、mcp、message、rag、report、user |
 | [traffic-governance.yaml](DEFAULT_GROUP/traffic-governance.yaml) | 灰度治理开关、服务发现泳道元数据与服务间熔断限流 | ai、ai-agent、ai-memory、gateway、mcp、message、rag、report、user |
-| [fleet-security-policy.yaml](FLEET_SECURITY/fleet-security-policy.yaml)（分组 `FLEET_SECURITY`） | 服务间调用的安全模式、信任域与接口白名单；导入写 `nacos:fleet-security-policy.yaml?group=FLEET_SECURITY&refreshEnabled=true`，必须存在 | ai、ai-agent、ai-memory、mcp、message、rag、report、user |
+| [fleet-security-policy.yaml](FLEET_SECURITY/fleet-security-policy.yaml)（分组 `FLEET_SECURITY`） | 服务间调用、内部 HTTP 与用户上下文的安全模式、信任域与调用方白名单；导入写 `nacos:fleet-security-policy.yaml?group=FLEET_SECURITY&refreshEnabled=true`，必须存在 | ai、ai-agent、ai-memory、gateway、mcp、message、rag、report、user |
 
 ## 服务配置
 
@@ -56,20 +56,43 @@
 
 ## 发布步骤
 
-1. **只读盘点并备份**：读取远端 `<环境名>/DEFAULT_GROUP` 全部 dataId，在 Git 外 0700 目录保存 JSON 快照，另存一份远端原文目录（文件名即 dataId，0600）。日志只打印 dataId 与数量。
-2. **渲染**：渲染到新的空目录（输出目录含非当前模板的文件会直接报错，避免已退役 dataId 随发布被重新写回）：
+`DEFAULT_GROUP` 与 `FLEET_SECURITY` 每次都各走一遍：脚本不给 `--group` 只处理 `DEFAULT_GROUP`，会漏掉安全策略那一份。两个分组都用维护者的管理员账号发布，服务账号对 `FLEET_SECURITY` 只有读权限。命令在 `ops/` 目录执行。
+
+1. **只读盘点并留快照**：读取远端 `<环境名>` 命名空间里两个分组的全部 dataId，在 Git 外 0700 目录保存 JSON 快照，另存一份远端原文，按分组放 `<快照目录>/DEFAULT_GROUP/` 与 `<快照目录>/FLEET_SECURITY/`（文件名即 dataId，0600）。第 4 步的 `--previous` 与回滚都用这份原文，发布完不要删；存完先拿它当候选只读比对一次（`python3 scripts/sync_nacos.py --env <环境名> --group <分组> --directory <快照目录>/<分组>`），两个分组都一致，才算能用来回滚，也顺带确认 SDK 类路径与管理员账号可用；要停服务的发布，停之前就做完这一步。日志只打印 dataId 与数量。
+2. **渲染**：
 
    ```bash
-   python3 scripts/render_nacos.py --env <环境名> --output <Git 外空目录>
+   python3 scripts/render_nacos.py --env <环境名> --group DEFAULT_GROUP
+   python3 scripts/render_nacos.py --env <环境名> --group FLEET_SECURITY
    ```
 
-   远端有而渲染结果没有的值，先补进私有输入文件或模板，不留在远端。`--keep-remote <dataId>`（配合 `--remote <远端原文目录>`）只用于一次性整理：该文件只取模板的注释、键序与结构，同路径的值取远端；远端多出的键必须用 `--drop <dataId>:<键路径>` 显式声明才会删除，否则报错并只列键路径。
-3. **证明等价**：逐 dataId 比较候选与远端的解析结果，键、类型、列表顺序一致；差异只能是计划内的删除与有意变更。
-4. **CAS 发布并读回**：`python3 scripts/sync_nacos.py --env <环境名> --directory <候选目录> --publish --previous <远端原文目录>`。远端在盘点后被改过会拒绝发布。
-5. **同步描述并退役旧项**：`scripts/maintain_nacos_catalog.py --env <环境名> --directory <候选目录> --backup-directory <Git 外目录> --apply` 先核对远端内容等于候选，再把配置描述同步为 catalog 的说明；退役项加 `--retire --previous <远端原文目录>`，只要求仍在远端的旧项有快照，删除前逐项核对未漂移，删除后读回不存在。
+   缺省写到 `~/.config/kellen-github/nacos-rendered/<环境名>/<分组>/`，下文的 `<渲染目录>` 指其中的 `nacos-rendered/<环境名>`；用 `--output` 换地方时要在 Git 外，最后一级目录名等于分组名。输出目录含非当前模板的文件会直接报错、一份都不写，避免已退役 dataId 随发布被重新写回。模板里没有缺省的私有键（例如 `GITHUB_REDIS_DATABASE`）漏给时渲染失败，报错点名是哪个键。
+
+   全部 dataId 都按普通渲染，值只来自模板与私有输入文件；远端有而渲染结果没有的值，先补进私有输入文件或模板，不留在远端。`--keep-remote` 这个开关还在，但 2.6.0 起不再需要它，`ai-agent-spring.yaml`、`rag-spring.yaml` 也一样：带上它，同路径的值会取远端旧值，盖掉模板与私有输入文件里的新值，连共享地址表的引用也变回字面地址。
+3. **证明等价**：两个分组都逐 dataId 比较候选与远端的解析结果，键、类型、列表顺序一致；差异只能是计划内的删除与有意变更。`sync_nacos.py` 不带 `--publish` 时只读比对，但遇到第一份不同就停；要看全哪几份不同，用 `diff -rq <快照目录>/<分组> <渲染目录>/<分组>`，它只列文件名。
+4. **CAS 发布并读回**：
+
+   ```bash
+   python3 scripts/sync_nacos.py --env <环境名> --group DEFAULT_GROUP --publish --previous <快照目录>/DEFAULT_GROUP
+   python3 scripts/sync_nacos.py --env <环境名> --group FLEET_SECURITY --publish --previous <快照目录>/FLEET_SECURITY
+   ```
+
+   更新远端已有的 dataId 必须带 `--previous`；远端在盘点后被改过会拒绝发布。发布按文件名逐份进行，不是事务：中途失败就停在那一份，已经发出去的不会退回。停在中间时不要启动服务，先发出去的可能引用了共享地址表里还没发布的键；看私有日志 `last-nacos-sync.log`（在私有输入文件旁边，后一次运行盖掉前一次）找到原因，再用原命令重跑，已经一致的只读回，其余接着发。两个分组都读回一致，才启动服务。这次改动涉及互相引用的几份时，先停服务再发布。
+5. **同步描述并退役旧项**：`python3 scripts/maintain_nacos_catalog.py --env <环境名> --directory <候选目录> --backup-directory <Git 外目录> --apply` 先核对远端内容等于候选，再把配置描述同步为 catalog 的说明。它的 `--directory` 要恰好包含 catalog 的全部 21 份：先把两个分组的渲染结果平铺拷到同一个新目录（目录 0700，文件 0600）。退役项加 `--retire --previous <快照目录>/DEFAULT_GROUP`，只要求仍在远端的旧项有快照，删除前逐项核对未漂移，删除后读回不存在。
 6. **验证运行态**：重启受影响服务，健康为 UP，启动日志无缺少配置的报错。
 
-`FLEET_SECURITY` 分组照同样步骤单独做一遍：`render_nacos.py --group FLEET_SECURITY`、`sync_nacos.py --group FLEET_SECURITY`（目录缺省 `nacos-rendered/FLEET_SECURITY`，目录名必须与分组一致）。服务账号对这个分组只有读权限，发布用维护者的管理员账号。
+## 回滚
+
+`--previous` 只是 CAS 比对用的旧值，不会把远端退回去。回滚是反过来再发布一次：发布前的快照当候选，这次的渲染目录当 `--previous`，两个分组各一条。这次新建的 dataId 不在快照里，反向发布不会动它。
+
+```bash
+python3 scripts/sync_nacos.py --env <环境名> --group DEFAULT_GROUP --directory <快照目录>/DEFAULT_GROUP --publish --previous <渲染目录>/DEFAULT_GROUP
+python3 scripts/sync_nacos.py --env <环境名> --group FLEET_SECURITY --directory <快照目录>/FLEET_SECURITY --publish --previous <渲染目录>/FLEET_SECURITY
+```
+
+- 回滚前不要重新渲染：这次的渲染目录被盖掉以后，`--previous` 对不上远端，发布会被拒绝。
+- 代码（各服务与 kellen-workspace）、私有引导文件、这次发布的几份 dataId 同进同退，不能只退一边。例如 2.6.0 起 Keycloak 签发地址渲染在共享地址表里，新版 kellen-workspace 不再把它交给服务进程；只退 Nacos 的话，旧内容里的占位符没有人给值，网关起不来，其余服务拒绝令牌。
+- 顺序：先停服务；用这一版的脚本与私有输入文件反向发布，两个分组都读回一致；再退代码、恢复私有文件；最后启动。
 
 ## 退役项
 

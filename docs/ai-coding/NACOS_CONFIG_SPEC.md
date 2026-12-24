@@ -37,7 +37,7 @@
 - `reuse-configuration.yaml` 只承载共享变量；Nacos 登录配置来自本地引导，数据库与模型凭据通过私有环境渲染到对应 dataId，不能为省事集中到公开文档。
 - 本机私有 `config/application-dev.yml` 首选用于 Nacos 引导。Spring 同目录读到旧 `.properties` 时，对同名属性优先使用 properties。备份旧文件时移出配置搜索路径。服务器托管 Jar 继续使用服务器私有 env。
 - `storage.yaml` 已退役删除；存储连接和策略在 AI 控制台数据库管理，根密钥仅由服务 OS 环境提供。个人服务不导入公司的 OSS/SMS/钉钉/医疗业务配置。`security-jwt.yaml`（共享签名密钥）第5阶段起退役：各服务改为 Keycloak 资源服务器，签发方与受众在 `{service}-spring.yaml` 的 `spring.security.oauth2.resourceserver.*`；`security-auth.yaml` 维护数据权限与租户规则。
-- 命名空间隔离之外，继续保持现有数据库、Redis 库号、Dubbo group、RAG 的 Qdrant collection 和对象存储前缀边界。注释不得暗改这些实际值。
+- 命名空间隔离之外，继续保持现有数据库、Redis 库号、Dubbo group、RAG 的 Qdrant collection 和对象存储前缀边界。注释不得暗改这些实际值。其中 Redis 库号从环境名派生不出来，由私有输入 `GITHUB_REDIS_DATABASE` 给，每个环境必填：模板里没有缺省，漏给时渲染失败；几个环境共用一个 Redis 实例时各用不同的号。
 - RocketMQ 不建共享的 `rocketmq.yaml`：每个服务的账号不同，`rocketmq.name-server`、`rocketmq.producer.*` 或 `rocketmq.consumer.*` 与 `fleet.mq.topic.*`、`fleet.mq.group.*` 放各自的 `{service}-spring.yaml`，口令由私有 `GITHUB_ROCKETMQ_*` 渲染。键的写法见 [消息队列规范](MQ_SPEC.md)。
 - `ai-memory.yaml`、`message.yaml`、`report.yaml` 的空映射已从当前模板与 imports 移除；`ai.yaml`、`ai-agent.yaml`、`mcp.yaml`、`rag.yaml`、`user.yaml` 的参数统一由对应 `{service}-spring.yaml` 提供。旧远端项须在消费者切换验证后清理，不能先删导致旧服务刷新缺配置。
 - `catalog.json` 维护 dataId 描述、分类和消费者，`retired-dataids.json` 维护明确的旧项与替代清单；二者位于唯一模板目录的上层。Dubbo 自动 metadata/mapping 不属于人工配置，不在清理清单内。
@@ -56,7 +56,7 @@
 1. 先读 [注释与归类规范](NACOS_COMMENT_SPEC.md)，确认目标环境与排除清单。注释任务保持有效键、类型、值、占位符、列表/import 顺序不变。
 2. 读取 Nacos 当前完整内容及 metadata，私有快照保存在 Git 外；远端不可达时只整理本地模板，不以旧渲染结果覆盖线上。
 3. 比较整理前后的解析结果和有序列表，验证渲染保留注释与 Spring 引用。凭据特殊字符不能改变 YAML 结构。
-4. 通过既有官方 SDK/CAS 发布流程更新 `github-dev / DEFAULT_GROUP`；并发漂移时停止。发布后逐项读回内容及 metadata，核对服务健康，分别报告 Git、本地检查、实际配置发布和运行态结论。
+4. 通过既有官方 SDK/CAS 发布流程更新所选环境的两个分组：`DEFAULT_GROUP` 与 `FLEET_SECURITY` 各渲染、各发布一次，命令、停在中间时的处置与回滚见 [配置分类索引](../../ops/nacos/README.md)；并发漂移时停止。发布后逐项读回内容及 metadata，核对服务健康，分别报告 Git、本地检查、实际配置发布和运行态结论。
 5. 真正需要拆分或合并配置时另行验证完整迁移链：读回当前真实值并备份、逐键/类型/有序列表和有效覆盖结果比对、新旧并存、消费者切换、读回和运行验证后才清理旧项。原始导入不相邻、optional/刷新语义不同或有冲突时停止自动合并。回滚先恢复旧 dataId，再回退消费者 imports；不能把模板删除或配置并存称为运行验收。
 6. 私有渲染使用新的空输出目录（`render_nacos.py` 遇到非当前模板的残留文件会直接报错），发布前将文件集合与 catalog 核对，避免已移除的旧文件残留后被再次发布。发布后用 `maintain_nacos_catalog.py --apply` 把配置描述同步为 catalog 的说明。所有参数和文件说明必须保留；配置描述不包含任何真实凭据。
 7. 新服务按既有引导结构接入。需要通过网关访问时同步检查路由与后端 Controller 原生路径；需要 Swagger 聚合时再显式启用并验证对应文档入口，不因新增服务默认开放管理或文档端点。

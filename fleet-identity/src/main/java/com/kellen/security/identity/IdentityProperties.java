@@ -9,9 +9,9 @@ import java.nio.file.Path;
 import java.time.Duration;
 
 /**
- * 服务身份的配置（{@code fleet.security.identity}）。三个每台机器不同的值走 OS 环境变量（Spring 宽松绑定，下划线当层级）：
- * {@code FLEET_SECURITY_IDENTITY_DIRECTORY}、{@code FLEET_SECURITY_IDENTITY_BUNDLE_SHA256}、
- * {@code FLEET_SECURITY_IDENTITY_OPENBAO_URI}。安全模式不是 off 时三者都必填。
+ * 服务身份的配置（{@code fleet.security.identity}）。私有目录与信任包指纹是信任根，只走 OS 环境变量（Spring 宽松绑定，下划线当层级）：
+ * {@code FLEET_SECURITY_IDENTITY_DIRECTORY}、{@code FLEET_SECURITY_IDENTITY_BUNDLE_SHA256}。OpenBao 地址取自该环境的 Nacos
+ * 共享地址表，{@code FLEET_SECURITY_IDENTITY_OPENBAO_URI} 有值时以它为准。安全模式不是 off 时三者都必填。
  *
  * <p>Kubernetes 里另给三项：{@code FLEET_SECURITY_IDENTITY_BUNDLE_FILE}（信任包挂在私有目录之外）、
  * {@code FLEET_SECURITY_IDENTITY_OPENBAO_BOOTSTRAP=kubernetes} 与
@@ -38,12 +38,16 @@ public class IdentityProperties {
     @Setter
     public static class Bundle {
 
-        /** 根证书 DER 的 SHA-256（64 位十六进制），启动时核对。 */
+        /**
+         * 根证书 DER 的 SHA-256（64 位十六进制）。本制品每次从磁盘读出信任包都先按它核对：启动时自动配置核对一次，身份来源对
+         * 装进内存的那一份再核对一次；手里没有可用证书、改凭 AppRole 或 Kubernetes 令牌取证前重读时也核对。凭证书续期沿用
+         * 内存里核对过的那一份，不重读。
+         */
         private String sha256;
 
         /**
          * 信任包文件；不填为私有目录里的 {@code <信任域>/bundle.pem}。Kubernetes 里私有目录是每个 Pod 新建的内存盘，信任包由
-         * ConfigMap 挂在别处，用这一项指过去。它不是秘密，可以只读、别人可读；每次用之前都按 {@link #sha256} 核对。
+         * ConfigMap 挂在别处，用这一项指过去。它不是秘密，可以只读、别人可读；本制品每次从磁盘读出来都先按 {@link #sha256} 核对再用。
          */
         private Path file;
     }

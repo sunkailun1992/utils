@@ -2,7 +2,7 @@
 
 个人项目与美联公司开发环境分别维护。代码只用 main（正式主干）和短功能分支，不再建 test、preprod 长期分支（见 `BRANCHING_SPEC.md`）；Git 阶段不自动切换 Spring profile 或 Nacos namespace，也不代表环境已部署。
 
-环境与 profile 是两回事（2.6.0 起）。环境名（例如 `github-dev`）决定连哪一套资源：Nacos 命名空间、信任域、Keycloak 域、库名与消息队列名的前缀都由它派生，见 [GitHub 独立开发环境](../../ops/README.md)。profile（`APP_ENV`，缺省 `dev`）只决定加载哪个 `application-<profile>.yml`。三个 profile 的连接写法相同：
+环境与 profile 是两回事（2.6.0 起）。环境名（例如 `github-dev`）决定连哪一套资源：Nacos 命名空间、信任域、Keycloak 域、库名与消息队列名的前缀都由它派生，见 [GitHub 独立开发环境](../../ops/README.md)。profile（`APP_ENV`，缺省 `dev`）只决定加载哪个 `application-<profile>.yml`：`dev` 只用于开发机，部署到别处必须给 `test` 或 `prod`，差别见部署方式表下面一段。三个 profile 的连接写法相同：
 
 | 配置键 | 取值 | 说明 |
 |---|---|---|
@@ -12,15 +12,24 @@
 
 仓库、镜像与部署清单里都不写地址和环境名。连哪个 Nacos、哪个环境，只看进程拿到的五个变量：`GITHUB_NACOS_SERVER_ADDR`、`GITHUB_NACOS_NAMESPACE`、`GITHUB_NACOS_GROUP`、`GITHUB_NACOS_USERNAME`、`GITHUB_NACOS_PASSWORD`；其余中间件的地址都在该环境的 Nacos 里。变量由部署方给，哪种部署用的都是同一份制品：
 
-| 部署方式 | 五个变量由谁给 |
-|---|---|
-| 本机 IDEA、`bootRun`、`java -jar` | 服务仓库根目录下被 Git 忽略的 `config/application-dev.yml`（只在 `dev` profile 读），或进程环境变量 |
-| 服务器、容器（systemd、`docker run`、Compose） | 进程环境变量；环境文件由部署流水线或运维放到目标机，不进镜像 |
-| Kubernetes | chart 的 values 与集群里已有的 Secret，经 `env`、`envFrom` 成为进程环境变量 |
+| 部署方式 | 五个变量由谁给 | `APP_ENV` |
+|---|---|---|
+| 本机 IDEA、`bootRun`、`java -jar` | 服务仓库根目录下被 Git 忽略的 `config/application-dev.yml`（只在 `dev` profile 读），或进程环境变量 | 不用给，缺省 `dev` |
+| 服务器、容器（systemd、`docker run`、Compose） | 进程环境变量；环境文件由部署流水线或运维放到目标机，不进镜像 | 必须给 `test` 或 `prod` |
+| Kubernetes | chart 的 values 与集群里已有的 Secret，经 `env`、`envFrom` 成为进程环境变量 | 必须给 `test` 或 `prod` |
+
+开发机以外的部署漏给 `APP_ENV`，就落到缺省的 `dev`。`dev` 是开发机上的本地灰度形态：Nacos 连接写法与另外两个相同，但多导入一份必须存在的 `local-canary.yaml`，并带下面这些设置，`test`、`prod` 都没有：
+
+- 网关的主端口只监听 `127.0.0.1`，从别的机器或容器外连不上；不注册到 Nacos；打开到各服务灰度实例的分流。
+- 其余 8 个服务注册成 `<服务名>-canary-<灰度标签>`（标签缺省 `kellen-local`），不用稳定服务名，网关常规路由的 `lb://<服务名>` 找不到它们；只收带灰度授权的调用；`local-canary.yaml` 的 `ready` 不是 true 时不注册。
+- user、ai-memory、rag 的 Dubbo 接口带灰度标签，不进稳定候选；`ready` 不是 true 时不导出。
+- ai 不写演示种子；ai-agent、mcp 不往 Nacos AI Registry 登记，ai-agent 也不同步 Prompt。
+
+漏给时进程多半照样起得来，看不到启动报错，只表现为从外面连不上网关、服务之间互相找不到。用哪个 profile 与连哪个环境无关：连哪个环境只看 `GITHUB_NACOS_NAMESPACE`，把开发环境部署到服务器上同样给 `test` 或 `prod`。`test` 与 `prod` 之间，网关在 `prod` 下缺省挡掉 Swagger 与 OpenAPI 文档入口（没配 `gateway.exposure.api-docs-enabled` 时回 404），`test` 不挡。
 
 地址写主机名、服务名还是 IP，由那一次部署自己定，换一台机器或换一个机房不用改代码、不用重新打包。Nacos 里的地址也只有一处（共享地址表 `reuse-configuration.yaml`），换服务器、换 IP 或端口的步骤见 [运维说明](../../ops/README.md)。
 
-这五个以外，部署方还要给两类变量，都不写进 Nacos：工作负载身份的信任根（`FLEET_SECURITY_IDENTITY_DIRECTORY`、`FLEET_SECURITY_IDENTITY_BUNDLE_SHA256`，Kubernetes 上另有下文的开关）；只属于某一个服务的私有值（Keycloak 客户端密钥 `GITHUB_KEYCLOAK_*_CLIENT_SECRET`、模型虚拟 key `GITHUB_*_API_KEY`、存储控制台的主密钥 `AI_STORAGE_KEK_*`），按服务分发。其中只有 `AI_STORAGE_ALLOWED_ORIGINS` 与地址有关：它是存储控制台允许连接的对象存储来源，属于安全边界，有意只认 ai 的进程环境变量，不能让能写 Nacos 的人放宽。
+这五个与 `APP_ENV` 以外，部署方还要给两类变量，都不写进 Nacos：工作负载身份的信任根（`FLEET_SECURITY_IDENTITY_DIRECTORY`、`FLEET_SECURITY_IDENTITY_BUNDLE_SHA256`，Kubernetes 上另有下文的开关）；只属于某一个服务的私有值（Keycloak 客户端密钥 `GITHUB_KEYCLOAK_*_CLIENT_SECRET`、模型虚拟 key `GITHUB_*_API_KEY`、存储控制台的主密钥 `AI_STORAGE_KEK_*`），按服务分发。其中只有 `AI_STORAGE_ALLOWED_ORIGINS` 与地址有关：它是存储控制台允许连接的对象存储来源，属于安全边界，有意只认 ai 的进程环境变量，不能让能写 Nacos 的人放宽。
 
 `GITHUB_NACOS_DEV_SERVER_ADDR`、`GITHUB_NACOS_DEV_NAMESPACE` 从 2.6.0 起不再读、不留别名，更早的 `NACOS_NAMESPACE` 同样不读。`test`、`prod` profile 名称不代表已经建立或部署对应环境；不得指向公司 dev 临时替代。新建一个环境照 `ops/README.md` 置备，不用改服务仓库。
 

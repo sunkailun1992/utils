@@ -128,8 +128,10 @@ public class FleetWorkloadIdentityAutoConfiguration {
                 thread.setDaemon(true);
                 return thread;
             });
+            // 身份来源启动时自己再读一次身份文件，装进内存的是那一次读到的信任包：指纹交给它，由它对那一份再核对。上面那次核对
+            // 只管在建目录、查权限之前尽早失败，两次读取之间文件可能被换（信任包可以放在私有目录之外）。
             RenewingWorkloadIdentitySource source = new RenewingWorkloadIdentitySource(store, self, authority, validator, clock,
-                    scheduler, RandomGenerator.getDefault(), new IdentityMetrics(meterRegistry, clock));
+                    scheduler, RandomGenerator.getDefault(), new IdentityMetrics(meterRegistry, clock), bundleSha256);
             try {
                 source.start();
             } catch (RuntimeException e) {

@@ -14,16 +14,20 @@ import org.slf4j.LoggerFactory;
 import java.math.BigInteger;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.GeneralSecurityException;
 import java.security.KeyPair;
+import java.security.MessageDigest;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static com.kellen.security.identity.CertificateAuthorityException.Reason.NO_BOOTSTRAP_CREDENTIAL;
 import static com.kellen.security.identity.CertificateAuthorityException.Reason.UNREACHABLE;
+import static com.kellen.security.identity.InvalidWorkloadIdentityException.Reason.BUNDLE_FINGERPRINT_MISMATCH;
 import static com.kellen.security.identity.InvalidWorkloadIdentityException.Reason.EXPIRED;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -245,6 +249,43 @@ class RenewingWorkloadIdentitySourceTest {
                 });
     }
 
+    /**
+     * 信任包放在私有目录之外（{@code fleet.security.identity.bundle.file}）时没有 0700 目录挡着：自动配置核对过指纹之后、
+     * {@code start()} 读身份文件之前，文件被换成“原来的根加另一张根”，链校验照过（只要求能接到包里任意一张根）。
+     * {@code start()} 对自己读出来、要装进内存的这一份再按指纹核对：启动失败，原因是指纹不符，不去取证，也没有可用的身份。
+     */
+    @Test
+    void bundleSwappedAfterTheStartupCheckFailsAtStartWithTheFingerprintReason(@TempDir Path mounted) throws Exception {
+        Path bundle = mounted.resolve("bundle.pem");
+        pki.writeBundle(bundle);
+        store = new IdentityFileStore(root, "github-dev", "user", bundle);
+        storeValid(T0);
+        RenewingWorkloadIdentitySource source = source();
+        // 自动配置的那一次核对：这时读到的还是原来的根
+        new WorkloadIdentityValidator().validateBundle(store.loadBundle(), rootSha256());
+        Files.write(bundle, Pem.encodeCertificates(List.of(pki.root(), pki.otherRoot().root())));
+
+        assertThatThrownBy(source::start).isInstanceOf(InvalidWorkloadIdentityException.class)
+                .satisfies(e -> assertThat(((InvalidWorkloadIdentityException) e).reason()).isEqualTo(BUNDLE_FINGERPRINT_MISMATCH));
+
+        assertThat(authority.calls).isEmpty();
+        assertThatThrownBy(source::current).isInstanceOf(IllegalStateException.class);
+    }
+
+    /** 没给指纹不等于不核对：按不符处理、启动失败，漏了接线的调用方不会把磁盘上的信任包原样装进内存。 */
+    @Test
+    void startWithoutAFingerprintFailsInsteadOfSkippingTheCheck() {
+        storeValid(T0);
+        RenewingWorkloadIdentitySource source = new RenewingWorkloadIdentitySource(store, id("user"), authority,
+                new WorkloadIdentityValidator(), clock, scheduler, RenewalScheduleTest.fixed(0.0),
+                new IdentityMetrics(registry, clock), null);
+
+        assertThatThrownBy(source::start).isInstanceOf(InvalidWorkloadIdentityException.class)
+                .satisfies(e -> assertThat(((InvalidWorkloadIdentityException) e).reason()).isEqualTo(BUNDLE_FINGERPRINT_MISMATCH));
+
+        assertThat(authority.calls).isEmpty();
+    }
+
     @Test
     void expiredWhileAsleepFallsBackToAppRole() {
         storeValid(T0);
@@ -305,7 +346,16 @@ class RenewingWorkloadIdentitySourceTest {
 
     private RenewingWorkloadIdentitySource source(java.util.random.RandomGenerator random) {
         return new RenewingWorkloadIdentitySource(store, id("user"), authority, new WorkloadIdentityValidator(), clock,
-                scheduler, random, new IdentityMetrics(registry, clock));
+                scheduler, random, new IdentityMetrics(registry, clock), rootSha256());
+    }
+
+    /** 根证书 DER 的 SHA-256，即配置项 {@code fleet.security.identity.bundle.sha256} 的值。 */
+    private String rootSha256() {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(pki.root().getEncoded()));
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     private void storeValid(Instant notBefore) {

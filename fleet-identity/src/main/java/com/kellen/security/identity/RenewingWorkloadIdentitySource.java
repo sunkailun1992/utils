@@ -26,7 +26,8 @@ import static com.kellen.security.identity.InvalidWorkloadIdentityException.Reas
  * 在服务进程内续期的身份来源（设计第一期第 2 节）。
  *
  * <ul>
- *   <li>启动：读文件并校验；证书缺失、已过期或私钥与证书不是一对（换证书中途崩溃）时用 AppRole 取证，取不到就启动失败。</li>
+ *   <li>启动：读文件并校验，读出的信任包先按指纹核对（装进内存的就是这一份，不符就启动失败）；证书缺失、已过期或私钥与证书
+ *       不是一对（换证书中途崩溃）时用 AppRole 取证，取不到就启动失败。</li>
  *   <li>续期：寿命过 2/3（加抖动）时，本机生成新密钥，凭当前证书登录换新证书；证书已过期则改用 AppRole。
  *       新证书先校验再原子写盘，然后通知订阅方。</li>
  *   <li>失败每分钟重试并告警；剩余不足 1/3 仍失败记 ERROR。</li>
@@ -55,6 +56,8 @@ public class RenewingWorkloadIdentitySource implements WorkloadIdentitySource, A
 
     private final IdentityMetrics metrics;
 
+    private final String bundleSha256;
+
     private final AtomicReference<WorkloadIdentity> current = new AtomicReference<>();
 
     private final List<Consumer<WorkloadIdentity>> listeners = new CopyOnWriteArrayList<>();
@@ -80,11 +83,13 @@ public class RenewingWorkloadIdentitySource implements WorkloadIdentitySource, A
      * @param scheduler 调度器，每分钟一拍
      * @param random    抖动的随机源
      * @param metrics   指标
+     * @param bundleSha256 信任包根证书的 SHA-256 指纹（{@code fleet.security.identity.bundle.sha256}）：{@link #start()} 从磁盘读出、
+     *                     要装进内存的信任包先按它核对；没给按不符处理
      */
     public RenewingWorkloadIdentitySource(IdentityFileStore store, SpiffeId expected, CertificateAuthorityClient authority,
                                           WorkloadIdentityValidator validator, Clock clock,
                                           ScheduledExecutorService scheduler, RandomGenerator random,
-                                          IdentityMetrics metrics) {
+                                          IdentityMetrics metrics, String bundleSha256) {
         this.store = store;
         this.expected = expected;
         this.authority = authority;
@@ -93,17 +98,22 @@ public class RenewingWorkloadIdentitySource implements WorkloadIdentitySource, A
         this.scheduler = scheduler;
         this.random = random;
         this.metrics = metrics;
+        this.bundleSha256 = bundleSha256;
     }
 
     /**
-     * 读文件、必要时用 AppRole 取证，然后开始每分钟一拍的检查。
+     * 读文件、必要时用 AppRole 取证，然后开始每分钟一拍的检查。读出的信任包先按指纹核对：装进内存的是这一次读到的，
+     * 不是调用方此前核对过的那一次——信任包放在私有目录之外时，两次读取之间文件可能被换。
      *
-     * @throws InvalidWorkloadIdentityException 身份不可用，启动应失败
+     * @throws InvalidWorkloadIdentityException 身份不可用（含信任包与指纹不符），启动应失败
      */
     public void start() {
         WorkloadIdentity identity;
         try {
             identity = store.load(expected);
+            // 先核对指纹再拿它当信任锚：链校验只要求能接到包里任意一张根，多出来的根照过。指纹不符不在下面三种改去取证的原因里，
+            // 直接启动失败。
+            validator.validateBundle(identity.trustBundle(), bundleSha256);
             validator.validate(identity, expected, clock.instant());
         } catch (InvalidWorkloadIdentityException e) {
             if (e.reason() != MISSING && e.reason() != EXPIRED && e.reason() != KEY_MISMATCH) {

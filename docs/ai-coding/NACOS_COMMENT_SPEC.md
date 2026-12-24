@@ -24,8 +24,8 @@
 # 分类：共享基础设施；用途：个人 Redis 连接。
 # 适用环境、group、namespace 和导入服务由当前环境清单确定。
 redis:
-  # 逻辑库编号，需在 Redis 服务端支持范围内；与共用实例的其他环境隔离。
-  database: ${PERSONAL_REDIS_DATABASE:12}
+  # 逻辑库编号，需在 Redis 服务端支持范围内；每个环境必须自己给、不带缺省，共用实例时各环境不同号。
+  database: ${PERSONAL_REDIS_DATABASE}
   # 认证密码由私有配置注入；空值是否允许取决于服务端认证策略。
   password: ${PERSONAL_REDIS_PASSWORD:}
 ```

@@ -27,8 +27,8 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
  * 身份文件：{@code <根目录>/<信任域>/bundle.pem}，{@code <根目录>/<信任域>/<服务名>/} 下的 {@code cert.pem}、
- * {@code key.pem} 与 {@code approle.json}。目录 0700、文件 0600。信任包也可以另给一个私有目录之外的文件（它不是秘密，
- * 每次用之前按配置的指纹核对）；Kubernetes 里没有 {@code approle.json}，凭 Pod 的投射令牌取证。
+ * {@code key.pem} 与 {@code approle.json}。目录 0700、文件 0600。信任包也可以另给一个私有目录之外的文件（它不是秘密；
+ * 本类只管读，每次读出来都由调用方先按配置的指纹核对再用）；Kubernetes 里没有 {@code approle.json}，凭 Pod 的投射令牌取证。
  *
  * <p>换证书时先写同目录临时文件并刷盘，再原子改名并刷目录，先私钥后证书。两次改名之间读的人可能拿到新私钥配旧证书，所以同一进程里
  * 按服务目录加读写锁：读写这两个文件都经本类，读到的总是一对。进程外的读者（Spring Boot 证书包重载）有静默期，
@@ -136,7 +136,8 @@ public class IdentityFileStore {
     }
 
     /**
-     * 读出身份，不做校验（校验见 {@link WorkloadIdentityValidator}）。
+     * 读出身份，不做校验（校验见 {@link WorkloadIdentityValidator}）。信任包也是这一次从磁盘读的、没有核对指纹：拿它当信任锚之前
+     * 先 {@link WorkloadIdentityValidator#validateBundle}，此前核对过另一次读取不算数。
      *
      * @param expected 本服务的身份
      * @return 身份

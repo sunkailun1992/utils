@@ -5,5 +5,5 @@ from pathlib import Path
 DEFAULT_GROUP = "DEFAULT_GROUP"
 FLEET_SECURITY = "FLEET_SECURITY"
 GROUPS = (DEFAULT_GROUP, FLEET_SECURITY)
-# 含凭据的渲染结果放 Git 外的私有目录，按分组分子目录。
+# 含凭据的渲染结果放 Git 外的私有目录，按环境名、分组分子目录（<环境名>/<分组>）。
 RENDERED = Path.home() / ".config/kellen-github/nacos-rendered"

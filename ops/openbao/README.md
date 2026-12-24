@@ -127,7 +127,7 @@ NAS 上的免密 sudo 只放行 docker，文件操作用临时容器做。从 Ma
 ## 备份
 
 - 私有工具 `bao_backup.py`：
-  - 在 orb-postgres 容器里以 postgres 本地身份 `pg_dump -Fc` 导出 `github_dev_openbao`，经 ssh 流式写到外置盘 `/Volumes/KellenSSD/个人/资料/私有配置与凭据/GitHub服务身份PKI/OpenBao库备份/`（0700，也能从“文件归档/个人资料”进去）。
+  - 在 orb-postgres 容器里以 postgres 本地身份 `pg_dump -Fc` 导出 `github_dev_openbao`，经 ssh 流式写到仓库之外的私有备份目录（0700）。
   - 文件按新加坡时间命名，旁边写同名 `.sha256`，保留最近 30 份。
   - 外置盘没挂载就报错退出，不改存到别处。
 - LaunchAgent `com.kellen.github.openbao-backup` 每天 03:20 跑一次，Mac 睡着错过的会在唤醒后补跑。日志在 `~/Library/Logs/com.kellen.github.openbao-backup.log`；手动跑一次：`launchctl kickstart gui/$(id -u)/com.kellen.github.openbao-backup`。

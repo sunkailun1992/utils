@@ -75,7 +75,7 @@ python3 -m unittest discover -s ops/ai-gateway -p 'test_*.py'
 
 Engine `0.3.0` 已实际部署，新 worker readiness、active lease 与心跳推进已通过验收。新的 M1 有界业务链也已实际执行：一次合成文档上传、自动图谱任务 `SUCCEEDED`、A/B 各一次检索与来源隔离、Qwen 完整 SSE、文档内 gold 标记与会话记忆读回一致，最后恢复原 Google 业务默认，HTTP 链路通过；不重放该轮。模型协议、worker readiness、来源隔离与此次有限效果分别取证，不扩大为医疗准确性或所有任务质量通过。
 
-M1 同时保留两个实际 finding：成功审计行的 `tenant_id` 落入历史默认 `1`，以及流式 usage 尾块把已知终止原因覆盖为 `other`。AI `1.6.8` 显式写入已验证审计租户、`1.6.9` 移除遗留微信服务端；最终 AI `1.7.0` 的通用 404/固定 500 隐私修复与 Agent `0.3.2` 的已知 finish reason 保留均已交付，精确 CI [AI 42932889150](https://github.com/sunkailun1992/ai/actions/runs/42932889150) 与 [Agent 42928881554](https://github.com/sunkailun1992/ai-agent/actions/runs/42928881554) 均为 SUCCESS。
+M1 同时保留两个实际 finding：成功审计行的 `tenant_id` 落入历史默认 `1`，以及流式 usage 尾块把已知终止原因覆盖为 `other`。AI `1.6.8` 显式写入已验证审计租户、`1.6.9` 移除遗留微信服务端；最终 AI `1.7.0` 的通用 404/固定 500 隐私修复与 Agent `0.3.2` 的已知 finish reason 保留均已交付，精确 CI ai 仓库的 Actions 运行 42932889150 与 ai-agent 仓库的 Actions 运行 42928881554 均为 SUCCESS。
 
 修复后的 M2 新 audit-only 单次流已实际执行一次：复用 M1 已成功文档和图谱，不重新上传、建图或显式检索；Qwen 完整 SSE 的 Gold、A 会话两条/B 会话空、Google 全部选择 metadata 恢复均通过。已验证租户下恰好一条成功审计行，assistant SHA 与本轮响应一致；实际 AI `1.7.0`、Agent `0.3.2` 的 finish 为 `stop`，input/output usage 为 447/55。该新场景验证修复，不回填或改写 M1 的默认租户与 `other` 历史，也不把 usage 当成费用预算证明。
 

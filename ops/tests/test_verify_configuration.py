@@ -492,5 +492,28 @@ class AddressTableTests(unittest.TestCase):
                 configuration.check_addresses_centralized(self.templates("a: 1\n", f"custom:\n  # 说明。\n  infra-x: {value}\n"))
 
 
+class PrivateInputTests(unittest.TestCase):
+    """模板的值由该环境的私有输入文件给。环境名派生不出来、各环境又不能相同的值不带缺省：漏给就渲染失败，不会悄悄用上开发环境的值。"""
+
+    def test_redis_database_has_no_default(self):
+        source = read_template(configuration.CONFIG / "redis.yaml")
+        self.assertEqual(yaml_json(source)["spring"]["data"]["redis"]["database"], "${GITHUB_REDIS_DATABASE}")
+        with self.assertRaisesRegex(ValueError, "^缺少私有配置键：GITHUB_REDIS_DATABASE$"):
+            render_document(source, {})
+        rendered = yaml_json(render_document(source, {"GITHUB_REDIS_DATABASE": "13"}))
+        self.assertEqual(rendered["spring"]["data"]["redis"]["database"], "13")
+
+    def test_model_template_headers_name_the_placeholders_left_for_the_process(self):
+        """ai-agent 与 rag 按普通渲染发布；文件头写明渲染后哪些仍是占位符、要由进程环境变量给，须与渲染器实际留下的一致。"""
+        placeholder = r"\$\{(GITHUB_[A-Z0-9_]+)\}"
+        for name in ("ai-agent-spring.yaml", "rag-spring.yaml"):
+            source = read_template(configuration.CONFIG / name)
+            given = dict.fromkeys(re.findall(r"\$\{(GITHUB_[A-Z0-9_]+)", source), "x")
+            rendered = json.dumps(yaml_json(render_document(source, given)))
+            header = next(line for line in source.splitlines() if line.startswith("# 维护："))
+            with self.subTest(name=name):
+                self.assertEqual(set(re.findall(placeholder, header)), set(re.findall(placeholder, rendered)))
+
+
 if __name__ == "__main__":
     unittest.main()

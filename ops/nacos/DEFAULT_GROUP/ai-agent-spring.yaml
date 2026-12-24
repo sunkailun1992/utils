@@ -2,7 +2,7 @@
 # dataId：ai-agent-spring.yaml | group：DEFAULT_GROUP | namespace：${FLEET_ENV}
 # 用途：Agent 数据源（只放 Seata AT 的 undo_log）、模型、注册、Prompt 同步、Keycloak 资源服务器和 Spring AI 模型实现选择。
 # 导入服务：ai-agent。
-# 维护：DeepSeek/Qwen 走 LiteLLM 网关，网关地址与 ${GITHUB_*_API_KEY} 运行期占位符以远端为准，发布须用 render_nacos.py --remote/--keep-remote 保值渲染；真实凭据不进 Git。
+# 维护：值都来自本模板与该环境的私有输入文件，按普通渲染发布；例外只有三个模型 key：${GITHUB_GOOGLE_API_KEY}、${GITHUB_DEEPSEEK_API_KEY}、${GITHUB_QWEN_API_KEY} 渲染后仍是占位符，由 ai-agent 的进程环境变量在运行期给出。真实凭据不进 Git。
 
 # Spring 框架参数（数据源与 Spring AI）。
 spring:
@@ -87,25 +87,25 @@ ai:
   agent:
     # Agent 执行模型提供方；应与所选模型及其凭据配套。
     provider: google
-    # DeepSeek 兼容接口；${FLEET_ENV} 经 LiteLLM 网关调用。
+    # DeepSeek 兼容接口；直连提供方还是走自建模型网关由 base-url 决定，api-key 须与它配套。
     deepseek:
       # 生成参数来源，无单位；SERVICE 保留服务参数，DEPLOYMENT 省略服务覆盖并继承网关原生默认值。
       # 切换前先在对应 deployment 保值配置并读回输出上限/思考参数；ai-agent >= 0.3.1 受控重启后生效，不支持热切换。
       generation-defaults-source: DEPLOYMENT
-      # 访问密钥；${FLEET_ENV} 远端保留 ${GITHUB_DEEPSEEK_API_KEY} 原样，由 ai-agent 进程 OS 环境在运行期解析为本服务 LiteLLM virtual key。
+      # 访问密钥；渲染后仍是占位符，由 ai-agent 的进程环境变量在运行期给出。直连用提供方密钥，走自建模型网关用本服务自己的虚拟 key。
       api-key: ${GITHUB_DEEPSEEK_API_KEY}
-      # 模型服务 API 基址，引用共享地址表；${FLEET_ENV} 远端指向 LiteLLM 网关。
+      # 模型服务 API 基址，引用共享地址表；由私有输入 GITHUB_DEEPSEEK_BASE_URL 给，缺省是提供方官方入口。
       base-url: ${custom.model-deepseek-base-url}
       # 实际调用的模型 ID，需在所选提供方和账号中可用。
       model: ${GITHUB_DEEPSEEK_MODEL:deepseek-chat}
-    # 通义千问兼容接口；${FLEET_ENV} 经 LiteLLM 网关调用。
+    # 通义千问兼容接口；直连提供方还是走自建模型网关由 base-url 决定，api-key 须与它配套。
     qwen:
       # 生成参数来源，无单位；SERVICE 保留服务参数，DEPLOYMENT 省略服务覆盖并继承网关原生默认值。
       # 切换前先在对应 deployment 保值配置并读回采样/输出上限；ai-agent >= 0.3.1 受控重启后生效，不支持热切换。
       generation-defaults-source: DEPLOYMENT
-      # 访问密钥；${FLEET_ENV} 远端保留 ${GITHUB_QWEN_API_KEY} 原样，由 ai-agent 进程 OS 环境在运行期解析为本服务 LiteLLM virtual key。
+      # 访问密钥；渲染后仍是占位符，由 ai-agent 的进程环境变量在运行期给出。直连用提供方密钥，走自建模型网关用本服务自己的虚拟 key。
       api-key: ${GITHUB_QWEN_API_KEY}
-      # 模型服务 API 基址，引用共享地址表；${FLEET_ENV} 远端指向 LiteLLM 网关。
+      # 模型服务 API 基址，引用共享地址表；由私有输入 GITHUB_QWEN_BASE_URL 给，缺省是提供方官方入口。
       base-url: ${custom.model-qwen-base-url}
       # 实际调用的模型 ID，需在所选提供方和账号中可用。
       model: ${GITHUB_QWEN_CHAT_MODEL:qwen-plus}

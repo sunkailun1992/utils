@@ -9,7 +9,7 @@ import java.time.Duration;
 import java.util.Objects;
 
 /**
- * 连 OpenBao 的参数。地址每台机器不同，经服务环境变量给出；挂载路径各环境相同。
+ * 连 OpenBao 的参数。地址取自该环境的 Nacos 共享地址表（策略文件引用），进程环境变量有值时以它为准；挂载路径各环境相同。
  *
  * @param uri            OpenBao 地址，{@code https}
  * @param namespace      命名空间（请求头 {@code X-Vault-Namespace}）；{@code null} 为不带
