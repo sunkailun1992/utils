@@ -636,6 +636,9 @@ def _archive_contents(path):
             configs = {"sha256:" + hashlib.sha256(archive.extractfile(entry["Config"]).read()).hexdigest() for entry in entries}
     except (OSError, KeyError, TypeError, ValueError, AttributeError, tarfile.TarError):
         raise ProvisionError("{} 不是 docker save 出来的镜像包".format(path), 1) from None
+    if len(entries) != 1:
+        # 包里带着第二个镜像时，标签可以指着没锁定的那一个：只认恰好一个镜像的包。
+        raise ProvisionError("{} 里不是恰好一个镜像（有 {} 个）".format(path, len(entries)), 1)
     return tags, configs
 
 
@@ -703,7 +706,7 @@ def command_images_load(args, directory):
                 raise ProvisionError("{} 里没有 {}（{}）".format(source, archive.name, name))
             continue
         expected, (tags, configs) = _locked_config(locked, name, platform), _archive_contents(archive)
-        if expected not in configs or {re.sub(r"^docker\.io/(library/)?", "", tag) for tag in tags} != {name}:
+        if configs != {expected} or {re.sub(r"^docker\.io/(library/)?", "", tag) for tag in tags} != {name}:
             raise ProvisionError("{} 的内容不是 images.lock 锁定的 {}（{}），没有导入".format(archive.name, name, platform), 1)
         docker.must(docker.command + ["load", "--input", str(archive)], "导入 {} ".format(name))
         identity = docker.must(docker.command + ["image", "inspect", "--format", "{{.Id}}", name], "读回 {} ".format(name)).strip()

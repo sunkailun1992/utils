@@ -718,6 +718,34 @@ class OfflineImageTests(DockerCase):
         self.assertFalse((self.directory / "compose.images.yaml").exists())
         self.assertEqual(1, self.save()[0])
 
+    def test_an_archive_carrying_a_second_image_under_the_tag_is_not_loaded(self):
+        """包里除了锁定的镜像还带着别的镜像、标签指着那一个：核对只看“锁定的在不在包里”就会放行。"""
+        import io
+        import tarfile
+        out = self.save()[2]
+        for archive in sorted(Path(out).iterdir()):
+            if not tarfile.is_tarfile(str(archive)):
+                continue
+            with tarfile.open(str(archive)) as source:
+                members = {member.name: source.extractfile(member).read() for member in source.getmembers() if member.isfile()}
+            entries = json.loads(members["manifest.json"].decode("utf-8"))
+            if any(POSTGRES in tag for tag in entries[0].get("RepoTags") or ()):
+                break
+        else:
+            self.fail("没有找到 postgres 的镜像包")
+        members["other.json"] = b'{"architecture": "amd64", "os": "linux", "note": "not the locked image"}'
+        members["manifest.json"] = json.dumps([dict(entries[0], RepoTags=[]), {"Config": "other.json", "RepoTags": entries[0]["RepoTags"], "Layers": []}]).encode("utf-8")
+        with tarfile.open(str(archive), "w") as target:
+            for name, data in members.items():
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                target.addfile(info, io.BytesIO(data))
+        self.docker()
+        code, output = self.run_command("images", "load", "--from", out)
+        self.assertEqual(1, code)
+        self.assertEqual([], self.calls("load"))
+        self.assertFalse((self.directory / "compose.images.yaml").exists())
+
     def test_a_missing_archive_is_named(self):
         out = self.save()[2]
         (out / "postgres_18.7.tar").unlink()
