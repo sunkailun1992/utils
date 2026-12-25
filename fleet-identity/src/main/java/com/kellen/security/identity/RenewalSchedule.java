@@ -2,6 +2,7 @@ package com.kellen.security.identity;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Random;
 import java.util.random.RandomGenerator;
 
 /**
@@ -15,6 +16,16 @@ public final class RenewalSchedule {
     public static final Duration RETRY_INTERVAL = Duration.ofMinutes(1);
 
     private RenewalSchedule() {
+    }
+
+    /**
+     * 续期抖动用的随机源。用 {@code java.base} 里的 {@link Random}：{@code RandomGenerator.getDefault()} 的算法在
+     * {@code jdk.random} 模块里，Temurin 21 的 JRE 镜像不带这个模块，取它会让服务一启动就失败。
+     *
+     * @return 线程安全的随机源
+     */
+    static RandomGenerator jitterSource() {
+        return new Random();
     }
 
     /**

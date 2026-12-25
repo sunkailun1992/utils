@@ -21,7 +21,6 @@ import org.springframework.core.type.AnnotatedTypeMetadata;
 import java.time.Clock;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.random.RandomGenerator;
 
 /**
  * 服务身份的自动配置：本 JVM 记下的启动模式里有一条链路（服务间 RPC、内部 HTTP）不是 off，就核对信任包指纹与私有目录权限，起续期的
@@ -131,7 +130,7 @@ public class FleetWorkloadIdentityAutoConfiguration {
             // 身份来源启动时自己再读一次身份文件，装进内存的是那一次读到的信任包：指纹交给它，由它对那一份再核对。上面那次核对
             // 只管在建目录、查权限之前尽早失败，两次读取之间文件可能被换（信任包可以放在私有目录之外）。
             RenewingWorkloadIdentitySource source = new RenewingWorkloadIdentitySource(store, self, authority, validator, clock,
-                    scheduler, RandomGenerator.getDefault(), new IdentityMetrics(meterRegistry, clock), bundleSha256);
+                    scheduler, RenewalSchedule.jitterSource(), new IdentityMetrics(meterRegistry, clock), bundleSha256);
             try {
                 source.start();
             } catch (RuntimeException e) {
