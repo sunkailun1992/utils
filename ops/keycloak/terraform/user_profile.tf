@@ -5,8 +5,8 @@
 # - username 与 firstName（昵称）以 user 服务为准，由它经 Admin API 写入：用户能看不能改（类似 LDAP 联邦的只读属性），
 #   避免在账号控制台里改了与用户中心不一致。email、lastName 不由 user 服务管理，保留用户可改。
 # user_id 由 user 服务经 Admin API 写入、经 github-api 作用域映射为令牌声明，只许管理员查看与修改，用户不能在账号控制台自己改（否则可冒充他人）。
-resource "keycloak_realm_user_profile" "github_dev" {
-  realm_id = keycloak_realm.github_dev.id
+resource "keycloak_realm_user_profile" "this" {
+  realm_id = keycloak_realm.this.id
 
   attribute {
     name         = "username"

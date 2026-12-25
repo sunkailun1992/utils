@@ -1,0 +1,657 @@
+"""置备逻辑：名字派生、环境参数文件、建库 SQL、RocketMQ 期望状态、Nacos 账号与授权、服务进程的环境变量。"""
+import base64
+import email.message
+import email.utils
+import hashlib
+import io
+import json
+import os
+import re
+import shlex
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.parse
+from pathlib import Path
+
+OPS = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(OPS / "scripts"), str(OPS / "compose" / "middleware")]
+import fleet_environment
+import fleet_provision as provision
+from nacos_groups import GROUPS
+from render_nacos import RUNTIME_ONLY, yaml_documents
+from start_service import SERVICES, private_environment
+
+SERVER = {
+    "MW_ADVERTISE_HOST": "192.0.2.10", "MW_POSTGRES_PORT": "5432", "MW_REDIS_PORT": "6379", "MW_NACOS_PORT": "8848",
+    "MW_ROCKETMQ_NAMESRV_PORT": "9876", "MW_SEATA_PORT": "7091", "MW_KEYCLOAK_PORT": "8443", "MW_OPENBAO_PORT": "8200",
+    "MW_QDRANT_PORT": "6333", "MW_REDIS_PASSWORD": "redis-secret", "MW_NACOS_ADMIN_PASSWORD": "nacos-admin-secret",
+}
+PLACEHOLDER = re.compile(r"\$\{(GITHUB_[A-Z0-9_]+)(?::([^{}]*))?\}")
+TEMPLATES = {file.name: file.read_text(encoding="utf-8")
+             for group in GROUPS for file in sorted((OPS / "nacos" / group).iterdir())}
+
+
+def filled(name="github-test", **settings):
+    """一份首次生成的环境参数文件的值。"""
+    return provision.build_environment(name, {}, provision.derived_values(name, SERVER), settings, "0")[0]
+
+
+def generated(values):
+    """随机生成的那些私有值。"""
+    return [values[key] for key, how, _ in provision.OWN if how.startswith("random:")]
+
+
+def certificate(content):
+    """样子像 PEM 证书的一段：这里只核对指纹与张数，不解析证书内容。"""
+    return ("-----BEGIN CERTIFICATE-----\n" + base64.encodebytes(content).decode("ascii") + "-----END CERTIFICATE-----\n")
+
+
+class NameTests(unittest.TestCase):
+    def test_names_are_spelt_exactly_as_the_rendering_side_spells_them(self):
+        for name in ("github-dev", "github-test", "github-ci", "a", "prod2-eu-1", "a" * 32):
+            with self.subTest(name=name):
+                self.assertEqual(fleet_environment.environment_names(name), provision.environment_names(name))
+
+    def test_both_sides_refuse_the_same_names(self):
+        for name in ("", "Github-dev", "1dev", "dev-", "-dev", "dev_test", "dev.test", "a" * 33, "环境", None, 7):
+            for module in (fleet_environment, provision):
+                with self.subTest(name=name, module=module.__name__), self.assertRaises(ValueError):
+                    module.environment_names(name)
+
+    def test_service_list_is_the_one_the_start_script_uses(self):
+        self.assertEqual(SERVICES, provision.SERVICES)
+        self.assertEqual(set(SERVICES) - {"gateway"}, set(provision.DATABASE_SERVICES))
+
+    def test_derived_names_are_the_ones_the_templates_use(self):
+        names = provision.derived_names("github-ci")
+        text = "\n".join(fleet_environment.apply_environment_name(template, "github-ci") for template in TEMPLATES.values())
+        self.assertEqual(["github_ci_user", "github_ci_message", "github_ci_report", "github_ci_ai", "github_ci_ai_agent",
+                          "github_ci_ai_memory", "github_ci_rag", "github_ci_mcp"], names["databases"])
+        for database in names["databases"]:
+            self.assertIn(f"/{database}?", text)
+        for line in (f"dubbo-group: {names['dubboGroup']}", f"tx-service-group: {names['seataTxGroup']}",
+                     f"user-account-created: {names['rocketmqTopics'][0]}",
+                     f"user-account-created: {names['rocketmqConsumerGroups'][0]}",
+                     f"group: {names['rocketmqProducerGroups'][0]}", f"collection-name: {names['qdrantCollection']}",
+                     f"trust-domain: {names['trustDomain']}"):
+            self.assertIn(line + "\n", text)
+
+
+class KeyTableTests(unittest.TestCase):
+    """逐键表与 ops/nacos 模板对得上：模板加了占位符而表没跟上，新环境渲染时才会发现缺键。"""
+
+    def placeholders(self):
+        found = {}
+        for text in TEMPLATES.values():
+            for match in PLACEHOLDER.finditer(text):
+                found.setdefault(match.group(1), set()).add(match.group(2))
+        self.assertGreaterEqual(len(found), 50)
+        return found
+
+    def test_every_template_placeholder_is_in_exactly_one_table(self):
+        self.assertEqual(set(), set(self.placeholders()) - set(provision.KNOWN_KEYS))
+        self.assertEqual(len(provision.KNOWN_KEYS), len(set(provision.KNOWN_KEYS)))
+
+    def test_table_defaults_are_the_template_defaults(self):
+        table = {key: default for key, _, default, _ in provision.DERIVED}
+        table.update({key: first for key, first, _, _ in provision.EXTERNAL})
+        for key, defaults in self.placeholders().items():
+            if defaults != {None} and key in table:
+                with self.subTest(key=key):
+                    self.assertEqual({table[key]}, defaults)
+
+    def test_external_keys_without_a_template_default_are_the_ones_the_operator_is_reminded_of(self):
+        placeholders = self.placeholders()
+        self.assertEqual({key for key in provision.EXTERNAL_KEYS if None in placeholders[key]},
+                         {key for key, _, remind, _ in provision.EXTERNAL if remind})
+
+    def test_runtime_secrets_go_to_the_service_whose_template_reads_them(self):
+        for service in provision.SERVICES:
+            found = {match.group(1) for match in PLACEHOLDER.finditer(TEMPLATES[service + "-spring.yaml"])
+                     if RUNTIME_ONLY.fullmatch(match.group(1))}
+            with self.subTest(service=service):
+                self.assertEqual(found, set(provision.RUNTIME_KEYS.get(service, ())))
+
+    def test_server_keys_are_all_that_derived_values_need(self):
+        self.assertEqual(set(SERVER), set(provision.SERVER_KEYS))
+        for key in SERVER:
+            with self.subTest(key=key), self.assertRaisesRegex(provision.ProvisionError, key):
+                provision.derived_values("github-test", dict(SERVER, **{key: ""}))
+
+
+class EnvironmentFileTests(unittest.TestCase):
+    def test_first_file_reads_back_and_a_second_run_changes_nothing(self):
+        values = filled()
+        text = provision.environment_text("github-test", values)
+        self.assertEqual(dict(values), dict(provision.parse_environment(text)))
+        again, report = provision.build_environment("github-test", provision.parse_environment(text),
+                                                    provision.derived_values("github-test", SERVER))
+        self.assertEqual(text, provision.environment_text("github-test", again, text))
+        self.assertEqual(([], []), (report.refreshed, report.generated))
+
+    def test_two_environments_never_share_generated_values(self):
+        first, second = generated(filled("github-dev")), generated(filled("github-test"))
+        self.assertEqual(len(first) * 2, len(set(first) | set(second)))
+
+    def test_a_new_address_refreshes_derived_keys_and_nothing_else(self):
+        text = provision.environment_text("github-test", filled()).replace("# 含私有值", "# 自己写的备注\n# 含私有值", 1)
+        text += "GITHUB_LOCAL_NOTE='表外的 键'\n"
+        moved = dict(SERVER, MW_ADVERTISE_HOST="mw.example.test", MW_POSTGRES_PORT="15432")
+        after, report = provision.build_environment("github-test", provision.parse_environment(text),
+                                                    provision.derived_values("github-test", moved))
+        updated = provision.environment_text("github-test", after, text)
+        self.assertEqual(len(text.splitlines()), len(updated.splitlines()))
+        changed = [new.partition("=")[0] for old, new in zip(text.splitlines(), updated.splitlines()) if old != new]
+        self.assertEqual(sorted(report.refreshed), sorted(changed))
+        self.assertLessEqual(set(changed), set(provision.DERIVED_KEYS))
+        self.assertEqual([], report.generated)
+        values = provision.parse_environment(updated)
+        self.assertEqual("https://mw.example.test:8443/realms/github-test", values["GITHUB_KEYCLOAK_ISSUER_URI"])
+        self.assertEqual(("mw.example.test", "15432"), (values["GITHUB_POSTGRESQL_HOST"], values["GITHUB_POSTGRESQL_PORT"]))
+
+    def test_a_cleared_secret_is_generated_again_and_a_missing_key_is_appended(self):
+        before = filled()
+        lines = provision.environment_text("github-test", before).splitlines()
+        lines = ["GITHUB_NACOS_PASSWORD=" if line.startswith("GITHUB_NACOS_PASSWORD=") else line
+                 for line in lines if not line.startswith("GITHUB_ROCKETMQ_USER_SECRET_KEY=")]
+        text = "\n".join(lines) + "\n"
+        after, report = provision.build_environment("github-test", provision.parse_environment(text),
+                                                    provision.derived_values("github-test", SERVER))
+        self.assertEqual({"GITHUB_NACOS_PASSWORD", "GITHUB_ROCKETMQ_USER_SECRET_KEY"}, set(report.generated))
+        self.assertNotEqual(before["GITHUB_NACOS_PASSWORD"], after["GITHUB_NACOS_PASSWORD"])
+        self.assertEqual(before["GITHUB_POSTGRESQL_USER_PASSWORD"], after["GITHUB_POSTGRESQL_USER_PASSWORD"])
+        updated = provision.environment_text("github-test", after, text)
+        self.assertTrue(updated.splitlines()[-1].startswith("GITHUB_ROCKETMQ_USER_SECRET_KEY="))
+        self.assertEqual(dict(after), dict(provision.parse_environment(updated)))
+
+    def test_operator_input_is_kept_until_it_is_set_again(self):
+        text = provision.environment_text("github-test", filled(GITHUB_DEEPSEEK_MODEL="own-model"))
+        existing, derived = provision.parse_environment(text), provision.derived_values("github-test", SERVER)
+        self.assertEqual("own-model", provision.build_environment("github-test", existing, derived)[0]["GITHUB_DEEPSEEK_MODEL"])
+        changed = provision.build_environment("github-test", existing, derived, {"GITHUB_DEEPSEEK_MODEL": "other"})[0]
+        self.assertEqual("other", changed["GITHUB_DEEPSEEK_MODEL"])
+
+    def test_a_file_of_another_environment_is_never_rewritten(self):
+        with self.assertRaisesRegex(provision.ProvisionError, "不属于 github-test"):
+            provision.build_environment("github-test", filled("github-dev"), provision.derived_values("github-test", SERVER))
+
+    def test_reports_name_keys_and_never_values(self):
+        values, report = provision.build_environment("github-test", {}, provision.derived_values("github-test", SERVER))
+        text = "\n".join(provision.report_lines(Path("/x/github-test.env"), True, True, report))
+        self.assertIn("GITHUB_NACOS_PASSWORD", text)
+        self.assertIn("GITHUB_GATEWAY_PUBLIC_URL", text)
+        for value in generated(values) + [SERVER["MW_REDIS_PASSWORD"], SERVER["MW_NACOS_ADMIN_PASSWORD"], SERVER["MW_ADVERTISE_HOST"]]:
+            self.assertNotIn(value, text)
+        self.assertIn("GITHUB_REDIS_DATABASE", report.needed)
+        self.assertIn("GITHUB_ACTUATOR_TOKEN", report.blank)
+
+    def test_redis_database_must_be_a_number(self):
+        with self.assertRaises(provision.ProvisionError):
+            filled(GITHUB_REDIS_DATABASE="first")
+
+    def test_generated_values_have_the_length_their_readers_require(self):
+        self.assertRegex(provision.random_value("password"), r"\A[A-Za-z0-9]{32}\Z")
+        # Nacos 要求令牌密钥的原文不少于 32 字节。
+        self.assertEqual(32, len(base64.b64decode(provision.random_value("base64"), validate=True)))
+        self.assertRegex(provision.random_value("hex"), r"\A[0-9a-f]{64}\Z")
+        signing_key = provision.random_value("base64url")
+        self.assertRegex(signing_key, r"\A[A-Za-z0-9_-]{43}\Z")
+        self.assertEqual(32, len(base64.urlsafe_b64decode(signing_key + "=")))
+        with self.assertRaises(provision.ProvisionError):
+            provision.random_value("uuid")
+
+
+class PrivateFileTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+
+    def write(self, text, mode=0o600):
+        path = self.root / "x.env"
+        path.write_text(text, encoding="utf-8")
+        path.chmod(mode)
+        return path
+
+    def test_values_are_read_the_way_the_other_scripts_read_them(self):
+        values = filled(GITHUB_MYBATIS_LICENSE="a b#c$d'e\"f\\g", GITHUB_MYBATIS_GRANT="授权 人")
+        path = self.write(provision.environment_text("github-test", values))
+        self.assertEqual(dict(values), private_environment(path))
+        path = self.write("# 注释\n\nGITHUB_A=plain\nGITHUB_B='带 空格 $x'\nGITHUB_C=\"# 不是注释\"\nGITHUB_D=\n")
+        self.assertEqual(private_environment(path), dict(provision.read_environment(path)))
+
+    def test_what_the_other_scripts_refuse_is_refused_here_too_without_showing_the_value(self):
+        for line in ("MW_A=secret-value", "GITHUB_A", "GITHUB_A=secret-value two", "GITHUB_A='secret-value", "GITHUB-A=secret-value"):
+            path = self.write(line + "\n")
+            with self.subTest(line=line):
+                with self.assertRaises(ValueError):
+                    private_environment(path)
+                with self.assertRaises(provision.ProvisionError) as caught:
+                    provision.read_environment(path)
+                self.assertNotIn("secret-value", str(caught.exception))
+                self.assertIsNone(caught.exception.__cause__)
+
+    def test_only_a_private_regular_file_of_this_environment_is_read(self):
+        text = provision.environment_text("github-test", filled())
+        path = self.write(text)
+        self.assertEqual("github-test", provision.read_environment(path, "github-test")["GITHUB_NACOS_NAMESPACE"])
+        with self.assertRaisesRegex(provision.ProvisionError, "github-dev"):
+            provision.read_environment(path, "github-dev")
+        with self.assertRaisesRegex(provision.ProvisionError, "旧键"):
+            provision.read_environment(self.write(text + "GITHUB_NACOS_DEV_NAMESPACE=github-test\n"), "github-test")
+        with self.assertRaisesRegex(provision.ProvisionError, "0600"):
+            provision.read_environment(self.write(text, 0o640), "github-test")
+        link = self.root / "link.env"
+        link.symlink_to(self.write(text))
+        with self.assertRaises(provision.ProvisionError):
+            provision.read_environment(link, "github-test")
+
+    def test_private_files_are_replaced_whole_and_only_when_they_change(self):
+        path = self.root / "new" / "a.env"
+        self.assertTrue(provision.write_private(path, "GITHUB_A=1\n"))
+        self.assertEqual(0o600, path.stat().st_mode & 0o777)
+        self.assertFalse(provision.write_private(path, "GITHUB_A=1\n"))
+        path.chmod(0o644)
+        self.assertFalse(provision.write_private(path, "GITHUB_A=1\n"))
+        self.assertEqual(0o600, path.stat().st_mode & 0o777)
+        self.assertTrue(provision.write_private(path, "GITHUB_A=2\n"))
+        self.assertEqual(["a.env"], os.listdir(path.parent))
+        link = self.root / "link.env"
+        link.symlink_to(path)
+        with self.assertRaises(provision.ProvisionError):
+            provision.write_private(link, "GITHUB_A=3\n")
+        self.assertEqual("GITHUB_A=2\n", path.read_text())
+
+
+class SettingTests(unittest.TestCase):
+    def test_only_known_keys_can_be_set(self):
+        self.assertEqual({"GITHUB_MYBATIS_GRANT": "a=b"}, dict(provision.parse_settings(["GITHUB_MYBATIS_GRANT=a=b"])))
+        for item in ("GITHUB_NOT_A_KEY=secret-value", "GITHUB_NACOS_NAMESPACE=secret-value", "MW_REDIS_PASSWORD=secret-value",
+                     "GITHUB_MYBATIS_GRANT", "GITHUB_MYBATIS_GRANT=secret-value\nGITHUB_X=1"):
+            with self.subTest(item=item):
+                with self.assertRaises(provision.ProvisionError) as caught:
+                    provision.parse_settings([item])
+                self.assertNotIn("secret-value", str(caught.exception))
+
+    def test_derived_keys_can_be_closed_to_settings(self):
+        with self.assertRaisesRegex(provision.ProvisionError, "派生键"):
+            provision.parse_settings(["GITHUB_REDIS_HOST=x"], provision.OWN_KEYS + provision.EXTERNAL_KEYS)
+
+
+class SharedInfrastructureTests(unittest.TestCase):
+    def test_addresses_and_admin_account_are_copied_but_the_environment_stays_its_own(self):
+        source = filled("github-dev")
+        derived = provision.shared_values("github-test", source)
+        self.assertEqual(set(provision.DERIVED_KEYS), set(derived))
+        different = {key for key in derived if derived[key] != source[key]}
+        self.assertEqual({"GITHUB_NACOS_NAMESPACE", "GITHUB_KEYCLOAK_ISSUER_URI"}, different)
+        self.assertEqual("https://192.0.2.10:8443/realms/github-test", derived["GITHUB_KEYCLOAK_ISSUER_URI"])
+
+    def test_an_issuer_that_cannot_be_rewritten_is_left_for_the_operator(self):
+        source = dict(filled("github-dev"), GITHUB_KEYCLOAK_ISSUER_URI="https://login.example.test/realms/company")
+        self.assertEqual("", provision.shared_values("github-test", source)["GITHUB_KEYCLOAK_ISSUER_URI"])
+
+    def test_an_environment_cannot_share_with_itself_or_with_an_unnamed_file(self):
+        for source in (filled("github-test"), dict(filled("github-dev"), GITHUB_NACOS_NAMESPACE="")):
+            with self.assertRaises(provision.ProvisionError):
+                provision.shared_values("github-test", source)
+
+
+class PostgresTests(unittest.TestCase):
+    def test_each_service_gets_an_empty_database_owned_by_its_own_role(self):
+        values = filled()
+        sql = provision.postgres_sql("github-test", values)
+        expected = provision.derived_names("github-test")["databases"]
+        self.assertEqual(expected, re.findall(r"WHERE datname = '(\w+)'\)\\gexec", sql))
+        self.assertEqual(expected, re.findall(r"WHERE rolname = '(\w+)'\)\\gexec", sql))
+        self.assertEqual(expected, re.findall(r'REVOKE ALL ON DATABASE "(\w+)" FROM PUBLIC;', sql))
+        for service, database in zip(provision.DATABASE_SERVICES, expected):
+            password = values["GITHUB_POSTGRESQL_" + service.replace("-", "_").upper() + "_PASSWORD"]
+            self.assertIn(f"ALTER ROLE \"{database}\" WITH LOGIN PASSWORD '{password}';", sql)
+            self.assertIn(f"TEMPLATE template0 ENCODING ''UTF8''', '{database}', '{database}')", sql)
+        # 库里先有对象，Flyway 会拒绝在上面迁移。
+        self.assertNotRegex(sql, r"(?i)create\s+(table|extension|schema)|\\connect|\\c\s")
+
+    def test_passwords_stay_out_of_the_statement_log(self):
+        values = filled()
+        sql = provision.postgres_sql("github-test", values)
+        first = min(sql.index(value) for value in generated(values) if value in sql)
+        for setting in ("log_statement", "log_min_duration_statement", "log_min_error_statement"):
+            self.assertLess(sql.index("SET " + setting), first)
+
+    def test_quotes_in_a_password_cannot_end_the_literal(self):
+        sql = provision.postgres_sql("github-test", filled(GITHUB_POSTGRESQL_USER_PASSWORD="a'; DROP ROLE x; --"))
+        self.assertIn("PASSWORD 'a''; DROP ROLE x; --';", sql)
+
+    def test_a_missing_password_stops_before_any_sql(self):
+        with self.assertRaisesRegex(provision.ProvisionError, "GITHUB_POSTGRESQL_RAG_PASSWORD"):
+            provision.postgres_sql("github-test", dict(filled(), GITHUB_POSTGRESQL_RAG_PASSWORD=""))
+
+
+class RocketmqTests(unittest.TestCase):
+    def test_state_is_one_topic_one_group_and_two_least_privilege_accounts(self):
+        values = filled()
+        self.assertEqual([
+            "topic github-test-user-account-created",
+            "group github-test-message-user-account-created",
+            "user github-test-user " + values["GITHUB_ROCKETMQ_USER_SECRET_KEY"],
+            "user github-test-message " + values["GITHUB_ROCKETMQ_MESSAGE_SECRET_KEY"],
+            "acl github-test-user Topic:github-test-user-account-created Pub",
+            "acl github-test-message Topic:github-test-user-account-created Sub,Get",
+            "acl github-test-message Group:github-test-message-* Sub",
+        ], provision.rocketmq_lines("github-test", values).splitlines())
+
+    def test_a_field_with_a_space_would_shift_the_columns_and_is_refused(self):
+        with self.assertRaises(provision.ProvisionError) as caught:
+            provision.rocketmq_lines("github-test", filled(GITHUB_ROCKETMQ_USER_SECRET_KEY="secret value"))
+        self.assertNotIn("secret value", str(caught.exception))
+
+    def test_commands_set_the_password_even_when_the_account_exists(self):
+        text = provision.rocketmq_commands("github-test", filled())
+        commands = [shlex.split(line) for line in text.splitlines() if line.startswith("sh mqadmin ")]
+        self.assertEqual(["updateTopic", "updateSubGroup", "createUser", "updateUser", "createUser", "updateUser",
+                          "updateAcl", "updateAcl", "updateAcl"], [command[2] for command in commands])
+        self.assertEqual("User:github-test-message", commands[-1][commands[-1].index("-s") + 1])
+        self.assertEqual("Group:github-test-message-*", commands[-1][commands[-1].index("-r") + 1])
+        self.assertIn("'Group:github-test-message-*'", text)  # 不加引号会被 shell 当成通配符
+        self.assertIn("192.0.2.10:9876", text)
+
+
+class Response(io.BytesIO):
+    def __init__(self, payload, date=None):
+        super().__init__(json.dumps(payload).encode("utf-8"))
+        self.status, self.headers = 200, {"Date": date} if date else {}
+
+
+class FakeNacos:
+    """按 3.3.0 的规则应答管理接口：登录请求带了令牌就不看口令；口令不对、账号没有一律 403；重复建账号报错。"""
+
+    def __init__(self, date=None, login_delay=0):
+        self.users = {"nacos": SERVER["MW_NACOS_ADMIN_PASSWORD"]}
+        self.namespaces, self.roles, self.permissions = {"public"}, set(), set()
+        self.writes, self.date, self.login_delay, self.failure = [], date, login_delay, None
+
+    def open(self, request, timeout=None):
+        url = urllib.parse.urlsplit(request.full_url)
+        query = dict(urllib.parse.parse_qsl(url.query))
+        form = dict(urllib.parse.parse_qsl((request.data or b"").decode("ascii")))
+        token, method, path = request.get_header("Authorization"), request.get_method(), url.path
+        if path == "/nacos/v3/auth/user/login":
+            name = form["username"]
+            if token is None and name != "nacos" and self.login_delay:
+                self.login_delay -= 1
+                raise self.error(request, 403)
+            if token is None and self.users.get(name) != form["password"]:
+                raise self.error(request, 403)
+            return Response({"accessToken": "token-of-" + name}, self.date)
+        if token != "Bearer token-of-nacos":
+            raise self.error(request, 403)
+        if path == self.failure:
+            raise self.error(request, 500)
+        if method == "GET":
+            return Response({"code": 0, "data": self.listed(path, query)}, self.date)
+        self.writes.append((method, path, form))
+        self.write(request, method, path, form)
+        return Response({"code": 0, "data": "ok"}, self.date)
+
+    def listed(self, path, query):
+        if path == "/nacos/v3/admin/core/namespace/list":
+            return [{"namespace": name, "namespaceShowName": name} for name in sorted(self.namespaces)]
+        assert int(query["pageNo"]) == 1 and int(query["pageSize"]) > 0  # 两个都是必填
+        username, wanted = query.get("username"), query.get("role")
+        rows = {
+            "/nacos/v3/auth/user/list": [{"username": name} for name in self.users if name == username],
+            "/nacos/v3/auth/role/list": [{"role": role, "username": name} for role, name in self.roles if name == username],
+            "/nacos/v3/auth/permission/list": [{"role": role, "resource": resource, "action": action}
+                                               for role, resource, action in self.permissions if role == wanted],
+        }[path]
+        return {"totalCount": len(rows), "pageNumber": 1, "pagesAvailable": 1, "pageItems": rows}
+
+    def write(self, request, method, path, form):
+        if (method, path) == ("POST", "/nacos/v3/admin/core/namespace"):
+            self.namespaces.add(form["namespaceId"])
+        elif (method, path) == ("POST", "/nacos/v3/auth/user"):
+            if form["username"] in self.users:
+                raise self.error(request, 400)
+            self.users[form["username"]] = form["password"]
+        elif (method, path) == ("PUT", "/nacos/v3/auth/user"):
+            self.users[form["username"]] = form["newPassword"]
+        elif (method, path) == ("POST", "/nacos/v3/auth/role"):
+            self.roles.add((form["role"], form["username"]))
+        elif (method, path) == ("POST", "/nacos/v3/auth/permission"):
+            self.permissions.add((form["role"], form["resource"], form["action"]))
+        else:
+            raise self.error(request, 404)
+
+    @staticmethod
+    def error(request, code):
+        body = io.BytesIO(b"server side detail " + (request.data or b""))
+        return urllib.error.HTTPError(request.full_url, code, "refused", email.message.Message(), body)
+
+
+class NacosTests(unittest.TestCase):
+    def provision(self, server, values, **options):
+        lines = []
+        changes = provision.provision_nacos("github-test", values, say=lines.append, opener=server, **options)
+        for secret in (values["GITHUB_NACOS_PASSWORD"], values["GITHUB_NACOS_ADMIN_PASSWORD"]):
+            self.assertNotIn(secret, "\n".join(lines))
+        return changes, lines
+
+    def test_a_fresh_server_gets_the_namespace_the_account_the_role_and_the_permissions(self):
+        server, values = FakeNacos(), filled()
+        self.assertEqual(8, self.provision(server, values)[0])
+        self.assertIn(("POST", "/nacos/v3/admin/core/namespace",
+                       {"namespaceId": "github-test", "namespaceName": "github-test", "namespaceDesc": "environment github-test"}),
+                      server.writes)
+        self.assertEqual(values["GITHUB_NACOS_PASSWORD"], server.users["github-test-app"])
+        self.assertEqual({("github-test-app", "github-test-app")}, server.roles)
+        self.assertEqual({("github-test-app", *row) for row in provision.nacos_permissions("github-test")}, server.permissions)
+
+    def test_a_second_run_writes_nothing(self):
+        server, values = FakeNacos(), filled()
+        self.provision(server, values)
+        server.writes.clear()
+        self.assertEqual(0, self.provision(server, values)[0])
+        self.assertEqual([], server.writes)
+
+    def test_a_changed_password_is_noticed_and_replaced(self):
+        server, values = FakeNacos(), filled()
+        self.provision(server, values)
+        server.writes.clear()
+        rotated = dict(values, GITHUB_NACOS_PASSWORD="rotated-password")
+        self.assertEqual(1, self.provision(server, rotated)[0])
+        self.assertEqual([("PUT", "/nacos/v3/auth/user", {"username": "github-test-app", "newPassword": "rotated-password"})],
+                         server.writes)
+
+    def test_a_new_account_is_waited_for_until_the_server_knows_it(self):
+        server, values, waits = FakeNacos(login_delay=2), filled(), []
+        client = provision.NacosAdmin("192.0.2.10:8848", "nacos", SERVER["MW_NACOS_ADMIN_PASSWORD"], opener=server)
+        client.ensure_environment("github-test", "github-test-app", values["GITHUB_NACOS_PASSWORD"],
+                                  say=lambda text: None, sleep=waits.append)
+        self.assertEqual(2, len(waits))
+
+    def test_a_dry_run_reports_the_same_changes_without_writing(self):
+        server = FakeNacos()
+        self.assertEqual(8, self.provision(server, filled(), dry_run=True)[0])
+        self.assertEqual([], server.writes)
+
+    def test_the_account_can_read_the_security_policy_but_not_write_it(self):
+        permissions = provision.nacos_permissions("github-test")
+        self.assertIn(("github-test:*:*", "r"), permissions)
+        writable = [resource.split(":")[1] for resource, action in permissions if "w" in action]
+        self.assertEqual(["DEFAULT_GROUP", "GITHUB_TEST_DUBBO", "mapping", "dubbo"], writable)
+        self.assertEqual({"github-test"}, {resource.split(":")[0] for resource, _ in permissions})
+
+    def test_an_unexpected_permission_is_reported_and_left_alone(self):
+        server, values = FakeNacos(), filled()
+        self.provision(server, values)
+        extra = ("github-test-app", "github-test:FLEET_SECURITY:*", "rw")
+        server.permissions.add(extra)
+        changes, lines = self.provision(server, values)
+        self.assertEqual(0, changes)
+        self.assertIn("github-test:FLEET_SECURITY:*", "\n".join(lines))
+        self.assertIn(extra, server.permissions)
+
+    def test_failures_say_which_call_failed_and_nothing_the_server_sent(self):
+        server, values = FakeNacos(), filled()
+        with self.assertRaises(provision.ProvisionError) as caught:
+            self.provision(server, dict(values, GITHUB_NACOS_ADMIN_PASSWORD="wrong-password"))
+        self.assertEqual(1, caught.exception.code)
+        self.assertNotIn("wrong-password", str(caught.exception))
+        server.failure = "/nacos/v3/auth/user"
+        with self.assertRaisesRegex(provision.ProvisionError, r"POST /v3/auth/user .*HTTP 500") as caught:
+            self.provision(server, values)
+        self.assertNotIn("server side detail", str(caught.exception))
+        self.assertNotIn(values["GITHUB_NACOS_PASSWORD"], str(caught.exception))
+
+    def test_a_clock_that_is_far_off_stops_everything(self):
+        server = FakeNacos(date=email.utils.formatdate(time.time() + 120, usegmt=True))
+        with self.assertRaises(provision.ProvisionError) as caught:
+            self.provision(server, filled())
+        self.assertEqual(3, caught.exception.code)
+        self.assertEqual([], server.writes)
+        self.assertEqual(8, self.provision(FakeNacos(date=email.utils.formatdate(usegmt=True)), filled())[0])
+
+    def test_only_a_plain_single_address_is_accepted(self):
+        for address in ("user:secret@192.0.2.10:8848", "192.0.2.10:8848,192.0.2.11:8848", "192.0.2.10:8848/other",
+                        "ftp://192.0.2.10", "192.0.2.10:8848?x=1", ""):
+            with self.subTest(address=address), self.assertRaises(provision.ProvisionError):
+                provision.NacosAdmin(address, "nacos", "x", opener=FakeNacos())
+
+
+def compose_values(text):
+    """按 Compose 的 env_file 规则读回：单引号里按字面；不加引号的不许有会被插值、截断或转义的字符。"""
+    values = {}
+    for line in text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        key, _, raw = line.partition("=")
+        if raw.startswith("'"):
+            raw = raw[1:-1] if raw.endswith("'") and "'" not in raw[1:-1] else None
+        elif re.search(r"[\s$#'\"\\]", raw):
+            raw = None
+        if raw is None:
+            raise AssertionError(f"{key} 的写法 Compose 会读成别的值")
+        values[key] = raw
+    return values
+
+
+class ServiceEnvironmentTests(unittest.TestCase):
+    ROOT = b"root certificate of the service identities"
+
+    def setUp(self):
+        self.values = filled(GITHUB_GOOGLE_API_KEY="google-key", GITHUB_RAG_QWEN_API_KEY="rag-key")
+        self.bundle, self.extra = certificate(self.ROOT), certificate(b"certificate authority of keycloak")
+
+    def test_compose_files_carry_only_what_each_service_reads(self):
+        files = provision.compose_service_files("github-test", self.values, "prod", self.bundle, self.extra)
+        self.assertEqual(["common.env"] + [service + ".env" for service in provision.SERVICES], list(files))
+        self.assertEqual({
+            "APP_ENV": "prod", "GITHUB_NACOS_SERVER_ADDR": "192.0.2.10:8848", "GITHUB_NACOS_NAMESPACE": "github-test",
+            "GITHUB_NACOS_GROUP": "DEFAULT_GROUP", "GITHUB_NACOS_USERNAME": "github-test-app",
+            "GITHUB_NACOS_PASSWORD": self.values["GITHUB_NACOS_PASSWORD"], "FLEET_SECURITY_IDENTITY_DIRECTORY": "/identity",
+            "FLEET_SECURITY_IDENTITY_BUNDLE_SHA256": hashlib.sha256(self.ROOT).hexdigest(),
+            "FLEET_SECURITY_IDENTITY_OPENBAO_BOOTSTRAP": "approle", "MANAGEMENT_ENDPOINT_HEALTH_PROBES_ENABLED": "true",
+            "USE_SYSTEM_CA_CERTS": "1",
+        }, compose_values(files["common.env"]))
+        for service in provision.SERVICES:
+            with self.subTest(service=service):
+                self.assertEqual({key: self.values[key] for key in provision.RUNTIME_KEYS.get(service, ())},
+                                 compose_values(files[service + ".env"]))
+
+    def test_services_without_private_values_still_get_their_file(self):
+        """按服务给私有值的表只有 5 个服务：另外 4 个照样要有自己的 env 文件（只有说明），集群里不为它们建空的 Secret。"""
+        without = set(provision.SERVICES) - set(provision.RUNTIME_KEYS)
+        self.assertEqual({"message", "report", "ai-memory", "mcp"}, without)
+        files = provision.compose_service_files("github-test", self.values, "test", self.bundle)
+        secrets = provision.k8s_service_files("github-test", self.values, "test", self.bundle)["secrets.yaml"]
+        for service in sorted(without):
+            with self.subTest(service=service):
+                self.assertEqual({}, compose_values(files[service + ".env"]))
+                self.assertNotIn(f"name: fleet-{service}\n", secrets)
+
+    def test_no_output_carries_the_admin_account_or_another_components_password(self):
+        kept = {"GITHUB_NACOS_PASSWORD"} | {key for keys in provision.RUNTIME_KEYS.values() for key in keys}
+        secret = {key for key in provision.KNOWN_KEYS if re.search(r"PASSWORD$|SECRET$|SECRET_KEY$|SIGNING_KEY$", key)} - kept
+        self.assertIn("GITHUB_NACOS_ADMIN_PASSWORD", secret)
+        for build in (provision.compose_service_files, provision.k8s_service_files):
+            text = "\n".join(build("github-test", self.values, "test", self.bundle, self.extra).values())
+            self.assertNotIn("GITHUB_NACOS_ADMIN", text)
+            for key in secret:
+                with self.subTest(build=build.__name__, key=key):
+                    self.assertNotIn(self.values[key], text)
+
+    def test_only_the_two_deployable_profiles_are_accepted(self):
+        for build in (provision.compose_service_files, provision.k8s_service_files):
+            for profile in ("dev", "", "production"):
+                with self.subTest(build=build.__name__, profile=profile), self.assertRaises(provision.ProvisionError):
+                    build("github-test", self.values, profile, self.bundle)
+            self.assertIn("prod", "\n".join(build("github-test", self.values, "prod", self.bundle).values()))
+
+    def test_empty_runtime_secrets_are_still_written(self):
+        # 占位符没有缺省值，进程里连变量都没有的话直接起不来。
+        files = provision.compose_service_files("github-test", self.values, "test", self.bundle)
+        self.assertEqual("", compose_values(files["ai-agent.env"])["GITHUB_QWEN_API_KEY"])
+        self.assertNotIn("USE_SYSTEM_CA_CERTS", files["common.env"])
+
+    def test_special_characters_survive_compose_or_are_refused(self):
+        values = dict(self.values, GITHUB_GOOGLE_API_KEY="a$b #c")
+        files = provision.compose_service_files("github-test", values, "test", self.bundle)
+        self.assertEqual("a$b #c", compose_values(files["ai-agent.env"])["GITHUB_GOOGLE_API_KEY"])
+        for value in ("a'b", "a\\b"):
+            with self.subTest(value=value):
+                with self.assertRaises(provision.ProvisionError) as caught:
+                    provision.compose_service_files("github-test", dict(values, GITHUB_GOOGLE_API_KEY=value), "test", self.bundle)
+                self.assertNotIn(value, str(caught.exception))
+
+    def test_a_missing_nacos_address_is_refused(self):
+        # 空串不会让服务报错，只会连到本机的 8848。
+        for key in ("GITHUB_NACOS_SERVER_ADDR", "GITHUB_NACOS_PASSWORD"):
+            with self.subTest(key=key), self.assertRaisesRegex(provision.ProvisionError, key):
+                provision.compose_service_files("github-test", dict(self.values, **{key: ""}), "test", self.bundle)
+
+    def test_kubernetes_files_are_secrets_and_chart_values(self):
+        files = provision.k8s_service_files("github-test", self.values, "prod", self.bundle, self.extra)
+        self.assertEqual(["secrets.yaml", "values.yaml"], list(files))
+        secrets = {document["metadata"]["name"]: document for document in yaml_documents(files["secrets.yaml"])}
+        self.assertEqual({"username": "github-test-app", "password": self.values["GITHUB_NACOS_PASSWORD"]},
+                         secrets.pop("fleet-nacos")["stringData"])
+        self.assertEqual({"fleet-" + service: {key: self.values[key] for key in keys}
+                          for service, keys in provision.RUNTIME_KEYS.items()},
+                         {name: document["stringData"] for name, document in secrets.items()})
+        chart = yaml_documents(files["values.yaml"])[0]
+        self.assertEqual(("github-test", "prod"), (chart["environment"], chart["profile"]))
+        self.assertEqual({"serverAddr": "192.0.2.10:8848", "namespace": "github-test", "group": "DEFAULT_GROUP",
+                          "existingSecret": "fleet-nacos"}, chart["nacos"])
+        self.assertEqual({"trustBundle": self.bundle, "trustBundleSha256": hashlib.sha256(self.ROOT).hexdigest(),
+                          "openbao": {"uri": "https://192.0.2.10:8200", "mount": "kubernetes", "audience": "openbao"}},
+                         chart["identity"])
+        self.assertEqual({"pem": self.extra}, chart["extraCa"])
+        self.assertEqual({service: {"existingSecret": "fleet-" + service} for service in provision.RUNTIME_KEYS},
+                         chart["services"])
+        for value in generated(self.values) + ["google-key", "rag-key"]:
+            self.assertNotIn(value, files["values.yaml"])
+
+    def test_the_trust_bundle_is_one_certificate_and_never_a_key(self):
+        self.assertEqual(hashlib.sha256(self.ROOT).hexdigest(), provision.bundle_fingerprint("说明文字\n" + self.bundle))
+        key = "-----BEGIN " + "PRIVATE KEY-----\nAAAA\n-----END " + "PRIVATE KEY-----\n"
+        for bundle in ("", self.bundle * 2, self.bundle + key, "-----BEGIN CERTIFICATE-----\n!!\n-----END CERTIFICATE-----\n"):
+            with self.subTest(bundle=bundle[:40]), self.assertRaises(provision.ProvisionError):
+                provision.bundle_fingerprint(bundle)
+        with self.assertRaises(provision.ProvisionError):
+            provision.compose_service_files("github-test", self.values, "test", self.bundle, self.extra + key)
+
+
+class MaskTests(unittest.TestCase):
+    def test_private_values_are_masked_and_names_are_not(self):
+        mask = provision.masker({"MW_REDIS_PASSWORD": "abc123", "MW_NACOS_AUTH_TOKEN": "abc123def", "MW_PROJECT": "fleet-mw"},
+                                {"GITHUB_ROCKETMQ_USER_ACCESS_KEY": "github-test-user", "GITHUB_ROCKETMQ_USER_SECRET_KEY": "s3cret",
+                                 "GITHUB_MYBATIS_LICENSE": "", "MW_NACOS_IDENTITY_KEY": "ident"})
+        self.assertEqual("*** *** fleet-mw github-test-user *** ***", mask("abc123def abc123 fleet-mw github-test-user s3cret ident"))
+
+
+if __name__ == "__main__":
+    unittest.main()

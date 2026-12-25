@@ -5,7 +5,6 @@ import os
 from pathlib import Path
 import re
 import subprocess
-import tempfile
 from start_service import private_environment
 from nacos_groups import DEFAULT_GROUP, GROUPS, RENDERED
 from fleet_environment import (add_environment_argument, check_private_environment, default_env_file,
@@ -31,6 +30,25 @@ def check_rendered_for(directory, group, name):
             raise ValueError(f"{file.name} 不是给 {name}/{group} 渲染的；未连接 Nacos")
 
 
+def write_log(log, result):
+    """子命令的输出可能带配置内容，只留在私有目录，每次运行盖掉上一次的。"""
+    log.write_text(result.stdout + result.stderr)
+    log.chmod(0o600)
+
+
+def nacos_classpath(log):
+    """官方 SDK 的运行类路径，由 ops/tools/nacos-sync 这个独立的 Gradle 工程解析；用不到私有值，也就不传给它。"""
+    # 经 sh 调用，不靠 gradlew 的可执行位：有的检出方式会丢掉它。
+    result = subprocess.run(["sh", "./gradlew", "-q", "-p", "ops/tools/nacos-sync", "printNacosClasspath", "--no-daemon"],
+                            cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True)
+    paths = [line.removeprefix("NACOS_CLASSPATH=") for line in result.stdout.splitlines()
+             if line.startswith("NACOS_CLASSPATH=")]
+    if result.returncode or not paths:
+        write_log(log, result)
+        raise SystemExit("解析不出 Nacos SDK 的类路径，没有连接 Nacos；Gradle 的输出在私有日志里")
+    return paths[-1]
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     add_environment_argument(parser, writes=("publish",))
@@ -50,28 +68,15 @@ if __name__ == "__main__":
     except ValueError as error:
         raise SystemExit(str(error)) from None
     env = {**os.environ, **private}
-    scripts = Path(__file__).resolve().parent
-    gateway = scripts.parents[2] / "gateway"
-    with tempfile.TemporaryDirectory(prefix="github-nacos-") as temporary:
-        init = Path(temporary) / "classpath.gradle"
-        init.write_text("allprojects { tasks.register('githubNacosClasspath') { "
-                        "doLast { println 'GITHUB_CP=' + configurations.runtimeClasspath.asPath } } }")
-        build = subprocess.run(["./gradlew", "-q", "-I", str(init), "githubNacosClasspath", "--no-daemon"],
-                               cwd=gateway, env=env, capture_output=True, text=True)
-        paths = [line.removeprefix("GITHUB_CP=") for line in build.stdout.splitlines()
-                 if line.startswith("GITHUB_CP=")]
-        if build.returncode or not paths:
-            raise SystemExit("无法解析已有 Nacos SDK classpath；未发布配置")
-        command = ["java", "--class-path", paths[-1], str(scripts / "GithubNacosConfigSync.java"),
-                   str(directory), "--namespace", name]
-        if args.publish:
-            command.append("--publish")
-        if args.previous:
-            command += ["--previous", str(args.previous)]
-        result = subprocess.run(command, env=env, capture_output=True, text=True)
-    log = env_file.parent / "last-nacos-sync.log"
-    log.write_text(result.stdout + result.stderr)
-    log.chmod(0o600)
+    scripts, log = Path(__file__).resolve().parent, env_file.parent / "last-nacos-sync.log"
+    command = ["java", "--class-path", nacos_classpath(log), str(scripts / "GithubNacosConfigSync.java"),
+               str(directory), "--namespace", name]
+    if args.publish:
+        command.append("--publish")
+    if args.previous:
+        command += ["--previous", str(args.previous)]
+    result = subprocess.run(command, env=env, capture_output=True, text=True)
+    write_log(log, result)
     count = sum(line.startswith("verified ") for line in result.stdout.splitlines())
     print(f"{name}/{args.group}: {count} 个 dataId 已逐一读回核对；日志仅留私有目录")
     if result.returncode:

@@ -1,0 +1,461 @@
+"""从零演练的核对逻辑：快照比对、分组权限、遮值，以及演练工作流本身的几条不变量。不起任何容器。"""
+import base64
+import contextlib
+import io
+import json
+import os
+import re
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, quote, urlsplit
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import rehearsal_checks as checks
+from rehearsal_checks import CheckFailed
+from render_nacos import yaml_json
+
+ENVIRONMENT = "github-ci"
+OPS = Path(__file__).resolve().parents[1]
+WORKFLOW = OPS.parent / ".github/workflows/middleware-rehearsal.yml"
+APP_PASSWORD = "app-password-1234567890"
+ADMIN_PASSWORD = "admin-password-0987654321"
+
+
+def inspected(service, resident=True, started="2026-01-01T00:00:00Z", identifier=None, exit_code=0, status=None):
+    """docker inspect 的一项，只写会用到的字段，外加一个不该被带出来的环境变量。"""
+    return {"Id": identifier or service + "-id",
+            "Config": {"Labels": {"com.docker.compose.service": service}, "Env": ["PASSWORD=" + APP_PASSWORD]},
+            "HostConfig": {"RestartPolicy": {"Name": "unless-stopped" if resident else "no"}},
+            "State": {"Status": status or ("running" if resident else "exited"), "ExitCode": exit_code,
+                      "StartedAt": started}}
+
+
+class FakeDocker:
+    """按子命令回预先写好的输出，并记下调用。"""
+
+    def __init__(self, containers=(), logs=None):
+        self.containers, self.logs, self.calls = list(containers), logs or {}, []
+
+    def __call__(self, *arguments, merge=False):
+        self.calls.append(arguments)
+        if arguments[0] == "ps":
+            return "\n".join(item["Id"] for item in self.containers)
+        if arguments[0] == "inspect":
+            return json.dumps([item for item in self.containers if item["Id"] in arguments[1:]])
+        if arguments[0] == "logs":
+            return self.logs.get(arguments[-1], "")
+        if arguments[0] == "exec":
+            return self.logs.get(arguments[1] + ":file", "")
+        raise AssertionError(arguments)
+
+
+class FakeNacos:
+    """按 Nacos v3 的几个接口回话。应用账号缺省能读两个分组、只能写 DEFAULT_GROUP；各用例改这几个开关。"""
+
+    def __init__(self):
+        self.configs, self.clock = {}, 1000
+        self.app_writes, self.admin_writes = {"DEFAULT_GROUP"}, {"DEFAULT_GROUP", "FLEET_SECURITY"}
+        self.anonymous_reads = False
+        self.stores_what_it_rejects = False
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def reply(self, status, payload):
+                body = json.dumps(payload).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def handle_request(self):
+                url = urlsplit(self.path)
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
+                values = {key: item[0] for key, item in parse_qs(url.query or body, keep_blank_values=True).items()}
+                self.reply(*fake.answer(self.command, url.path, values, self.headers.get("Authorization")))
+
+            do_GET = do_POST = do_DELETE = handle_request
+
+            def log_message(self, *arguments):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def address(self):
+        return f"127.0.0.1:{self.server.server_port}"
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join()
+
+    def store(self, group, data_id, content):
+        self.clock += 1
+        self.configs[group, data_id] = (content, self.clock)
+
+    def answer(self, method, path, values, authorization):
+        if path == checks.LOGIN:
+            accounts = {(ENVIRONMENT + "-app", APP_PASSWORD): "app-token", ("nacos", ADMIN_PASSWORD): "admin-token"}
+            token = accounts.get((values.get("username"), values.get("password")))
+            return (200, {"accessToken": token, "tokenTtl": 18000}) if token else (403, {"code": 403})
+        who = {"Bearer app-token": "app", "Bearer admin-token": "admin"}.get(authorization)
+        if who is None and not (self.anonymous_reads and method == "GET"):
+            return 403, {"code": 403, "message": "access denied", "data": None}
+        if values["namespaceId"] != ENVIRONMENT:
+            return 403, {"code": 403, "message": "access denied", "data": None}
+        key = values["groupName"], values["dataId"]
+        if method == "GET":
+            if key not in self.configs:
+                return 404, {"code": 20004, "message": "config data not exist", "data": None}
+            content, modified = self.configs[key]
+            return 200, {"code": 0, "message": "success",
+                         "data": {"content": content, "md5": f"md5-{hash(content)}", "modifyTime": modified}}
+        allowed = key[0] in (self.app_writes if who == "app" else self.admin_writes)
+        if method == "DELETE":
+            if who == "admin":
+                self.configs.pop(key, None)
+            return 200, {"code": 0, "message": "success", "data": True}
+        if allowed or self.stores_what_it_rejects:
+            self.store(*key, values["content"])
+        return (200, {"code": 0, "message": "success", "data": True}) if allowed else (403, {"code": 403, "data": None})
+
+
+class WorkDirectoryTests(unittest.TestCase):
+    """备好一个像 fresh_environment.py 跑完之后的工作目录，配一个假的 Nacos。"""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.layout = checks.Layout(temporary.name, ENVIRONMENT)
+        self.fake = FakeNacos()
+        self.addCleanup(self.fake.close)
+        self.write(self.layout.parameters, "MW_PROJECT=fleet-mw\nMW_REDIS_PASSWORD=redis-password-123456\n")
+        self.write(self.layout.environment_file, "\n".join((
+            "GITHUB_NACOS_SERVER_ADDR=" + self.fake.address,
+            f"GITHUB_NACOS_USERNAME={ENVIRONMENT}-app", "GITHUB_NACOS_PASSWORD=" + APP_PASSWORD,
+            "GITHUB_NACOS_ADMIN_USERNAME=nacos", "GITHUB_NACOS_ADMIN_PASSWORD=" + ADMIN_PASSWORD)) + "\n")
+        self.write(self.layout.service_env / "compose/common.env", "APP_ENV=test\n")
+        self.write(self.layout.public / "trust-bundle.pem", "公开的根证书\n")
+        for group in checks.GROUPS:
+            for template in (OPS / "nacos" / group).iterdir():
+                content = f"# {template.name}\nvalue: \"中文\"\n"
+                self.write(self.layout.rendered / group / template.name, content)
+                self.fake.store(group, template.name, content)
+        self.containers = [inspected("postgres"), inspected("postgres-init", resident=False)]
+
+    @staticmethod
+    def write(path, text):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        path.chmod(0o600)
+
+    def clients(self):
+        nacos, values = checks.connect(self.layout)
+        return nacos, checks.login_as(nacos, values, "GITHUB_NACOS"), checks.login_as(nacos, values, "GITHUB_NACOS_ADMIN")
+
+    def snapshot(self):
+        # 经过一次 JSON，和真实流程里“写进文件再读回来”一样。
+        return json.loads(json.dumps(checks.take_snapshot(self.layout, FakeDocker(self.containers), "fleet-mw")))
+
+
+class SnapshotTests(WorkDirectoryTests):
+    def test_a_second_pass_that_changes_nothing_has_no_differences(self):
+        before = self.snapshot()
+        # 一次性任务每次 up 都会再跑一遍，启动时刻变了不算变更。
+        self.containers[1]["State"]["StartedAt"] = "2026-01-01T01:00:00Z"
+        self.assertEqual(checks.changes(before, self.snapshot()), [])
+
+    def test_recreated_or_restarted_resident_containers_are_reported(self):
+        before = self.snapshot()
+        self.containers[0] = inspected("postgres", identifier="another")
+        self.assertEqual(checks.changes(before, self.snapshot()), ["容器 postgres：变了（id）"])
+        self.containers[0] = inspected("postgres", started="2026-01-01T02:00:00Z")
+        self.assertEqual(checks.changes(before, self.snapshot()), ["容器 postgres：变了（startedAt）"])
+
+    def test_a_one_shot_task_that_fails_the_second_time_is_reported(self):
+        before = self.snapshot()
+        self.containers[1] = inspected("postgres-init", resident=False, exit_code=1)
+        self.assertEqual(checks.changes(before, self.snapshot()), ["容器 postgres-init：变了（exitCode）"])
+
+    def test_a_configuration_written_again_with_the_same_content_is_reported(self):
+        before = self.snapshot()
+        content, _ = self.fake.configs["DEFAULT_GROUP", "redis.yaml"]
+        self.fake.store("DEFAULT_GROUP", "redis.yaml", content)
+        self.assertEqual(checks.changes(before, self.snapshot()), ["Nacos DEFAULT_GROUP/redis.yaml：变了（modifyTime）"])
+
+    def test_changed_added_and_removed_files_are_reported_without_their_content(self):
+        before = self.snapshot()
+        self.write(self.layout.parameters, "MW_PROJECT=fleet-mw\nMW_REDIS_PASSWORD=another-password-654321\n")
+        self.write(self.layout.service_env / "k8s/values.yaml", "environment: github-ci\n")
+        (self.layout.public / "trust-bundle.pem").rename(self.layout.public / "renamed.pem")
+        self.assertEqual(checks.changes(before, self.snapshot()), [
+            "文件 data/public/renamed.pem：新出现", "文件 data/public/trust-bundle.pem：没有了",
+            "文件 middleware/.env：变了（内容）", "文件 service-env/k8s/values.yaml：新出现"])
+
+    def test_a_missing_kind_of_output_is_an_error_not_an_empty_comparison(self):
+        (self.layout.service_env / "compose/common.env").unlink()
+        with self.assertRaisesRegex(CheckFailed, "service-env"):
+            self.snapshot()
+
+    def test_no_containers_is_an_error(self):
+        self.containers = []
+        with self.assertRaisesRegex(CheckFailed, "fleet-mw"):
+            self.snapshot()
+
+    def test_environment_variables_never_reach_the_snapshot(self):
+        self.assertNotIn(APP_PASSWORD, json.dumps(self.snapshot()))
+
+    def test_restarts_memory_kills_and_the_last_health_check_are_kept_for_troubleshooting(self):
+        """kellen-workspace 的端到端冒烟按这几个键判断服务是不是起不来。"""
+        def reported(item):
+            state = checks.container_state(item)
+            return tuple(state[key] for key in ("restarts", "oomKilled", "health", "healthOutput"))
+
+        healthy = inspected("keycloak")
+        self.assertEqual(reported(healthy), (0, False, "", ""))
+        healthy["RestartCount"] = 3
+        healthy["State"].update(OOMKilled=True, Health={"Status": "unhealthy", "Log": [{"Output": "old"}, {"Output": "new"}]})
+        self.assertEqual(reported(healthy), (3, True, "unhealthy", "new"))
+
+    def test_compose_run_leftovers_are_left_out(self):
+        docker = FakeDocker(self.containers)
+        checks.container_states(docker, "fleet-mw")
+        self.assertIn("label=com.docker.compose.oneoff=False", docker.calls[0])
+
+
+class VerifyTests(WorkDirectoryTests):
+    def test_every_configuration_is_read_back_with_the_application_account(self):
+        nacos, app, _ = self.clients()
+        expected = sum(len(list((OPS / "nacos" / group).iterdir())) for group in checks.GROUPS)
+        self.assertEqual(checks.verify_readback(nacos, app, self.layout), expected)
+
+    def test_a_single_different_byte_fails_and_names_only_the_file(self):
+        nacos, app, _ = self.clients()
+        content, _ = self.fake.configs["DEFAULT_GROUP", "redis.yaml"]
+        self.fake.store("DEFAULT_GROUP", "redis.yaml", content + "\n")
+        with self.assertRaises(CheckFailed) as raised:
+            checks.verify_readback(nacos, app, self.layout)
+        self.assertEqual(str(raised.exception), "DEFAULT_GROUP 读回与渲染结果不一致：redis.yaml")
+
+    def test_a_template_that_was_not_rendered_fails(self):
+        nacos, app, _ = self.clients()
+        (self.layout.rendered / "FLEET_SECURITY/fleet-security-policy.yaml").unlink()
+        with self.assertRaisesRegex(CheckFailed, "fleet-security-policy.yaml"):
+            checks.verify_readback(nacos, app, self.layout)
+
+    def test_the_policy_group_check_passes_and_leaves_nothing_behind(self):
+        nacos, app, admin = self.clients()
+        before = dict(self.fake.configs)
+        checks.verify_policy_group_is_read_only(nacos, app, admin)
+        self.assertEqual(self.fake.configs, before)
+
+    def test_an_application_account_that_can_write_the_policy_group_fails_and_is_cleaned_up(self):
+        nacos, app, admin = self.clients()
+        before = dict(self.fake.configs)
+        self.fake.app_writes.add("FLEET_SECURITY")
+        with self.assertRaisesRegex(CheckFailed, "写进了 FLEET_SECURITY"):
+            checks.verify_policy_group_is_read_only(nacos, app, admin)
+        self.assertEqual(self.fake.configs, before)
+
+    def test_a_write_that_lands_behind_a_403_fails(self):
+        nacos, app, admin = self.clients()
+        self.fake.stores_what_it_rejects = True
+        with self.assertRaisesRegex(CheckFailed, "内容却写进去了"):
+            checks.verify_policy_group_is_read_only(nacos, app, admin)
+
+    def test_a_403_without_working_controls_is_not_accepted_as_evidence(self):
+        nacos, app, admin = self.clients()
+        self.fake.app_writes = set()
+        with self.assertRaisesRegex(CheckFailed, "DEFAULT_GROUP.*不能当证据"):
+            checks.verify_policy_group_is_read_only(nacos, app, admin)
+        self.fake.admin_writes = set()
+        with self.assertRaisesRegex(CheckFailed, "管理员也写不进.*不能当证据"):
+            checks.verify_policy_group_is_read_only(nacos, app, admin)
+
+    def test_an_absence_the_administrator_could_not_have_seen_is_not_evidence(self):
+        nacos, app, admin = self.clients()
+        nacos.version = lambda group, data_id, token: None
+        with self.assertRaisesRegex(CheckFailed, "读不到.*不能当证据"):
+            checks.verify_policy_group_is_read_only(nacos, app, admin)
+
+    def test_reading_without_a_token_must_be_rejected(self):
+        nacos, _, _ = self.clients()
+        checks.verify_anonymous_read_is_rejected(nacos, self.layout)
+        self.fake.anonymous_reads = True
+        with self.assertRaisesRegex(CheckFailed, "HTTP 200"):
+            checks.verify_anonymous_read_is_rejected(nacos, self.layout)
+
+    def test_a_failed_login_does_not_print_the_password(self):
+        nacos, _, _ = self.clients()
+        with self.assertRaises(CheckFailed) as raised:
+            nacos.login("nacos", APP_PASSWORD)
+        self.assertNotIn(APP_PASSWORD, str(raised.exception))
+
+    def test_the_command_line_runs_all_three_checks_and_prints_no_values(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = checks.main(["verify", "--env", ENVIRONMENT, "--work-dir", str(self.layout.work)])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(output.getvalue().splitlines()), 3)
+        for value in (APP_PASSWORD, ADMIN_PASSWORD, "app-token", "admin-token"):
+            self.assertNotIn(value, output.getvalue())
+
+
+class ParameterFileTests(unittest.TestCase):
+    def test_quotes_comments_and_equal_signs(self):
+        self.assertEqual(checks.compose_parameters(
+            "# 注释\n\nMW_A=plain\nMW_B='with # hash'\nMW_C=\"quoted\"\nMW_D=base64==\nMW_E=value # 说明\nMW_F=\n"),
+            {"MW_A": "plain", "MW_B": "with # hash", "MW_C": "quoted", "MW_D": "base64==", "MW_E": "value", "MW_F": ""})
+
+
+class RedactionTests(unittest.TestCase):
+    def test_every_spelling_of_a_private_value_is_replaced_by_its_key_name(self):
+        value = "p@ss/w+rd=\"1234"
+        redactor = checks.Redactor({"MW_REDIS_PASSWORD": value})
+        spellings = [value, quote(value, safe=""), json.dumps(value)[1:-1], base64.b64encode(value.encode()).decode(),
+                     base64.urlsafe_b64encode(value.encode()).decode()]
+        for spelling in spellings:
+            with self.subTest(spelling=spelling):
+                cleaned = redactor.clean(f"before {spelling} after")
+                self.assertIn("<已遮:MW_REDIS_PASSWORD>", cleaned)
+                self.assertNotIn(spelling.rstrip("="), cleaned)
+
+    def test_a_value_that_starts_with_another_one_leaves_no_tail(self):
+        redactor = checks.Redactor({"MW_SHORT_PASSWORD": "abcdefgh", "MW_LONG_PASSWORD": "abcdefgh-the-rest"})
+        self.assertEqual(redactor.clean("x abcdefgh-the-rest y abcdefgh"), "x <已遮:MW_LONG_PASSWORD> y <已遮:MW_SHORT_PASSWORD>")
+
+    def test_addresses_ports_and_names_stay_readable(self):
+        for name, value in (("MW_ADVERTISE_HOST", "192.0.2.10"), ("GITHUB_OPENBAO_URI", "https://192.0.2.10:8200"),
+                            ("GITHUB_NACOS_USERNAME", "github-ci-app"), ("MW_NACOS_MEMORY", "1024m"),
+                            ("GITHUB_FLEET_HTTP_ANONYMOUS_PROBES", "true")):
+            with self.subTest(name=name):
+                self.assertTrue(checks.is_public(name, value))
+
+    def test_unknown_keys_and_addresses_with_credentials_count_as_private(self):
+        self.assertFalse(checks.is_public("GITHUB_SOMETHING_NEW", "value"))
+        self.assertFalse(checks.is_public("GITHUB_RAG_ENGINE_URL", "https://user:password@engine.invalid"))
+        for name in ("MW_NACOS_AUTH_TOKEN", "MW_NACOS_IDENTITY_KEY", "GITHUB_ROCKETMQ_USER_SECRET_KEY",
+                     "GITHUB_KEYCLOAK_AI_CLIENT_SECRET", "GITHUB_QWEN_API_KEY", "GITHUB_MYBATIS_LICENSE"):
+            with self.subTest(name=name):
+                self.assertFalse(checks.is_public(name, "value"))
+
+    def test_a_secret_too_short_to_redact_stops_the_collection(self):
+        with self.assertRaisesRegex(CheckFailed, "MW_REDIS_PASSWORD"):
+            checks.Redactor({"MW_REDIS_PASSWORD": "short"})
+        self.assertEqual(checks.Redactor({"MW_NACOS_HEAP": "512m", "MW_EMPTY_PASSWORD": ""}).clean("heap 512m"), "heap 512m")
+
+    def test_credentials_created_at_run_time_are_recognised_by_shape(self):
+        redactor = checks.Redactor({})
+        jwt = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJl"
+        key = "-----BEGIN PRIVATE" + " KEY-----\nabc\n-----END PRIVATE" + " KEY-----"
+        for text in (jwt, "s." + "A1b2" * 6, "hvs." + "A1b2" * 6, "Authorization: Bearer opaque-token-value", key):
+            with self.subTest(text=text[:12]):
+                self.assertIn("<已遮", redactor.clean(text))
+                self.assertNotIn(text, redactor.clean(text))
+
+    def test_abbreviated_logger_names_are_not_mistaken_for_tokens(self):
+        line = "INFO o.s.ConfigServletWebServerApplicationContext : started"
+        self.assertEqual(checks.Redactor({}).clean(line), line)
+
+    def test_every_string_in_the_openbao_initialisation_output_is_private(self):
+        values = checks.leaf_values("init.json", json.dumps(
+            {"root_token": "s.root-token-value", "recovery_keys_b64": ["a2V5LW9uZS12YWx1ZQ=="], "shares": 5}))
+        self.assertEqual(set(values.values()), {"s.root-token-value", "a2V5LW9uZS12YWx1ZQ=="})
+        self.assertEqual(set(checks.leaf_values("root-token", "s.root-token-value\n").values()), {"s.root-token-value"})
+
+
+class CollectTests(WorkDirectoryTests):
+    def collect(self, read_tree, extra=()):
+        output = self.layout.work / "diagnostics"
+        docker = FakeDocker([inspected("rocketmq-broker"), inspected("openbao")], {
+            "rocketmq-broker-id": f"login with {APP_PASSWORD}\n", "rocketmq-broker-id:file": "redis-password-123456\n",
+            "openbao-id": "root token s.root-token-value, user seeded-user-password\n"})
+        written = checks.collect(self.layout, output, docker, "fleet-mw", 100, extra=extra, read_tree=read_tree)
+        return written, {name: (output / name).read_text(encoding="utf-8") for name in written}
+
+    def test_logs_are_redacted_before_they_reach_the_disk(self):
+        written, texts = self.collect(lambda location: {"root-token": "s.root-token-value\n"})
+        self.assertEqual(texts["logs/rocketmq-broker.log"], "login with <已遮:GITHUB_NACOS_PASSWORD>\n")
+        self.assertEqual(texts["logs/rocketmq-broker-broker.log"], "<已遮:MW_REDIS_PASSWORD>\n")
+        self.assertNotIn("root-token-value", texts["logs/openbao.log"])
+        for text in texts.values():
+            for value in (APP_PASSWORD, ADMIN_PASSWORD, "redis-password-123456"):
+                self.assertNotIn(value, text)
+
+    def test_values_from_extra_files_are_redacted_as_well(self):
+        read_tree = {self.layout.operator: {"root-token": "s.root-token-value"},
+                     Path("seed.json"): {"seed.json": json.dumps({"password": "seeded-user-password"})}}.get
+        _, texts = self.collect(read_tree, extra=[Path("seed.json")])
+        self.assertEqual(texts["logs/openbao.log"], "root token <已遮:root-token#0>, user <已遮:seed.json#0>\n")
+
+    def test_nothing_is_collected_when_a_private_file_cannot_be_read(self):
+        def denied(location):
+            raise CheckFailed("列不出 operator")
+        written, texts = self.collect(denied)
+        self.assertEqual(written, ["not-collected.txt"])
+        self.assertIn("operator", texts["not-collected.txt"])
+
+    def test_a_loosely_protected_environment_file_stops_the_collection(self):
+        os.chmod(self.layout.environment_file, 0o644)
+        written, _ = self.collect(lambda location: {})
+        self.assertEqual(written, ["not-collected.txt"])
+
+    def test_private_directories_and_single_files_are_read_with_their_relative_names(self):
+        self.write(self.layout.operator / "nested/init.json", "{}")
+        self.assertEqual(checks.read_private_tree(self.layout.operator, prefix=[]), {"operator/nested/init.json": "{}"})
+        self.assertEqual(checks.read_private_tree(self.layout.operator / "nested/init.json", prefix=[]), {"init.json": "{}"})
+        self.assertEqual(checks.read_private_tree(self.layout.work / "missing", prefix=[]), {})
+
+    def test_a_directory_that_cannot_be_listed_is_an_error_not_an_empty_one(self):
+        with self.assertRaisesRegex(CheckFailed, "operator"):
+            checks.read_private_tree(self.layout.operator, prefix=["false"])
+        with self.assertRaisesRegex(CheckFailed, "sudo"):
+            checks.read_private_tree(self.layout.operator, prefix=["no-such-command-for-this-test"])
+
+
+class WorkflowTests(unittest.TestCase):
+    """演练工作流里容易悄悄失效的几处。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.text = WORKFLOW.read_text(encoding="utf-8")
+        cls.document = yaml_json(cls.text)
+        # YAML 1.1 把键名 on 读成布尔值，转成 JSON 之后是 "true"。
+        cls.triggers = cls.document.get("on") or cls.document["true"]
+        cls.steps = {step["name"]: step for job in cls.document["jobs"].values() for step in job["steps"]}
+
+    def test_it_runs_on_every_branch_when_a_rehearsed_directory_changes(self):
+        self.assertIn("workflow_dispatch", self.triggers)
+        self.assertEqual(self.triggers["push"]["branches"], ["**"])
+        self.assertLessEqual({"ops/compose/**", "ops/scripts/**", "ops/nacos/**", "ops/keycloak/**", "ops/openbao/**",
+                              ".github/workflows/middleware-rehearsal.yml"}, set(self.triggers["push"]["paths"]))
+
+    def test_both_passes_run_the_same_command(self):
+        first, second = (self.steps[name]["run"] for name in ("Install everything from scratch", "Run everything again"))
+        self.assertIn("ops/scripts/fresh_environment.py", first)
+        self.assertEqual(first, second)
+
+    def test_the_snapshot_is_taken_between_the_two_passes(self):
+        order = [list(self.steps).index(name) for name in (
+            "Install everything from scratch", "Take a snapshot", "Run everything again", "Compare with the snapshot")]
+        self.assertEqual(order, sorted(order))
+
+    def test_actions_are_pinned_to_full_commits(self):
+        for reference in re.findall(r"^\s*(?:- )?uses: (\S+)", self.text, re.M):
+            with self.subTest(reference=reference):
+                self.assertRegex(reference, r"@[0-9a-f]{40}$|^<待填:.+@.+>$")
+
+    def test_it_only_reads_the_repository_and_uses_no_secrets(self):
+        self.assertEqual(self.document["permissions"], {"contents": "read"})
+        self.assertNotIn("secrets.", self.text)
+
+
+if __name__ == "__main__":
+    unittest.main()

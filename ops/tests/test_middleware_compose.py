@@ -1,0 +1,347 @@
+"""中间件编排（ops/compose/middleware）的结构合同：服务齐全、会自愈、有上限、换机器只改 .env，仓库里不带私有值。不需要 Docker。"""
+import json
+import re
+import sys
+import unittest
+from pathlib import Path
+
+OPS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(OPS / "scripts"))
+from render_nacos import yaml_json
+
+MIDDLEWARE = OPS / "compose/middleware"
+LONG_RUNNING = {"postgres", "redis", "nacos", "rocketmq-namesrv", "rocketmq-broker", "seata", "keycloak", "openbao"}
+ONE_SHOT = {"prepare", "tls-init", "postgres-init", "nacos-init", "rocketmq-init", "openbao-init"}
+OPTIONAL = {"qdrant": "vector", "rocketmq-dashboard": "console"}
+
+# 样例里有、compose.yaml 用不到的键，各有各的用途；别的键没人用就该删掉。
+KEYS_FOR_BOOTSTRAP = {
+    "MW_HOST_TYPE": "只作记录",
+    "MW_DOCKER": "bootstrap.py 调 Docker 的命令",
+    "MW_PROFILES": "bootstrap.py 转成要启用的分组",
+    "MW_START_TIMEOUT_SECONDS": "bootstrap.py up 的等待上限",
+}
+GENERATED = {"password", "base64-32", "hex-32"}
+PRIVATE_KEY = re.compile(r"(?:PASSWORD|SECRET|TOKEN|IDENTITY_KEY|IDENTITY_VALUE)$")
+PRIVATE_VARIABLE = re.compile(r"(?:PASSWORD|SECRET|SECRETKEY|TOKEN|IDENTITY_KEY|IDENTITY_VALUE|REDISCLI_AUTH)$")
+INTERPOLATION = re.compile(r"\$\{(MW_[A-Z0-9_]+)(?:(:-|:\?)([^{}]*))?\}")
+IMAGE = re.compile(r"[a-z0-9./_-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}")
+# init 会写进 .env 的三项，用例里随便填一个。
+FILLED = {"MW_DATA_ROOT": "/data-root", "MW_ADVERTISE_HOST": "mw.example", "MW_HOME_ENV": "demo"}
+
+
+def interpolate(text, values):
+    """按 Compose 的规则代入：空值等同没给，:- 取缺省值，:? 报错。"""
+    def replace(match):
+        key, operator, argument = match.groups()
+        if values.get(key):
+            return values[key]
+        if operator == ":?":
+            raise AssertionError(f"必填的 {key} 没有值")
+        return argument or ""
+    return INTERPOLATION.sub(replace, str(text))
+
+
+def read_sample(path):
+    """读主机样例，返回 {键: (值, 生成种类)}。
+
+    Compose 把“键= # 说明”里的说明读成值，所以行内只允许 generate 标注，其余写法一律报错。"""
+    entries = {}
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line or line.startswith("#"):
+            continue
+        match = re.fullmatch(r'(MW_[A-Z0-9_]+)=(?: # generate:([a-z0-9-]+)|("[^"]*"|[^\s"#]*))', line)
+        if match is None or match.group(1) in entries:
+            raise AssertionError(f"{path.name} 第 {number} 行写法不对或键重复")
+        key, generate, value = match.groups()
+        entries[key] = ((value or "").strip('"'), generate)
+    return entries
+
+
+def environment(service):
+    declared = service.get("environment", {})
+    if isinstance(declared, list):
+        return dict(item.split("=", 1) for item in declared)
+    return declared
+
+
+def binds(service, values):
+    """服务的目录绑定，逐条给（宿主路径, 容器路径, 是否只读）；tmpfs 不算。"""
+    for volume in service.get("volumes", []):
+        if isinstance(volume, dict):
+            if volume["type"] != "tmpfs":
+                yield interpolate(volume["source"], values), volume["target"], volume.get("read_only", False)
+            continue
+        source, target, *mode = interpolate(volume, values).split(":")
+        yield source, target, "ro" in mode
+
+
+def megabytes(text):
+    number, unit = re.fullmatch(r"(\d+)([mg])b?", text).groups()
+    return int(number) * (1024 if unit == "g" else 1)
+
+
+class MiddlewareComposeTests(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        cls.text = (MIDDLEWARE / "compose.yaml").read_text(encoding="utf-8")
+        cls.compose = yaml_json(cls.text)
+        cls.services = cls.compose["services"]
+        cls.samples = {kind: read_sample(MIDDLEWARE / f"hosts/{kind}.env.example") for kind in ("linux", "nas")}
+
+    def host(self, kind="linux", **overrides):
+        """一台主机的 .env：样例加上 init 会填的值。"""
+        filled = {key: value or ("generated" if generate else FILLED.get(key, ""))
+                  for key, (value, generate) in self.samples[kind].items()}
+        return {**filled, **overrides}
+
+    def ports(self, name, values):
+        """服务发布的端口，{宿主端口: 容器端口}。"""
+        published = {}
+        for port in self.services[name].get("ports", []):
+            _, host, container = interpolate(port, values).rsplit(":", 2)
+            published[int(host)] = int(container)
+        return published
+
+    def test_core_services_are_complete_and_optional_ones_sit_behind_their_profile(self):
+        """14 个核心服务都在；Qdrant 与 RocketMQ 控制台不点名分组就不会起。"""
+        self.assertEqual(set(self.services), LONG_RUNNING | ONE_SHOT | set(OPTIONAL))
+        for name, service in self.services.items():
+            with self.subTest(service=name):
+                self.assertEqual(service.get("profiles", []), [OPTIONAL[name]] if name in OPTIONAL else [])
+
+    def test_only_the_agreed_compose_features_are_used(self):
+        """只用老版本 Compose v2 也有的能力；不写死容器名，同一台机器才能起第二套。"""
+        self.assertEqual({key for key in self.compose if not key.startswith("x-")}, {"name", "services"})
+        self.assertEqual(self.compose["name"], "${MW_PROJECT:-fleet-mw}")
+        for name, service in self.services.items():
+            with self.subTest(service=name):
+                self.assertFalse({"container_name", "env_file", "configs", "secrets", "extends", "build", "privileged",
+                                  "network_mode"} & set(service))
+
+    def test_long_running_services_recover_and_are_bounded(self):
+        """常驻服务都有健康检查、自动重启、可在 .env 里调的内存上限与时区。"""
+        for name in sorted((LONG_RUNNING | set(OPTIONAL)) & set(self.services)):
+            service = self.services[name]
+            with self.subTest(service=name):
+                self.assertEqual(service["restart"], "unless-stopped")
+                self.assertRegex(str(service.get("mem_limit")), r"^\$\{MW_[A-Z0-9_]+_MEMORY:-\d+m\}$")
+                self.assertTrue(service.get("healthcheck", {}).get("test"))
+                self.assertEqual(environment(service).get("TZ"), "${MW_TZ:-Asia/Singapore}")
+
+    def test_one_shot_tasks_never_restart(self):
+        """一次性任务失败要停下来给人看；restart 必须是带引号的 "no"，不带引号会被读成布尔值。"""
+        for name in sorted(ONE_SHOT & set(self.services)):
+            with self.subTest(service=name):
+                self.assertEqual(self.services[name]["restart"], "no")
+
+    def test_dependencies_wait_for_the_right_moment(self):
+        """依赖一次性任务要等它成功退出，依赖常驻服务要等它健康；常驻服务都排在建目录的 prepare 之后。"""
+        for name, service in self.services.items():
+            for dependency, rule in service.get("depends_on", {}).items():
+                with self.subTest(service=name, dependency=dependency):
+                    expected = "service_completed_successfully" if dependency in ONE_SHOT else "service_healthy"
+                    self.assertEqual(rule, {"condition": expected})
+        for name in sorted((LONG_RUNNING | set(OPTIONAL)) & set(self.services)):
+            reached, pending = set(), [name]
+            while pending:
+                current = pending.pop()
+                if current not in reached:
+                    reached.add(current)
+                    pending += self.services.get(current, {}).get("depends_on", {})
+            with self.subTest(service=name):
+                self.assertIn("prepare", reached)
+
+    def images(self):
+        """各服务的镜像。Keycloak 可以用 MW_KEYCLOAK_IMAGE 换掉，这里看的是锁定的缺省值。"""
+        return {name: re.sub(r"^\$\{MW_KEYCLOAK_IMAGE:-(.+)\}$", r"\1", service["image"])
+                for name, service in self.services.items()}
+
+    def test_images_are_pinned_and_one_version_has_one_digest(self):
+        """镜像写成“仓库:版本@摘要”；同一个版本在不同服务里不能是两个摘要。"""
+        digests = {}
+        for name, image in self.images().items():
+            with self.subTest(service=name):
+                self.assertRegex(image, "^" + IMAGE.pattern + "$")
+                tag, digest = image.split("@")
+                self.assertEqual(digests.setdefault(tag, digest), digest)
+
+    def test_image_digests_have_been_locked(self):
+        """64 个 0 是起草时的占位，拉不下来；跑过 lock_images.py 之后这条才会过。"""
+        for name, image in self.images().items():
+            with self.subTest(service=name):
+                self.assertFalse(image.endswith("0" * 64))
+
+    def test_only_directories_are_bound_and_data_stays_under_one_root(self):
+        """不绑单个文件：换文件会换 inode，NAS 上还读不到。数据只在数据根下，初始化目录一律只读。"""
+        for kind in self.samples:
+            values = self.host(kind)
+            # 数据根取这台主机自己的值：linux 样例带缺省值，nas 样例留空、由 init 填。
+            under_root = re.compile("^" + re.escape(values["MW_DATA_ROOT"]) + r"(?:/[A-Za-z0-9-]+)*$")
+            for name, service in self.services.items():
+                for source, target, read_only in binds(service, values):
+                    with self.subTest(host=kind, service=name, target=target):
+                        if source.startswith("./init/"):
+                            self.assertTrue((MIDDLEWARE / source).is_dir())
+                            self.assertTrue(read_only)
+                        else:
+                            self.assertRegex(source, under_root)
+
+    def test_broker_carries_the_provision_script(self):
+        """bootstrap.py provision 在 broker 容器里执行 /fleet-init/rocketmq/apply.sh。"""
+        self.assertIn(("./init/rocketmq", "/fleet-init/rocketmq", True),
+                      list(binds(self.services["rocketmq-broker"], self.host())))
+        self.assertTrue((MIDDLEWARE / "init/rocketmq/apply.sh").is_file())
+
+    def test_started_scripts_are_mounted_into_their_container(self):
+        """entrypoint 与 command 里写的 /fleet-init/… 脚本，要真的在绑进去的目录里。"""
+        for name, service in self.services.items():
+            mounted = {target: source for source, target, _ in binds(service, self.host())}
+            for word in [*service.get("entrypoint", []), *service.get("command", [])]:
+                if word.startswith("/fleet-init/"):
+                    folder, _, script = word.rpartition("/")
+                    with self.subTest(service=name, script=word):
+                        self.assertIn(folder, mounted)
+                        self.assertTrue((MIDDLEWARE / mounted[folder] / script).is_file())
+
+    @staticmethod
+    def names(pattern, *files):
+        """init/ 下几个文件里匹配到的变量名。"""
+        return {name for file in files
+                for name in re.findall(pattern, (MIDDLEWARE / "init" / file).read_text(encoding="utf-8"))}
+
+    def test_init_scripts_receive_every_variable_they_need(self):
+        """漏传一个变量，任务一起来就失败：prepare 逐个核对的、模板里 @键@ 的、脚本写成 ${键:?} 的都要在编排里。"""
+        required, placeholder = r"(?<=\$\{)[A-Z0-9_]+(?=:\?\})", r"(?<=@)[A-Z][A-Z0-9_]*(?=@)"
+        needed = {"prepare": self.names(r"\bMW_[A-Z0-9_]+", "prepare/prepare.sh")
+                  | self.names(placeholder, "redis/redis.conf.template", "rocketmq/broker.conf.template"),
+                  "postgres-init": self.names(required, "postgres/init.sh"),
+                  "nacos-init": self.names(required, "nacos/init.sh"),
+                  "rocketmq-init": self.names(required, "rocketmq/lib.sh", "rocketmq/init.sh"),
+                  "rocketmq-broker": self.names(required, "rocketmq/lib.sh")}
+        for name, variables in needed.items():
+            with self.subTest(service=name):
+                self.assertTrue(variables)
+                # ROCKETMQ_HOME 是镜像自带的。
+                self.assertEqual(sorted(variables - {"ROCKETMQ_HOME"} - set(environment(self.services[name]))), [])
+
+    def test_no_private_value_address_or_environment_name_is_committed(self):
+        """编排、样例与初始化文件里没有口令、主机地址、环境名；换环境、换机器只动 .env。"""
+        files = [MIDDLEWARE / "compose.yaml", *sorted((MIDDLEWARE / "hosts").glob("[!.]*")),
+                 *sorted(path for path in (MIDDLEWARE / "init").rglob("[!.]*") if path.is_file())]
+        for path in files:
+            text = path.read_text(encoding="utf-8")
+            with self.subTest(file=path.name):
+                self.assertLessEqual(set(re.findall(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", text)), {"0.0.0.0", "127.0.0.1"})
+                self.assertNotRegex(text, r"github[-_](?:dev|ci|test|prod)")
+        for name, service in self.services.items():
+            for key, value in environment(service).items():
+                if PRIVATE_VARIABLE.search(key):
+                    with self.subTest(service=name, variable=key):
+                        self.assertRegex(str(value), r"\$\{MW_[A-Z0-9_]+(?::\?[^{}]+|:-)\}")
+        for key, operator, argument in INTERPOLATION.findall(self.text):
+            if PRIVATE_KEY.search(key) and operator != ":?":
+                with self.subTest(key=key):
+                    self.assertEqual(argument, "", "私有值不许有缺省值")
+
+    def test_optional_services_have_no_required_interpolation(self):
+        """没启用的分组 Compose 也会解析，写了 :? 就会拖累只起核心服务的机器。"""
+        for name in OPTIONAL:
+            with self.subTest(service=name):
+                self.assertNotIn(":?", json.dumps(self.services[name], ensure_ascii=False))
+
+    def test_every_key_is_in_both_samples_and_every_sample_key_is_used(self):
+        """compose.yaml 用到的键两份样例都有；样例里的键都有人用，bootstrap.py 自己用的在名单里写明用途。"""
+        used = set(re.findall(r"\$\{(MW_[A-Z0-9_]+)", self.text))
+        self.assertFalse(used & set(KEYS_FOR_BOOTSTRAP), "已经在编排里用到的键不用列进名单")
+        for kind, entries in self.samples.items():
+            with self.subTest(sample=kind):
+                self.assertEqual(sorted(used - set(entries)), [], "样例缺的键")
+                self.assertEqual(sorted(set(entries) - used - set(KEYS_FOR_BOOTSTRAP)), [], "没人用的键")
+
+    def test_samples_share_keys_and_leave_private_values_to_init(self):
+        """两份样例键与顺序相同；私有值全部留空并标生成种类，别的键不标；要人给的几项留空，不猜。"""
+        self.assertEqual(list(self.samples["linux"]), list(self.samples["nas"]))
+        blank = {"linux": {"MW_ADVERTISE_HOST", "MW_HOME_ENV", "MW_PROFILES", "MW_KEYCLOAK_IMAGE"}}
+        blank["nas"] = blank["linux"] | {"MW_DATA_ROOT"}
+        for kind, entries in self.samples.items():
+            for key, (value, generate) in entries.items():
+                with self.subTest(sample=kind, key=key):
+                    self.assertEqual(generate is not None, bool(PRIVATE_KEY.search(key)))
+                    self.assertTrue(generate is None or generate in GENERATED)
+                    self.assertEqual(value == "", generate is not None or key in blank[kind])
+            self.assertEqual(entries["MW_HOST_TYPE"][0], kind)
+            # Nacos 要求令牌密钥是 Base64，原文至少 32 字节，别的种类过不了它的启动检查。
+            self.assertEqual(entries["MW_NACOS_AUTH_TOKEN"][1], "base64-32")
+
+    def test_every_port_follows_the_bind_address(self):
+        """端口都绑在 MW_BIND_ADDRESS 上，改成内网地址就一个都不漏；同一台机器上宿主端口不重复。"""
+        for name, service in self.services.items():
+            for port in service.get("ports", []):
+                with self.subTest(service=name, port=port):
+                    self.assertTrue(port.startswith("${MW_BIND_ADDRESS:-0.0.0.0}:"))
+        for kind in self.samples:
+            values = self.host(kind)
+            published = [host for name in self.services for host in self.ports(name, values)]
+            with self.subTest(sample=kind):
+                self.assertEqual(sorted(published), sorted(set(published)))
+
+    def test_broker_and_seata_listen_on_the_published_port(self):
+        """broker 把“对外主机:监听端口”登记给客户端，Seata 把它写进全局事务号，所以宿主端口、容器端口、监听端口要同号。"""
+        values = self.host(MW_ROCKETMQ_BROKER_PORT="20911", MW_SEATA_PORT="17091")
+        self.assertEqual(self.ports("rocketmq-broker", values), {20911: 20911})
+        self.assertEqual(self.ports("seata", values), {17091: 17091})
+        for name, host_key, port_key, port in (
+                ("rocketmq-broker", "ROCKETMQ_ADVERTISE_HOST", "ROCKETMQ_BROKER_PORT", "20911"),
+                ("seata", "SEATA_IP", "SEATA_PORT", "17091")):
+            variables = environment(self.services[name])
+            with self.subTest(service=name):
+                self.assertEqual(interpolate(variables[port_key], values), port)
+                self.assertEqual(interpolate(variables[host_key], values), "mw.example")
+                self.assertIn("$$" + port_key, " ".join(self.services[name]["healthcheck"]["test"]))
+
+    def test_nacos_grpc_port_is_a_thousand_above_the_main_port(self):
+        """客户端自己把主端口加 1000 去连 gRPC，两份样例都要守这个关系。"""
+        for kind, entries in self.samples.items():
+            with self.subTest(sample=kind):
+                self.assertEqual(int(entries["MW_NACOS_GRPC_PORT"][0]), int(entries["MW_NACOS_PORT"][0]) + 1000)
+                self.assertEqual(self.ports("nacos", self.host(kind))[int(entries["MW_NACOS_GRPC_PORT"][0])], 9848)
+
+    def test_nas_sample_publishes_the_ports_already_in_use_there(self):
+        """NAS 样例的端口照现网：以后从现网切过来，使用方不用改地址表。"""
+        values = self.host("nas")
+        for name, expected in {
+                "postgres": {5432: 5432},
+                "redis": {6379: 6379},
+                "nacos": {8848: 8848, 9848: 9848, 18080: 8080},
+                "rocketmq-namesrv": {9876: 9876},
+                "rocketmq-broker": {10911: 10911},
+                "seata": {7091: 7091},
+                "qdrant": {6333: 6333},
+                "rocketmq-dashboard": {18082: 8082}}.items():
+            with self.subTest(service=name):
+                self.assertEqual(self.ports(name, values), expected)
+        self.assertEqual((values["MW_KEYCLOAK_PORT"], values["MW_OPENBAO_PORT"]), ("18443", "18200"))
+
+    def test_heaps_leave_room_inside_the_container_limit(self):
+        """堆、直接内存或 Redis 数据上限加起来，比容器上限至少小 200 MB（元空间、线程栈、fork 时复制的页），
+        否则装满之前先被系统杀掉。"""
+        seata_direct = megabytes(environment(self.services["seata"])["JVM_MaxDirectMemorySize"])
+        for kind in self.samples:
+            size = {key: megabytes(value) for key, value in self.host(kind).items()
+                    if re.search(r"_(?:MEMORY|HEAP|MAXMEMORY)$", key)}
+            for limit, inside in (
+                    ("MW_REDIS_MEMORY", size["MW_REDIS_MAXMEMORY"]),
+                    ("MW_NACOS_MEMORY", size["MW_NACOS_HEAP"]),
+                    ("MW_ROCKETMQ_NAMESRV_MEMORY", size["MW_ROCKETMQ_NAMESRV_HEAP"]),
+                    ("MW_ROCKETMQ_BROKER_MEMORY",
+                     size["MW_ROCKETMQ_BROKER_HEAP"] + size["MW_ROCKETMQ_BROKER_DIRECT_MEMORY"]),
+                    ("MW_SEATA_MEMORY", size["MW_SEATA_HEAP"] + seata_direct),
+                    ("MW_ROCKETMQ_DASHBOARD_MEMORY", size["MW_ROCKETMQ_DASHBOARD_HEAP"])):
+                with self.subTest(sample=kind, limit=limit):
+                    self.assertLessEqual(inside + 200, size[limit])
+
+
+if __name__ == "__main__":
+    unittest.main()

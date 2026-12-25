@@ -1,0 +1,46 @@
+# 检查用的占位参数，不能拿来安装：地址是保留域名，摘要全是 0，信任包不是真证书（Base64 解出来是 abc，指纹按它算）。
+# 只给必填项，可选项都留缺省；CI 的 helm lint、kubeconform 与 ops/tests/test_chart.py 共用这一份。
+environment: example
+profile: test
+
+nacos:
+  serverAddr: nacos.example.com:8848
+
+identity:
+  trustBundle: |
+    -----BEGIN CERTIFICATE-----
+    YWJj
+    -----END CERTIFICATE-----
+  trustBundleSha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+
+image:
+  registry: registry.example.com/fleet
+
+services:
+  gateway:
+    image:
+      digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  user:
+    image:
+      digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  message:
+    image:
+      digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  report:
+    image:
+      digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  mcp:
+    image:
+      digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  ai:
+    image:
+      digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  ai-agent:
+    image:
+      digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  ai-memory:
+    image:
+      digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  rag:
+    image:
+      digest: sha256:0000000000000000000000000000000000000000000000000000000000000000

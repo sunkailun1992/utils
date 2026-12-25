@@ -1,0 +1,15 @@
+# OpenBao 里的中间 CA，扩展同 ops/openbao/ca/intermediate-ext.cnf。记号由 init.sh 替换。
+# pathlen:0：只签终端证书；名字约束把它签出的名字限在信任域：DNS 名在 <环境名>.internal 之下，URI（SPIFFE ID）的主机必须是环境名。
+[ req ]
+distinguished_name = dn
+prompt             = no
+
+[ dn ]
+CN = __ENV__ Intermediate CA
+
+[ v3_intermediate ]
+basicConstraints       = critical, CA:TRUE, pathlen:0
+keyUsage               = critical, keyCertSign, cRLSign
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid:always
+nameConstraints        = critical, permitted;DNS:__ENV__.internal, permitted;URI:__ENV__

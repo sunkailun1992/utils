@@ -5,8 +5,6 @@ output "approle_role_ids" {
     { for name, role in vault_approle_auth_backend_role.service : name => role.role_id },
     { for name, role in vault_approle_auth_backend_role.agent_workload : name => role.role_id },
     { for name, role in vault_approle_auth_backend_role.tool : name => role.role_id },
-    {
-      openbao = vault_approle_auth_backend_role.openbao_agent.role_id
-    },
+    { for role in vault_approle_auth_backend_role.openbao_agent : role.role_name => role.role_id },
   )
 }

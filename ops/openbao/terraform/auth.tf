@@ -32,6 +32,7 @@ resource "vault_cert_auth_backend_role" "user_tts" {
 }
 
 resource "vault_auth_backend" "approle" {
+  count       = var.enable_approle ? 1 : 0
   type        = "approle"
   path        = "approle"
   description = "First enrollment and re-enrollment after expiry; the agent"
@@ -39,8 +40,8 @@ resource "vault_auth_backend" "approle" {
 
 # dev 的 secret_id 长期有效（兼作证书过期后的取证，设计第四轮）；正式环境改为只能用一次。
 resource "vault_approle_auth_backend_role" "service" {
-  for_each           = toset(local.services)
-  backend            = vault_auth_backend.approle.path
+  for_each           = var.enable_approle ? toset(local.services) : toset([])
+  backend            = vault_auth_backend.approle[0].path
   role_name          = each.key
   token_ttl          = 300
   token_max_ttl      = 300
@@ -51,7 +52,8 @@ resource "vault_approle_auth_backend_role" "service" {
 
 # orb-openbao-agent：只能为 OpenBao 自己签服务器证书。令牌 1 小时、最长 4 小时，Agent 过期后自动重登。
 resource "vault_approle_auth_backend_role" "openbao_agent" {
-  backend            = vault_auth_backend.approle.path
+  count              = var.enable_approle ? 1 : 0
+  backend            = vault_auth_backend.approle[0].path
   role_name          = "openbao"
   token_ttl          = 3600
   token_max_ttl      = 14400
@@ -63,8 +65,8 @@ resource "vault_approle_auth_backend_role" "openbao_agent" {
 # 第二期：rag-engine 与 prometheus 的 OpenBao Agent，只能为自己签证书（pki/issue，私钥由 OpenBao 生成交给 Agent）。同 orb-openbao-agent：
 # 令牌 1 小时、最长 4 小时，过期后 Agent 自动重登。
 resource "vault_approle_auth_backend_role" "agent_workload" {
-  for_each           = local.agent_workloads
-  backend            = vault_auth_backend.approle.path
+  for_each           = { for name, usage in local.agent_workloads : name => usage if var.enable_approle }
+  backend            = vault_auth_backend.approle[0].path
   role_name          = each.key
   token_ttl          = 3600
   token_max_ttl      = 14400
@@ -75,8 +77,8 @@ resource "vault_approle_auth_backend_role" "agent_workload" {
 
 # 第二期：本机开发工具，用私有目录里的 AppRole 凭据签自己的 CSR（脚本运行前先取一张新证书）；令牌同各服务，5 分钟。
 resource "vault_approle_auth_backend_role" "tool" {
-  for_each           = toset(local.tools)
-  backend            = vault_auth_backend.approle.path
+  for_each           = var.enable_approle ? toset(local.tools) : toset([])
+  backend            = vault_auth_backend.approle[0].path
   role_name          = each.key
   token_ttl          = 300
   token_max_ttl      = 300
@@ -86,9 +88,10 @@ resource "vault_approle_auth_backend_role" "tool" {
 }
 
 resource "vault_jwt_auth_backend" "oidc" {
+  count                 = var.enable_oidc_admin ? 1 : 0
   path                  = "oidc"
   type                  = "oidc"
-  description           = "Maintainers sign in with Keycloak (github-dev realm)"
+  description           = "Maintainers sign in with Keycloak (${local.trust_domain} realm)"
   oidc_discovery_url    = var.keycloak_issuer
   oidc_discovery_ca_pem = file(var.keycloak_ca_pem_file)
   oidc_client_id        = "github-openbao"
@@ -97,22 +100,35 @@ resource "vault_jwt_auth_backend" "oidc" {
   tune {
     listing_visibility = "unauth"
   }
+
+  lifecycle {
+    precondition {
+      condition = alltrue([
+        var.admin_ui_url != "",
+        var.keycloak_issuer != "",
+        var.keycloak_ca_pem_file != "",
+        var.oidc_client_secret != "",
+      ])
+      error_message = "开着维护者登录（enable_oidc_admin）要给 admin_ui_url、keycloak_issuer、keycloak_ca_pem_file 与 oidc_client_secret。"
+    }
+  }
 }
 
 resource "vault_jwt_auth_backend_role" "admin" {
-  backend         = vault_jwt_auth_backend.oidc.path
+  count           = var.enable_oidc_admin ? 1 : 0
+  backend         = vault_jwt_auth_backend.oidc[0].path
   role_name       = "admin"
   role_type       = "oidc"
   user_claim      = "preferred_username"
   groups_claim    = "groups"
   bound_audiences = ["github-openbao"]
-  # 只有 openbao-admin 组的成员能登录（groups 是列表，含这个值即可）；github-dev 域里其余账号（含业务用户）登录即被拒，
+  # 只有 openbao-admin 组的成员能登录（groups 是列表，含这个值即可）；域里其余账号（含业务用户）登录即被拒，
   # 不再能拿到 default 策略的令牌（补审）。
   bound_claims = {
     groups = "openbao-admin"
   }
   allowed_redirect_uris = [
-    "https://${var.nas_host}:18210/ui/vault/auth/oidc/oidc/callback",
+    "${var.admin_ui_url}/ui/vault/auth/oidc/oidc/callback",
     "http://localhost:8250/oidc/callback",
   ]
   oidc_scopes    = ["openid", "profile"]
@@ -123,13 +139,15 @@ resource "vault_jwt_auth_backend_role" "admin" {
 
 # Keycloak 组 openbao-admin 的成员登录后拿 admin 策略（组成员由维护者在 Keycloak 控制台管理）。
 resource "vault_identity_group" "admins" {
+  count    = var.enable_oidc_admin ? 1 : 0
   name     = "openbao-admins"
   type     = "external"
   policies = ["admin"]
 }
 
 resource "vault_identity_group_alias" "admins" {
+  count          = var.enable_oidc_admin ? 1 : 0
   name           = "openbao-admin"
-  mount_accessor = vault_jwt_auth_backend.oidc.accessor
-  canonical_id   = vault_identity_group.admins.id
+  mount_accessor = vault_jwt_auth_backend.oidc[0].accessor
+  canonical_id   = vault_identity_group.admins[0].id
 }

@@ -1,0 +1,791 @@
+#!/usr/bin/env python3
+"""在一台装了 Docker 的服务器上起好整套中间件，再为每个环境备好数据库、消息账号与 Nacos 命名空间。
+
+整个目录拷过去就能用，只要 Python 3.8 以上与 Docker（带 Compose 插件，2.3.0 以上）：
+
+    bootstrap.py init --host-type linux --advertise-host <主机> --env <主环境> --data-root <绝对路径>
+    bootstrap.py up
+    bootstrap.py env-file --env <环境>
+    bootstrap.py provision --env <环境>
+
+服务器参数在 .env（MW_* 键），环境参数在 env/<环境>.env（GITHUB_* 键），都是 0600。输出只有名字、状态、键名与路径。
+
+退出码：0 成功；1 provision、images、down 执行中失败；2 参数或参数文件有问题；3 前置检查不过（Docker 与 Compose、时钟、
+端口关系、离线镜像与 compose.yaml 的版本）；4 有服务没起来或不健康；5 实际镜像与 images.lock 不一致（只在 status）。
+"""
+import argparse
+import calendar
+import collections
+import contextlib
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import tarfile
+import time
+
+from fleet_provision import (
+    EXTERNAL_KEYS, MAX_CLOCK_OFFSET_SECONDS, OWN_KEYS, ProvisionError, build_environment, derived_names, derived_values,
+    environment_names, environment_text, masker, parse_environment, parse_settings, postgres_sql, provision_nacos,
+    random_value, read_environment, report_lines, rocketmq_lines, rocketmq_state, write_private)
+from lock_images import PLACEHOLDER, compose_images, image_ids, read_lock
+
+DIRECTORY = Path(__file__).resolve().parent
+OFFLINE = "compose.images.yaml"  # images load 生成，存在时跟在 compose.yaml 后面一起用
+HOST_TYPES = ("linux", "nas")
+
+# 由 compose.yaml 开头的 name: 定：2.3.0 起才认，更早的当成多余的键报错。其余写法（profiles、depends_on 的三种条件、
+# ${键:?提示}、healthcheck、目录绑定、pid: service:）更早就有。用到更新的能力时这里要一起提高，
+# ops/tests/test_bootstrap.py 盯着顶层的键与几种已知的新写法。
+MINIMUM_COMPOSE = (2, 3, 0)
+
+# 调 Docker 时只留这些环境变量：shell 里同名的 MW_* 会盖过 .env，COMPOSE_* 会改变行为。
+INHERITED = ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT", "XDG_RUNTIME_DIR", "TMPDIR", "LANG", "LC_ALL")
+
+POLL_SECONDS = 3
+
+
+def say(text):
+    print(text, flush=True)
+
+
+def private_text(path):
+    """读一份私有文件；软链接、不是普通文件、别人可读都拒绝。"""
+    if path.is_symlink() or not path.is_file():
+        raise ProvisionError("{} 不存在，或不是普通文件".format(path))
+    if path.stat().st_mode & 0o077:
+        raise ProvisionError("{} 的权限必须是 0600".format(path))
+    return path.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------- 服务器参数文件 .env
+
+_SERVER_KEY = re.compile(r"MW_[A-Z0-9_]+")
+_GENERATE = re.compile(r"\s*\bgenerate:([A-Za-z0-9-]+)")
+# 样例里标注的种类（含义写在样例开头） -> fleet_provision.random_value 的种类。
+_KINDS = {"password": "password", "base64-32": "base64", "hex-32": "hex"}
+
+Entry = collections.namedtuple("Entry", "comments key raw kind")
+
+
+def _split_comment(raw):
+    """把 键= 后面的内容拆成 (值的原样写法, 行尾注释)。注释从最前面或空白后面的 # 开始，引号里的不算。"""
+    quoted = re.fullmatch(r"""\s*((["']).*?\2)\s*(#.*)?""", raw)
+    if quoted:
+        return quoted.group(1), quoted.group(3) or ""
+    plain = re.fullmatch(r"(.*?)(?:(?:^|\s)(#.*))?", raw)
+    return plain.group(1).strip(), plain.group(2) or ""
+
+
+def _server_value(raw, where):
+    """值的写法要让 Compose 读出同样的结果：不加引号与双引号里的 $ 会被插值，反斜杠会被转义，都不收。"""
+    text, comment = _split_comment(raw)
+    if comment and not text:
+        raise ProvisionError(where + " 是空值又带行尾注释，Compose 可能把注释当成值：把注释挪到上一行")
+    quote = text[:1] if text[:1] in ("'", '"') else ""
+    value = text[1:-1] if quote and len(text) > 1 and text.endswith(quote) else text
+    if "\\" in value or (quote != "'" and "$" in value) or (quote and quote in value):
+        raise ProvisionError(where + " 的值含 $、反斜杠或引号：用单引号括起来，仍然不行就换一个值")
+    return value
+
+
+def parse_server_env(text, label=".env"):
+    """解析服务器参数文件，返回 {键: 值}；只收 MW_* 键，免得 COMPOSE_* 之类混进来改变 Compose 的行为。"""
+    values = collections.OrderedDict()
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        key, separator, raw = line.partition("=")
+        if not separator or not _SERVER_KEY.fullmatch(key):
+            raise ProvisionError("{} 第 {} 行不是 MW_* 键=值".format(label, number))
+        values[key] = _server_value(raw, "{} 第 {} 行（{}）".format(label, number, key))
+    return values
+
+
+def example_entries(text, label):
+    """样例逐键拆开：上方的说明与空行、键、值的原样写法、生成方式。
+
+    generate:<种类> 可以写在同一行末尾，也可以写在紧挨着的上一行，都从说明里去掉；行尾注释一律挪到键的上一行。"""
+    entries, comments = [], []
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            comments.append(line.strip())
+            continue
+        key, separator, raw = line.partition("=")
+        if not separator or not _SERVER_KEY.fullmatch(key):
+            raise ProvisionError("{} 第 {} 行不是 MW_* 键=值".format(label, number))
+        value, remark = _split_comment(raw)
+        nearby, kind = comments[-1:] + ([remark] if remark else []), ""
+        del comments[-1:]
+        for note in nearby:
+            found = _GENERATE.search(note)
+            if found:
+                kind, note = found.group(1), _GENERATE.sub("", note)
+            if not found or note.strip("# ，。；"):
+                comments.append(note)
+        if kind and kind not in _KINDS:
+            raise ProvisionError("{} 第 {} 行（{}）的生成方式不认识：{}".format(label, number, key, kind))
+        entries.append(Entry(comments, key, value, kind))
+        comments = []
+    if comments:
+        entries.append(Entry(comments, "", "", ""))
+    return entries
+
+
+def _literal(key, value):
+    if re.fullmatch(r"[A-Za-z0-9_@%+=:,./-]*", value):
+        return value
+    if "'" in value or "\\" in value or value.splitlines() != [value]:
+        raise ProvisionError(key + " 的值含单引号、反斜杠或换行，写不进 .env")
+    return "'" + value + "'"
+
+
+def set_server_value(lines, key, value):
+    """改 .env 的一个键：有就原地换那一行，没有就加到末尾。"""
+    for index in range(len(lines) - 1, -1, -1):
+        if lines[index].partition("=")[0] == key:
+            lines[index] = key + "=" + _literal(key, value)
+            return
+    lines.append(key + "=" + _literal(key, value))
+
+
+def grpc_port(values):
+    """Nacos 的 gRPC 端口固定是主端口加 1000，客户端自己这样算，所以宿主机上的发布口也要照这个关系。"""
+    port = values.get("MW_NACOS_PORT", "")
+    return str(int(port) + 1000) if re.fullmatch(r"[0-9]{1,5}", port) else ""
+
+
+def check_host(value):
+    """对外地址：别的机器和容器都要能用它连回来，所以不收回环地址；IPv6 字面量在各组件里写法不一，用主机名代替。"""
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        if value != "localhost" and not re.fullmatch(r"[0-9.]+", value) \
+                and re.fullmatch(r"(?!-)[A-Za-z0-9-]{1,63}(?<!-)(?:\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))*", value):
+            return value
+    else:
+        if address.version == 4 and not (address.is_loopback or address.is_unspecified or address.is_multicast):
+            return value
+    raise ProvisionError("对外地址要是主机名或 IPv4 地址，不带协议和端口，也不能是 localhost、127.*、0.0.0.0")
+
+
+def check_server(values):
+    """必填键与端口关系。前者按参数问题报（2），后者按前置检查报（3）。"""
+    missing = [key for key in ("MW_ADVERTISE_HOST", "MW_HOME_ENV", "MW_DATA_ROOT") if not values.get(key)]
+    if missing:
+        raise ProvisionError(".env 里这些键必须有值：" + "、".join(missing))
+    check_host(values["MW_ADVERTISE_HOST"])
+    environment_names(values["MW_HOME_ENV"])
+    if not re.fullmatch(r"/[^:]+", values["MW_DATA_ROOT"]):
+        raise ProvisionError("MW_DATA_ROOT 要是绝对路径，不能是根目录，不能含冒号")
+    ports, problems = collections.OrderedDict(), []
+    for key, value in values.items():
+        if key.endswith("_PORT") and value:
+            if not re.fullmatch(r"[0-9]{1,5}", value) or not 1 <= int(value) <= 65535:
+                problems.append(key + " 不是 1 到 65535 的端口号")
+            else:
+                ports.setdefault(int(value), []).append(key)
+    problems += ["、".join(keys) + " 用了同一个端口" for keys in ports.values() if len(keys) > 1]
+    if values.get("MW_NACOS_GRPC_PORT", "") != grpc_port(values):
+        problems.append("MW_NACOS_GRPC_PORT 不等于 MW_NACOS_PORT 加 1000，跑一次 bootstrap.py up 会改好")
+    if problems:
+        raise ProvisionError("端口不对：" + "；".join(problems), 3)
+
+
+def load_server(directory, refresh=False):
+    """读 .env 并核对；refresh 时先把 MW_NACOS_GRPC_PORT 按 MW_NACOS_PORT 算好写回。"""
+    path = directory / ".env"
+    if not path.exists() and not path.is_symlink():
+        raise ProvisionError("没有 {}：先跑 bootstrap.py init".format(path))
+    text = private_text(path)
+    values = parse_server_env(text)
+    grpc = grpc_port(values)
+    if refresh and grpc and values.get("MW_NACOS_GRPC_PORT") != grpc:
+        lines = text.splitlines()
+        set_server_value(lines, "MW_NACOS_GRPC_PORT", grpc)
+        write_private(path, "\n".join(lines) + "\n")
+        values["MW_NACOS_GRPC_PORT"] = grpc
+        say(".env：MW_NACOS_GRPC_PORT 已按 MW_NACOS_PORT 重算")
+    check_server(values)
+    return values
+
+
+def command_init(args, directory):
+    environment_names(args.env)
+    given = collections.OrderedDict((
+        ("MW_HOST_TYPE", args.host_type), ("MW_ADVERTISE_HOST", check_host(args.advertise_host)), ("MW_HOME_ENV", args.env)))
+    if args.data_root:
+        given["MW_DATA_ROOT"] = args.data_root
+    example = directory / "hosts" / (args.host_type + ".env.example")
+    entries = example_entries(example.read_text(encoding="utf-8"), example.name)
+
+    path = directory / ".env"
+    fresh = not path.exists() and not path.is_symlink()
+    text = "" if fresh else private_text(path)
+    current = parse_server_env(text)
+    different = [key for key, value in given.items() if current.get(key) and current[key] != value]
+    if different:
+        raise ProvisionError(".env 里 {} 已经是别的值，没有改动。要换就直接改 .env，再跑 up 与 env-file".format("、".join(different)))
+
+    lines, generated, added = text.splitlines(), [], []
+    for entry in entries:
+        if not entry.key:
+            lines += entry.comments if fresh else []
+            continue
+        if entry.key in current and (current[entry.key] or not (entry.kind or entry.key in given)):
+            continue  # 已有的值不动；样例里本来就允许空着的也不动
+        if entry.key in given:
+            raw = _literal(entry.key, given[entry.key])
+        elif entry.kind and not entry.raw:
+            raw = random_value(_KINDS[entry.kind])
+            generated.append(entry.key)
+        else:
+            raw = entry.raw
+        if entry.key in current:
+            set_server_value(lines, entry.key, _server_value(raw, entry.key))
+        else:
+            lines += entry.comments + [entry.key + "=" + raw]
+            added.append(entry.key)
+    values = parse_server_env("\n".join(lines))
+    for key, value in given.items():
+        if values.get(key) != value:  # 样例里没有这个键
+            set_server_value(lines, key, value)
+    if values.get("MW_NACOS_GRPC_PORT", "") != grpc_port(values):
+        set_server_value(lines, "MW_NACOS_GRPC_PORT", grpc_port(values))
+    content = "\n".join(lines) + "\n"
+    values = parse_server_env(content)
+    if not values.get("MW_DATA_ROOT"):
+        raise ProvisionError("样例没有写数据根目录，加 --data-root <绝对路径>")
+    check_server(values)
+    changed = write_private(path, content)
+
+    say(".env：{}".format("已生成" if fresh else "已补上缺的键" if changed else "已有，没有变化"))
+    if added and not fresh:
+        say("新增的键：" + "、".join(added))
+    if generated:
+        say("随机生成的私有值：" + "、".join(generated))
+    return 0
+
+
+# ---------------------------------------------------------------- 调 Docker 与 Compose
+
+Result = collections.namedtuple("Result", "code out err")  # code 为 None 表示超时
+Row = collections.namedtuple("Row", "service kind state health good failed image")
+
+# 不解析 docker compose ps 的 JSON：它的形状换过（2.21 起由数组变成一行一个），健康状态的写法也变过；docker inspect 一直没变。
+_INSPECT = ('{"service":{{json (index .Config.Labels "com.docker.compose.service")}},'
+            '"oneoff":{{json (index .Config.Labels "com.docker.compose.oneoff")}},'
+            '"image":{{json .Image}},"restart":{{json .HostConfig.RestartPolicy.Name}},'
+            '"state":{{json .State.Status}},"exit":{{json .State.ExitCode}},'
+            '"health":{{if .State.Health}}{{json .State.Health.Status}}{{else}}""{{end}}}')
+
+
+def _decoded(value):
+    return value.decode("utf-8", "replace") if isinstance(value, bytes) else value or ""
+
+
+def judge(service, container):
+    """一个服务现在的样子。一次性任务（restart: "no"）要以 0 退出；常驻服务要在跑、有健康检查并且通过。"""
+    if container is None:
+        return Row(service, "", "没有容器", "", False, False, "")
+    state, health, code, image = container["state"], container["health"], container["exit"], container["image"]
+    if container["restart"] in ("", "no"):
+        finished = state == "exited"
+        text = ("已完成" if code == 0 else "失败，退出码 {}".format(code)) if finished else state
+        return Row(service, "once", text, "", finished and code == 0, finished and code != 0, image)
+    if state == "running" and not health:
+        return Row(service, "service", "没有健康检查", "", False, True, image)
+    return Row(service, "service", state, health, state == "running" and health == "healthy", False, image)
+
+
+class Docker:
+    """这台机器上的 Docker 与这个 Compose 项目。"""
+
+    def __init__(self, directory, values, offline=True):
+        self.directory = directory
+        self.mask = masker(values)
+        self.command = shlex.split(values.get("MW_DOCKER") or "docker")
+        self.compose = self.command + [
+            "compose", "--project-name", values.get("MW_PROJECT") or "fleet-mw", "--project-directory", str(directory),
+            "--env-file", str(directory / ".env"), "-f", str(directory / "compose.yaml")]
+        if offline and (directory / OFFLINE).is_file():
+            self.compose += ["-f", str(directory / OFFLINE)]
+        for profile in (values.get("MW_PROFILES") or "").split(","):
+            if profile.strip():
+                self.compose += ["--profile", profile.strip()]
+
+    def run(self, command, text=None, timeout=None, out=subprocess.PIPE):
+        """跑一条命令；text 走标准输入，不进命令行。out 给一个打开的文件时，标准输出直接写进去。"""
+        environment = {key: os.environ[key] for key in INHERITED if key in os.environ}
+        try:
+            process = subprocess.Popen(command, cwd=str(self.directory), env=environment,
+                                       stdin=subprocess.DEVNULL if text is None else subprocess.PIPE, stdout=out,
+                                       stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
+        except (FileNotFoundError, PermissionError):
+            raise ProvisionError("跑不了 {}：装好 Docker，或在 .env 的 MW_DOCKER 里写对命令".format(command[0]), 3) from None
+        try:
+            output, error = process.communicate(text, timeout)
+        except subprocess.TimeoutExpired as expired:
+            # MW_DOCKER 带 sudo 时进程归 root，普通用户停不掉；不等它，由它自己结束。
+            with contextlib.suppress(PermissionError):
+                process.kill()
+                process.wait()
+            for stream in filter(None, (process.stdout, process.stderr)):
+                stream.close()
+            return Result(None, _decoded(expired.stdout), _decoded(expired.stderr))
+        return Result(process.returncode, output, error)
+
+    def last_line(self, text):
+        lines = [line.strip() for line in self.mask(text).splitlines() if line.strip()]
+        return lines[-1][:300] if lines else "没有输出"
+
+    def must(self, command, what, timeout=None):
+        """镜像与停容器一类的操作：失败就停，带上 Docker 说的最后一行。"""
+        result = self.run(command, timeout=timeout)
+        if result.code != 0:
+            raise ProvisionError("{}没有成功：{}".format(what, self.last_line(result.err)), 1)
+        return result.out
+
+    def preflight(self):
+        """核对 Compose 版本与守护进程，返回 (平台, 守护进程时钟减本机时钟的秒数)。"""
+        result = self.run(self.command + ["compose", "version", "--short"], timeout=60)
+        version = re.match(r"v?(\d+)\.(\d+)(?:\.(\d+))?", result.out.strip()) if result.code == 0 else None
+        if not version:
+            raise ProvisionError("用不了 docker compose（{}）：要装 Compose v2 插件，命令见 .env 的 MW_DOCKER".format(
+                self.last_line(result.err)), 3)
+        if tuple(int(part or 0) for part in version.groups()) < MINIMUM_COMPOSE:
+            raise ProvisionError("Compose 要 {} 以上".format(".".join(map(str, MINIMUM_COMPOSE))), 3)
+        before = time.time()
+        result = self.run(self.command + ["info", "--format", "{{json .}}"], timeout=60)
+        middle = (before + time.time()) / 2
+        try:
+            info = json.loads(result.out)
+            clock = _timestamp(info["SystemTime"])
+            platform = info["OSType"] + "/" + {"x86_64": "amd64", "aarch64": "arm64"}.get(info["Architecture"], info["Architecture"])
+        except (ValueError, KeyError, TypeError):
+            raise ProvisionError("连不上 Docker 守护进程：{}".format(self.last_line(result.err)), 3) from None
+        return platform, clock - middle
+
+    def services(self):
+        """启用的服务名。Compose 会先把 compose.yaml 与 .env 合起来，缺必填键时在这里就停。"""
+        result = self.run(self.compose + ["config", "--services"], timeout=60)
+        if result.code != 0:
+            raise ProvisionError("docker compose 读不了 compose.yaml 与 .env：" + self.last_line(result.err))
+        return result.out.split()
+
+    def rows(self, services):
+        """每个服务现在的样子，顺序与 services 相同。"""
+        found, containers = self.run(self.compose + ["ps", "--all", "--quiet"], timeout=60).out.split(), {}
+        if found:
+            result = self.run(self.command + ["inspect", "--type", "container", "--format", _INSPECT] + found, timeout=60)
+            for line in result.out.splitlines():
+                container = json.loads(line) if line.strip() else {"oneoff": "True"}
+                if container["oneoff"] != "True":  # docker compose run 起的临时容器不算
+                    containers[container["service"]] = container
+        return [judge(service, containers.get(service)) for service in services]
+
+
+def _timestamp(text):
+    """RFC 3339 时刻转成秒；守护进程给的小数有 9 位，3.8 的 fromisoformat 读不了。"""
+    match = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?(?:Z|([+-])(\d\d):(\d\d))", text)
+    if not match:
+        raise ValueError(text)
+    seconds = calendar.timegm(time.strptime(match.group(1), "%Y-%m-%dT%H:%M:%S")) + float(match.group(2) or 0)
+    if match.group(3):
+        offset = (int(match.group(4)) * 60 + int(match.group(5))) * 60
+        seconds -= offset if match.group(3) == "+" else -offset
+    return seconds
+
+
+# ---------------------------------------------------------------- up、status、down
+
+def check_offline(directory):
+    """compose.images.yaml 会盖掉 compose.yaml 的镜像；升级版本后忘了重新导入，会悄悄跑旧版本。"""
+    path = directory / OFFLINE
+    if not path.is_file():
+        return
+    current = compose_images((directory / "compose.yaml").read_text(encoding="utf-8"))
+    stale = [service for service, image in compose_images(path.read_text(encoding="utf-8")).items()
+             if service not in current or current[service].name != image.name]
+    if stale:
+        raise ProvisionError("{} 里 {} 的镜像版本与 compose.yaml 不同：重新跑 images load，或删掉它改回在线拉取".format(
+            OFFLINE, "、".join(stale)), 3)
+
+
+def start_timeout(values):
+    text = values.get("MW_START_TIMEOUT_SECONDS") or ("1200" if values.get("MW_HOST_TYPE") == "nas" else "600")
+    if not re.fullmatch(r"[1-9][0-9]{0,5}", text):
+        raise ProvisionError("MW_START_TIMEOUT_SECONDS 要是正整数")
+    return int(text)
+
+
+def _describe(row):
+    return "{}：{}".format(row.service, "，".join(part for part in (row.state, row.health) if part))
+
+
+def command_up(args, directory):
+    values = load_server(directory, refresh=True)
+    timeout = args.timeout or start_timeout(values)
+    check_offline(directory)
+    docker = Docker(directory, values)
+    offset = docker.preflight()[1]
+    if abs(offset) >= MAX_CLOCK_OFFSET_SECONDS:
+        raise ProvisionError("Docker 主机与本机的时钟差了 {} 秒，先校时：证书与令牌都按时间核对".format(int(abs(offset))), 3)
+    services = docker.services()
+    try:
+        # 数据根由谁建就归谁，初始化产出也归他（init/tls/init.sh）；这里没权限建，就由 Docker 以 root 建。
+        Path(values["MW_DATA_ROOT"]).mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+
+    say("拉镜像、建容器（第一次要下载镜像，不算在时限里）")
+    attempt = docker.run(docker.compose + ["up", "--no-start", "--quiet-pull"])
+    if attempt.code != 0:
+        return _not_up(docker, "拉镜像或建容器没有成功", attempt, docker.rows(services))
+
+    say("启动 {} 个服务，最多等 {} 秒".format(len(services), timeout))
+    deadline, tries, shown, attempt = time.monotonic() + timeout, 0, set(), Result(None, "", "")
+    while True:
+        if attempt.code != 0:
+            # 慢机器上依赖的健康检查次数可能先用完，Compose 就放弃了；时限内再叫它两次，它会接着往下起。
+            tries += 1
+            attempt = docker.run(docker.compose + ["up", "-d", "--quiet-pull"], timeout=max(1, deadline - time.monotonic()))
+        rows = docker.rows(services)
+        for row in rows:
+            if (row.good or row.failed) and row not in shown:
+                shown.add(row)
+                say("  " + _describe(row))
+        if attempt.code == 0 and all(row.good for row in rows):
+            say("全部就绪")
+            return 0
+        if any(row.failed for row in rows):
+            return _not_up(docker, "有服务失败", attempt, rows)
+        if time.monotonic() >= deadline:
+            return _not_up(docker, "{} 秒内没有全部就绪".format(timeout), attempt, rows)
+        if attempt.code != 0 and tries >= 3:
+            return _not_up(docker, "docker compose up 连续 {} 次没有成功".format(tries), attempt, rows)
+        time.sleep(POLL_SECONDS)
+
+
+def _not_up(docker, reason, attempt, rows):
+    """报出哪些服务没起来，日志留在私有文件里（遮掉 .env 的私有值），返回退出码 4。"""
+    bad = [row for row in rows if not row.good]
+    say("没有起来：" + reason)
+    for row in bad:
+        say("  " + _describe(row))
+    parts = ["== docker compose up", attempt.out, attempt.err]
+    for row in bad:
+        if row.kind:
+            logs = docker.run(docker.compose + ["logs", "--no-color", "--tail", "200", row.service], timeout=60)
+            parts += ["== " + row.service, logs.out, logs.err]
+    path = docker.directory / "last-up-failure.log"
+    write_private(path, docker.mask("\n".join(parts) + "\n"))
+    say("各服务的日志：{}".format(path))
+    return 4
+
+
+def command_status(args, directory):
+    values = load_server(directory)
+    check_offline(directory)
+    docker = Docker(directory, values)
+    platform, offset = docker.preflight()
+    rows = docker.rows(docker.services())
+    images = compose_images((directory / "compose.yaml").read_text(encoding="utf-8"))
+    locked, loaded = read_lock(directory / "images.lock"), _loaded(directory)
+    problems, services = [], []
+    for row in rows:
+        image, matches = images[row.service], None
+        if not row.good:
+            problems.append(_describe(row))
+        if row.image and not (image.variable and values.get(image.variable)):  # 换成自己的镜像的不比对
+            accepted = image_ids(locked, image.name, platform)
+            matches = row.image in accepted or (loaded.get(image.name, {}).get("id") == row.image
+                                                and loaded[image.name]["config"] in accepted)
+            if not accepted:
+                problems.append("{}：images.lock 里没有 {} 在 {} 上的记录，先跑 lock_images.py".format(row.service, image.name, platform))
+            elif not matches:
+                problems.append("{}：实际镜像与 images.lock 不一致".format(row.service))
+        services.append(collections.OrderedDict((
+            ("name", row.service), ("kind", row.kind), ("state", row.state), ("health", row.health), ("ok", row.good),
+            ("image", image.name), ("image_locked", matches))))
+    skewed = abs(offset) >= MAX_CLOCK_OFFSET_SECONDS
+    if skewed:
+        problems.append("Docker 主机与本机的时钟差了 {} 秒".format(int(abs(offset))))
+    code = (4 if any(not row.good for row in rows) else 3 if skewed
+            else 5 if any(service["image_locked"] is False for service in services) else 0)
+    if args.json:
+        say(json.dumps(collections.OrderedDict((
+            ("ok", code == 0), ("platform", platform), ("clock_offset_seconds", round(offset, 1)), ("services", services),
+            ("problems", problems))), ensure_ascii=False, indent=2))
+        return code
+    for row in rows:
+        say(_describe(row))
+    say("时钟差：{} 秒".format(round(offset, 1)))
+    for problem in problems:
+        say("问题：" + problem)
+    say("正常" if code == 0 else "有 {} 处问题".format(len(problems)))
+    return code
+
+
+def command_down(args, directory):
+    docker = Docker(directory, load_server(directory))
+    docker.must(docker.compose + ["down"], "停容器", timeout=600)
+    say("容器已停并移除；数据目录没有动")
+    return 0
+
+
+# ---------------------------------------------------------------- env-file、provision
+
+def _same_database(path, name, number):
+    """同一目录里别的环境用了同一个 Redis 逻辑库号时，返回那份文件的名字。"""
+    for other in sorted(path.parent.glob("*.env")):
+        if other.name == path.name or other.is_symlink() or not other.is_file():
+            continue
+        try:
+            values = parse_environment(other.read_text(encoding="utf-8"))
+        except (ProvisionError, OSError, UnicodeDecodeError):
+            continue
+        if values.get("GITHUB_NACOS_NAMESPACE", name) != name and values.get("GITHUB_REDIS_DATABASE") == number:
+            return other.name
+    return ""
+
+
+def command_env_file(args, directory):
+    environment_names(args.env)
+    server = load_server(directory)
+    path = Path(args.out) if args.out else directory / "env" / (args.env + ".env")
+    text = private_text(path) if path.exists() or path.is_symlink() else None
+    existing = parse_environment(text, path.name) if text else {}
+    settings = parse_settings(args.set, OWN_KEYS + EXTERNAL_KEYS)
+    home = args.env == server["MW_HOME_ENV"]
+    if not home and not (settings.get("GITHUB_REDIS_DATABASE") or existing.get("GITHUB_REDIS_DATABASE")):
+        raise ProvisionError("{} 不是这台机器的主环境，要给它单独的 Redis 逻辑库号：--set GITHUB_REDIS_DATABASE=<号>".format(args.env))
+    values, report = build_environment(args.env, existing, derived_values(args.env, server), settings, "0" if home else "")
+    other = _same_database(path, args.env, values["GITHUB_REDIS_DATABASE"])
+    if other:
+        raise ProvisionError("GITHUB_REDIS_DATABASE 与 {} 相同，两个环境会读写同一份缓存；换一个号".format(other))
+    changed = write_private(path, environment_text(args.env, values, text))
+    for line in report_lines(path, text is None, changed, report):
+        say(line)
+    return 0
+
+
+def _in_container(docker, title, service, command, text, mask):
+    # 以 root 执行：broker 镜像的缺省用户不是 root，init/ 的权限收得紧或在 NAS 上时，读不到绑进来的脚本。
+    result = docker.run(docker.compose + ["exec", "--user", "0:0", "-T", service] + command, text=text, timeout=900)
+    if result.code != 0:
+        path = docker.directory / "last-provision-failure.log"
+        write_private(path, mask(result.out + "\n" + result.err))
+        raise ProvisionError("{} 没有成功（{}），细节：{}".format(
+            title, "超时" if result.code is None else "退出码 {}".format(result.code), path), 1)
+    for line in mask(result.out).splitlines():
+        if line.strip():
+            say("{}：{}".format(title, line.strip()))
+
+
+def command_provision(args, directory):
+    names = derived_names(args.env)
+    server = load_server(directory)
+    path = Path(args.env_file) if args.env_file else directory / "env" / (args.env + ".env")
+    values = read_environment(path, args.env)
+    # 拿着另一台机器或旧地址的参数文件，账号会建到这里、服务却连去别处。
+    stale = [key for key, value in derived_values(args.env, server).items() if values.get(key) != value]
+    if stale:
+        raise ProvisionError("环境参数文件与 .env 对不上（{}），先跑 bootstrap.py env-file --env {}".format("、".join(stale), args.env))
+    sql, state, mask = postgres_sql(args.env, values), rocketmq_lines(args.env, values), masker(server, values)
+    if args.dry_run:
+        for database in names["databases"]:
+            say("会核对：数据库与同名角色 " + database)
+        for row in rocketmq_state(args.env, values):
+            say("会核对：RocketMQ " + " ".join(row[:2] if row[0] == "user" else row))
+    else:
+        docker = Docker(directory, server)
+        _in_container(docker, "PostgreSQL", "postgres",
+                      ["psql", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "postgres"], sql, mask)
+        _in_container(docker, "RocketMQ", "rocketmq-broker", ["sh", "/fleet-init/rocketmq/apply.sh"], state, mask)
+    changes = provision_nacos(args.env, values, dry_run=args.dry_run, say=lambda text: say("Nacos：" + mask(text)))
+    say("{}：Nacos {}{} 处".format(args.env, "会改动 " if args.dry_run else "改动了 ", changes))
+    return 0
+
+
+# ---------------------------------------------------------------- 离线镜像
+
+def _by_image(directory):
+    """compose.yaml 里的镜像按 仓库:版本 归到一起：{名字: (摘要, [Image, …])}。"""
+    found = collections.OrderedDict()
+    for image in compose_images((directory / "compose.yaml").read_text(encoding="utf-8")).values():
+        found.setdefault(image.name, (image.digest, []))[1].append(image)
+    return found
+
+
+def _archive_name(name):
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", name) + ".tar"
+
+
+def _archive_contents(path):
+    """docker save 的包里有什么：(标签, 镜像配置的摘要)。摘要按包里的内容重算，只读不解包。"""
+    try:
+        with tarfile.open(str(path)) as archive:
+            entries = json.loads(archive.extractfile("manifest.json").read().decode("utf-8"))
+            tags = {tag for entry in entries for tag in entry.get("RepoTags") or ()}
+            configs = {"sha256:" + hashlib.sha256(archive.extractfile(entry["Config"]).read()).hexdigest() for entry in entries}
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, tarfile.TarError):
+        raise ProvisionError("{} 不是 docker save 出来的镜像包".format(path), 1) from None
+    return tags, configs
+
+
+def _locked_config(locked, name, platform):
+    found = ((locked.get(name) or {}).get("platforms") or {}).get(platform)
+    if not found:
+        raise ProvisionError("images.lock 里没有 {} 在 {} 上的记录，先跑 lock_images.py".format(name, platform))
+    return found["config"]
+
+
+def _loaded(directory):
+    """images load 记下的镜像 ID。containerd 存储导入后按新生成的清单算 ID，锁文件里查不到，靠这份对上。"""
+    path = directory / "images" / "loaded.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+
+
+def command_images_list(args, directory):
+    for name, (digest, images) in _by_image(directory).items():
+        say("{}@{}（{}）".format(name, digest, "、".join(image.service for image in images)))
+    return 0
+
+
+def command_images_save(args, directory):
+    """在能上网的机器上把全部镜像存成包。没有 .env 也能跑。"""
+    path = directory / ".env"
+    docker = Docker(directory, parse_server_env(private_text(path)) if path.is_file() else {})
+    platform, locked, out = args.platform or docker.preflight()[0], read_lock(directory / "images.lock"), Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    for name, (digest, _) in _by_image(directory).items():
+        if digest in ("", PLACEHOLDER):
+            raise ProvisionError("compose.yaml 里 {} 还没有锁定摘要，先跑 lock_images.py".format(name))
+        expected, archive = _locked_config(locked, name, platform), out / _archive_name(name)
+        pinned, chosen = name.rpartition(":")[0] + "@" + digest, ["--platform", platform]
+        docker.must(docker.command + ["pull", "--quiet"] + chosen + [pinned], "拉取 {} ".format(name))
+        # 按摘要拉下来的镜像没有标签，打上版本标签，导入后才能按名字用。
+        docker.must(docker.command + ["tag", pinned, name], "给 {} 打标签".format(name))
+        # 新的 Docker 本机可能存着几个平台，要指明存哪个；28 以前没有这个开关，也只会存着一个。
+        # 走标准输出，不用 --output：MW_DOCKER 带 sudo 时它写出的文件归 root，下面就读不了。
+        for options in (chosen, []):
+            with archive.open("wb") as stream:
+                saved = docker.run(docker.command + ["save"] + options + [name], out=stream)
+            if saved.code == 0:
+                break
+        else:
+            raise ProvisionError("保存 {} 没有成功：{}".format(name, docker.last_line(saved.err)), 1)
+        if expected not in _archive_contents(archive)[1]:
+            raise ProvisionError("{} 存下来的不是 images.lock 锁定的 {} 镜像".format(name, platform), 1)
+        say("{}：已保存 {}".format(name, archive.name))
+    write_private(out / "images.lock", (directory / "images.lock").read_text(encoding="utf-8"), 0o644)
+    say("{} 的镜像都在 {}，整个目录拷到目标机器，再跑 images load --from".format(platform, out))
+    return 0
+
+
+def command_images_load(args, directory):
+    """在不能上网的机器上导入：先按 images.lock 核对包的内容，再 docker load，最后让 Compose 按标签用、不去拉取。"""
+    values, source = load_server(directory), Path(args.source).resolve()
+    docker = Docker(directory, values, offline=False)  # 旧的 compose.images.yaml 可能已经对不上，这里不用它
+    platform, locked, enabled = docker.preflight()[0], read_lock(directory / "images.lock"), set(docker.services())
+    loaded, override = collections.OrderedDict(), []
+    for name, (_, images) in _by_image(directory).items():
+        used = [image for image in images if not (image.variable and values.get(image.variable))]
+        archive = source / _archive_name(name)
+        if not archive.is_file():
+            if any(image.service in enabled for image in used):
+                raise ProvisionError("{} 里没有 {}（{}）".format(source, archive.name, name))
+            continue
+        expected, (tags, configs) = _locked_config(locked, name, platform), _archive_contents(archive)
+        if expected not in configs or {re.sub(r"^docker\.io/(library/)?", "", tag) for tag in tags} != {name}:
+            raise ProvisionError("{} 的内容不是 images.lock 锁定的 {}（{}），没有导入".format(archive.name, name, platform), 1)
+        docker.must(docker.command + ["load", "--input", str(archive)], "导入 {} ".format(name))
+        identity = docker.must(docker.command + ["image", "inspect", "--format", "{{.Id}}", name], "读回 {} ".format(name)).strip()
+        loaded[name] = {"id": identity, "config": expected}
+        override += [(image.service, name) for image in used]
+        say("{}：已核对并导入".format(name))
+    write_private(directory / "images" / "loaded.json", json.dumps(loaded, indent=2) + "\n")
+    lines = ["# bootstrap.py images load 生成：这些镜像已按 images.lock 核对并导入，按版本标签用，不去拉取。",
+             "# 要改回在线拉取，删掉这个文件再跑 up。", "services:"]
+    for service, name in override:
+        lines += ["  {}:".format(service), "    image: " + json.dumps(name), "    pull_policy: never"]
+    write_private(directory / OFFLINE, "\n".join(lines) + "\n", 0o644)
+    say("{} 已写好，up 会用导入的镜像".format(OFFLINE))
+    return 0
+
+
+# ---------------------------------------------------------------- 命令行
+
+def _seconds(text):
+    value = int(text)
+    if value <= 0:
+        raise ValueError(text)
+    return value
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True, metavar="命令")
+
+    init = commands.add_parser("init", help="生成 .env：随机生成私有值；已有的值不动，只补新增的键")
+    init.add_argument("--host-type", required=True, choices=HOST_TYPES)
+    init.add_argument("--advertise-host", required=True, metavar="主机", help="服务与别的机器访问这台机器用的主机名或 IPv4 地址")
+    init.add_argument("--env", required=True, metavar="主环境", help="这台机器的主环境名，OpenBao 的信任域跟它走")
+    init.add_argument("--data-root", metavar="目录", help="数据根目录，绝对路径；不给就用样例里的")
+    init.set_defaults(run=command_init)
+
+    up = commands.add_parser("up", help="启动，等到常驻服务全部健康、一次性任务全部以 0 退出")
+    up.add_argument("--timeout", type=_seconds, metavar="秒", help="缺省取 .env 的 MW_START_TIMEOUT_SECONDS")
+    up.set_defaults(run=command_up)
+
+    status = commands.add_parser("status", help="各服务的状态、实际镜像与 images.lock 是否一致、时钟差")
+    status.add_argument("--json", action="store_true")
+    status.set_defaults(run=command_status)
+
+    env_file = commands.add_parser("env-file", help="生成或刷新一个环境的参数文件")
+    env_file.add_argument("--env", required=True, metavar="环境名")
+    env_file.add_argument("--out", metavar="文件", help="缺省 env/<环境名>.env")
+    env_file.add_argument("--set", action="append", metavar="键=值", help="可重复；真实密钥直接写进文件，别放命令行")
+    env_file.set_defaults(run=command_env_file)
+
+    provision = commands.add_parser("provision", help="建库与角色、RocketMQ 主题与账号、Nacos 命名空间与应用账号；可重复执行")
+    provision.add_argument("--env", required=True, metavar="环境名")
+    provision.add_argument("--env-file", metavar="文件", help="缺省 env/<环境名>.env")
+    provision.add_argument("--dry-run", action="store_true", help="不改动，只列出会核对或新建什么")
+    provision.set_defaults(run=command_provision)
+
+    images = commands.add_parser("images", help="离线镜像：列出、保存、导入").add_subparsers(
+        dest="action", required=True, metavar="动作")
+    images.add_parser("list", help="compose.yaml 用到的镜像").set_defaults(run=command_images_list)
+    save = images.add_parser("save", help="在能上网的机器上存成包")
+    save.add_argument("--out", required=True, metavar="目录")
+    save.add_argument("--platform", metavar="平台", help="目标机器的平台，例如 linux/amd64；缺省与这台机器的 Docker 相同")
+    save.set_defaults(run=command_images_save)
+    load = images.add_parser("load", help="在目标机器上核对并导入")
+    load.add_argument("--from", required=True, dest="source", metavar="目录")
+    load.set_defaults(run=command_images_load)
+
+    commands.add_parser("down", help="停掉并移除容器，不删数据").set_defaults(run=command_down)
+    return parser
+
+
+def main(arguments=None, directory=DIRECTORY):
+    args = build_parser().parse_args(arguments)
+    try:
+        return args.run(args, directory)
+    except ProvisionError as error:
+        print("bootstrap.py：{}".format(error), file=sys.stderr)
+        return error.code
+    except OSError as error:
+        print("bootstrap.py：读写不了 {}（{}）".format(error.filename, error.strerror), file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

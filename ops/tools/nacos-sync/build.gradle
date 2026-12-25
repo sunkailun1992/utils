@@ -1,0 +1,13 @@
+// 只解析官方 nacos-client 及其依赖，给 ops/scripts/sync_nacos.py 提供运行类路径；不编译、不打包、不发布。
+plugins { id 'java' }
+repositories { mavenCentral() }
+dependencies {
+    // 与各服务实际用的客户端同一个版本：仓库根 build.gradle 的 nacosClientVersion，升级时两处一起改。
+    runtimeOnly 'com.alibaba.nacos:nacos-client:3.3.0'
+}
+
+tasks.register('printNacosClasspath') {
+    description = '打印运行类路径：一行，以 NACOS_CLASSPATH= 开头。'
+    def classpath = configurations.runtimeClasspath
+    doLast { println 'NACOS_CLASSPATH=' + classpath.asPath }
+}

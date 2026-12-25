@@ -1,0 +1,25 @@
+# 由一次性任务 prepare 渲染成 rocketmq-broker/config/broker.conf。单机、异步刷盘，ACL 2.0 的认证与授权都开。
+brokerClusterName=DefaultCluster
+brokerName=broker-a
+brokerId=0
+brokerRole=ASYNC_MASTER
+flushDiskType=ASYNC_FLUSH
+fileReservedTime=48
+# 登记给客户端直连的就是这个地址加监听端口，所以要写服务访问这台机器用的地址，端口与宿主机发布的同号。
+brokerIP1=@MW_ADVERTISE_HOST@
+listenPort=@MW_ROCKETMQ_BROKER_PORT@
+# 主题只由 bootstrap.py provision 建，写错名字当场报错；消费组允许自动建。
+autoCreateTopicEnable=false
+autoCreateSubscriptionGroup=true
+# 消费者一律按 SQL92 订阅（泳道过滤）；这一项缺省不开，不开时消费者启动会被拒。
+enablePropertyFilter=true
+authenticationEnabled=true
+authenticationProvider=org.apache.rocketmq.auth.authentication.provider.DefaultAuthenticationProvider
+authenticationMetadataProvider=org.apache.rocketmq.auth.authentication.provider.LocalAuthenticationMetadataProvider
+authorizationEnabled=true
+authorizationProvider=org.apache.rocketmq.auth.authorization.provider.DefaultAuthorizationProvider
+authorizationMetadataProvider=org.apache.rocketmq.auth.authorization.provider.LocalAuthorizationMetadataProvider
+# 首次启动时建超级用户；账号已存在就跳过，以后改这里不会改它的口令（换口令的做法见 README.md）。
+initAuthenticationUser={"username":"@ROCKETMQ_ADMIN_USERNAME@","password":"@MW_ROCKETMQ_ADMIN_PASSWORD@"}
+# broker 内部调用用的凭据，必须与超级用户当前的口令一致。
+innerClientAuthenticationCredentials={"accessKey":"@ROCKETMQ_ADMIN_USERNAME@","secretKey":"@MW_ROCKETMQ_ADMIN_PASSWORD@"}

@@ -1,8 +1,8 @@
-# github-dev 域：个人 GitHub 九个服务与 admin-web 的统一登录。账号由 user 服务经 Admin API 管理，不在 Terraform 里。
-resource "keycloak_realm" "github_dev" {
-  realm                       = "github-dev"
+# 每个环境一个域，域名就是环境名：个人 GitHub 九个服务与 admin-web 的统一登录。账号由 user 服务经 Admin API 管理，不在 Terraform 里。
+resource "keycloak_realm" "this" {
+  realm                       = var.realm
   enabled                     = true
-  display_name                = "GitHub Dev"
+  display_name                = coalesce(var.realm_display_name, var.realm)
   ssl_required                = "external"
   default_signature_algorithm = "RS256"
   # 令牌与会话时长：访问令牌 5 分钟（网关会话里自动刷新），SSO 空闲 30 分钟、最长 10 小时。

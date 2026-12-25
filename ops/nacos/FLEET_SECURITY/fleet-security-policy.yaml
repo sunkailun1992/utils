@@ -76,7 +76,7 @@ fleet:
       # 其余业务接口允许的调用方（浏览器经网关进来）；访问令牌照旧。
       default-callers: [gateway, dev-tools]
       # 没有客户端证书的存活、就绪探针（GET /actuator/health/liveness 与 /actuator/health/readiness）是否放行，其余请求不受影响。
-      # 缺省 false；只有跑在 Kubernetes 上的环境在自己的私有环境文件里给 GITHUB_FLEET_HTTP_ANONYMOUS_PROBES=true（kubelet 探针不带证书）。运行中可改。
+      # 缺省 false；服务跑在容器里的环境（Kubernetes、服务器上的 Compose）在自己的私有环境文件里给 GITHUB_FLEET_HTTP_ANONYMOUS_PROBES=true，两边的健康检查都不带证书。运行中可改。
       anonymous-probes: ${GITHUB_FLEET_HTTP_ANONYMOUS_PROBES:false}
       # 具名路由：某服务上命中这些路径的请求只允许这些调用方，按顺序取第一条；名字不能用 management、default。
       routes:

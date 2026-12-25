@@ -1,0 +1,14 @@
+# 引导 CA：给 Keycloak 与首次启动的 OpenBao 签服务器证书，与服务身份的根无关。记号由 init.sh 替换。
+[ req ]
+distinguished_name = dn
+prompt             = no
+x509_extensions    = v3_ca
+
+[ dn ]
+CN = __ENV__ Bootstrap CA
+
+[ v3_ca ]
+basicConstraints       = critical, CA:TRUE, pathlen:0
+keyUsage               = critical, keyCertSign, cRLSign
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid:always

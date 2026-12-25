@@ -1,0 +1,15 @@
+fleet 已提交到命名空间 {{ .Release.Namespace }}：环境 {{ .Values.environment }}，profile {{ .Values.profile }}，{{ len .Values.services }} 个服务。
+
+看就绪情况：
+
+  kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/part-of=fleet
+
+一直不就绪时，先看这三处（更多见 chart 的 README.md“排错”）：
+
+  探针一直 403              这个环境的策略没打开匿名探针：把 GITHUB_FLEET_HTTP_ANONYMOUS_PROBES 设成 true，重新发布 FLEET_SECURITY 分组
+  CreateContainerConfigError  缺 Secret 或缺键，kubectl describe pod 会点名
+  启动日志里 OpenBao 登录被拒  OpenBao 的角色没绑到这个命名空间，或受众不是 {{ .Values.identity.openbao.audience }}
+
+网关在集群内的地址是 http://gateway.{{ .Release.Namespace }}.svc:{{ int .Values.services.gateway.service.port }}（明文，对外的 TLS 由入口那一层做）。先从本机试：
+
+  kubectl -n {{ .Release.Namespace }} port-forward service/gateway {{ int .Values.services.gateway.service.port }}:{{ int .Values.services.gateway.service.port }}

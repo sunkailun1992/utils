@@ -1,0 +1,54 @@
+# 叠在 example-values.yaml 上用：把可选项全打开，让检查也走到那些分支。同样是占位参数，不能拿来安装。
+nacos:
+  namespace: example-namespace
+  group: EXAMPLE_GROUP
+
+identity:
+  openbao:
+    uri: https://openbao.example.com:8200
+    namespace: example/fleet
+
+# 两张占位证书，Base64 解出来是 abc 与 def。
+extraCa:
+  pem: |
+    -----BEGIN CERTIFICATE-----
+    YWJj
+    -----END CERTIFICATE-----
+    -----BEGIN CERTIFICATE-----
+    ZGVm
+    -----END CERTIFICATE-----
+
+image:
+  pullSecrets:
+    - registry-credentials
+
+defaults:
+  otel:
+    enabled: true
+    endpoint: https://otlp.example.com:4318
+    existingSecret: fleet-otel
+
+services:
+  gateway:
+    image:
+      tag: 1.0.0
+    replicas: 2
+    service:
+      type: LoadBalancer
+      port: 80
+      annotations:
+        example.com/owner: fleet
+  message:
+    image:
+      tag: 1.0.0
+    replicas: 0
+  rag:
+    image:
+      tag: 1.0.0
+    resources:
+      requests:
+        cpu: 1
+      limits:
+        memory: 3Gi
+    tmpSizeLimit: 2Gi
+    javaToolOptions: -XX:MaxRAMPercentage=25.0

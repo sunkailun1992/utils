@@ -80,3 +80,54 @@ jobs:
 
       - name: Secret warning scan
         run: bash scripts/check-secrets.sh
+
+  # Helm chart 的静态检查，不连集群：能不能渲染、结构对不对、几条不变量还在不在。真正装一遍在 kellen-workspace 的 e2e 工作流。
+  fleet-chart:
+    name: Fleet Chart Checks
+    # 写明版本：helm 用执行器自带的，它的大版本随镜像走（26.04 带 Helm 4，24.04 带 Helm 3）。
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    env:
+      KUBECONFORM_VERSION: v0.8.0
+      # 同一个发布页里 CHECKSUMS 的 kubeconform-linux-amd64.tar.gz 那一行；换版本时两个值一起改。
+      KUBECONFORM_SHA256: "9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # helm、python3、ruby 用执行器自带的，只有 kubeconform 要装；校验值对不上就停。
+      - name: Install kubeconform
+        run: |
+          archive="$RUNNER_TEMP/kubeconform.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz"
+          echo "${KUBECONFORM_SHA256}  ${archive}" | sha256sum --check --strict -
+          mkdir "$RUNNER_TEMP/kubeconform"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/kubeconform"
+          echo "$RUNNER_TEMP/kubeconform" >> "$GITHUB_PATH"
+
+      # 两组占位参数：只给必填项，和把可选项全打开。lint 不把缺必填项算作失败，那几条由最后一步的用例核对。
+      - name: Lint
+        run: |
+          helm version --short
+          cd ops/k8s/fleet
+          helm lint --strict . -f ci/example-values.yaml
+          helm lint --strict . -f ci/example-values.yaml -f ci/all-options-values.yaml
+
+      # 1.34 是 chart 支持的下限，1.37 是 e2e 工作流里 kind 集群的版本。
+      # 没有 pipefail 的话，渲染失败时 kubeconform 收到空输入也算通过。
+      - name: Validate against Kubernetes schemas
+        run: |
+          set -euo pipefail
+          cd ops/k8s/fleet
+          for version in 1.34.0 1.37.0; do
+            helm template fleet . --namespace fleet --kube-version "$version" -f ci/example-values.yaml \
+              | kubeconform -strict -summary -kubernetes-version "$version"
+            helm template fleet . --namespace fleet --kube-version "$version" \
+              -f ci/example-values.yaml -f ci/all-options-values.yaml \
+              | kubeconform -strict -summary -kubernetes-version "$version"
+          done
+
+      - name: Manifest invariants
+        run: python3 -m unittest discover -s ops/tests -p 'test_chart.py' -v

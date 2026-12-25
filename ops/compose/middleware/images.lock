@@ -1,0 +1,122 @@
+{
+  "images": {
+    "apache/rocketmq:5.5.0": {
+      "index": "sha256:7e8f6c9dbd9df742ed26ba69c00d4ad69e2f86a56f3ca7782ff8144dd0798132",
+      "platforms": {
+        "linux/amd64": {
+          "config": "sha256:d31a324658c2324aef8fc19331951956e66abe75abe05885f736bb745465b970",
+          "manifest": "sha256:a613f1341f3404b96900cf11e5c35f2d049c103504a1dd60242a04cebf5be467"
+        },
+        "linux/arm64": {
+          "config": "sha256:5d03a8947780befd063f0ff37776f82e9f75fc8c8f2b1382f6afac4eb8fab761",
+          "manifest": "sha256:2bf396167ec51a79f394a1aa3bc232c0a8bed8fbed53489e48c9a2d5af77fa25"
+        }
+      }
+    },
+    "apache/seata-server:2.7.0": {
+      "index": "sha256:d71dd804c7438ee4dfdb984d923c110879a8375a951eeeac4d134de069648b2e",
+      "platforms": {
+        "linux/amd64": {
+          "config": "sha256:3ef8510f8552a1c8edab80a542a6f288bc8d0bf842abcf8e1046e85d27b00ad3",
+          "manifest": "sha256:962e99fb8f0abbec4c85be925dc7f88de8316bcfbd93580f0169a4f6ef753eb1"
+        },
+        "linux/arm64": {
+          "config": "sha256:2f2331f97d1a833a56462662d3f9bdbac7f3b14e9a8b2a7df95b697f702fa4d5",
+          "manifest": "sha256:caff98171fadf32b58d680feb864b5e0770daa0236cb8dd158c029c0b347eaa1"
+        }
+      }
+    },
+    "apacherocketmq/rocketmq-dashboard:2.1.0": {
+      "index": "sha256:ce78506bd6fe01095bf1b37c954625e363ba5afae5d1539b77f395785d445e33",
+      "platforms": {
+        "linux/amd64": {
+          "config": "sha256:e1b7c1d119bc38a1b5623b4e0ad13e19bb8ab84355142d3c172f18d4d37e6dc5",
+          "manifest": "sha256:81fbd0f5d82c79a50899b48bf18449ee1c52e1deb0246999a90291c786fbeabb"
+        },
+        "linux/arm64": {
+          "config": "sha256:cf944e7cd8b06b67b0cbc5b9a0cb72f3c2e5a76ec582248be056ec5f27ad4ae6",
+          "manifest": "sha256:0fd0b891bc378904626fd5a7f3412a4399a8ea28590d9de0ebc7d4746650c9e1"
+        }
+      }
+    },
+    "nacos/nacos-server:v3.3.0": {
+      "index": "sha256:bf18e41d09efd4e72edc46b010d42dca49f776421413cb2637be1fff0d6ef90f",
+      "platforms": {
+        "linux/amd64": {
+          "config": "sha256:37358943cfa7cf4b01367179c92b9c421b1cd15980ebe4b1d2bd96f227c198b8",
+          "manifest": "sha256:8fa4724afe798993366ff5c1c648f0e30c8df4b49a2b605c84b6816be5bd320c"
+        },
+        "linux/arm64": {
+          "config": "sha256:16a6764ddd6d1962723539bf4dac85b9f45a49e94167e02d1cf28543940b22eb",
+          "manifest": "sha256:ce3ba100c76ab216d735c8228c653dd523102f7da9e2bd951982557d95c88d02"
+        }
+      }
+    },
+    "openbao/openbao:2.7.3": {
+      "index": "sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9",
+      "platforms": {
+        "linux/amd64": {
+          "config": "sha256:2c755623159d92d5249a3553583ac48c3ebf53e2f4bf0c887384ae8c940df83e",
+          "manifest": "sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b"
+        },
+        "linux/arm64": {
+          "config": "sha256:06e01126b86fd6d4c92e1f6a47ecb83002056a16e31a18ca67c314c60e0dc04e",
+          "manifest": "sha256:6a68ede0364092d8b93c12f8ea3b8ff1305925a8024511354a0d79a7cca68f23"
+        }
+      }
+    },
+    "postgres:18.7": {
+      "index": "sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328",
+      "platforms": {
+        "linux/amd64": {
+          "config": "sha256:71351f08f4be0e8675d0c8c35c7613b37a8e247e1a346e87ae06592cfa6e2b63",
+          "manifest": "sha256:32f5fdbf4d27ebe0d4552313126a593400f40b21bff207e43617b2305838bce3"
+        },
+        "linux/arm64": {
+          "config": "sha256:69e7693b7e20729cd21cdb936b66c8128533cfc143759aa5a8e450d575981d1c",
+          "manifest": "sha256:a86f3436d25922261becd750696f3d8212ee14164b87793f408c85011cad3b5a"
+        }
+      }
+    },
+    "qdrant/qdrant:v1.20.0": {
+      "index": "sha256:9bfc89f9914fc14876a88c05270685921a55b8877b254a98bcc1cc2f0a424cd2",
+      "platforms": {
+        "linux/amd64": {
+          "config": "sha256:8a80c5500151ab2b08eb5874698b81b6b8addbc53ef4fb0c47f516680cf413d2",
+          "manifest": "sha256:2d1b0bfd0a961275481ea09400fc98008216ae54e1b52ed7d24520d63050c644"
+        },
+        "linux/arm64": {
+          "config": "sha256:f72c4af95eb41ff391b0e0aa56de3e027e2cb9e7255ff1d25b65aea8535c95bd",
+          "manifest": "sha256:8d35a2203c0d0b38807451ddb6a232bceec47b760aac24da35a4396af1400ebd"
+        }
+      }
+    },
+    "quay.io/keycloak/keycloak:26.8.2": {
+      "index": "sha256:8671e6d0c04be1cbad611282a4f01180c548af08a2b028686b00245e90c24406",
+      "platforms": {
+        "linux/amd64": {
+          "config": "sha256:d72eb68fef4720057461b3f383b4a1fb56e635c6300223d950455bde0f440f2a",
+          "manifest": "sha256:0b4b4b816b16e81ffaac5d1db0860e8ec41a490e8d28b1a0a8493d8dd34e8ab4"
+        },
+        "linux/arm64": {
+          "config": "sha256:fc936655d6162778c6c76b12b4abec59ca097bbd7e74e41c37d5844f22070cda",
+          "manifest": "sha256:a56e05906479782241d781a3a309de096c47b3ffad5efdc7af6391af29a3fb04"
+        }
+      }
+    },
+    "redis:7.4.7": {
+      "index": "sha256:976ab0f0939b78c06d802bcd3bea44c5142ea9a756a57b861e08819817f768c8",
+      "platforms": {
+        "linux/amd64": {
+          "config": "sha256:7fc3b926e2ab7343ea786e8c8b7c4c1963cbbe003a560563f085be77bdca2252",
+          "manifest": "sha256:28bd5e15c3674c48a472a3dd475ba446d0a3cd876e7addb988b5840a286b2256"
+        },
+        "linux/arm64": {
+          "config": "sha256:cb8b43db4434f865e237cc95087ef312104509613d431f57bb638a4ba7e212e0",
+          "manifest": "sha256:4bc4e13b4582612f4805bb415dcec80e267b110bf62924307009fedcc31d2b21"
+        }
+      }
+    }
+  },
+  "version": 1
+}

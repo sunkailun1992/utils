@@ -1,0 +1,41 @@
+# OpenBao 服务端配置，内容同 ops/openbao/config，监听合在一份里。init/tls/init.sh 首次执行时把 __ENV__（主环境名）与
+# __SEAL_KEY_ID__（封印密钥编号）换掉，写到数据根的 openbao/config/openbao.hcl；之后不再覆盖。本文件不含任何私有值。
+
+# 存储：同一份编排里的 PostgreSQL，库与属主角色都叫 openbao，缺表时 OpenBao 自动建表。
+# 连接串由环境变量 BAO_PG_CONNECTION_URL 给，口令由 PGPASSWORD 给，这里不写。单节点，不开 HA。
+storage "postgresql" {
+  ha_enabled = "false"
+}
+
+# 封印：static，重启后无人值守自动解封。密钥文件丢了，库里的数据就解不开。
+# 换钥：旧钥移到 previous_key_id 与 previous_key，新钥写进 current_*，重启 OpenBao。
+seal "static" {
+  current_key_id = "__SEAL_KEY_ID__"
+  current_key    = "file:///openbao/seal/__SEAL_KEY_ID__.key"
+}
+
+# 审计：声明式文件审计（OpenBao 2.x 默认不许用接口建审计设备）。敏感字段按 HMAC 记录；轮转日志后给 bao 进程发 SIGHUP 重开文件。
+audit "file" "file" {
+  description = "File audit log; sensitive values are HMAC-hashed."
+  options {
+    file_path = "/openbao/audit/audit.log"
+    mode      = "0600"
+  }
+}
+
+# 监听：首次启动用引导证书，openbao-init 换成 PKI 签的之后发 SIGHUP 重读。请求客户端证书但不在 TLS 层校验：
+# 证书认证方法自己按信任的根校验，AppRole 与 Kubernetes 首次登录不带客户端证书。
+listener "tcp" {
+  address         = "0.0.0.0:8200"
+  tls_cert_file   = "/openbao/tls/server.pem"
+  tls_key_file    = "/openbao/tls/server.key"
+  tls_min_version = "tls12"
+}
+
+ui = true
+
+# 插件目录：空的，只读挂载，不放第三方插件。
+plugin_directory = "/openbao/plugins"
+
+# 单节点不会用它重定向，按证书里的名字写，不随对外地址变。
+api_addr = "https://openbao.__ENV__.internal:8200"

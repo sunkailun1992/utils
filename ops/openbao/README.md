@@ -1,5 +1,7 @@
 # OpenBao（服务身份签发方）
 
+本文讲开发环境（NAS）那一套。从零搭一套新的用 `ops/compose/middleware`：初始化、PKI 与监听证书都由编排做，见那里 README 的“TLS 与身份”。两边共用本目录的 `terraform/`。
+
 个人 GitHub 服务身份第一期（2026-12-02 部署）：NAS 上的 OpenBao 2.7.3（`orb-openbao`）给 8 个 Dubbo 服务签发 SPIFFE X.509 证书（`spiffe://github-dev/<服务名>`，24 小时），各服务凭当前证书续期，证书缺失或过期时用 AppRole 取证（utils 2.1.3 起的服务身份模块）。设计见 kellen-workspace `docs/superpowers/specs/2026-12-01-dubbo-service-identity-and-user-context-design.md` 第一期，实施见同仓库计划 `2026-12-01-phase1-service-identity-dubbo-mtls.md` 的 Task 13。
 
 第二期（内部 HTTP mTLS，2026-12-03 起）在同一个 PKI 上加了四个身份，都是 24 小时、URI SAN 恰好 `spiffe://github-dev/<名字>`、DNS SAN 只许 `<名字>.github-dev.internal`、不许 IP SAN（同计划 `2026-12-03-phase2-internal-http-mtls.md` 的 Task 11）：
@@ -31,7 +33,9 @@
 | `ca/root.cnf`、`ca/intermediate-ext.cnf` | 离线根证书，以及根给中间 CA 签名用的扩展（`pathlen:0`；名字约束 DNS `github-dev.internal`、URI `github-dev`） |
 | `agent/agent.hcl` | `orb-openbao-agent`：AppRole 角色 `openbao` 登录，用 `pkiCert` 续签 18200 的证书，续好后给 OpenBao 发 SIGHUP |
 | `compose.example.yaml` | NAS 私有编排里 `orb-openbao` 与 `orb-openbao-agent` 两段的原样 |
-| `terraform/` | PKI 挂载与自动清理、13 个签发角色（8 个服务、`gateway`、`rag-engine`、`prometheus`、`dev-tools` 与 `openbao`）、证书认证与 AppRole 的角色、维护者 OIDC 登录、策略 |
+| `terraform/` | PKI 挂载与自动清理、13 个签发角色（8 个服务、`gateway`、`rag-engine`、`prometheus`、`dev-tools` 与 `openbao`）、证书认证与 AppRole 的角色、维护者 OIDC 登录、策略，可选的 Kubernetes 认证；各环境的差别都在 `variables.tf` |
+| `apply_env.py` | 把 `terraform/` 应用到用 `ops/compose/middleware` 建的环境 |
+| `enroll_service.py` | 给服务登记 AppRole 凭据，写成服务认的身份目录 |
 
 私有值都不进 Git：NAS 地址、数据库连接串（`openbao/openbao.env`，0600）、封印密钥、恢复密钥、AppRole 凭据、根私钥与口令。
 
@@ -87,7 +91,17 @@ NAS 上的免密 sudo 只放行 docker，文件操作用临时容器做。从 Ma
 
 ## Terraform
 
-不在本目录直接跑 `terraform`，用本机私有工具 `~/.config/kellen-github/tools/bao_terraform.py`。它从私有 env 组装 `VAULT_ADDR`（`https://<NAS>:18200`）、`VAULT_CACERT`（离线根）、`VAULT_TLS_SERVER_NAME=openbao.github-dev.internal` 与 `TF_VAR_*`，只对本进程把 `NO_PROXY` 设为 NAS 主机，状态放在 `~/.config/kellen-github/phase1/openbao-terraform/`（0700）。
+不在本目录直接跑 `terraform`，按环境是怎么建的分两条路。登录方式各有一个开关：`enable_approle`、`enable_oidc_admin` 缺省开，`enable_kubernetes_auth` 缺省关。
+
+用 `ops/compose/middleware` 建的环境跑 `apply_env.py`：连接信息取自编排目录的 `.env` 与它导出的信任包，管理令牌取自初始化产出；产出挪走以后用环境变量 `BAO_TOKEN` 给一个管理员令牌。`--plan-only` 只看有没有变更，有就以 3 退出。
+
+```bash
+python3 ops/openbao/apply_env.py --env <主环境> --env-file <环境参数文件> --middleware-dir <编排目录> --state-dir <仓库外的状态目录>
+```
+
+服务跑在 Kubernetes 里时再加 `--kubernetes-auth --kubernetes-host <API 地址> --kubernetes-ca-file <CA> --token-reviewer-jwt-file <令牌> --kubernetes-namespace <命名空间>`。开过之后每次都要带，不带等于关掉。
+
+开发环境（NAS）用本机私有工具 `~/.config/kellen-github/tools/bao_terraform.py`。它从私有 env 组装 `VAULT_ADDR`（`https://<NAS>:18200`）、`VAULT_CACERT`（离线根）、`VAULT_TLS_SERVER_NAME=openbao.github-dev.internal` 与 `TF_VAR_*`，只对本进程把 `NO_PROXY` 设为 NAS 主机，状态放在 `~/.config/kellen-github/phase1/openbao-terraform/`（0700）。
 
 - `python3 -I bao_terraform.py init`、`plan -detailed-exitcode`（0 为无差异）、`apply`：每次运行先经 Keycloak 管理登录（同下一条），令牌只在工具进程内存里，跑完吊销。
   - 管理登录拿的是 `admin` 策略：能改策略与认证方式，就等同管理员。所以不留 Terraform 专用的长期凭据。
@@ -105,7 +119,15 @@ NAS 上的免密 sudo 只放行 docker，文件操作用临时容器做。从 Ma
 
 ## 服务登记与作废
 
-私有工具 `~/.config/kellen-github/tools/bao_enroll.py`，管理登录同上（浏览器只在后台打开 Chrome 的 Keycloak 登录页，不抢前台）：
+用 `ops/compose/middleware` 建的环境跑 `enroll_service.py`，做法与下面的私有工具相同：新凭据登录核对过才作废旧的，每个服务只留一份。`--owner` 写服务容器的用户，不是自己时要用 root 跑。
+
+```bash
+sudo python3 ops/openbao/enroll_service.py --trust-domain <环境> --service user --identity-root <身份根目录> \
+  --addr https://<主机>:8200 --ca-file <数据根>/public/trust-bundle.pem \
+  --token-file <数据根>/openbao/operator/root-token --owner 10001:10001
+```
+
+开发环境用私有工具 `~/.config/kellen-github/tools/bao_enroll.py`，管理登录同上（浏览器只在后台打开 Chrome 的 Keycloak 登录页，不抢前台）：
 
 - `python3 -I bao_enroll.py <服务名>...`（或 `--all`）：
   - 给服务生成新的 `secret_id`（dev 不过期、不限次数），连同 `role_id` 写进私有目录 `~/.config/kellen-github/pki/github-dev/<服务名>/approle.json`（0600，目录 0700）。

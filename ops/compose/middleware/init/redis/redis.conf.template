@@ -1,0 +1,8 @@
+# 由一次性任务 prepare 渲染成 redis/config/redis.conf，没写的项都用 Redis 的缺省值。
+# 内存上限跟着机器走，写在 compose.yaml 的启动命令里（MW_REDIS_MAXMEMORY）。
+requirepass @MW_REDIS_PASSWORD@
+dir /data
+# 会话、限流计数与分布式锁重启后要还在，所以开 AOF（缺省每秒落盘一次，最多丢一秒）。
+appendonly yes
+# 内存满了让写入报错，不悄悄淘汰别人的锁和会话。
+maxmemory-policy noeviction

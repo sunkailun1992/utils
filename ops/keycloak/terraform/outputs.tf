@@ -1,6 +1,6 @@
 output "issuer_uri" {
-  description = "github-dev 域的签发方地址（各服务 issuer-uri）"
-  value       = "${var.keycloak_url}/realms/${keycloak_realm.github_dev.realm}"
+  description = "本域的签发方地址（各服务 issuer-uri）"
+  value       = "${var.keycloak_url}/realms/${keycloak_realm.this.realm}"
 }
 
 output "client_secrets" {
@@ -12,7 +12,7 @@ output "client_secrets" {
     rag             = keycloak_openid_client.rag.client_secret
     prometheus      = keycloak_openid_client.prometheus.client_secret
     user_admin      = keycloak_openid_client.user_admin.client_secret
-    terraform_admin = keycloak_openid_client.terraform_admin.client_secret
+    terraform_admin = one(keycloak_openid_client.terraform_admin[*].client_secret)
     openbao         = keycloak_openid_client.openbao.client_secret
   }
 }

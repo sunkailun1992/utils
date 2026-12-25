@@ -47,9 +47,9 @@ config 与 discovery 共用 custom.nacos-ip/custom.namespace。Dubbo、Nacos AI 
 
 只读校验：在 utils 运行 python3 ops/scripts/verify_configuration.py。渲染、发布与维护脚本用 `--env <环境名>` 选环境，写操作必须显式给出；私有环境文件要自己写明 `GITHUB_NACOS_NAMESPACE` 并与 `--env` 一致。发布前读回旧配置，已有内容更新必须 CAS；发布后逐项读回，不能以命令成功代替运行验收。
 
-## Kubernetes 上的开关（2.6.0 起）
+## 容器部署的开关（2.6.0 起）
 
-下面两组只在部署到 Kubernetes 的环境里设，开发环境不设、行为不变。说明见 [认证规范](AUTH_SPEC.md)「服务身份」「内部 HTTP mTLS」。
+服务跑在容器里的环境才设，开发环境不设、行为不变。匿名探针那一项在 Kubernetes 和服务器上的 Compose（`ops/compose/services`）里都要开，两边的健康检查都不带客户端证书；其余几项只有 Kubernetes 要设，Compose 用缺省值。说明见 [认证规范](AUTH_SPEC.md)「服务身份」「内部 HTTP mTLS」。
 
 | 键 | 在哪 | 没配时 | 改后 |
 |---|---|---|---|

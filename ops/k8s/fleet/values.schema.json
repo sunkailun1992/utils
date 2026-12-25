@@ -1,0 +1,271 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "fleet chart 的 values",
+  "description": "管键名、类型与格式。必填项在这里放行空串，由 templates/_validate.tpl 一次列全缺了哪些、各填什么。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["nacos", "identity", "extraCa", "image", "defaults", "services"],
+  "properties": {
+    "global": {
+      "description": "Helm 自己的保留键：作为别的 chart 的依赖时会带进来，本 chart 不读。",
+      "type": "object"
+    },
+    "environment": {
+      "description": "环境名，写法与 ops/scripts/fleet_environment.py 一致。",
+      "type": "string",
+      "pattern": "^$|^[a-z]([a-z0-9-]{0,30}[a-z0-9])?$"
+    },
+    "profile": {
+      "description": "服务的 APP_ENV。不接受 dev。",
+      "type": "string",
+      "enum": ["", "test", "prod"]
+    },
+    "nacos": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "serverAddr": {
+          "description": "主机:端口，不带协议，多个用逗号分隔。",
+          "type": "string",
+          "pattern": "^$|^(\\[[0-9A-Fa-f:]+\\]|[^\\s,/:\\[\\]]+):[0-9]{1,5}(,(\\[[0-9A-Fa-f:]+\\]|[^\\s,/:\\[\\]]+):[0-9]{1,5})*$"
+        },
+        "namespace": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]*$"
+        },
+        "group": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]*$"
+        },
+        "existingSecret": { "$ref": "#/definitions/optionalName" }
+      }
+    },
+    "identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["openbao"],
+      "properties": {
+        "trustBundle": { "type": "string" },
+        "trustBundleSha256": {
+          "description": "根证书 DER 的 SHA-256。",
+          "type": "string",
+          "pattern": "^$|^[0-9a-f]{64}$"
+        },
+        "openbao": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mount", "audience"],
+          "properties": {
+            "uri": {
+              "type": "string",
+              "pattern": "^$|^https://[^\\s]+$"
+            },
+            "mount": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*$"
+            },
+            "audience": {
+              "type": "string",
+              "pattern": "^[^\\s]+$"
+            },
+            "namespace": {
+              "type": "string",
+              "pattern": "^[^\\s]*$"
+            }
+          }
+        }
+      }
+    },
+    "extraCa": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "pem": { "type": "string" }
+      }
+    },
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pullPolicy", "pullSecrets"],
+      "properties": {
+        "registry": {
+          "description": "主机[:端口][/路径]，只许小写，不带协议，不以斜杠结尾。",
+          "type": "string",
+          "pattern": "^$|^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?(/[a-z0-9]+([._-]+[a-z0-9]+)*)*$"
+        },
+        "pullPolicy": {
+          "type": "string",
+          "enum": ["Always", "IfNotPresent", "Never"]
+        },
+        "pullSecrets": {
+          "description": "Secret 名字的列表，每项是字符串，不是 {name: …}。",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$"
+          }
+        }
+      }
+    },
+    "defaults": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["replicas", "resources", "tmpSizeLimit", "startupFailureThreshold", "javaToolOptions", "otel"],
+      "properties": {
+        "replicas": { "$ref": "#/definitions/replicas" },
+        "resources": { "$ref": "#/definitions/resources" },
+        "tmpSizeLimit": { "$ref": "#/definitions/memorySize" },
+        "startupFailureThreshold": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "javaToolOptions": { "type": "string" },
+        "otel": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "endpoint": {
+              "type": "string",
+              "pattern": "^$|^https?://[^\\s]+$"
+            },
+            "existingSecret": { "$ref": "#/definitions/optionalName" }
+          }
+        }
+      }
+    },
+    "services": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["gateway", "user", "message", "report", "mcp", "ai", "ai-agent", "ai-memory", "rag"],
+      "properties": {
+        "gateway": { "$ref": "#/definitions/gateway" },
+        "user": { "$ref": "#/definitions/service" },
+        "message": { "$ref": "#/definitions/service" },
+        "report": { "$ref": "#/definitions/service" },
+        "mcp": { "$ref": "#/definitions/service" },
+        "ai": { "$ref": "#/definitions/service" },
+        "ai-agent": { "$ref": "#/definitions/service" },
+        "ai-memory": { "$ref": "#/definitions/service" },
+        "rag": { "$ref": "#/definitions/service" }
+      }
+    }
+  },
+  "definitions": {
+    "optionalName": {
+      "description": "Kubernetes 资源名；空串表示没有。",
+      "type": "string",
+      "pattern": "^$|^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$",
+      "maxLength": 253
+    },
+    "memorySize": {
+      "description": "内存盘大小，只收 Ki、Mi、Gi 三种单位。",
+      "type": "string",
+      "pattern": "^[1-9][0-9]*(Ki|Mi|Gi)$"
+    },
+    "replicas": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "port": {
+      "description": "0 表示没有这个端口。",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 65535
+    },
+    "requiredPort": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65535
+    },
+    "quantities": {
+      "type": "object",
+      "additionalProperties": { "type": ["string", "number"] }
+    },
+    "resources": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "requests": { "$ref": "#/definitions/quantities" },
+        "limits": { "$ref": "#/definitions/quantities" }
+      }
+    },
+    "serviceImage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repository"],
+      "properties": {
+        "repository": {
+          "type": "string",
+          "pattern": "^[a-z0-9]+([._-]+[a-z0-9]+)*(/[a-z0-9]+([._-]+[a-z0-9]+)*)*$"
+        },
+        "digest": {
+          "description": "镜像索引的摘要。",
+          "type": "string",
+          "pattern": "^$|^sha256:[0-9a-f]{64}$"
+        },
+        "tag": {
+          "description": "像数字的标签要加引号，否则 YAML 把它当数字。",
+          "type": "string",
+          "pattern": "^$|^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$"
+        }
+      }
+    },
+    "ports": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["http", "management", "dubbo"],
+      "properties": {
+        "http": { "$ref": "#/definitions/requiredPort" },
+        "management": { "$ref": "#/definitions/port" },
+        "dubbo": { "$ref": "#/definitions/port" }
+      }
+    },
+    "service": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["image", "ports"],
+      "properties": {
+        "image": { "$ref": "#/definitions/serviceImage" },
+        "existingSecret": { "$ref": "#/definitions/optionalName" },
+        "ports": { "$ref": "#/definitions/ports" },
+        "resources": { "$ref": "#/definitions/resources" },
+        "replicas": { "$ref": "#/definitions/replicas" },
+        "javaToolOptions": { "type": "string" },
+        "tmpSizeLimit": { "$ref": "#/definitions/memorySize" }
+      }
+    },
+    "gateway": {
+      "description": "比其余八个多一个 service（Kubernetes 的 Service）。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["image", "ports", "service"],
+      "properties": {
+        "image": { "$ref": "#/definitions/serviceImage" },
+        "existingSecret": { "$ref": "#/definitions/optionalName" },
+        "ports": { "$ref": "#/definitions/ports" },
+        "resources": { "$ref": "#/definitions/resources" },
+        "replicas": { "$ref": "#/definitions/replicas" },
+        "javaToolOptions": { "type": "string" },
+        "tmpSizeLimit": { "$ref": "#/definitions/memorySize" },
+        "service": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "port"],
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": ["ClusterIP", "NodePort", "LoadBalancer"]
+            },
+            "port": { "$ref": "#/definitions/requiredPort" },
+            "annotations": {
+              "type": "object",
+              "additionalProperties": { "type": "string" }
+            }
+          }
+        }
+      }
+    }
+  }
+}

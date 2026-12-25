@@ -1,0 +1,15 @@
+# 引导 CA 签的服务器证书：Keycloak 长期用，OpenBao 只在换成 PKI 签的证书之前用。记号由 init.sh 替换。
+[ req ]
+distinguished_name = dn
+prompt             = no
+
+[ dn ]
+CN = __CN__
+
+[ v3_server ]
+basicConstraints       = critical, CA:FALSE
+keyUsage               = critical, digitalSignature
+extendedKeyUsage       = serverAuth
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid:always
+subjectAltName         = __SAN__

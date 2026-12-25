@@ -1,0 +1,364 @@
+# 中间件（一台主机一套）
+
+核心中间件的 Compose 部署文件：PostgreSQL、Redis、Nacos、RocketMQ、Seata、Keycloak、OpenBao，外加两个可选分组（Qdrant、RocketMQ 控制台）。NAS 与普通 Linux 共用一份 `compose.yaml`，差别只在每台机器自己的 `.env`。把这个目录拷到新机器上，`init` 生成参数，`up` 起来并等到全部健康；换 IP、换端口只改 `.env`。这个目录里没有地址、环境名和口令。9 个服务自己的编排在 [ops/compose/services](../services/README.md)。
+
+NAS 上现在跑的那一套（容器名 `orb-*`）不归这份编排管，不要在那台机器上用它重建。两边差在哪，见「与 NAS 现网对照」。
+
+## 目录
+
+| 路径 | 内容 |
+|---|---|
+| `compose.yaml` | 全部服务，镜像写成“仓库:版本@摘要” |
+| `hosts/linux.env.example`、`hosts/nas.env.example` | 两种主机的参数样例，键相同、值不同；`init` 照它生成 `.env` |
+| `init/` | 各一次性任务的脚本与配置模板，分目录放，只读绑进容器 |
+| `bootstrap.py` | 操作入口：生成参数、启动并等健康、置备环境、导出与导入镜像 |
+| `fleet_provision.py` | 按环境置备的逻辑，`bootstrap.py` 与 `ops/scripts/provision_env.py` 共用 |
+| `images.lock`、`lock_images.py` | 镜像版本与多架构摘要，以及更新它们的脚本 |
+| `README.tooling.md`、`README.identity.md` | 命令行工具与参数文件；TLS 与身份 |
+
+运行后生成、不进 Git 的：`.env`（这台机器的参数与私有值，0600）、`env/<环境名>.env`（一个环境的参数，0600）、`images/`、`compose.images.yaml`。
+
+## 从零到可用
+
+前提：
+
+- Docker Engine 与 Compose 2.3.0 以上，Python 3.8 以上（只用标准库）。
+- 当前账号能直接运行 `docker`；要靠免密 sudo 的，在 `init` 之后把 `.env` 里的 `MW_DOCKER` 改成 `"sudo -n docker"`（nas 样例已经是这样）。
+- 内存留得出来：核心服务的上限加起来，linux 样例约 9.25 GB，nas 样例约 7.25 GB；可选分组另算。
+- 时钟准，令牌与证书都看时间；差 30 秒以上 `up` 会拒绝。
+- 「端口」一节列的端口没有被占用，并且只对内网开放。
+
+步骤（每一步都可以重复执行）：
+
+1. **拷目录。** 在仓库里打包，拷到新机器上解开：
+
+   ```bash
+   git archive --format=tar.gz --output fleet-middleware.tgz HEAD ops/compose/middleware
+   ```
+
+   ```bash
+   tar -xzf fleet-middleware.tgz && cd ops/compose/middleware && chmod -R a+rX init
+   ```
+
+   `git archive` 只带已提交的文件，不会带走本机的 `.env`、`env/` 和 macOS 的 `._*` 文件。用别的办法从 Mac 打包时要设 `COPYFILE_DISABLE=1`，并自己排除这几样。
+
+2. **生成参数。** `--advertise-host` 是各服务访问这台机器用的主机名或 IPv4 地址，不会自动猜；`--env` 是这台机器的主环境名，定了以后不要改。
+
+   ```bash
+   python3 bootstrap.py init --host-type linux --advertise-host <主机名或地址> --env <环境名>
+   ```
+
+   NAS 写 `--host-type nas`，并且必须加 `--data-root <数据卷上的目录>`。口令全部随机生成，只写进 `.env`；另存一份到密码管理器，搬数据、换口令时要用到当时的值。
+
+3. **启动。** 等常驻服务全部健康、一次性任务全部成功才返回：
+
+   ```bash
+   python3 bootstrap.py up
+   python3 bootstrap.py status
+   ```
+
+   这台机器拉不到镜像时，先在拉得到的机器上运行 `python3 bootstrap.py images save --out <目录>`，把目录拷过来，运行 `python3 bootstrap.py images load --from <目录>`，再 `up`。
+
+4. **置备一个环境。** 生成这个环境的参数文件，再建业务库与角色、RocketMQ 主题与账号、Nacos 命名空间与应用账号：
+
+   ```bash
+   python3 bootstrap.py env-file --env <环境名>
+   python3 bootstrap.py provision --env <环境名>
+   ```
+
+   一台机器上放第二个环境时，给它另一个 Redis 逻辑库号：`env-file` 后面加 `--set GITHUB_REDIS_DATABASE=<库号>`。服务引导配置里已经写着这个环境的 Nacos 口令时，`provision` 之前先把参数文件的 `GITHUB_NACOS_PASSWORD` 改成它，见 [命令行工具与参数文件](README.tooling.md) 的“两份参数文件”。
+
+5. **其余在仓库检出里做。** Keycloak 与 OpenBao 的配置由 Terraform 管（`ops/keycloak/apply_env.py`、`ops/openbao/apply_env.py`，用 `--middleware-dir` 指到这个目录）；Nacos 配置的渲染与发布见 [ops/nacos/README.md](../../nacos/README.md)。
+
+全新的机器上如果有仓库检出，可以不走上面五步，用一条命令从零做到 Nacos 里有这个环境的全部配置。它把本目录拷一份到工作目录里再执行，数据也放在工作目录下，所以不要和手工做的五步混用：
+
+```bash
+python3 ops/scripts/fresh_environment.py --env <环境名> --host-type linux --advertise-host <主机名或地址> --work-dir <工作目录>
+```
+
+没起来时在本目录看是哪个服务、为什么（NAS 上命令前面加 `sudo -n`）：
+
+```bash
+docker compose ps -a
+docker compose logs <服务名>
+```
+
+| 看到什么 | 怎么办 |
+|---|---|
+| `prepare` 退出 1 | 最后一行点名是哪个键、差什么，照着改 `.env` |
+| `postgres-init`、`nacos-init`、`rocketmq-init` 说口令登录不上 | 数据目录是以前建的，`.env` 是新生成的。把 `.env` 里对应的口令改成当时的，或者换一个空的数据根 |
+| 健康检查一直不过 | 先看内存够不够、磁盘是不是太慢；机械盘上把 `MW_START_TIMEOUT_SECONDS` 调大 |
+
+命令的完整说明、退出码、出错看哪份日志、环境参数文件的逐键说明、离线镜像、再加一个环境、换地址与换私有值的命令，都在 [命令行工具与参数文件](README.tooling.md)。
+
+## 参数文件
+
+`.env` 里的键都以 `MW_` 开头，每个键的意思写在两份样例的注释里。
+
+- 用 `init` 生成，不要手工复制样例：Compose 会把 `键= # 说明` 里的说明读成值。真复制了，`prepare` 会因为口令里有不允许的字符停下来。
+- `.env` 已经存在时 `init` 不覆盖，只补新增的键。
+- 直接敲 `docker compose` 时，shell 里同名的 `MW_*` 变量会盖过 `.env`；`bootstrap.py` 调用前会清掉它们。可选分组也只有 `bootstrap.py` 会按 `MW_PROFILES` 带上，直接敲要自己加 `--profile`。
+
+### 端口
+
+| 服务 | 键 | linux | nas | 谁来连 |
+|---|---|---|---|---|
+| PostgreSQL | `MW_POSTGRES_PORT` | 5432 | 5432 | 各服务 |
+| Redis | `MW_REDIS_PORT` | 6379 | 6379 | 各服务 |
+| Nacos | `MW_NACOS_PORT`、`MW_NACOS_GRPC_PORT` | 8848、9848 | 8848、9848 | 各服务、配置发布 |
+| Nacos 控制台 | `MW_NACOS_CONSOLE_PORT` | 8080 | 18080 | 浏览器 |
+| RocketMQ namesrv | `MW_ROCKETMQ_NAMESRV_PORT` | 9876 | 9876 | 收发消息的服务 |
+| RocketMQ broker | `MW_ROCKETMQ_BROKER_PORT` | 10911 | 10911 | 收发消息的服务 |
+| Seata | `MW_SEATA_PORT` | 7091 | 7091 | 各服务 |
+| Keycloak | `MW_KEYCLOAK_PORT` | 8443 | 18443 | 各服务、浏览器 |
+| OpenBao | `MW_OPENBAO_PORT` | 8200 | 18200 | 各服务、Terraform |
+| Qdrant（可选） | `MW_QDRANT_PORT` | 6333 | 6333 | RAG 服务与引擎 |
+| RocketMQ 控制台（可选） | `MW_ROCKETMQ_DASHBOARD_PORT` | 8082 | 18082 | 浏览器 |
+
+- broker 与 Seata 的宿主端口、容器端口、监听端口三者同号：它们把“对外主机:监听端口”告诉客户端，客户端照着连。
+- Nacos 客户端自己把主端口加 1000 去连 gRPC，所以 `MW_NACOS_GRPC_PORT` 固定等于 `MW_NACOS_PORT` 加 1000，由 `bootstrap.py` 算出写回，不要单独改。
+- broker 的端口要在 1026 到 65000 之间，它还占用这个端口加 1 与减 2 的两个口（只在容器里）。
+
+### 改了之后要做什么
+
+| 改的键 | 接着做什么 |
+|---|---|
+| `MW_ADVERTISE_HOST`、`MW_*_PORT` | 见「换 IP 或端口」 |
+| 口令、令牌、密钥 | 见「换口令」 |
+| `MW_*_MEMORY`、`MW_*_HEAP`、`MW_REDIS_MAXMEMORY`、`MW_POSTGRES_MAX_CONNECTIONS`、`MW_BIND_ADDRESS`、`MW_TZ`、`MW_KEYCLOAK_IMAGE` | `up`，只重建改到的容器，期间那个中间件短暂不可用 |
+| `MW_PROFILES` 加一个分组 | `up` |
+| `MW_PROFILES` 去掉一个分组 | 先 `down`，再改，再 `up`。先改的话 Compose 看不见那个分组，它的容器会留着继续跑 |
+| `MW_DATA_ROOT` | 先 `down`，把整个目录连同属主、权限搬过去，再改，再 `up` |
+| `MW_PROJECT` | 先 `down`，再改，再 `up`；先改的话旧容器还占着端口 |
+| `MW_HOME_ENV` | 不能改：OpenBao 的信任域与首套 PKI 在第一次 `up` 时就按它定了 |
+| `init/` 下的模板或脚本 | `down` 再 `up`：Compose 看不出绑进来的文件内容变了，不会重建容器 |
+
+### 私有值
+
+样例里标了 `# generate:<种类>` 的键由 `init` 随机填写：
+
+| 种类 | 生成什么 | 哪些键 |
+|---|---|---|
+| `password` | 32 位字母数字 | 各个 `*_PASSWORD` 与 `MW_KEYCLOAK_BOOTSTRAP_CLIENT_SECRET` |
+| `base64-32` | 32 个随机字节的标准 Base64 | `MW_NACOS_AUTH_TOKEN`；Nacos 要求它是 Base64，原文至少 32 字节 |
+| `hex-32` | 32 个随机字节的十六进制 | `MW_NACOS_IDENTITY_KEY`、`MW_NACOS_IDENTITY_VALUE` |
+
+自己改口令时只用字母、数字和 `. _ ~ + / = -`，别的字符 `prepare` 不收：口令会原样写进配置文件、SQL 与 HTTP 表单，这些字符在哪里都不用转义。
+
+## 各中间件怎么配
+
+共同的约定：常驻服务都有健康检查、内存上限和 `restart: unless-stopped`，机器重启后由 Docker 自己拉起来，不用再跑 `up`。一次性任务失败就停下来，不自动重启；每次 `up` 都会重跑，已经就绪时不改任何东西。`prepare` 排在最前面，核对参数、建数据目录并改成各镜像运行用户的属主、渲染 Redis 与 RocketMQ 的配置，其余服务等它成功才启动（[启动顺序](https://docs.docker.com/compose/how-tos/startup-order/)）。数据都在 `${MW_DATA_ROOT}/<服务名>/` 下。
+
+### PostgreSQL 18.7（`postgres`、`postgres-init`）
+
+- 配置：18 起数据放在按大版本号分的子目录里，挂载点是 `/var/lib/postgresql`，不是以前的 `/var/lib/postgresql/data`。口令与初始化参数只在数据目录为空、第一次启动时生效。经网络来的连接一律要口令；容器里的本机套接字不要，`provision` 靠它执行建库 SQL。
+- 初始化：`postgres-init` 建 Keycloak 与 OpenBao 自己的角色和同名库（`keycloak`、`openbao`），库只对自己的角色开放；角色用 `.env` 里的口令登录不上时，才把口令改过来。业务库按环境建，在 `provision` 里。
+- 判健康：`pg_isready` 走 TCP。第一次初始化时的临时实例只开本机套接字，走 TCP 就不会提前判成健康。
+- 出处：[官方镜像说明](https://hub.docker.com/_/postgres)、[镜像源码](https://github.com/docker-library/postgres)。
+
+### Redis 7.4.7（`redis`）
+
+- 配置：模板是 `init/redis/redis.conf.template`，口令写在渲染出来的配置文件里，不写在启动命令里。开 AOF，每秒落盘一次；内存到上限时让写入报错，不淘汰会话和锁。几个环境共用这个实例时各用一个逻辑库（环境参数文件里的 `GITHUB_REDIS_DATABASE`），一共 16 个。
+- 初始化：不需要。
+- 判健康：`redis-cli ping` 回 `PONG`；正在装载 AOF 时回的是 `LOADING`，不算健康。
+- 出处：[官方镜像说明](https://hub.docker.com/_/redis)、[持久化](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/)。
+
+### Nacos 3.3.0（`nacos`、`nacos-init`）
+
+- 配置：单机模式，数据用内嵌的 Derby。开鉴权后 `NACOS_AUTH_TOKEN`、`NACOS_AUTH_IDENTITY_KEY`、`NACOS_AUTH_IDENTITY_VALUE` 缺一个，镜像的启动脚本就直接退出。`JVM_XMN` 置空，由 JVM 自己分新生代：镜像缺省给 512m，小堆放不下。
+- 初始化：2.4.0 起没有缺省口令。`nacos-init` 用 `POST /nacos/v3/auth/user/admin` 给管理员 `nacos` 设口令，已经设过就只核对能登录。口令留空时服务端会随机生成一个，所以脚本先挡住空值。命名空间与应用账号在 `provision` 里。
+- 判健康：`GET /nacos/v3/admin/core/state/readiness`，开了鉴权也不用带凭据。
+- 出处：[鉴权](https://nacos.io/en/docs/latest/manual/admin/auth/)、[镜像源码](https://github.com/nacos-group/nacos-docker/tree/v3.3.0)。
+
+### RocketMQ 5.5.0（`rocketmq-namesrv`、`rocketmq-broker`、`rocketmq-init`）
+
+- 配置：模板是 `init/rocketmq/broker.conf.template`。单 broker、异步刷盘、消息留 48 小时；不自动建主题，消费组可以自动建；开属性过滤（按 SQL92 订阅要用）；ACL 2.0 的认证与授权都开。`HEAP_OPTS` 会整段替换镜像缺省的堆参数，所以直接内存上限也写在里面。
+- 初始化：broker 第一次启动时按 `initAuthenticationUser` 建超级用户 `fleet-admin`，账号已存在就跳过。`rocketmq-init` 只读不写，核对 broker 已按对外地址登记、管理员凭据可用。主题、消费组、应用账号与授权由 `provision` 在 broker 容器里执行 `init/rocketmq/apply.sh` 落下去：只写缺的或不同的，多出来的不删。
+- `mqadmin` 的两个坑：凭据只从 `<rocketmq.home.dir>/conf/tools.yml` 读，脚本临时写一份、用完删掉；执行中抛异常时它仍以 0 退出，所以脚本按成功时打印的文字判断。
+- 判健康：没有 HTTP 健康接口，用 bash 的 `/dev/tcp` 连监听端口。
+- 出处：[容器部署](https://rocketmq.apache.org/docs/quickStart/02quickstartWithDocker/)、[访问控制](https://rocketmq.apache.org/docs/bestPractice/06access/)、[镜像源码](https://github.com/apache/rocketmq-docker/tree/master/image-build)、[服务端源码](https://github.com/apache/rocketmq/tree/rocketmq-all-5.5.0)。
+
+### Seata 2.7.0（`seata`）
+
+- 配置：配置、注册与存储都用缺省的文件方式，会话存在 `seata/sessionStore`；各服务按固定地址直连，不经注册中心。2.7.0 的客户端协议与健康检查共用一个端口，官方缺省 8091，这里用 `SEATA_PORT` 改成 7091，与 Nacos 共享地址表的缺省值一致。`SEATA_IP` 与端口会写进全局事务号，必须就是各服务连它用的地址。
+- 启动：镜像缺省命令把 Java 放到后台，再用 `tail -f` 挂住容器，Java 退出了容器还在，停止信号也到不了它。`init/seata/run.sh` 改成前台跑：停止信号转给 Java，Java 退出容器就退出。
+- 判健康：`GET /health` 的响应体是 `ok`；不健康时也回 200，所以要看内容。这一版没有控制台口令要设。
+- 镜像：2026-12-25 查 Docker Hub 时没有 `2.7.0` 这个标签，只能按摘要拉。引用写成“仓库:版本@摘要”时 Docker 只认摘要，版本号是给人看的。
+- 出处：[容器部署](https://seata.apache.org/docs/ops/deploy-by-docker/)、[源码](https://github.com/apache/incubator-seata/tree/v2.7.0)。
+
+### Keycloak 26.8.2 与 OpenBao 2.7.3（`tls-init`、`keycloak`、`openbao`、`openbao-init`）
+
+- 配置：Keycloak 用官方镜像的生产模式，库在 PostgreSQL，HTTPS 证书由 `tls-init` 建的引导 CA 签。新建容器后第一次启动会先做一次构建，启动会慢一些；嫌慢就用 `MW_KEYCLOAK_IMAGE` 换成预构建的镜像。OpenBao 也存在 PostgreSQL，静态封印，重启后自己解封；服务端配置第一次由模板生成，之后不覆盖。
+- 初始化：`tls-init` 建引导 CA、主环境的身份根与中间 CA、封印密钥，把公开材料放进 `${MW_DATA_ROOT}/public/`。Keycloak 在空库里建引导管理客户端 `fleet-bootstrap`，域与客户端由 `ops/keycloak/apply_env.py` 建。`openbao-init` 初始化 OpenBao、核对审计已打开、把中间 CA 导进 PKI，再把监听证书换成 PKI 签的；策略与认证方式由 `ops/openbao/apply_env.py` 建。
+- **每周至少跑一次 `up`**：OpenBao 的监听证书只有 30 天，只在跑 `up` 时续签（剩不到 10 天就换）。它过期以后服务续不了自己的证书，一天之内服务之间的调用会全断。
+- 判健康：Keycloak 读管理端口 9000 的 `/health/ready`，镜像里没有 curl，用 bash 的 `/dev/tcp` 发请求。OpenBao 用 `bao status`：已解封、或还没初始化都算健康，初始化过却封着、连不上都不算；它不核对证书，证书过期从这里看不出来。
+- 产出放哪、操作者要保管什么、两套 Terraform 怎么跑、服务怎么登记、出了问题怎么办、官方出处，都在 [TLS 与身份](README.identity.md)。
+
+### Qdrant 1.20.0（`qdrant`，分组 `vector`）
+
+- 配置：不向厂商上报使用统计；只发布 HTTP 端口。没有设 API key，只能放在受信的内网里。
+- 判健康：`GET /readyz`。镜像里没有 curl，用 bash 的 `/dev/tcp` 发请求。
+- 出处：[监控](https://qdrant.tech/documentation/guides/monitoring/)、[使用统计](https://qdrant.tech/documentation/guides/telemetry/)。
+
+### RocketMQ 控制台 2.1.0（`rocketmq-dashboard`，分组 `console`）
+
+- 配置：登录方式设成 `acl`，用 `fleet-admin` 与 `MW_ROCKETMQ_ADMIN_PASSWORD` 登录。缺省的文件方式在没有账号文件时会退回程序包自带的账号，不能用。关掉 VIP 通道：它改连 broker 监听端口减 2 的口，那个口没有发布。
+- 判健康：首页有 HTTP 响应。
+- 出处：[源码](https://github.com/apache/rocketmq-dashboard/tree/rocketmq-dashboard-2.1.0)。
+
+## 日常操作
+
+### 换 IP 或端口
+
+1. 确认没有进行中的全局事务：Seata 的事务号里带着旧地址。
+2. 改 `.env` 里的 `MW_ADVERTISE_HOST` 或 `MW_*_PORT`，运行 `python3 bootstrap.py up`。用到新值的容器会重建。
+3. 对这台机器上的每个环境运行 `python3 bootstrap.py env-file --env <环境名>`：地址与端口按新的 `.env` 刷新，这个环境自己的口令与外部输入保留不动。
+4. 每个环境再运行一次 `ops/keycloak/apply_env.py`，主环境另外运行一次 `ops/openbao/apply_env.py`（一套 OpenBao 只服务主环境，拿别的环境去跑会以 2 退出）。它们从 `.env` 取地址；没有要改的就是无变更。
+5. 重新渲染并发布每个环境的 Nacos 配置，见 [ops/README.md](../../README.md)「换服务器、换 IP 或端口」。
+6. 用 `ops/scripts/provision_env.py service-env` 重新生成各服务的环境文件（Nacos 的地址在里面），再重启服务。Keycloak 的签发地址跟着变，已经签出去的令牌全部失效，用户要重新登录。
+7. 服务引导配置里的 Nacos 缺省地址（[环境配置入口规范](../../../docs/ai-coding/ENVIRONMENT_CONFIG_SPEC.md)）指的就是这台机器时，9 个服务一起改成新地址：开发机上不给变量直接启动用的是它。
+
+OpenBao 的监听证书不用换：它由主环境的 PKI 签，名字是 `openbao.<主环境>.internal` 与 `spiffe://<主环境>/openbao`，没有机器的地址。按新地址重签的只有两张引导证书，`up` 时由 `tls-init` 做；引导 CA 不变，各服务不用换信任。
+
+### 换口令
+
+先看口令存在哪里。前三个账号的口令在第一次初始化时写进了数据里，只改 `.env` 不会改到它们，必须先在中间件里改：
+
+| 口令 | 做法 |
+|---|---|
+| PostgreSQL 超级用户 | `docker compose exec postgres psql -U postgres`，执行 `\password postgres`；再改 `.env`，`up` |
+| Nacos 管理员 | 在控制台里改；再改 `.env`，`up`，由 `nacos-init` 核对能登录 |
+| RocketMQ 管理员 | 执行下面的命令；再改 `.env`，`up`，由 `rocketmq-init` 核对能登录 |
+| Keycloak、OpenBao 的库口令 | 改 `.env`，`up`；`postgres-init` 把新口令写到角色上 |
+| Redis 口令、Nacos 令牌与服务端身份 | 改 `.env`，`up` |
+
+RocketMQ 管理员的口令用旧凭据改。看到 `update user to … success` 才算成功，然后马上改 `.env` 并 `up`，因为 broker 内部调用用的也是这个口令：
+
+```bash
+docker compose exec rocketmq-broker bash -c '
+  . /fleet-init/rocketmq/lib.sh
+  read -rsp "新口令：" password && echo
+  mqadmin updateUser -b "127.0.0.1:$ROCKETMQ_BROKER_PORT" -u "$ROCKETMQ_ADMIN_USERNAME" "--password=$password"'
+```
+
+Redis 与 Nacos 管理员的口令也写在各环境的参数文件里，改完再运行一次 `env-file`；Redis 的还要重新发布 Nacos 配置并重启服务。这一节的步骤是照官方文档与源码写的，还没有实跑过。
+
+Keycloak 引导客户端的密钥（`MW_KEYCLOAK_BOOTSTRAP_CLIENT_SECRET`）也只在空库里建一次，要先在 Keycloak 里换、再改 `.env`，步骤见 [TLS 与身份](README.identity.md) 的“换私有值”。
+
+### 停用与重来
+
+`python3 bootstrap.py down` 只停容器，不删数据。要从头再来，`down` 之后删掉 `MW_DATA_ROOT` 指的目录再 `up`；删掉的数据找不回来，删之前核对路径。
+
+### 升级镜像
+
+在仓库里改 `compose.yaml` 的版本号，运行 `python3 lock_images.py` 更新摘要与 `images.lock`，跑过测试并提交，再到目标机器上换目录、`up`。同一个镜像在几个服务里用到时要一起改。PostgreSQL 换大版本时数据目录不能直接用，按官方的升级办法另做。
+
+### 搬数据
+
+新机器先走完「从零到可用」的第 1 到 4 步，赶在 9 个服务第一次启动之前搬：它们启动时会自己建表，之后就不能往里还原了。库名与角色名用 `ops/scripts/provision_env.py names --env <环境名>` 查。
+
+| 中间件 | 做法 |
+|---|---|
+| PostgreSQL | 旧机器上逐库 `pg_dump -Fc`；新机器上 `pg_restore --no-owner --role=<角色> -d <库>`，要求目标库还是空的（[pg_restore](https://www.postgresql.org/docs/18/app-pgrestore.html)）。两边大版本与 CPU 架构都相同时，也可以两边都停机，把整个数据目录拷过去（[文件级备份](https://www.postgresql.org/docs/18/backup-file.html)），`.env` 里的超级用户口令写旧机器的 |
+| Redis | 一般不搬：里面是会话、限流计数和锁，切换后用户重新登录即可。一定要搬时，旧实例如果只有 RDB，先在旧实例上 `CONFIG SET appendonly yes`，等 `INFO persistence` 显示 AOF 重写完成并且成功，再停机拷目录；直接拿 RDB 给开了 AOF 的实例用会丢数据 |
+| Nacos | 不搬：配置由仓库模板重新渲染、发布，账号由 `nacos-init` 与 `provision` 重建 |
+| RocketMQ | 不搬：先停发送方，等消费完再切；主题与账号由 `provision` 重建 |
+| Seata | 不搬：切换前确认没有进行中的全局事务 |
+| Qdrant | 逐个集合建快照、下载，在新机器上用 `POST /collections/<集合>/snapshots/upload?priority=snapshot` 上传；新机器的版本要与旧的同一个小版本，或者只高一个小版本（[快照](https://qdrant.tech/documentation/concepts/snapshots/)） |
+| Keycloak、OpenBao | 数据在 PostgreSQL 的 `keycloak`、`openbao` 两个库里，但新机器第一次 `up` 时已经建了表，不能直接还原。OpenBao 的库是加密的，必须连同封印密钥一起搬 |
+
+目录拷过来以后属主不用管，`prepare` 看到不对会整棵改过来。
+
+Keycloak 与 OpenBao 要赶在新机器第一次 `up` 之前搬，已经 `up` 过的先清掉这两个库与两个目录，步骤见 [TLS 与身份](README.identity.md) 的“搬迁与恢复”。数据根的 `tls/` 与 `openbao/` 不归 `prepare` 管，要连同数字属主与权限一起搬。
+
+## NAS 与 Linux 的差别
+
+| 项 | linux | nas |
+|---|---|---|
+| 调 Docker | `docker` | `sudo -n docker`：登录账号不在 docker 组里，免密 sudo 只放行 docker |
+| 数据根 | 缺省 `/srv/fleet-mw` | 没有缺省，各家的卷路径不同，`init` 时用 `--data-root` 给 |
+| 端口 | 组件的标准端口 | Nacos 控制台、Keycloak、OpenBao、RocketMQ 控制台挪到 18000 段，免得和 NAS 自己的界面撞；与现网相同 |
+| 内存 | 较宽 | 较紧，参考现网 |
+| `up` 的等待上限 | 600 秒 | 1200 秒：机械盘上几个 JVM 一起启动很慢 |
+| 镜像 | 直接拉 | 可能连不上镜像仓库，用 `images save`、`images load` |
+| 绑进容器的文件 | 按普通的 Unix 权限 | 只认主组，附加组不生效 |
+
+最后一条是对两种主机都用同一种做法的原因：只绑目录、不绑单个文件；配置由 `prepare` 以 root 渲染，再改成运行用户的属主。
+
+## 与 NAS 现网对照
+
+按 2026-12-25 对现网的一次只读盘点写，“这里”指用 nas 样例起的这份编排。盘点只看结构与键名，没有看值；镜像自带的环境变量不列。
+
+| 服务（现网容器） | 镜像 | 宿主端口→容器端口 | 内存上限 | 健康检查 |
+|---|---|---|---|---|
+| `postgres`（`orb-postgres`） | 一致：官方 `postgres`，大版本 18 | 一致：5432→5432。现网只绑一个指定地址，这里由 `MW_BIND_ADDRESS` 定 | 一致：1024m。现网另限 CPU 与进程数，这里没有 | 一致：`pg_isready` |
+| `redis`（`orb-redis`） | 不同：现网 `redis/redis-stack:7.4.0-v8`，这里 `redis:7.4.7`。Redis 本身都是 7.4.7，少了四个模块与 RedisInsight 网页 | 6379→6379 一致。现网还有 16379→8001（RedisInsight） | 现网不限，这里 512m | 现网没有 |
+| `nacos`（`orb-nacos`） | 一致：`nacos/nacos-server:v3.3.0` | 8848、9848、18080→8080 一致。现网还发布 9849，那是集群节点之间用的，单机用不到 | 现网不限，这里 1280m | 现网没有 |
+| `rocketmq-namesrv`（`orb-rocketmq-namesrv`） | 一致：`apache/rocketmq:5.5.0` | 一致：9876→9876 | 一致：512m | 现网没有 |
+| `rocketmq-broker`（`orb-rocketmq-broker`） | 一致：同上 | 一致：10911→10911 | 一致：1536m | 现网没有 |
+| `seata`（`orb-seata`） | 一致：`apache/seata-server:2.7.0` | 7091→7091 一致。现网还映射 8091，但 2.7.0 只听一个端口，那个口连不上 | 现网不限，这里 768m | 现网没有 |
+| `keycloak`（`orb-keycloak`） | 版本一致：26.8.2。现网是自己构建的 optimized 镜像，这里缺省用官方镜像，要换就填 `MW_KEYCLOAK_IMAGE` | 一致：18443→8443 | 一致：1280m | 两边都有 |
+| `openbao`（`orb-openbao`） | 一致：`openbao/openbao:2.7.3` | 18200→8200 一致。现网还有 18210→8210，是给浏览器用的网页界面 | 一致：512m | 两边都有 |
+| `qdrant`（`orb-qdrant`） | 一致：`qdrant/qdrant:v1.20.0` | 6333→6333 一致。现网还发布 6334（gRPC），共享地址表里只用 HTTP 端口 | 现网不限，这里 1024m | 现网没有 |
+| `rocketmq-dashboard`（`orb-rocketmq-dashboard`） | 一致：`apacherocketmq/rocketmq-dashboard:2.1.0` | 一致：18082→8082 | 一致：768m | 现网没有 |
+
+| 服务 | 容器内挂载点 | 环境变量键 |
+|---|---|---|
+| `postgres` | 一致：`/var/lib/postgresql` | 两边都有 `POSTGRES_USER`、`POSTGRES_DB`、`POSTGRES_PASSWORD`、`POSTGRES_INITDB_ARGS`、`TZ`。只在现网：`POSTGRES_HOST_AUTH_METHOD`，以及 7 个业务库口令 `FLEET_PG_*_PASSWORD`（这里业务库由 `provision` 建，口令不进这个容器） |
+| `redis` | `/data` 一致。这里多 `/usr/local/etc/redis`（只读，渲染好的配置） | 只在现网：`REDIS_ARGS` 与四个模块的 `REDISEARCH_ARGS`、`REDISJSON_ARGS`、`REDISTIMESERIES_ARGS`、`REDISBLOOM_ARGS`。只在这里：`REDISCLI_AUTH`、`TZ` |
+| `nacos` | 一致：`/home/nacos/data` | 两边都有 `MODE`、`NACOS_AUTH_ENABLE`、`NACOS_AUTH_TOKEN`、`NACOS_AUTH_IDENTITY_KEY`、`NACOS_AUTH_IDENTITY_VALUE`、`JVM_XMS`、`JVM_XMX`、`JVM_XMN`。只在这里：`TZ` |
+| `rocketmq-namesrv` | 一致：`/home/rocketmq/logs` | 两边都有 `HEAP_OPTS`、`TZ`。只在现网：`JAVA_OPT_EXT` |
+| `rocketmq-broker` | `/home/rocketmq/config`（只读）、`/home/rocketmq/logs`、`/home/rocketmq/store` 一致。这里多 `/fleet-init/rocketmq`（只读，`provision` 用的脚本） | 两边都有 `HEAP_OPTS`、`TZ`。只在现网：`JAVA_OPT_EXT`。只在这里：`NAMESRV_ADDR`、`ROCKETMQ_ADMIN_USERNAME`、`ROCKETMQ_ADMIN_PASSWORD`、`ROCKETMQ_BROKER_PORT`、`ROCKETMQ_ADVERTISE_HOST` |
+| `seata` | 不同：现网挂 `/seata-server/config`（只读，观测用的配置），会话不落到容器外；这里挂 `/seata-server/sessionStore` 与 `/fleet-init/seata`（只读） | 两边都有 `SEATA_IP`、`JVM_XMS`、`JVM_XMX`、`TZ`。只在这里：`SEATA_PORT`、`SEATA_STORE_FILE_DIR`、`JVM_MaxDirectMemorySize` |
+| `keycloak` | 一致：`/opt/keycloak/conf/tls`（只读） | 两边都有 `KC_DB_URL_HOST`、`KC_DB_URL_DATABASE`、`KC_DB_USERNAME`、`KC_DB_PASSWORD`、`KC_DB_POOL_MAX_SIZE`、`KC_HOSTNAME`、`KC_HTTP_ENABLED`、`KC_HTTPS_CERTIFICATE_FILE`、`KC_HTTPS_CERTIFICATE_KEY_FILE`、`KC_HTTP_MANAGEMENT_SCHEME`、`TZ`。只在现网：`KC_HOSTNAME_BACKCHANNEL_DYNAMIC`。只在这里：`KC_DB`、`KC_HEALTH_ENABLED`（两个都是构建选项，现网在构建镜像时给）、`KC_BOOTSTRAP_ADMIN_CLIENT_ID`、`KC_BOOTSTRAP_ADMIN_CLIENT_SECRET` |
+| `openbao` | `/openbao/audit` 与只读的 `/openbao/config`、`/openbao/plugins`、`/openbao/seal`、`/openbao/tls` 一致。只在现网：只读的 `/openbao/tls-ui`（给浏览器的证书） | 两边都有 `BAO_ADDR`、`BAO_CACERT`、`BAO_TLS_SERVER_NAME`、`BAO_PG_CONNECTION_URL`、`SKIP_CHOWN`、`TZ`。只在这里：`PGPASSWORD`（库口令单独给，不进连接串） |
+| `qdrant` | 一致：`/qdrant/storage` | 两边都有 `TZ`。只在这里：`QDRANT__TELEMETRY_DISABLED` |
+| `rocketmq-dashboard` | `/data` 一致。`/tmp` 在现网是匿名卷，这里是内存盘 | 两边都有 `JAVA_OPTS`、`TZ`。只在这里：七个 `ROCKETMQ_CONFIG_*` |
+
+其它不同：
+
+- 现网容器名固定为 `orb-*`，数据多在命名卷里；这里不写死容器名，数据都是 `MW_DATA_ROOT` 下的目录。
+- 现网 Redis、Nacos、Seata、Qdrant 的重启策略是 `always`，这里一律 `unless-stopped`。
+- 现网 `orb-rocketmq-prepare` 准备数据卷，这里并进 `prepare`；现网 `orb-rocketmq-init` 写入主题、账号和授权，这里由 `provision` 做，`rocketmq-init` 只核对。
+- 现网 Nacos 里有一个给 Seata 服务端用的账号（`seata-server`，只对 public 命名空间的 `SEATA_GROUP` 读写）；这里 Seata 不连 Nacos，没有这个账号。
+- 现网 OpenBao 的库名带环境名，这里固定叫 `openbao`；现网另有一个 `orb-openbao-agent` 容器续签监听证书。
+
+## 可选分组登记表
+
+核心服务由 `.github/workflows/middleware-rehearsal.yml` 在全新的机器上从零跑一遍，再跑一遍核对没有变更。下面这些都**没有从零实跑过**，用的时候当成还没验证过的东西。
+
+| 分组 | 在哪里 | 怎么起 | 要先准备什么 |
+|---|---|---|---|
+| Qdrant（向量库） | 本目录，分组 `vector` | `.env` 里 `MW_PROFILES=vector`，`up` | 无 |
+| RocketMQ 控制台 | 本目录，分组 `console` | `.env` 里 `MW_PROFILES=console`（两个都要就写 `vector,console`），`up` | 无 |
+| 观测：Collector、Jaeger、Prometheus、Grafana | [ops/observability](../../observability/README.md) | `docker compose up -d`；用 HTTPS 抓指标时加 `--profile mtls` | Elasticsearch 端点与密钥、`.private/` 下四个密钥文件、`render.py` 生成的抓取配置。编排与 `render.py` 里写死了开发环境的名字，给别的环境用要先改 |
+| AI 网关：LiteLLM | [ops/ai-gateway](../../ai-gateway/README.md) | `compose.example.yaml` 是叠加用的示例，只加一个服务，不能单独起一套 | 已有的 Docker 网络、PostgreSQL 里的独立库、审过的配置、Git 外的环境文件 |
+| 对象存储：RustFS | [ops/rustfs](../../rustfs/README.md) | 仓库里没有它的编排，只有说明与建桶脚本 | 编排、证书、根密钥 |
+| RAG 引擎与 OCR | rag 仓库的 `engine/compose.nas.yaml` | 先跑 `envoy/render.py`，再 `docker compose -f compose.nas.yaml --profile mtls up -d` | CI 构建的两个镜像、Keycloak、Qdrant、OpenBao 身份、模型接口；Neo4j 可选 |
+| 图库：Neo4j | 仓库里没有编排，只在现网 | | |
+| 日志索引：Elasticsearch、Kibana | 仓库里没有编排，只在现网；索引模板在 [ops/observability/es](../../observability/es/README.md) | | |
+
+现网还有 Conductor（见 [运维说明](../../../docs/conductor-operations.md)）等几个容器，9 个服务的配置里没有连它们的键，所以不在这份编排里，也没有登记。
+
+## 已知边界
+
+- **只能放在内网。** 除 Keycloak 与 OpenBao 外都是明文协议。Docker 发布的端口不经过 ufw 这类防火墙的规则（[说明](https://docs.docker.com/engine/network/packet-filtering-firewalls/)），要靠 `MW_BIND_ADDRESS` 只绑内网网卡，或者在 `DOCKER-USER` 链里限制来源（[做法](https://docs.docker.com/engine/network/firewall-iptables/)）。
+- **单机，没有副本，也没有自动备份。** RocketMQ 异步刷盘，Redis 每秒落盘一次，断电会丢最近的一小段。备份要另外安排。
+- **共用实例上的第二个环境还用不了 OpenBao。** 监听证书由主环境的 PKI 签，别的环境的服务只信自己的身份根，验不过这张证书。这一轮没有解决。
+- **对外地址只支持主机名与 IPv4。** 主机名要在容器里也解析得到，只写在宿主机 hosts 文件里的不行。同一台机器上的容器也用这个地址连中间件，宿主防火墙拦了从容器网桥来的连接就会失败。
+- **没有加 SELinux 标签。** 开着强制模式的发行版要自己给数据根与 `init/` 打容器可读写的标签。没有在 rootless Docker 与 Podman 上试过。
+- **RocketMQ 收不到停止信号。** 官方启动脚本不把信号转给 Java，`down` 时等 10 秒后被强制结束，下次启动会走一遍恢复。
+- **数据所在的分区用到九成，broker 就拒绝写入。** 这是 RocketMQ 的缺省保护，算的是整个分区，不只是它自己的数据。
+- **建 RocketMQ 账号时，口令会短暂出现在 broker 容器的进程参数里。** 官方工具只收命令行参数；能看到这台机器全部进程的人看得到它。
+
+## 测试
+
+在仓库根目录运行，需要 ruby（解析 YAML）、bash 与 OpenSSL 3（macOS 自带的是 LibreSSL，先装 Homebrew 的 `openssl@3`；一个 openssl 都没有时，用到它的那几份会跳过），不需要 Docker：
+
+```bash
+python3 -m unittest discover -s ops/tests
+```
+
+- `test_middleware_compose.py`：编排的结构。服务齐全、有健康检查与上限、镜像带摘要、不绑单个文件、不带私有值与地址、两份样例的键与编排对得上。
+- `test_middleware_init_scripts.py`：用替身命令跑 `init/` 下的真脚本。第二次执行不改任何东西、出错时停下来说清原因、口令不进输出。SQL 与官方工具的真实行为要靠从零实跑验证。
+- `test_identity_compose.py`、`test_tls_init.py`、`test_openbao_init.py`：身份那四个服务的编排与初始化脚本。证书真用 openssl 签发和校验，`bao` 用替身。

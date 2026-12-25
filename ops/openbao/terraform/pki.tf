@@ -1,14 +1,16 @@
-# PKI：pki 挂载与 openbao 角色在部署第 3、4 步引导时建好（中间 CA 由离线根签名后导入），这里用 import 接管，不重建。
+# PKI：pki 挂载与 openbao 角色在初始化时就建好（中间 CA 由离线根签名后导入；整套编排里由 openbao-init 建），这里用 import 接管，
+# 不重建。两样都还没有、要由 Terraform 新建时关掉 adopt_bootstrap_pki。
 
 import {
-  to = vault_mount.pki
-  id = "pki"
+  for_each = var.adopt_bootstrap_pki ? toset(["pki"]) : toset([])
+  to       = vault_mount.pki
+  id       = each.value
 }
 
 resource "vault_mount" "pki" {
   path                  = "pki"
   type                  = "pki"
-  description           = "github-dev workload identities (intermediate CA signed by the offline root)"
+  description           = "${local.trust_domain} workload identities (intermediate CA signed by the offline root)"
   max_lease_ttl_seconds = 157680000
 
   # 中间 CA 私钥只在这个挂载里，重建就要从离线根重新签发中间 CA；改动会触发重建时让 plan 直接报错
@@ -27,7 +29,7 @@ resource "vault_pki_secret_backend_config_auto_tidy" "pki" {
   safety_buffer      = "72h"
 }
 
-# 各服务的签发角色（设计第一期第 2 节）：URI SAN 只允许本服务身份；CN 与 DNS SAN 只允许服务名与 <服务名>.github-dev.internal；
+# 各服务的签发角色（设计第一期第 2 节）：URI SAN 只允许本服务身份；CN 与 DNS SAN 只允许服务名与 <服务名>.<信任域>.internal；
 # EC P-256；24 小时；服务端与客户端用途都开；证书入库。与 utils 的 OpenBaoContainerIT 验证过的参数一致。
 resource "vault_pki_secret_backend_role" "service" {
   for_each              = toset(local.services)
@@ -58,7 +60,7 @@ resource "vault_pki_secret_backend_role" "service" {
 }
 
 # 第二期：Agent 续签的工作负载（rag-engine、prometheus）与本机开发工具（dev-tools）的签发角色。同服务角色：URI SAN 只允许本身份，
-# CN 与 DNS SAN 只允许名字与 <名字>.github-dev.internal，不许 IP SAN，EC P-256，24 小时，证书入库；用途按工作负载收窄。
+# CN 与 DNS SAN 只允许名字与 <名字>.<信任域>.internal，不许 IP SAN，EC P-256，24 小时，证书入库；用途按工作负载收窄。
 resource "vault_pki_secret_backend_role" "agent_workload" {
   for_each              = local.agent_workloads
   backend               = vault_mount.pki.path
@@ -115,9 +117,11 @@ resource "vault_pki_secret_backend_role" "tool" {
   use_csr_sans          = true
 }
 
-# OpenBao 自己的服务器证书角色（由 orb-openbao-agent 续签）：身份 spiffe://github-dev/openbao，DNS 名 openbao.github-dev.internal，30 天；
-# 只当服务器证书用、不带 IP SAN：各服务按信任包与这个身份核对 OpenBao，工具按服务器名；维护者的浏览器走 18210 的 mkcert 证书。
-# 部署第 4 步引导时建的同一个角色，先前因 IP SAN 用通用接口管理；这里只把它从状态里移走（不删），再按角色资源接管。
+# OpenBao 自己的服务器证书角色（开发环境由 orb-openbao-agent 续签，整套编排里由 openbao-init 续签）：身份 spiffe://<信任域>/openbao，
+# DNS 名 openbao.<信任域>.internal，30 天；只当服务器证书用、不带 IP SAN：各服务按信任包与这个身份核对 OpenBao，工具按服务器名；
+# 开发环境里维护者的浏览器走 18210 的 mkcert 证书。
+# openbao-init 首次初始化时按同样的参数建它（ops/compose/middleware/init/openbao/init.sh），改一处要改两处，有用例核对。
+# 开发环境先前因 IP SAN 用通用接口管理同一个角色；removed 只把它从状态里移走（不删），再按角色资源接管。
 removed {
   from = vault_generic_endpoint.openbao_role
   lifecycle {
@@ -126,8 +130,9 @@ removed {
 }
 
 import {
-  to = vault_pki_secret_backend_role.openbao
-  id = "pki/roles/openbao"
+  for_each = var.adopt_bootstrap_pki ? toset(["pki/roles/openbao"]) : toset([])
+  to       = vault_pki_secret_backend_role.openbao
+  id       = each.value
 }
 
 resource "vault_pki_secret_backend_role" "openbao" {

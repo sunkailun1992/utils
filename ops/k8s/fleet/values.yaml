@@ -1,0 +1,206 @@
+# 九个后端服务的部署参数。地址与环境名都不带缺省；口令只引用已有的 Secret，这里没有、也不接受口令。
+#
+# 必填的键空着时，渲染失败并一次列全缺了哪些（templates/_validate.tpl）；键名写错、格式不对由 values.schema.json 拦下。
+# provision_env.py service-env --format k8s 会生成一份只含环境相关值的 values.yaml，叠在这份上面用。怎么装见 README.md。
+
+# 必填。环境名：小写字母开头，只含小写字母、数字、连字符，不以连字符结尾，最长 32 位。
+environment: ""
+# 必填。test 或 prod，就是服务的 APP_ENV。不接受 dev：那是开发机形态，网关只监听 127.0.0.1，其余服务注册成灰度名字。
+profile: ""
+
+# 服务启动时连的 Nacos。其余中间件的地址都在这个环境的 Nacos 配置里，不在这里给。
+nacos:
+  # 必填，不沿用服务引导配置里的缺省地址。主机:端口，不带协议，多个用逗号分隔。要从 Pod 里连得上；客户端还会连“端口加 1000”的 gRPC 口。
+  serverAddr: ""
+  # 命名空间 ID。空着就用 environment。
+  namespace: ""
+  # 配置分组。空着就不传，服务用 DEFAULT_GROUP。
+  group: ""
+  # 必填。已有的 Secret，键 username、password：这个环境的 Nacos 应用账号，不是管理员账号。
+  existingSecret: fleet-nacos
+
+# 服务身份：每个 Pod 拿自己的 ServiceAccount 投射令牌向 OpenBao 换证书，集群里不预先放任何身份凭据。
+identity:
+  # 必填。信任包：服务身份的根证书，PEM，恰好一张。它是公开内容，进 ConfigMap fleet-trust-bundle。
+  trustBundle: ""
+  # 必填。根证书 DER 的 SHA-256，64 位小写十六进制，用来核对上面那份；不是 PEM 文件的摘要，取法见 README.md。
+  trustBundleSha256: ""
+  openbao:
+    # OpenBao 地址，必须是 https。空着就不传，服务用 Nacos 共享地址表里的。
+    uri: ""
+    # Kubernetes 认证的挂载点，与 OpenBao 一侧一致。角色名固定是服务名，不用给。
+    mount: kubernetes
+    # 投射令牌的受众，与 OpenBao 角色登记的受众一致。
+    audience: openbao
+    # 几个环境共用一个 OpenBao、各用各的 OpenBao 命名空间时才给。空着就不传。
+    namespace: ""
+
+# JVM 要额外信任的 CA，PEM，可以放多张。Keycloak 的服务器证书由私有 CA 签发时要给，否则令牌校验连不上它。空着就不挂。
+extraCa:
+  pem: ""
+
+image:
+  # 必填。九个镜像共同的前缀：仓库地址加路径，只许小写，不带协议，不以斜杠结尾。
+  registry: ""
+  # Always、IfNotPresent、Never 之一。
+  pullPolicy: IfNotPresent
+  # 拉取凭据：已有的 docker-registry 类型 Secret 的名字，写成字符串列表。仓库公开就留空。
+  pullSecrets: []
+
+# 各服务共用的缺省值。services.<服务> 里写了同名的键就用它的；resources 是逐项合并，其余是整项替换。
+defaults:
+  replicas: 1
+  # 内存上限要装下堆、堆外与两个内存盘（写进内存盘的内容计入容器内存）。不设 CPU 上限，免得启动时被限流。
+  resources:
+    requests:
+      cpu: 100m
+      memory: 768Mi
+    limits:
+      memory: 1Gi
+  # /tmp 内存盘的大小：客户端缓存与日志、上传的临时文件、并入额外 CA 的信任库都落在这里。
+  tmpSizeLimit: 256Mi
+  # 启动预算 = 这个数 × 5 秒；用完还没起来，kubelet 就重启容器。
+  startupFailureThreshold: 60
+  # JVM 参数里可调的部分：堆占容器内存上限的百分比、内存溢出即退出、时区。
+  # user.home、客户端日志上限、Dubbo 端口由模板接在后面，这里写了同名的不起作用。
+  javaToolOptions: >-
+    -XX:MaxRAMPercentage=50.0
+    -XX:+ExitOnOutOfMemoryError
+    -Duser.timezone=Asia/Singapore
+  # 链路追踪：启用镜像里自带的 OpenTelemetry agent 与隐私扩展。只报链路，指标与日志的导出一直关着。
+  otel:
+    enabled: false
+    # 打开时必填。OTLP/HTTP 的基地址，不带 /v1/traces。
+    endpoint: ""
+    # 收集端要认证时给：已有的 Secret，键 OTEL_EXPORTER_OTLP_HEADERS，值的写法见 README.md“链路追踪”。
+    existingSecret: ""
+
+# 按服务名的一张表，九个都要在。键名就是服务名，Deployment、ServiceAccount、OpenBao 角色与证书里的身份都用它，不能改。
+#
+#   image.repository   镜像名，前面接 image.registry
+#   image.digest       sha256:…，给了就按摘要拉
+#   image.tag          没给 digest 时按标签拉；给了 digest 时只用来标版本（日志与链路里的服务版本）。两个至少给一个
+#   existingSecret     已有的 Secret，装着这个服务的运行期私有值，键名就是环境变量名（清单见 README.md）；空着表示没有
+#   ports.http         主端口，与服务 application.yml 的 server.port 一致；改这里不会改服务的监听口
+#   ports.management   独立管理端口，与 Nacos 里的 management.server.port 一致；0 表示没有，探针打主端口
+#   ports.dubbo        Dubbo 协议端口，chart 会传给服务；0 表示不用 Dubbo。真正对外提供 RPC 的只有 user、ai-memory、rag
+#   resources          与 defaults.resources 逐项合并，只写要改的；{} 表示全用缺省
+#
+# 可选，不写就用 defaults 的：replicas（可以是 0，分批启动时用）、javaToolOptions、tmpSizeLimit。
+services:
+  gateway:
+    image:
+      repository: gateway
+      digest: ""
+      tag: ""
+    existingSecret: fleet-gateway
+    ports:
+      http: 7100
+      management: 17100
+      dubbo: 0
+    resources: {}
+    # 整个环境唯一的 Service。主端口是明文 HTTP，对外的 TLS 由入口那一层做；管理端口不经它暴露。
+    # 直接用 NodePort 或 LoadBalancer 之前，先看 README.md“入口”里关于转发头的一段。
+    service:
+      # ClusterIP、NodePort、LoadBalancer 之一。
+      type: ClusterIP
+      port: 7100
+      annotations: {}
+
+  user:
+    image:
+      repository: user
+      digest: ""
+      tag: ""
+    existingSecret: fleet-user
+    ports:
+      http: 7500
+      management: 0
+      dubbo: 20880
+    resources: {}
+
+  message:
+    image:
+      repository: message
+      digest: ""
+      tag: ""
+    existingSecret: ""
+    ports:
+      http: 7400
+      management: 0
+      dubbo: 20880
+    resources: {}
+
+  report:
+    image:
+      repository: report
+      digest: ""
+      tag: ""
+    existingSecret: ""
+    ports:
+      http: 7600
+      management: 0
+      dubbo: 20880
+    resources: {}
+
+  mcp:
+    image:
+      repository: mcp
+      digest: ""
+      tag: ""
+    existingSecret: ""
+    ports:
+      http: 7700
+      management: 0
+      dubbo: 20880
+    resources: {}
+
+  ai:
+    image:
+      repository: ai
+      digest: ""
+      tag: ""
+    existingSecret: fleet-ai
+    ports:
+      http: 7300
+      management: 0
+      dubbo: 20880
+    resources: {}
+
+  ai-agent:
+    image:
+      repository: ai-agent
+      digest: ""
+      tag: ""
+    existingSecret: fleet-ai-agent
+    ports:
+      http: 7310
+      # 仓库与 Nacos 里都没有独立管理端口；17310 只是开发机启动器给的。
+      management: 0
+      dubbo: 20880
+    resources: {}
+
+  ai-memory:
+    image:
+      repository: ai-memory
+      digest: ""
+      tag: ""
+    existingSecret: ""
+    ports:
+      http: 7301
+      management: 0
+      dubbo: 20880
+    resources: {}
+
+  # 单个上传文件的上限是 1024MB，临时文件落在 /tmp 内存盘：要收大文件，tmpSizeLimit 与内存上限得一起放大。
+  rag:
+    image:
+      repository: rag
+      digest: ""
+      tag: ""
+    existingSecret: fleet-rag
+    ports:
+      http: 7200
+      management: 0
+      dubbo: 20880
+    resources: {}

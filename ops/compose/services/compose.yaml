@@ -1,0 +1,220 @@
+# 在一台 Linux 服务器上用 Compose 跑 9 个 Java 服务。中间件在 ../middleware/，可以在同一台机器，也可以在别的机器。
+# 参数从哪里来、怎么起、怎么换镜像见同目录 README.md。这里不写地址、环境名与口令：
+# 带 :? 的五个变量必须给；服务进程要的变量在 FLEET_SERVICE_ENV_DIR 里，由 ops/scripts/provision_env.py service-env 按服务裁出来。
+name: fleet-services
+
+x-healthcheck: &healthcheck
+  interval: 10s
+  timeout: 6s
+  retries: 6
+  # 启动期间失败不计数，第一次成功就算健康。
+  start_period: 300s
+
+x-service: &service
+  restart: unless-stopped
+  # 应用排空请求每个阶段最多 30 秒，留出余量再强杀。
+  stop_grace_period: 60s
+  # 先查必填变量，再启动应用。它们在 env_file 里，Compose 的 :? 看不到，只能在容器里查：
+  # 漏给 APP_ENV 会落到 dev（开发机形态），进程照样起得来，但网关只听本机回环、其余服务用灰度名注册，互相找不到；
+  # 漏给 Nacos 的地址、命名空间或账号，应用会用镜像里该 profile 的缺省值，悄悄连到缺省的那个环境；
+  # 地址与命名空间给成空串也不报错，会去连本机的 8848、读 public 命名空间。
+  command:
+    - sh
+    - -c
+    - |
+      case "$${APP_ENV:-}" in
+        test | prod) ;;
+        *)
+          echo "APP_ENV 必须是 test 或 prod，现在是：$${APP_ENV:-没有给}" >&2
+          exit 64
+          ;;
+      esac
+      : "$${GITHUB_NACOS_SERVER_ADDR:?没有给}" "$${GITHUB_NACOS_NAMESPACE:?没有给}"
+      : "$${GITHUB_NACOS_USERNAME:?没有给}" "$${GITHUB_NACOS_PASSWORD:?没有给}"
+      : "$${FLEET_SECURITY_IDENTITY_BUNDLE_SHA256:?没有给}"
+      exec java -jar application.jar
+  environment:
+    FLEET_SECURITY_IDENTITY_DIRECTORY: /identity
+    MANAGEMENT_ENDPOINT_HEALTH_PROBES_ENABLED: "true"
+    # Nacos 里的 dubbo.protocol.port 是 -1（开发机上自动挑端口）。每个容器有自己的网络命名空间，固定成一个不会撞。
+    DUBBO_PROTOCOL_PORT: "20880"
+    # 让基础镜像的入口脚本把 /certificates 下的 CA 并入 JVM 信任库。
+    USE_SYSTEM_CA_CERTS: "1"
+    TZ: "${FLEET_TZ:-Asia/Singapore}"
+    # 堆取内存上限的一半，另一半留给元空间、线程、直接内存和 /tmp。
+    # 根文件系统只读，user.home 指到 /tmp，Nacos、Dubbo、RocketMQ 客户端的缓存与日志落在那里；
+    # 后三项限制这些日志：按客户端的缺省值（Nacos 四个文件各 10MB 留 7 份，RocketMQ 单个 64MB 留 10 份）会把 /tmp 写满。
+    JAVA_TOOL_OPTIONS: >-
+      -XX:MaxRAMPercentage=50.0
+      -XX:+ExitOnOutOfMemoryError
+      -Duser.home=/tmp
+      -DJM.LOG.FILE.SIZE=2MB
+      -DJM.LOG.RETAIN.COUNT=1
+      -Drocketmq.log.file.maxIndex=1
+  read_only: true
+  # 内存盘，用掉的部分算在 mem_limit 里。Docker 缺省给它加 noexec，本地库解压后就加载不了，所以写明 exec。
+  tmpfs:
+    - "/tmp:exec,mode=1777,size=${FLEET_TMP_SIZE:-256m}"
+  mem_limit: "${FLEET_SERVICE_MEMORY:-1g}"
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  volumes:
+    # 服务会往这里写续期后的证书与私钥。目录由 ops/openbao/enroll_service.py 登记时建好，属主 10001。
+    - type: bind
+      source: "${FLEET_IDENTITY_ROOT:?服务身份目录的绝对路径，由 enroll_service.py 登记}"
+      target: /identity
+      bind:
+        create_host_path: false
+    # 容器里的文件名必须以 crt 结尾，入口脚本才会读。
+    - type: bind
+      source: "${FLEET_EXTRA_CA_FILE:?JVM 要额外信任的 CA 证书（PEM）的绝对路径}"
+      target: /certificates/fleet-extra-ca.crt
+      read_only: true
+      bind:
+        create_host_path: false
+  # 把一个域名指到指定地址，写法是“域名:地址”；要指几个就用 compose.override.yaml 加。
+  extra_hosts:
+    - "${FLEET_EXTRA_HOST:-host.docker.internal:host-gateway}"
+
+# 健康检查在容器里打自己的就绪端点。那里是双向 TLS 的 HTTPS，服务端证书只有 SPIFFE 标识、没有 localhost，所以用 -k 不校验；
+# 不带客户端证书能通过，靠的是策略文件里的匿名探针开关（GITHUB_FLEET_HTTP_ANONYMOUS_PROBES=true 后发布），没开就一直是 403。
+# 起的顺序：user（其余服务都向它取业务上下文）→ message、report、mcp、ai-memory、rag → ai-agent → ai → gateway。
+services:
+  user:
+    <<: *service
+    image: "${FLEET_USER_IMAGE:-${FLEET_IMAGE_REGISTRY:?镜像仓库前缀}/user:${FLEET_IMAGE_TAG:?镜像标签}}"
+    env_file:
+      - "${FLEET_SERVICE_ENV_DIR:?service-env 产物目录的绝对路径}/common.env"
+      - "${FLEET_SERVICE_ENV_DIR:?service-env 产物目录的绝对路径}/user.env"
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "curl", "-ksSf", "-m", "5", "-o", "/dev/null", "https://localhost:7500/actuator/health/readiness"]
+
+  message:
+    <<: *service
+    image: "${FLEET_MESSAGE_IMAGE:-${FLEET_IMAGE_REGISTRY:?镜像仓库前缀}/message:${FLEET_IMAGE_TAG:?镜像标签}}"
+    env_file:
+      - "${FLEET_SERVICE_ENV_DIR:?service-env 产物目录的绝对路径}/common.env"
+      - "${FLEET_SERVICE_ENV_DIR:?service-env 产物目录的绝对路径}/message.env"
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "curl", "-ksSf", "-m", "5", "-o", "/dev/null", "https://localhost:7400/actuator/health/readiness"]
+    depends_on:
+      user:
+        condition: service_healthy
+
+  report:
+    <<: *service
+    image: "${FLEET_REPORT_IMAGE:-${FLEET_IMAGE_REGISTRY:?镜像仓库前缀}/report:${FLEET_IMAGE_TAG:?镜像标签}}"
+    env_file:
+      - "${FLEET_SERVICE_ENV_DIR:?service-env 产物目录的绝对路径}/common.env"
+      - "${FLEET_SERVICE_ENV_DIR:?service-env 产物目录的绝对路径}/report.env"
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "curl", "-ksSf", "-m", "5", "-o", "/dev/null", "https://localhost:7600/actuator/health/readiness"]
+    depends_on:
+      user:
+        condition: service_healthy
+
+  mcp:
+    <<: *service
+    image: "${FLEET_MCP_IMAGE:-${FLEET_IMAGE_REGISTRY:?镜像仓库前缀}/mcp:${FLEET_IMAGE_TAG:?镜像标签}}"
+    env_file:
+      - "${FLEET_SERVICE_ENV_DIR:?service-env 产物目录的绝对路径}/common.env"
+      - "${FLEET_SERVICE_ENV_DIR:?service-env 产物目录的绝对路径}/mcp.env"
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "curl", "-ksSf", "-m", "5", "-o", "/dev/null", "https://localhost:7700/actuator/health/readiness"]
+    depends_on:
+      user:
+        condition: service_healthy
+
+  ai-memory:
+    <<: *service
+    image: "${FLEET_AI_MEMORY_IMAGE:-${FLEET_IMAGE_REGISTRY:?镜像仓库前缀}/ai-memory:${FLEET_IMAGE_TAG:?镜像标签}}"
+    env_file:
+      - "${FLEET_SERVICE_ENV_DIR:?service-env 产物目录的绝对路径}/common.env"
+      - "${FLEET_SERVICE_ENV_DIR:?service-env 产物目录的绝对路径}/ai-memory.env"
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "curl", "-ksSf", "-m", "5", "-o", "/dev/null", "https://localhost:7301/actuator/health/readiness"]
+    depends_on:
+      user:
+        condition: service_healthy
+
+  rag:
+    <<: *service
+    image: "${FLEET_RAG_IMAGE:-${FLEET_IMAGE_REGISTRY:?镜像仓库前缀}/rag:${FLEET_IMAGE_TAG:?镜像标签}}"
+    env_file:
+      - "${FLEET_SERVICE_ENV_DIR:?service-env 产物目录的绝对路径}/common.env"
+      - "${FLEET_SERVICE_ENV_DIR:?service-env 产物目录的绝对路径}/rag.env"
+    # rag 收上传文件，临时副本写在 /tmp。单个文件最大 1 GiB，要收大文件就把这两个值一起调大。
+    tmpfs:
+      - "/tmp:exec,mode=1777,size=${FLEET_RAG_TMP_SIZE:-256m}"
+    mem_limit: "${FLEET_RAG_MEMORY:-1g}"
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "curl", "-ksSf", "-m", "5", "-o", "/dev/null", "https://localhost:7200/actuator/health/readiness"]
+    depends_on:
+      user:
+        condition: service_healthy
+
+  ai-agent:
+    <<: *service
+    image: "${FLEET_AI_AGENT_IMAGE:-${FLEET_IMAGE_REGISTRY:?镜像仓库前缀}/ai-agent:${FLEET_IMAGE_TAG:?镜像标签}}"
+    env_file:
+      - "${FLEET_SERVICE_ENV_DIR:?service-env 产物目录的绝对路径}/common.env"
+      - "${FLEET_SERVICE_ENV_DIR:?service-env 产物目录的绝对路径}/ai-agent.env"
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "curl", "-ksSf", "-m", "5", "-o", "/dev/null", "https://localhost:7310/actuator/health/readiness"]
+    depends_on:
+      ai-memory:
+        condition: service_healthy
+
+  ai:
+    <<: *service
+    image: "${FLEET_AI_IMAGE:-${FLEET_IMAGE_REGISTRY:?镜像仓库前缀}/ai:${FLEET_IMAGE_TAG:?镜像标签}}"
+    env_file:
+      - "${FLEET_SERVICE_ENV_DIR:?service-env 产物目录的绝对路径}/common.env"
+      - "${FLEET_SERVICE_ENV_DIR:?service-env 产物目录的绝对路径}/ai.env"
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "curl", "-ksSf", "-m", "5", "-o", "/dev/null", "https://localhost:7300/actuator/health/readiness"]
+    depends_on:
+      rag:
+        condition: service_healthy
+      ai-agent:
+        condition: service_healthy
+
+  # 唯一对外的服务。7100 是明文 HTTP，前面要有终止 TLS 的反向代理；17100 是管理端口（HTTPS），不发布。
+  gateway:
+    <<: *service
+    image: "${FLEET_GATEWAY_IMAGE:-${FLEET_IMAGE_REGISTRY:?镜像仓库前缀}/gateway:${FLEET_IMAGE_TAG:?镜像标签}}"
+    env_file:
+      - "${FLEET_SERVICE_ENV_DIR:?service-env 产物目录的绝对路径}/common.env"
+      - "${FLEET_SERVICE_ENV_DIR:?service-env 产物目录的绝对路径}/gateway.env"
+    ports:
+      - "${FLEET_GATEWAY_PUBLISH:-7100}:7100"
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "curl", "-ksSf", "-m", "5", "-o", "/dev/null", "https://localhost:17100/actuator/health/readiness"]
+    depends_on:
+      user:
+        condition: service_healthy
+      message:
+        condition: service_healthy
+      report:
+        condition: service_healthy
+      mcp:
+        condition: service_healthy
+      ai-memory:
+        condition: service_healthy
+      rag:
+        condition: service_healthy
+      ai-agent:
+        condition: service_healthy
+      ai:
+        condition: service_healthy

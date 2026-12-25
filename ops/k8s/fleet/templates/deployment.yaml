@@ -1,0 +1,211 @@
+{{- include "fleet.validate" . -}}
+{{- $values := .Values -}}
+{{- $defaults := $values.defaults -}}
+{{- range $name, $service := $values.services }}
+{{- $context := dict "root" $ "name" $name "service" $service }}
+{{- $managementPort := int $service.ports.management }}
+{{- $dubboPort := int $service.ports.dubbo }}
+{{- /* 有独立管理端口的服务，Actuator 只在那个端口上；没有的就在主端口上。 */}}
+{{- $probePort := ternary "management" "main" (gt $managementPort 0) }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "fleet.labels" $context | nindent 4 }}
+spec:
+  replicas: {{ dig "replicas" $defaults.replicas $service | int }}
+  selector:
+    matchLabels:
+      {{- include "fleet.selectorLabels" $context | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "fleet.selectorLabels" $context | nindent 8 }}
+        app.kubernetes.io/part-of: fleet
+      {{- if $values.extraCa.pem }}
+      {{- /* 额外的 CA 只在启动时并进信任库，内容变了要换 Pod。信任包不用：它的指纹在环境变量里，变了自然会换。 */}}
+      annotations:
+        checksum/extra-ca: {{ sha256sum $values.extraCa.pem | quote }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: false
+      {{- /* 不把同命名空间的 Service 变成环境变量塞进来，免得和服务自己的键撞名。 */}}
+      enableServiceLinks: false
+      {{- /* Spring Boot 的优雅停机每个阶段最多 30 秒，这里要比它长；网关的 preStop 也算在里面。 */}}
+      terminationGracePeriodSeconds: 60
+      {{- with $values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- range . }}
+        - name: {{ . }}
+        {{- end }}
+      {{- end }}
+      {{- /* 与镜像的运行用户一致。写成数字，runAsNonRoot 才核对得了；也让 kubelet 把投射令牌的属主设成它、权限设成 0600。 */}}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: {{ $name }}
+          image: {{ include "fleet.image" $context | quote }}
+          imagePullPolicy: {{ $values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - name: main
+              containerPort: {{ int $service.ports.http }}
+            {{- if gt $managementPort 0 }}
+            - name: management
+              containerPort: {{ $managementPort }}
+            {{- end }}
+            {{- if gt $dubboPort 0 }}
+            - name: dubbo
+              containerPort: {{ $dubboPort }}
+            {{- end }}
+          {{- with $service.existingSecret }}
+          {{- /* 这个服务的运行期私有值，键名就是环境变量名。与下面 env 同名的键以 env 为准，盖不过去。 */}}
+          envFrom:
+            - secretRef:
+                name: {{ . }}
+          {{- end }}
+          {{- /* 可选项空着就不出现，不能渲染成空变量：空地址会让 Nacos 客户端回落到本机的 8848 端口，空命名空间会被当成 public。 */}}
+          env:
+            - name: APP_ENV
+              value: {{ $values.profile | quote }}
+            - name: GITHUB_NACOS_SERVER_ADDR
+              value: {{ $values.nacos.serverAddr | quote }}
+            - name: GITHUB_NACOS_NAMESPACE
+              value: {{ $values.nacos.namespace | default $values.environment | quote }}
+            {{- with $values.nacos.group }}
+            - name: GITHUB_NACOS_GROUP
+              value: {{ . | quote }}
+            {{- end }}
+            - name: GITHUB_NACOS_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $values.nacos.existingSecret }}
+                  key: username
+            - name: GITHUB_NACOS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $values.nacos.existingSecret }}
+                  key: password
+            - name: FLEET_SECURITY_IDENTITY_DIRECTORY
+              value: /identity
+            - name: FLEET_SECURITY_IDENTITY_BUNDLE_FILE
+              value: /trust/bundle.pem
+            - name: FLEET_SECURITY_IDENTITY_BUNDLE_SHA256
+              value: {{ $values.identity.trustBundleSha256 | quote }}
+            - name: FLEET_SECURITY_IDENTITY_OPENBAO_BOOTSTRAP
+              value: kubernetes
+            - name: FLEET_SECURITY_IDENTITY_OPENBAO_KUBERNETES_MOUNT
+              value: {{ $values.identity.openbao.mount | quote }}
+            - name: FLEET_SECURITY_IDENTITY_OPENBAO_KUBERNETES_TOKENFILE
+              value: /var/run/secrets/fleet/openbao/token
+            {{- with $values.identity.openbao.uri }}
+            - name: FLEET_SECURITY_IDENTITY_OPENBAO_URI
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with $values.identity.openbao.namespace }}
+            - name: FLEET_SECURITY_IDENTITY_OPENBAO_NAMESPACE
+              value: {{ . | quote }}
+            {{- end }}
+            - name: MANAGEMENT_ENDPOINT_HEALTH_PROBES_ENABLED
+              value: "true"
+            {{- with $service.image.tag }}
+            - name: SPRING_APPLICATION_VERSION
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if $values.extraCa.pem }}
+            - name: USE_SYSTEM_CA_CERTS
+              value: "1"
+            {{- end }}
+            - name: JAVA_TOOL_OPTIONS
+              value: {{ include "fleet.javaToolOptions" $context | quote }}
+            {{- if $defaults.otel.enabled }}
+            - name: JDK_JAVA_OPTIONS
+              value: {{ include "fleet.otelOptions" $context | quote }}
+            {{- with $defaults.otel.existingSecret }}
+            - name: OTEL_EXPORTER_OTLP_HEADERS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: OTEL_EXPORTER_OTLP_HEADERS
+            {{- end }}
+            {{- end }}
+          resources:
+            {{- mergeOverwrite (deepCopy $defaults.resources) (dig "resources" (dict) $service) | toYaml | nindent 12 }}
+          {{- if eq $name "gateway" }}
+          {{- /* 删 Pod 时，停机与从 Service 摘掉端点同时开始；先等 10 秒让新请求不再进来。其余服务的流量不经 Service，等也没用。 */}}
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 10
+          {{- end }}
+          startupProbe:
+            {{- include "fleet.probe" (dict "group" "liveness" "port" $probePort) | nindent 12 }}
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: {{ int $defaults.startupFailureThreshold }}
+          livenessProbe:
+            {{- include "fleet.probe" (dict "group" "liveness" "port" $probePort) | nindent 12 }}
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            {{- include "fleet.probe" (dict "group" "readiness" "port" $probePort) | nindent 12 }}
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: identity
+              mountPath: /identity
+            - name: trust-bundle
+              mountPath: /trust
+              readOnly: true
+            - name: openbao-token
+              mountPath: /var/run/secrets/fleet/openbao
+              readOnly: true
+            {{- if $values.extraCa.pem }}
+            - name: extra-ca
+              mountPath: /certificates
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ dig "tmpSizeLimit" $defaults.tmpSizeLimit $service }}
+        {{- /* 私钥与证书只在内存里，跟着 Pod 走；里面的两层私有目录由服务自己建。 */}}
+        - name: identity
+          emptyDir:
+            medium: Memory
+            sizeLimit: 4Mi
+        - name: trust-bundle
+          configMap:
+            name: fleet-trust-bundle
+        {{- /* 只用来向 OpenBao 证明身份的令牌，600 秒是 Kubernetes 允许的最短寿命，kubelet 自动轮换。 */}}
+        - name: openbao-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: {{ $values.identity.openbao.audience | quote }}
+                  expirationSeconds: 600
+                  path: token
+        {{- if $values.extraCa.pem }}
+        - name: extra-ca
+          configMap:
+            name: fleet-extra-ca
+        {{- end }}
+{{- end }}

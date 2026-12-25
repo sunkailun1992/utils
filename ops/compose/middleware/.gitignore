@@ -1,0 +1,7 @@
+# 部署时生成的私有文件与离线镜像，只留在那台机器上。
+.env
+env/
+images/
+compose.images.yaml
+*.log
+__pycache__/

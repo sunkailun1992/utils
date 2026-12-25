@@ -1,0 +1,5 @@
+# 部署方自己的参数与产物，含地址和口令，不进仓库。
+.env
+compose.override.yaml
+service-env/
+identity/

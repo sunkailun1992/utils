@@ -1,0 +1,27 @@
+{{- include "fleet.validate" . -}}
+{{- /* 两份都是公开的证书，不是秘密。信任包每次读出来，服务都先按 FLEET_SECURITY_IDENTITY_BUNDLE_SHA256 核对再用。 */ -}}
+{{- $labels := include "fleet.labels" (dict "root" $ "name" "fleet") -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fleet-trust-bundle
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- $labels | nindent 4 }}
+data:
+  bundle.pem: |
+    {{- .Values.identity.trustBundle | trim | nindent 4 }}
+{{- if .Values.extraCa.pem }}
+---
+{{- /* 键名必须以 crt 结尾：基础镜像的入口脚本只收 /certificates 下的 *crt，别的后缀会被悄悄跳过。 */}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fleet-extra-ca
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- $labels | nindent 4 }}
+data:
+  bootstrap-ca.crt: |
+    {{- .Values.extraCa.pem | trim | nindent 4 }}
+{{- end }}

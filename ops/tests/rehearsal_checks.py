@@ -1,0 +1,537 @@
+#!/usr/bin/env python3
+"""中间件从零演练的核对：只对真实起来的中间件跑，由 .github/workflows/middleware-rehearsal.yml 调用。
+
+文件名不以 test 开头，`python3 -m unittest discover -s ops/tests` 不会收它；这里的判断逻辑由 test_rehearsal_checks.py
+用假的 Docker 输出和本地 HTTP 服务验证。四个子命令都认 ops/scripts/fresh_environment.py 的工作目录：
+
+  snapshot  记下第一遍之后的样子：常驻容器、一次性任务、产出文件的摘要、Nacos 每份配置的修改时刻
+  compare   第二遍之后再记一次并比对，有变化就列出名字
+  verify    应用账号逐份读回两个分组；写 FLEET_SECURITY 必须被拒（带两个正向对照）；不带令牌读不到
+  collect   失败时收集状态与各容器日志的末尾，先遮掉全部私有值再落盘
+
+输出只有名字、状态与路径，不输出任何配置值。退出码：0 全部通过，1 有一项不过，2 命令行写错。
+遮值与收集这一段 kellen-workspace 的端到端冒烟也用（它把 utils 检出在旁边直接导入），规则只有这一份。
+"""
+import argparse
+import base64
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shlex
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+OPS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(OPS / "scripts"))
+from nacos_groups import DEFAULT_GROUP, FLEET_SECURITY, GROUPS
+from start_service import private_environment
+
+LOGIN = "/nacos/v3/auth/user/login"
+CLIENT_CONFIG = "/nacos/v3/client/cs/config"
+ADMIN_CONFIG = "/nacos/v3/admin/cs/config"
+# broker 登记成功、授权拒绝这类日志只进容器里的文件，不进标准输出。
+FILE_LOGS = {"rocketmq-broker": "/home/rocketmq/logs/rocketmqlogs/broker.log"}
+
+
+class CheckFailed(RuntimeError):
+    """有一项不过。说明里只有名字、状态与路径，不带任何值。"""
+
+
+class Layout:
+    """fresh_environment.py 的工作目录：参数文件、渲染结果、服务环境、数据根各在哪里。"""
+
+    def __init__(self, work, environment):
+        self.work = Path(work).resolve()
+        self.environment = environment
+        self.middleware = self.work / "middleware"
+        self.parameters = self.middleware / ".env"
+        self.environment_file = self.work / "env" / (environment + ".env")
+        self.rendered = self.work / "rendered" / environment
+        self.service_env = self.work / "service-env"
+        self.public = self.work / "data" / "public"
+        self.operator = self.work / "data" / "openbao" / "operator"
+
+
+def compose_parameters(text):
+    """中间件参数文件（Compose 的 .env）：键=值，值可带成对引号，未加引号时空白后的 # 是注释；不展开变量。"""
+    values = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        else:
+            value = re.split(r"\s#", value, maxsplit=1)[0].rstrip()
+        values[key.strip()] = value
+    return values
+
+
+def required(values, key):
+    if not values.get(key):
+        raise CheckFailed("参数文件里缺少 " + key)
+    return values[key]
+
+
+# ---------- Docker ----------
+
+class Docker:
+    """按参数文件里的 MW_DOCKER 调 Docker。"""
+
+    def __init__(self, command="docker"):
+        self.command = shlex.split(command)
+
+    def __call__(self, *arguments, merge=False):
+        result = subprocess.run([*self.command, *arguments], stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT if merge else subprocess.PIPE,
+                                text=True, encoding="utf-8", errors="replace")
+        if result.returncode:
+            # merge 用来取容器日志，内容可能有私有值，不进报错。
+            detail = "" if merge else "：" + (result.stderr.strip().splitlines() or [""])[-1]
+            raise CheckFailed(f"docker {arguments[0]} 失败（退出码 {result.returncode}）{detail}")
+        return result.stdout
+
+
+def container_state(inspected):
+    """只取判断与排查要用的几项；inspect 里的环境变量与启动命令含私有值，不取。"""
+    state = inspected["State"]
+    health = state.get("Health") or {}
+    return {
+        "service": inspected["Config"]["Labels"]["com.docker.compose.service"],
+        "id": inspected["Id"],
+        "resident": inspected["HostConfig"]["RestartPolicy"]["Name"] not in ("", "no"),
+        "status": state["Status"],
+        "health": health.get("Status", ""),
+        "healthOutput": (health.get("Log") or [{}])[-1].get("Output", ""),
+        "exitCode": state["ExitCode"],
+        "startedAt": state["StartedAt"],
+        "restarts": inspected.get("RestartCount", 0),
+        "oomKilled": state.get("OOMKilled", False),
+    }
+
+
+def container_states(docker, project):
+    listed = docker("ps", "--all", "--quiet", "--no-trunc",
+                    "--filter", "label=com.docker.compose.project=" + project,
+                    "--filter", "label=com.docker.compose.oneoff=False").split()
+    if not listed:
+        raise CheckFailed(f"没有找到 Compose 项目 {project} 的容器")
+    states = [container_state(item) for item in json.loads(docker("inspect", *listed))]
+    return sorted(states, key=lambda state: state["service"])
+
+
+def container_snapshot(states):
+    """常驻容器记 ID 与启动时刻，重建或重启都会变；一次性任务每次 up 都会再跑一遍，只看它是不是以 0 退出。"""
+    snapshot = {}
+    for state in states:
+        if state["resident"]:
+            snapshot[state["service"]] = {key: state[key] for key in ("id", "startedAt", "status")}
+        else:
+            snapshot[state["service"]] = {key: state[key] for key in ("exitCode", "status")}
+    return snapshot
+
+
+# ---------- Nacos ----------
+
+class Nacos:
+    """用到的几个 v3 接口。响应体不进报错：登录响应里有令牌，配置正文里有口令。"""
+
+    def __init__(self, server, namespace):
+        self.base = server if "://" in server else "http://" + server
+        self.namespace = namespace
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def call(self, method, path, parameters, token=None):
+        """返回 (HTTP 状态, 响应 JSON 对象)；响应不是 JSON 对象时给空对象。"""
+        encoded = urllib.parse.urlencode(parameters)
+        in_query = method in ("GET", "DELETE")
+        request = urllib.request.Request(self.base + path + ("?" + encoded if in_query else ""),
+                                         data=None if in_query else encoded.encode(), method=method)
+        if token:
+            request.add_header("Authorization", "Bearer " + token)
+        try:
+            with self.opener.open(request, timeout=15) as response:
+                status, body = response.status, response.read()
+        except urllib.error.HTTPError as error:
+            status, body = error.code, error.read()
+        except (OSError, http.client.HTTPException) as error:
+            raise CheckFailed(f"连不上 Nacos（{type(error).__name__}）") from None
+        try:
+            payload = json.loads(body)
+        except ValueError:
+            payload = None
+        return status, payload if isinstance(payload, dict) else {}
+
+    def _located(self, group, data_id, **more):
+        return {"namespaceId": self.namespace, "groupName": group, "dataId": data_id, **more}
+
+    def login(self, username, password):
+        status, payload = self.call("POST", LOGIN, {"username": username, "password": password})
+        token = payload.get("accessToken")
+        if status != 200 or not token:
+            raise CheckFailed(f"{username} 登录 Nacos 失败（HTTP {status}）")
+        return token
+
+    def read(self, group, data_id, token=None):
+        """走服务用的客户端接口读一份，返回 (HTTP 状态, 正文)；没读到时正文是 None。"""
+        status, payload = self.call("GET", CLIENT_CONFIG, self._located(group, data_id), token)
+        data = payload.get("data")
+        found = status == 200 and payload.get("code") == 0 and isinstance(data, dict)
+        return status, data.get("content") if found else None
+
+    def version(self, group, data_id, token):
+        """管理接口给出的内容摘要与修改时刻；没有这份配置返回 None。"""
+        status, payload = self.call("GET", ADMIN_CONFIG, self._located(group, data_id), token)
+        data = payload.get("data")
+        if status != 200 or payload.get("code") != 0 or not isinstance(data, dict):
+            return None
+        if not data.get("md5") or not data.get("modifyTime"):
+            raise CheckFailed("Nacos 管理接口没有给出 md5 与 modifyTime，比不出有没有重写过")
+        return {"md5": data["md5"], "modifyTime": str(data["modifyTime"])}
+
+    def publish(self, group, data_id, content, token):
+        """返回 (HTTP 状态, 是否写成)。"""
+        status, payload = self.call("POST", ADMIN_CONFIG,
+                                    self._located(group, data_id, content=content, type="yaml"), token)
+        return status, status == 200 and payload.get("code") == 0 and payload.get("data") is True
+
+    def delete(self, group, data_id, token):
+        self.call("DELETE", ADMIN_CONFIG, self._located(group, data_id), token)
+
+
+def connect(layout):
+    values = private_environment(layout.environment_file)
+    return Nacos(required(values, "GITHUB_NACOS_SERVER_ADDR"), layout.environment), values
+
+
+def login_as(nacos, values, prefix):
+    return nacos.login(required(values, prefix + "_USERNAME"), required(values, prefix + "_PASSWORD"))
+
+
+# ---------- snapshot / compare ----------
+
+def file_digests(layout):
+    """产出文件的摘要，键是相对工作目录的路径。缺一类就报错：少比一类，“无变更”就不算数。"""
+    digests = {}
+    for source in (layout.parameters, layout.environment_file, layout.rendered, layout.service_env, layout.public):
+        files = [source] if source.is_file() else sorted(path for path in source.rglob("*") if path.is_file())
+        if not files:
+            raise CheckFailed("没有找到这类产出：" + str(source.relative_to(layout.work)))
+        for path in files:
+            digests[str(path.relative_to(layout.work))] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return digests
+
+
+def nacos_versions(nacos, token, layout):
+    """每份已发布配置的摘要与修改时刻。第二遍只要重写过，哪怕内容一样，修改时刻也会变。"""
+    versions = {}
+    for group in GROUPS:
+        for path in sorted((layout.rendered / group).iterdir()):
+            version = nacos.version(group, path.name, token)
+            if version is None:
+                raise CheckFailed(f"Nacos 里没有 {group}/{path.name}")
+            versions[f"{group}/{path.name}"] = version
+    return versions
+
+
+def take_snapshot(layout, docker, project):
+    nacos, values = connect(layout)
+    return {"容器": container_snapshot(container_states(docker, project)),
+            "文件": file_digests(layout),
+            "Nacos": nacos_versions(nacos, login_as(nacos, values, "GITHUB_NACOS_ADMIN"), layout)}
+
+
+def changes(before, after):
+    """两次快照之间变了的条目，只写名字与变了的字段，不写值。"""
+    result = []
+    for section in sorted(set(before) | set(after)):
+        old, new = before.get(section, {}), after.get(section, {})
+        for name in sorted(set(old) | set(new)):
+            if name not in new:
+                result.append(f"{section} {name}：没有了")
+            elif name not in old:
+                result.append(f"{section} {name}：新出现")
+            elif old[name] != new[name]:
+                fields = (sorted(key for key in set(old[name]) | set(new[name]) if old[name].get(key) != new[name].get(key))
+                          if isinstance(old[name], dict) and isinstance(new[name], dict) else ["内容"])
+                result.append(f"{section} {name}：变了（{'、'.join(fields)}）")
+    return result
+
+
+# ---------- verify ----------
+
+def verify_readback(nacos, token, layout, templates=OPS / "nacos"):
+    """两个分组逐份读回：文件名集合等于仓库里的模板，正文与渲染结果逐字节一致。返回份数。"""
+    count = 0
+    for group in GROUPS:
+        expected = {path.name for path in (templates / group).iterdir()}
+        rendered = {path.name: path.read_bytes().decode("utf-8") for path in (layout.rendered / group).iterdir()}
+        if set(rendered) != expected:
+            raise CheckFailed(f"{group} 的渲染结果与仓库模板不是同一组：" + "、".join(sorted(set(rendered) ^ expected)))
+        wrong = [name for name in sorted(rendered) if nacos.read(group, name, token)[1] != rendered[name]]
+        if wrong:
+            raise CheckFailed(f"{group} 读回与渲染结果不一致：" + "、".join(wrong))
+        count += len(rendered)
+    return count
+
+
+def verify_anonymous_read_is_rejected(nacos, layout):
+    name = sorted(path.name for path in (layout.rendered / DEFAULT_GROUP).iterdir())[0]
+    status, content = nacos.read(DEFAULT_GROUP, name)
+    if content is not None or status not in (401, 403):
+        raise CheckFailed(f"不带令牌读配置应该被拒，实际 HTTP {status}")
+
+
+def verify_policy_group_is_read_only(nacos, app, admin):
+    """应用账号写 FLEET_SECURITY 必须被拒。
+
+    只看到 403 说明不了问题（接口、参数写错也可能是 403），所以带两个对照：同一个请求管理员写得进去；
+    应用账号用同一个接口写得进自己的 DEFAULT_GROUP。写进去的探针最后由管理员删掉并确认没有残留。"""
+    probe = f"fleet-rehearsal-{secrets.token_hex(6)}.yaml"
+    content = "# 演练写入的探针，随即删除。\n"
+    try:
+        status, written = nacos.publish(FLEET_SECURITY, probe, content, app)
+        if written:
+            raise CheckFailed("应用账号写进了 FLEET_SECURITY 分组")
+        if status != 403:
+            raise CheckFailed(f"应用账号写 FLEET_SECURITY 应回 403，实际 HTTP {status}")
+        if nacos.version(FLEET_SECURITY, probe, admin) is not None:
+            raise CheckFailed("应用账号写 FLEET_SECURITY 回了 403，内容却写进去了")
+        status, written = nacos.publish(FLEET_SECURITY, probe, content, admin)
+        if not written or nacos.version(FLEET_SECURITY, probe, admin) is None:
+            raise CheckFailed(f"同一个请求管理员也写不进或读不到 FLEET_SECURITY（HTTP {status}）：上面的 403 不能当证据")
+        status, written = nacos.publish(DEFAULT_GROUP, probe, content, app)
+        if not written:
+            raise CheckFailed(f"应用账号写不进自己的 DEFAULT_GROUP（HTTP {status}）：上面的 403 不能当证据，先核对授权条目")
+    finally:
+        for group in GROUPS:
+            nacos.delete(group, probe, admin)
+    left = [group for group in GROUPS if nacos.version(group, probe, admin) is not None]
+    if left:
+        raise CheckFailed("探针没删干净：" + "、".join(left))
+
+
+# ---------- 遮值与收集 ----------
+
+# 名字说明它是地址、端口、开关这类公开值才放行；不认识的键一律按私有值处理。
+PUBLIC_NAMES = {"MW_HOST_TYPE", "MW_PROJECT", "MW_DOCKER", "MW_DATA_ROOT", "MW_HOME_ENV", "MW_TZ"}
+PUBLIC_SUFFIXES = ("_HOST", "_PORT", "_ADDR", "_ADDRESS", "_URI", "_URL", "_ORIGINS", "_DOMAIN", "_REALM", "_NAMESPACE",
+                   "_GROUP", "_USERNAME", "_CLIENT_ID", "_DATABASE", "_MODEL", "_KNOWLEDGE_BASE", "_ENABLED", "_PROBES",
+                   "_PROFILES", "_MEMORY", "_IMAGE", "_SECONDS")
+SECRET_NAMES = re.compile(r"PASSWORD|SECRET|TOKEN|_KEY|GRANT|LICENSE")
+# 比这短的值不逐处替换：像 512m、true 这样的串到处都是，换掉日志就没法读了。私有值都是随机生成的长串。
+MINIMUM_LENGTH = 8
+# 不在参数文件里、运行中才产生的凭据按样子遮。私钥的标记拆开写，免得这份源码自己被密钥扫描报出来。
+GENERIC = (
+    (re.compile("-----BEGIN [A-Z ]*PRIVATE" + " KEY-----.*?-----END [A-Z ]*PRIVATE" + " KEY-----", re.S), "<已遮:私钥>"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]*"), "<已遮:JWT>"),
+    (re.compile(r"(?<![\w.])(?:hvs|hvb|hvr|s|b|r)\.[A-Za-z0-9_-]{20,}"), "<已遮:OpenBao 令牌>"),
+    (re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}", re.I), r"\1 <已遮>"),
+)
+
+
+def is_public(name, value):
+    """值里带 @ 的一律不算公开：可能是写了账号口令的地址。"""
+    return "@" not in value and (name in PUBLIC_NAMES or name.endswith(PUBLIC_SUFFIXES))
+
+
+def variants(value):
+    """同一个值在日志里可能的写法：原样、URL 编码、JSON 转义、Base64（去掉补位）。"""
+    raw = value.encode()
+    return {value, urllib.parse.quote(value, safe=""), urllib.parse.quote_plus(value),
+            json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1],
+            base64.b64encode(raw).decode().rstrip("="), base64.urlsafe_b64encode(raw).decode().rstrip("=")}
+
+
+class Redactor:
+    """把已知的私有值换成 <已遮:键名>，再按样子遮一遍运行中产生的凭据。"""
+
+    def __init__(self, values):
+        self.names = {}
+        for name, value in values.items():
+            if not value:
+                continue
+            if len(value) < MINIMUM_LENGTH:
+                if SECRET_NAMES.search(name):
+                    raise CheckFailed(f"{name} 的值太短，遮不干净，不收集日志")
+                continue
+            for variant in variants(value):
+                self.names.setdefault(variant, name)
+        # 长的在前：一个值是另一个值的开头时，先换长的，免得剩下半截。
+        ordered = sorted(self.names, key=len, reverse=True)
+        self.pattern = re.compile("|".join(re.escape(item) for item in ordered)) if ordered else None
+
+    def clean(self, text):
+        if self.pattern:
+            text = self.pattern.sub(lambda match: f"<已遮:{self.names[match.group(0)]}>", text)
+        for pattern, replacement in GENERIC:
+            text = pattern.sub(replacement, text)
+        return text
+
+
+def leaf_values(name, text):
+    """整个文件都当私有材料：JSON 取全部字符串，其余按空白切开。"""
+    def strings(node):
+        if isinstance(node, dict):
+            return [item for value in node.values() for item in strings(value)]
+        if isinstance(node, list):
+            return [item for value in node for item in strings(value)]
+        return [node] if isinstance(node, str) else []
+    try:
+        document = json.loads(text)
+    except ValueError:
+        document = None
+    found = strings(document) if isinstance(document, (dict, list)) else text.split()
+    return {f"{name}#{index}": value for index, value in enumerate(found) if len(value) >= MINIMUM_LENGTH}
+
+
+def read_private_tree(location, prefix=None):
+    """读属于 root 或容器用户的文件或目录，返回 {相对路径: 文本}。
+
+    不存在返回空；存在却读不了就报错，不当作“没有”。不是 root 时经免密 sudo 读，执行器上有。"""
+    if prefix is None:
+        prefix = [] if os.geteuid() == 0 else ["sudo", "-n"]
+    try:
+        listing = subprocess.run([*prefix, "sh", "-c", 'if [ -e "$1" ]; then find "$1" -type f -print0; fi', "sh",
+                                  str(location)], capture_output=True)
+        if listing.returncode:
+            raise CheckFailed(f"列不出 {location.name}")
+        contents = {}
+        for path in filter(None, listing.stdout.decode().split("\0")):
+            read = subprocess.run([*prefix, "cat", "--", path], capture_output=True)
+            if read.returncode:
+                raise CheckFailed(f"读不了 {location.name} 里的 {Path(path).name}")
+            contents[os.path.relpath(path, location.parent)] = read.stdout.decode("utf-8", errors="replace")
+        return contents
+    except FileNotFoundError:
+        raise CheckFailed(f"没有 sudo，读不了 {location.name}") from None
+
+
+def private_values(layout, extra=(), read_tree=read_private_tree):
+    """遮值用的清单：两份参数文件里的私有值、OpenBao 的初始化产出，再加 extra 里的文件或目录。
+
+    还没走到生成那一步的文件可以没有；有却读不了就报错，宁可不收日志也不放出没遮干净的内容。"""
+    values = {}
+    if layout.parameters.exists():
+        values.update(compose_parameters(layout.parameters.read_text(encoding="utf-8")))
+    if layout.environment_file.exists():
+        values.update(private_environment(layout.environment_file))
+    private = {name: value for name, value in values.items() if value and not is_public(name, value)}
+    for location in (layout.operator, *extra):
+        for name, text in read_tree(Path(location)).items():
+            private.update(leaf_values(name, text))
+    return private
+
+
+def write_collected(output, name, text):
+    path = output / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return name
+
+
+def collect_containers(output, redactor, docker, project, tail):
+    """一个 Compose 项目的容器状态与各容器日志的末尾，遮过再写；一个容器取不到日志不影响别的。返回写了哪些文件。"""
+    try:
+        states = container_states(docker, project)
+    except CheckFailed as error:
+        return [write_collected(output, "containers.txt", f"{error}\n")]
+    written = [write_collected(output, "containers.json",
+                               redactor.clean(json.dumps(states, ensure_ascii=False, indent=2)) + "\n")]
+    for state in states:
+        sources = {state["service"]: ("logs", "--timestamps", "--tail", str(tail), state["id"])}
+        if state["service"] in FILE_LOGS and state["status"] == "running":
+            path = FILE_LOGS[state["service"]]
+            sources[f"{state['service']}-{Path(path).stem}"] = ("exec", state["id"], "tail", "-n", str(tail), path)
+        for name, command in sources.items():
+            try:
+                log = docker(*command, merge=True)
+            except CheckFailed as error:
+                log = f"{error}\n"
+            written.append(write_collected(output, f"logs/{name}.log", redactor.clean(log)))
+    return written
+
+
+def collect(layout, output, docker, project, tail, extra=(), read_tree=read_private_tree):
+    """把中间件的状态与日志末尾写进 output；遮值清单读不全时只留一句说明。返回写了哪些文件。"""
+    try:
+        redactor = Redactor(private_values(layout, extra, read_tree))
+    except (CheckFailed, ValueError, OSError) as error:
+        return [write_collected(output, "not-collected.txt", f"没有收集日志：{error}\n")]
+    written = []
+    bootstrap = layout.middleware / "bootstrap.py"
+    if bootstrap.is_file():
+        status = subprocess.run([sys.executable, str(bootstrap), "status"], cwd=layout.middleware, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+        written.append(write_collected(output, "status.txt",
+                                       redactor.clean(status.stdout) + f"退出码 {status.returncode}\n"))
+    sync_log = layout.environment_file.parent / "last-nacos-sync.log"
+    if sync_log.is_file():
+        written.append(write_collected(output, "last-nacos-sync.log",
+                                       redactor.clean(sync_log.read_text(encoding="utf-8", errors="replace"))))
+    return written + collect_containers(output, redactor, docker, project, tail)
+
+
+# ---------- 命令行 ----------
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, note in (("snapshot", "记下第一遍之后的样子"), ("compare", "与第一遍的快照比对"),
+                       ("verify", "逐份读回并核对分组权限"), ("collect", "失败时收集遮过值的日志")):
+        command = commands.add_parser(name, help=note)
+        command.add_argument("--env", dest="environment", required=True, metavar="环境名")
+        command.add_argument("--work-dir", type=Path, required=True, help="fresh_environment.py 的 --work-dir")
+        if name == "snapshot":
+            command.add_argument("--output", type=Path, required=True, help="快照写到哪个文件")
+        if name == "compare":
+            command.add_argument("--before", type=Path, required=True, help="第一遍的快照文件")
+        if name == "collect":
+            command.add_argument("--output", type=Path, required=True, help="写到哪个目录")
+            command.add_argument("--tail", type=int, default=2000, help="每个容器取末尾多少行，缺省 2000")
+    args = parser.parse_args(argv)
+    layout = Layout(args.work_dir, args.environment)
+    try:
+        parameters = (compose_parameters(layout.parameters.read_text(encoding="utf-8"))
+                      if layout.parameters.is_file() else {})
+        docker = Docker(parameters.get("MW_DOCKER") or "docker")
+        project = parameters.get("MW_PROJECT") or "fleet-mw"
+        if args.command == "snapshot":
+            snapshot = take_snapshot(layout, docker, project)
+            args.output.write_text(json.dumps(snapshot, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+            print("已记下 " + "、".join(f"{len(items)} 个{section}条目" for section, items in snapshot.items()))
+        elif args.command == "compare":
+            before = json.loads(args.before.read_text(encoding="utf-8"))
+            different = changes(before, take_snapshot(layout, docker, project))
+            if different:
+                raise CheckFailed("第二遍有变更：\n  " + "\n  ".join(different))
+            print("第二遍没有重建或重启常驻容器，没有改动产出文件，没有重写任何一份配置")
+        elif args.command == "verify":
+            nacos, values = connect(layout)
+            app = login_as(nacos, values, "GITHUB_NACOS")
+            admin = login_as(nacos, values, "GITHUB_NACOS_ADMIN")
+            verify_anonymous_read_is_rejected(nacos, layout)
+            print("不带令牌读配置被拒")
+            verify_policy_group_is_read_only(nacos, app, admin)
+            print("应用账号写 FLEET_SECURITY 被拒；同一个请求管理员能写，应用账号也能写自己的 DEFAULT_GROUP")
+            print(f"应用账号逐份读回 {verify_readback(nacos, app, layout)} 份配置，与渲染结果逐字节一致")
+        else:
+            for name in collect(layout, args.output, docker, project, args.tail):
+                print("已收集 " + name)
+    except (CheckFailed, ValueError, OSError) as error:
+        print(f"没有通过：{error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

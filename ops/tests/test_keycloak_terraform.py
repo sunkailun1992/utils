@@ -48,7 +48,7 @@ def attr(block, name):
 class KeycloakTerraformTests(unittest.TestCase):
     def test_all_clients_and_scopes_declared(self):
         ids = {attr(b, 'client_id').strip('"') for b in blocks('keycloak_openid_client').values()
-               if 'keycloak_realm.github_dev.id' in b}
+               if 'keycloak_realm.this.id' in b}
         self.assertEqual(ids, {'github-gateway', 'github-ai', 'github-rag', 'github-prometheus', 'github-user-admin',
                                'github-ai-agent', 'github-rag-engine', 'github-mcp', 'github-openbao'})
         names = {attr(b, 'name').strip('"') for b in blocks('keycloak_openid_client_scope').values()}
@@ -82,8 +82,8 @@ class KeycloakTerraformTests(unittest.TestCase):
                          r'(?m)^\s*openbao\s*=\s*keycloak_openid_client\.openbao\.client_secret$')
 
     def test_realm_settings(self):
-        realm = blocks('keycloak_realm')['github_dev']
-        self.assertEqual(attr(realm, 'realm'), '"github-dev"')
+        realm = blocks('keycloak_realm')['this']
+        self.assertEqual(attr(realm, 'realm'), 'var.realm')
         self.assertEqual(attr(realm, 'access_token_lifespan'), '"5m"')
         self.assertEqual(attr(realm, 'sso_session_idle_timeout'), '"30m"')
         self.assertEqual(attr(realm, 'sso_session_max_lifespan'), '"10h"')
@@ -92,15 +92,16 @@ class KeycloakTerraformTests(unittest.TestCase):
         # 管理员在 user 服务改用户名要同步到 Keycloak；用户自己能否改由用户档案的 edit 权限决定（只许管理员）。
         self.assertEqual(attr(realm, 'edit_username_allowed'), 'true')
 
-    def test_gateway_is_confidential_auth_code_with_pkce_and_both_callbacks(self):
+    def test_gateway_is_confidential_auth_code_with_pkce_and_its_callbacks_are_parameters(self):
         gateway = blocks('keycloak_openid_client')['gateway']
         self.assertEqual(attr(gateway, 'access_type'), '"CONFIDENTIAL"')
         self.assertEqual(attr(gateway, 'standard_flow_enabled'), 'true')
         self.assertEqual(attr(gateway, 'direct_access_grants_enabled'), 'false')
         self.assertEqual(attr(gateway, 'implicit_flow_enabled'), 'false')
         self.assertEqual(attr(gateway, 'pkce_code_challenge_method'), '"S256"')
-        self.assertIn('http://localhost:7100/login/oauth2/code/keycloak', gateway)
-        self.assertIn('http://localhost:8000/login/oauth2/code/keycloak', gateway)
+        # 每个环境的登录入口不同；apply_env.py 怎么拼见 test_terraform_apply_env.py
+        self.assertEqual(attr(gateway, 'valid_redirect_uris'), 'var.gateway_redirect_uris')
+        self.assertEqual(attr(gateway, 'valid_post_logout_redirect_uris'), 'var.gateway_post_logout_redirect_uris')
 
     def test_machine_clients_only_use_client_credentials(self):
         clients = blocks('keycloak_openid_client')
@@ -127,13 +128,13 @@ class KeycloakTerraformTests(unittest.TestCase):
         self.assertEqual(attr(clients['terraform_admin'], 'service_accounts_enabled'), 'true')
         realm_role = blocks('keycloak_openid_client_service_account_realm_role')['terraform_admin']
         self.assertIn('master_admin', attr(realm_role, 'role'))
-        user = blocks('keycloak_user')['kellen_admin']
+        user = blocks('keycloak_user')['admin']
         self.assertEqual(attr(user, 'value'), 'var.admin_user_password')
 
     def test_terraform_admin_has_admin_api_scope(self):
         # Keycloak 26.8 的管理接口只认带 kc-admin-api 作用域的令牌（引导客户端缺省带，新建的管理客户端要显式给）。
         assignment = blocks('keycloak_client_scope_assignments')['terraform_admin']
-        self.assertIn('keycloak_openid_client.terraform_admin.id', assignment)
+        self.assertIn('keycloak_openid_client.terraform_admin[0].id', assignment)
         self.assertIn('"kc-admin-api"', attr(assignment, 'default_scopes'))
 
     def test_user_admin_has_admin_api_scope(self):
@@ -142,7 +143,7 @@ class KeycloakTerraformTests(unittest.TestCase):
         self.assertIn('"kc-admin-api"', attr(assignment, 'default_scopes'))
 
     def test_gateway_refresh_tokens_are_not_rotated(self):
-        self.assertEqual(attr(blocks('keycloak_realm')['github_dev'], 'revoke_refresh_token'), 'false')
+        self.assertEqual(attr(blocks('keycloak_realm')['this'], 'revoke_refresh_token'), 'false')
 
     def test_ai_can_exchange_tokens_for_ai_agent_audience(self):
         ai = blocks('keycloak_openid_client')['ai']
@@ -153,8 +154,8 @@ class KeycloakTerraformTests(unittest.TestCase):
 
     def test_user_profile_declares_admin_only_user_id(self):
         # Keycloak 24 起启用声明式用户档案，未声明的属性会被丢弃：user_id 必须声明，且只许管理员查看与修改，用户不能自改冒充他人。
-        profile = blocks('keycloak_realm_user_profile')['github_dev']
-        self.assertIn('keycloak_realm.github_dev.id', profile)
+        profile = blocks('keycloak_realm_user_profile')['this']
+        self.assertIn('keycloak_realm.this.id', profile)
         self.assertNotIn('unmanaged_attribute_policy', profile)
         user_id = [b for b in sub_blocks(profile, 'attribute') if attr(b, 'name') == '"user_id"']
         self.assertEqual(len(user_id), 1)
@@ -164,7 +165,7 @@ class KeycloakTerraformTests(unittest.TestCase):
 
     def test_user_profile_keeps_keycloak_default_attributes_and_requires_none(self):
         # user 服务不收集邮箱与姓，昵称可空：资料都选填，首次登录只要求改临时口令，不会被要求补填资料（VERIFY_PROFILE）。
-        profile = blocks('keycloak_realm_user_profile')['github_dev']
+        profile = blocks('keycloak_realm_user_profile')['this']
         names = [attr(b, 'name').strip('"') for b in sub_blocks(profile, 'attribute')]
         self.assertEqual(names, ['username', 'email', 'firstName', 'lastName', 'user_id'])
         for block in sub_blocks(profile, 'attribute'):
@@ -173,7 +174,7 @@ class KeycloakTerraformTests(unittest.TestCase):
 
     def test_user_center_owned_attributes_are_admin_edit_only(self):
         # 用户名与昵称（firstName）以 user 服务为准、由它经 Admin API 写入：用户能看不能改，避免账户页里改了与用户中心不一致。
-        profile = blocks('keycloak_realm_user_profile')['github_dev']
+        profile = blocks('keycloak_realm_user_profile')['this']
         owned = {attr(b, 'name').strip('"'): sub_blocks(b, 'permissions')[0] for b in sub_blocks(profile, 'attribute')
                  if attr(b, 'name').strip('"') in ('username', 'firstName')}
         self.assertEqual(sorted(owned), ['firstName', 'username'])

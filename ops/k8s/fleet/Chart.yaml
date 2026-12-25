@@ -1,0 +1,8 @@
+apiVersion: v2
+name: fleet
+description: 九个后端服务的部署清单；Nacos、OpenBao、Keycloak 等中间件不在里面
+type: application
+# 只随 chart 自己的改动升。各服务各有各的版本，由镜像摘要或标签决定，所以不写 appVersion。
+version: 0.1.0
+# 用到 1.34 转正的 preStop sleep。末尾的 -0 让带预发布后缀的发行版版本号（例如 v1.34.1-<发行版>）也能匹配。
+kubeVersion: ">=1.34.0-0"

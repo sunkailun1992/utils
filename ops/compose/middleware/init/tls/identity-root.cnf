@@ -1,0 +1,14 @@
+# 主环境的身份根：只给中间 CA 签名，扩展同 ops/openbao/ca/root.cnf。记号由 init.sh 替换。
+[ req ]
+distinguished_name = dn
+prompt             = no
+x509_extensions    = v3_root
+
+[ dn ]
+CN = __ENV__ Root CA
+
+[ v3_root ]
+basicConstraints       = critical, CA:TRUE
+keyUsage               = critical, keyCertSign, cRLSign
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid:always

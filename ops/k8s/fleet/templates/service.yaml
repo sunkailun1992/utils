@@ -1,0 +1,26 @@
+{{- include "fleet.validate" . -}}
+{{- /*
+只有网关有 Service：其余服务按 Nacos 里登记的 Pod 地址互相直连，不经 Kubernetes 的服务发现。
+入口路由（Ingress 或 Gateway API）由部署的人按集群选，指向这个 Service。
+*/ -}}
+{{- with .Values.services.gateway -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "fleet.labels" (dict "root" $ "name" "gateway") | nindent 4 }}
+  {{- with .service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .service.type }}
+  selector:
+    {{- include "fleet.selectorLabels" (dict "root" $ "name" "gateway") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ int .service.port }}
+      targetPort: main
+{{- end }}

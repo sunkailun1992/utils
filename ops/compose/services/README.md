@@ -1,0 +1,162 @@
+# 在服务器上用 Compose 跑 9 个服务
+
+在一台 Linux 服务器上把 gateway、user、message、report、mcp、ai、ai-agent、ai-memory、rag 各跑一个副本。服务的引导配置随 [镜像](../../image/README.md) 带着连 Nacos 的缺省值（见 [环境配置入口规范](../../../docs/ai-coding/ENVIRONMENT_CONFIG_SPEC.md)），这里不靠它：连哪个环境、用哪个账号都显式给，漏给了容器就不启动应用，免得悄悄连到缺省的那个环境。中间件由 [`../middleware`](../middleware/README.md) 负责，可以在同一台机器，也可以在别的机器；集群里部署用 [`ops/k8s/fleet`](../../k8s/fleet/README.md) 的 chart。
+
+服务器上只需要 Docker Engine、`docker compose`（v2 或更新的大版本）和三样东西：这个目录里的 `compose.yaml`、服务的环境变量文件、服务身份目录。后两样用下面的命令在有仓库检出的机器上生成，不在同一台就拷过去。
+
+## 开始之前
+
+- 中间件已经起来，这个环境已经置备好：库、消息队列的主题与账号、Nacos 的命名空间与账号、Keycloak、OpenBao，两个分组的 Nacos 配置都已发布。全新的机器用 `ops/scripts/fresh_environment.py` 一次做完。
+- 环境参数文件里的地址从容器里连得上，不能是 `localhost`：容器里那是它自己。
+- 发布策略文件时，这个环境的 `GITHUB_FLEET_HTTP_ANONYMOUS_PROBES` 是 `true`。没开的话，健康检查一直得到 403，第一个服务就等不到健康。它只放行存活与就绪两个探针路径，别的路径照样要客户端证书。
+- 服务器的时钟是准的。证书与令牌都按时间校验，差得多了服务起不来。
+
+## 第一次部署
+
+下面用 `/srv/fleet` 当存放目录，换成别的绝对路径也行。先建好并归部署的人所有：`sudo install -d -o "$(id -un)" /srv/fleet`。前两步在 utils 仓库根目录执行。
+
+1. 裁出每个服务的环境变量文件，得到 `common.env` 与 9 个 `<服务>.env`，里面有口令。用 `fresh_environment.py` 置备的环境不用做这一步：产物已经在 `<工作目录>/service-env/compose`，第 4 步的 `FLEET_SERVICE_ENV_DIR` 指到那里；中间件数据根就是 `<工作目录>/data`。
+
+   ```bash
+   python3 ops/scripts/provision_env.py service-env --env "<环境名>" --env-file "<环境参数文件>" \
+     --format compose --profile test --bootstrap approle \
+     --trust-bundle "<中间件数据根>/public/trust-bundle.pem" --out /srv/fleet/service-env
+   ```
+
+   `--profile` 就是服务的 `APP_ENV`，只能是 `test` 或 `prod`。
+
+2. 登记服务身份。容器里的用户是 10001，写成别的属主服务读不到，所以要用 root 跑：
+
+   ```bash
+   sudo python3 ops/openbao/enroll_service.py --trust-domain "<环境名>" \
+     --service gateway user message report mcp ai ai-agent ai-memory rag \
+     --identity-root /srv/fleet/identity --owner 10001:10001 \
+     --addr "https://<OpenBao 主机>:<端口>" \
+     --ca-file "<中间件数据根>/public/trust-bundle.pem" --token-file "<管理员令牌文件>"
+   ```
+
+   要把这个目录拷到别的机器时，用 root 的 `rsync -a` 或 `tar -p`：服务会核对权限，目录必须是 0700、凭据必须是 0600。
+
+3. 放好 JVM 要额外信任的 CA，一般就是 Keycloak 服务器证书的签发者，中间件把它导出在 `<中间件数据根>/public/bootstrap-ca.pem`。权限设成 0644，10001 要读得到。Keycloak 用的是公共 CA 时也要给一个文件，放那家 CA 的根证书即可；空文件会让容器起不来。
+
+4. 在 `compose.yaml` 旁边写 `.env`（值里没有口令，也不进仓库）：
+
+   ```dotenv
+   FLEET_IMAGE_REGISTRY=<仓库前缀>
+   FLEET_IMAGE_TAG=<标签>
+   FLEET_SERVICE_ENV_DIR=/srv/fleet/service-env
+   FLEET_IDENTITY_ROOT=/srv/fleet/identity
+   FLEET_EXTRA_CA_FILE=/srv/fleet/bootstrap-ca.pem
+   ```
+
+5. 启动：
+
+   ```bash
+   docker compose config --quiet
+   docker compose up --detach --wait --wait-timeout 600
+   docker compose ps
+   ```
+
+   第一条只核对参数给齐了没有。第二条按依赖顺序起，前一批健康了才起下一批，网关也健康了才返回；某个服务一直不健康，或者反复重启满 10 分钟，命令会报错停下，看它的日志，改好后重跑同一条。不给 `--wait-timeout` 的话，遇上反复重启的服务会一直等下去。
+
+shell 里的同名变量优先于 `.env`。
+
+## 选镜像
+
+`FLEET_IMAGE_REGISTRY` 与 `FLEET_IMAGE_TAG` 是 9 个服务共用的前缀与标签，适合同一次构建出来的一套镜像。GHCR 上的 9 个镜像各有各的版本，没有公共的标签，按摘要逐个指定，写进 `.env`：
+
+```dotenv
+FLEET_USER_IMAGE=ghcr.io/<属主>/user@sha256:<摘要>
+FLEET_AI_AGENT_IMAGE=ghcr.io/<属主>/ai-agent@sha256:<摘要>
+```
+
+变量名是服务名转大写、连字符换成下划线。给了的服务用它，没给的仍按前缀加标签；9 个都给了，那两项就可以不写。摘要从哪里查、部署前怎么核对来源证明见 [服务镜像](../../image/README.md)。仓库是私有的时先 `docker login`。
+
+服务器连不到镜像仓库时，在能联网的机器上按摘要拉下来（架构与服务器不同要加 `--platform`），`docker tag` 成同一个前缀与标签，`docker save` 成文件带过去 `docker load`，`.env` 里写这个前缀与标签。这时不要按摘要引用：有的镜像存储在导入后不保留仓库摘要。
+
+## 对外提供服务
+
+网关的 7100 是明文 HTTP，登录令牌也从这里过，而登录 Cookie 只在 https 下生效（浏览器在服务器本机上用 `localhost` 打开时除外）。要给别的机器用，前面放一层终止 TLS 的反向代理：
+
+1. 代理把 `Forwarded` 与 `X-Forwarded-For`、`X-Forwarded-Proto`、`X-Forwarded-Host`、`X-Forwarded-Port` 都换成自己的值，不能在客户端带来的值后面追加：网关取的是第一个地址，客户端能自己写。上传接口单个文件最大 1 GiB、最长等 590 秒，代理的上限要放得下。
+2. 让网关采信代理写的头，缺省是不采信的。不开的话，登录回调会拼成 http 的内部地址，没登录的请求也全都算在代理一个来源上限流。写进 `compose.yaml` 旁边的 `compose.override.yaml`：
+
+   ```yaml
+   services:
+     gateway:
+       environment:
+         SERVER_FORWARDHEADERSSTRATEGY: native
+   ```
+
+3. `.env` 里用 `FLEET_GATEWAY_PUBLISH` 只绑到代理够得着的地址，例如 `127.0.0.1:7100`。Docker 发布的端口不受 ufw 规则管，绑到全部网卡就等于绕过代理对外开放。
+4. 环境参数文件里的 `GITHUB_GATEWAY_PUBLIC_URL` 与 `GITHUB_ADMIN_WEB_ORIGINS` 写成对外的 https 地址，重跑 `ops/keycloak/apply_env.py` 登记登录回调，再渲染、发布 Nacos 配置，最后 `docker compose restart`。用 `fresh_environment.py` 置备的环境，重跑同一条命令就包含了前三件事。
+
+`GITHUB_GATEWAY_PUBLIC_URL` 服务自己也要用（ai 调 ai-agent 走的就是它），所以从容器里也要连得上、证书要被信任：域名解析不到内网入口时用 `FLEET_EXTRA_HOST=<域名>:<地址>`，代理在本机时地址写 `host-gateway`；证书由私有 CA 签发时，把那张 CA 也加进 `FLEET_EXTRA_CA_FILE`。
+
+## 日常操作
+
+| 要做的事 | 命令 |
+|---|---|
+| 看状态 | `docker compose ps` |
+| 看日志 | `docker compose logs --follow --tail 200 <服务>` |
+| 看健康检查为什么不过 | `docker inspect --format '{{json .State.Health}}' "$(docker compose ps --quiet <服务>)"` |
+| 升级一个服务 | 改 `.env` 里它的镜像，再 `docker compose up --detach --wait --wait-timeout 600 <服务>` |
+| 回滚 | 把镜像改回原来的摘要，同上。表结构由服务启动时的 Flyway 迁移，不会跟着退回去 |
+| 某个服务起不来，先让网关能用 | `docker compose up --detach --no-deps gateway` |
+| 停掉 | `docker compose down`。身份目录与参数文件都在宿主机上，不受影响 |
+
+每个服务只有一个副本，升级时它会中断到新容器就绪为止。ai 要用 ai-agent 的新接口时，先升 ai-agent，再升 ai。
+
+### 换私有值之后要重启谁
+
+| 换了什么 | 之后怎么做 |
+|---|---|
+| 服务进程环境里的值：Nacos 应用账号、Keycloak 客户端密钥、模型密钥等 | 重跑第 1 步，再重跑第 5 步的 `up`。Compose 只重建变量有变化的容器：`common.env` 变了是 9 个，`<服务>.env` 变了是那一个 |
+| Nacos 配置里的值：数据库、Redis、RocketMQ 的口令与各组件地址 | 重新渲染并发布，再 `docker compose restart`。连接在启动时建立，用到它的服务都要重启 |
+| 服务身份的凭据 | 重跑第 2 步，不用重启。服务平时拿手里的证书续期，只有证书没了或过期才用到凭据 |
+| 额外信任的 CA | 换掉那个文件，再 `docker compose restart`。入口脚本每次启动都重新并入 |
+
+## 参数
+
+| 变量 | 缺省 | 说明 |
+|---|---|---|
+| `FLEET_IMAGE_REGISTRY` | 必填 | 9 个镜像共同的前缀：仓库地址加路径，全小写，不带协议，不以斜杠结尾 |
+| `FLEET_IMAGE_TAG` | 必填 | 9 个镜像共同的标签 |
+| `FLEET_SERVICE_ENV_DIR` | 必填 | 第 1 步的产物目录，绝对路径 |
+| `FLEET_IDENTITY_ROOT` | 必填 | 第 2 步的身份根目录，绝对路径，挂到容器的 `/identity` |
+| `FLEET_EXTRA_CA_FILE` | 必填 | JVM 要额外信任的 CA 证书，PEM，可以有几张，每张都要有 CN；绝对路径 |
+| `FLEET_<服务>_IMAGE` | 无 | 某个服务的完整镜像引用，见上文 |
+| `FLEET_GATEWAY_PUBLISH` | `7100` | 网关在宿主机上的发布口，可以写成“绑定地址:端口” |
+| `FLEET_SERVICE_MEMORY` | `1g` | 每个容器的内存上限，堆占一半。上限不是预留，9 个都按它算 |
+| `FLEET_TMP_SIZE` | `256m` | `/tmp` 内存盘的大小，用掉的部分算在内存上限里 |
+| `FLEET_RAG_MEMORY`、`FLEET_RAG_TMP_SIZE` | `1g`、`256m` | rag 单独的两项。它收上传文件，临时副本写在 `/tmp`，单个文件最大 1 GiB，要收大文件时两个一起调大 |
+| `FLEET_EXTRA_HOST` | 无 | 把一个域名指到指定地址，写成“域名:地址”。容器里解析不了 Keycloak 等组件的域名，或要让它指到内网入口时用 |
+| `FLEET_TZ` | `Asia/Singapore` | 时区 |
+
+别的改动写进旁边的 `compose.override.yaml`，Compose 会自动叠加上去：多指几个域名、换 JVM 参数、给某个服务打开 OTel agent（变量见 [服务镜像](../../image/README.md)）。
+
+ai 的存储控制台（`AI_STORAGE_KEK_B64`、`AI_STORAGE_KEK_ID`、`AI_STORAGE_ALLOWED_ORIGINS`）与模型控制面（`AI_MODELCONTROLPLANE_APIBASEURL`、`AI_MODELCONTROLPLANE_APIKEY`、`AI_MODELCONTROLPLANE_CONSOLEBASEURL`）的变量不在第 1 步的产物里，用不到就不用管。要用时写进另一份 0600 的文件，值用单引号括起来，再在 `compose.override.yaml` 里加上它；叠加文件里的 `env_file` 是追加，原来那两份照样读：
+
+```yaml
+services:
+  ai:
+    env_file:
+      - /srv/fleet/ai-extra.env
+```
+
+## 起不来时先看这几处
+
+- 日志里反复出现 `APP_ENV 必须是 test 或 prod` 或某个变量“没有给”：环境变量文件不是第 1 步生成的，或者拷漏了。
+- `不存在（本服务还没登记？）`、`的权限是 …，应为 …`：身份目录没登记到这个服务，或者拷贝时丢了属主与权限。
+- 健康检查一直是 403：匿名探针开关没开，见“开始之前”。
+- 中间件在同一台机器上却连不上：宿主机的防火墙拦了从 Docker 网桥过来的连接，放行中间件的端口。
+- 登录后跳回 http 的内部地址，或者一登录就又变成没登录：见“对外提供服务”。
+
+## 已知边界
+
+- 9 个服务要在同一台机器上。服务之间按登记的容器地址直连，这个地址出了本机就不通。要拆到几台机器，得让每个服务登记宿主机的地址（`DUBBO_IP_TO_REGISTRY` 与 `SPRING_CLOUD_NACOS_DISCOVERY_IP`）并发布端口，这种部署没有验证过。
+- 9 个容器用同一个用户、挂同一个身份目录，其中一个被攻破就能读到其余 8 个的凭据。集群里没有这个问题，每个 Pod 只拿得到自己的身份。
+- 经反向代理从外网登录这条路没有在 CI 里走过，CI 只在本机冒烟。
+- 宿主机重启后，容器各自拉起，不按依赖顺序；服务会自己重连，全部就绪比第一次启动慢一些。
+- 进程起不来或参数没给齐时，Docker 会一直重试，间隔逐渐拉长。
+- 容器日志由 Docker 保管，缺省不轮转。在服务器的 `/etc/docker/daemon.json` 里给日志驱动设 `max-size` 与 `max-file`。

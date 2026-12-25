@@ -274,8 +274,11 @@ class OpenBaoTerraformTests(unittest.TestCase):
 
     def test_bootstrap_resources_are_imported_not_recreated(self):
         source = tf_source()
-        self.assertRegex(source, r'import\s*\{\s*to\s*=\s*vault_mount\.pki\s*id\s*=\s*"pki"\s*\}')
-        self.assertRegex(source, r'import\s*\{\s*to\s*=\s*vault_pki_secret_backend_role\.openbao\s*id\s*=\s*"pki/roles/openbao"\s*\}')
+        # 缺省接管；两样都要由 Terraform 新建时关掉 adopt_bootstrap_pki
+        for address, remote in (('vault_mount.pki', 'pki'), ('vault_pki_secret_backend_role.openbao', 'pki/roles/openbao')):
+            block = (f'import {{\n  for_each = var.adopt_bootstrap_pki ? toset(["{remote}"]) : toset([])\n'
+                     f'  to       = {address}\n  id       = each.value\n}}')
+            self.assertIn(block, source)
         # 早先按通用接口管的同一个角色：只从状态里移走，不删 OpenBao 里的角色
         self.assertRegex(source, r'removed\s*\{\s*from\s*=\s*vault_generic_endpoint\.openbao_role\s*lifecycle\s*\{\s*destroy\s*=\s*false\s*\}\s*\}')
 
@@ -339,8 +342,8 @@ class OpenBaoTerraformTests(unittest.TestCase):
         role = tf_block('vault_jwt_auth_backend_role', 'admin')
         self.assertEqual(attr(role, 'groups_claim'), '"groups"')
         self.assertEqual(attr(role, 'bound_audiences'), '["github-openbao"]')
-        # 网页界面在 18210（mkcert 证书）；18200 带 SPIFFE 身份的证书 Chrome 不认
-        self.assertIn('"https://${var.nas_host}:18210/ui/vault/auth/oidc/oidc/callback"', role)
+        # 网页界面的地址单独给：开发环境是 18210（mkcert 证书），18200 带 SPIFFE 身份的证书 Chrome 不认
+        self.assertIn('"${var.admin_ui_url}/ui/vault/auth/oidc/oidc/callback"', role)
         self.assertIn('"http://localhost:8250/oidc/callback"', role)
         self.assertNotIn(':18200/ui/', role)
         group = tf_block('vault_identity_group', 'admins')

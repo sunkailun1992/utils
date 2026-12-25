@@ -1,0 +1,518 @@
+# 一台主机上的核心中间件，NAS 与 Linux 共用这一份，差别只在 .env。
+# 用法：python3 bootstrap.py init … 生成 .env，再 python3 bootstrap.py up；步骤、出处与边界见 README.md。
+# 私有值、主机地址、端口、环境名都不写在这里，从 .env 的 MW_* 键来；镜像摘要由 lock_images.py 写。
+name: ${MW_PROJECT:-fleet-mw}
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 20m
+    max-file: "5"
+
+# RocketMQ 管理员的账号名：broker 配置、初始化、apply.sh 与控制台共用，只在这里写一次。
+x-rocketmq-admin: &rocketmq-admin fleet-admin
+
+services:
+  # 一次性任务：核对参数，建数据目录并改属主，渲染 Redis 与 RocketMQ 的配置。其余服务都等它成功。
+  prepare:
+    image: postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+    restart: "no"
+    user: "0:0"
+    entrypoint: ["sh", "/fleet-init/prepare/prepare.sh"]
+    environment:
+      TZ: ${MW_TZ:-Asia/Singapore}
+      MW_ADVERTISE_HOST: ${MW_ADVERTISE_HOST:?先运行 bootstrap.py init}
+      MW_ROCKETMQ_BROKER_PORT: ${MW_ROCKETMQ_BROKER_PORT:-10911}
+      ROCKETMQ_ADMIN_USERNAME: *rocketmq-admin
+      # 只有 Redis 与 RocketMQ 的口令会写进配置，其余在这里只核对字符与长度，免得服务起来之后才发现口令用不了。
+      MW_POSTGRES_SUPERUSER_PASSWORD: ${MW_POSTGRES_SUPERUSER_PASSWORD:?先运行 bootstrap.py init}
+      MW_REDIS_PASSWORD: ${MW_REDIS_PASSWORD:?先运行 bootstrap.py init}
+      MW_NACOS_AUTH_TOKEN: ${MW_NACOS_AUTH_TOKEN:?先运行 bootstrap.py init}
+      MW_NACOS_IDENTITY_KEY: ${MW_NACOS_IDENTITY_KEY:?先运行 bootstrap.py init}
+      MW_NACOS_IDENTITY_VALUE: ${MW_NACOS_IDENTITY_VALUE:?先运行 bootstrap.py init}
+      MW_NACOS_ADMIN_PASSWORD: ${MW_NACOS_ADMIN_PASSWORD:?先运行 bootstrap.py init}
+      MW_ROCKETMQ_ADMIN_PASSWORD: ${MW_ROCKETMQ_ADMIN_PASSWORD:?先运行 bootstrap.py init}
+      MW_KEYCLOAK_DB_PASSWORD: ${MW_KEYCLOAK_DB_PASSWORD:?先运行 bootstrap.py init}
+      MW_OPENBAO_DB_PASSWORD: ${MW_OPENBAO_DB_PASSWORD:?先运行 bootstrap.py init}
+    volumes:
+      - ${MW_DATA_ROOT:?先运行 bootstrap.py init}:/fleet-data
+      - ./init/prepare:/fleet-init/prepare:ro
+      - ./init/redis:/fleet-init/redis:ro
+      - ./init/rocketmq:/fleet-init/rocketmq:ro
+      # postgres 镜像声明了数据卷；占住这个挂载点，免得每次重建容器都留下一个匿名卷。
+      - type: tmpfs
+        target: /var/lib/postgresql
+    logging: *logging
+
+  postgres:
+    image: postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+    restart: unless-stopped
+    mem_limit: ${MW_POSTGRES_MEMORY:-1536m}
+    # 并行查询用 /dev/shm，容器缺省只有 64 MB。
+    shm_size: 256m
+    stop_grace_period: 60s
+    command: ["postgres", "-c", "max_connections=${MW_POSTGRES_MAX_CONNECTIONS:-200}"]
+    environment:
+      TZ: ${MW_TZ:-Asia/Singapore}
+      POSTGRES_USER: postgres
+      POSTGRES_DB: postgres
+      # 口令与下面的初始化参数只在数据目录为空、第一次初始化时生效。
+      POSTGRES_PASSWORD: ${MW_POSTGRES_SUPERUSER_PASSWORD:?先运行 bootstrap.py init}
+      # 经网络来的连接一律要口令；容器里的本机套接字不要，bootstrap.py provision 靠它执行建库 SQL。
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    ports:
+      - "${MW_BIND_ADDRESS:-0.0.0.0}:${MW_POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - ${MW_DATA_ROOT:?先运行 bootstrap.py init}/postgres/data:/var/lib/postgresql
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
+    healthcheck:
+      # 首次初始化时的临时实例只开本机套接字；走 TCP 才不会在建库脚本还没跑完时就判成健康。
+      test: ["CMD", "pg_isready", "-q", "-h", "127.0.0.1", "-U", "postgres", "-d", "postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 120s
+    logging: *logging
+
+  # 一次性任务：Keycloak 与 OpenBao 自己的角色和库。业务库按环境建，在 bootstrap.py provision 里。
+  postgres-init:
+    image: postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+    restart: "no"
+    entrypoint: ["sh", "/fleet-init/postgres/init.sh"]
+    environment:
+      TZ: ${MW_TZ:-Asia/Singapore}
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGUSER: postgres
+      PGDATABASE: postgres
+      PGCONNECT_TIMEOUT: "10"
+      PGPASSWORD: ${MW_POSTGRES_SUPERUSER_PASSWORD:?先运行 bootstrap.py init}
+      KEYCLOAK_DB_PASSWORD: ${MW_KEYCLOAK_DB_PASSWORD:?先运行 bootstrap.py init}
+      OPENBAO_DB_PASSWORD: ${MW_OPENBAO_DB_PASSWORD:?先运行 bootstrap.py init}
+    volumes:
+      - ./init/postgres:/fleet-init/postgres:ro
+      - type: tmpfs
+        target: /var/lib/postgresql
+    depends_on:
+      postgres:
+        condition: service_healthy
+    logging: *logging
+
+  redis:
+    image: redis:7.4.7@sha256:976ab0f0939b78c06d802bcd3bea44c5142ea9a756a57b861e08819817f768c8
+    restart: unless-stopped
+    mem_limit: ${MW_REDIS_MEMORY:-768m}
+    stop_grace_period: 30s
+    command: ["redis-server", "/usr/local/etc/redis/redis.conf", "--maxmemory", "${MW_REDIS_MAXMEMORY:-512mb}"]
+    environment:
+      TZ: ${MW_TZ:-Asia/Singapore}
+      # 给健康检查里的 redis-cli 用。换口令时它跟着变，容器因此重建，正好重读配置文件。
+      REDISCLI_AUTH: ${MW_REDIS_PASSWORD:?先运行 bootstrap.py init}
+    ports:
+      - "${MW_BIND_ADDRESS:-0.0.0.0}:${MW_REDIS_PORT:-6379}:6379"
+    volumes:
+      - ${MW_DATA_ROOT:?先运行 bootstrap.py init}/redis/config:/usr/local/etc/redis:ro
+      - ${MW_DATA_ROOT:?先运行 bootstrap.py init}/redis/data:/data
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
+    healthcheck:
+      # 正在装载 AOF 时 ping 回的是 LOADING，不算健康。
+      test: ["CMD-SHELL", "redis-cli ping | grep -qx PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 60s
+    logging: *logging
+
+  nacos:
+    image: nacos/nacos-server:v3.3.0@sha256:bf18e41d09efd4e72edc46b010d42dca49f776421413cb2637be1fff0d6ef90f
+    restart: unless-stopped
+    mem_limit: ${MW_NACOS_MEMORY:-1536m}
+    stop_grace_period: 30s
+    environment:
+      TZ: ${MW_TZ:-Asia/Singapore}
+      MODE: standalone
+      NACOS_AUTH_ENABLE: "true"
+      NACOS_AUTH_TOKEN: ${MW_NACOS_AUTH_TOKEN:?先运行 bootstrap.py init}
+      NACOS_AUTH_IDENTITY_KEY: ${MW_NACOS_IDENTITY_KEY:?先运行 bootstrap.py init}
+      NACOS_AUTH_IDENTITY_VALUE: ${MW_NACOS_IDENTITY_VALUE:?先运行 bootstrap.py init}
+      JVM_XMS: ${MW_NACOS_HEAP:-768m}
+      JVM_XMX: ${MW_NACOS_HEAP:-768m}
+      # 镜像缺省给新生代 512m，堆小的时候放不下；置空就不带 -Xmn，由 JVM 自己分。
+      JVM_XMN: ""
+    ports:
+      - "${MW_BIND_ADDRESS:-0.0.0.0}:${MW_NACOS_PORT:-8848}:8848"
+      # 客户端的 gRPC 端口固定是主端口加 1000，两个宿主端口必须保持这个关系。
+      - "${MW_BIND_ADDRESS:-0.0.0.0}:${MW_NACOS_GRPC_PORT:-9848}:9848"
+      - "${MW_BIND_ADDRESS:-0.0.0.0}:${MW_NACOS_CONSOLE_PORT:-8080}:8080"
+    volumes:
+      - ${MW_DATA_ROOT:?先运行 bootstrap.py init}/nacos/data:/home/nacos/data
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8848/nacos/v3/admin/core/state/readiness"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 300s
+    logging: *logging
+
+  # 一次性任务：首次给内置管理员 nacos 设口令；命名空间与应用账号按环境建，在 bootstrap.py provision 里。
+  nacos-init:
+    image: nacos/nacos-server:v3.3.0@sha256:bf18e41d09efd4e72edc46b010d42dca49f776421413cb2637be1fff0d6ef90f
+    restart: "no"
+    entrypoint: ["sh", "/fleet-init/nacos/init.sh"]
+    environment:
+      TZ: ${MW_TZ:-Asia/Singapore}
+      NACOS_SERVER: http://nacos:8848
+      NACOS_ADMIN_PASSWORD: ${MW_NACOS_ADMIN_PASSWORD:?先运行 bootstrap.py init}
+    volumes:
+      - ./init/nacos:/fleet-init/nacos:ro
+    depends_on:
+      nacos:
+        condition: service_healthy
+    logging: *logging
+
+  rocketmq-namesrv:
+    image: apache/rocketmq:5.5.0@sha256:7e8f6c9dbd9df742ed26ba69c00d4ad69e2f86a56f3ca7782ff8144dd0798132
+    restart: unless-stopped
+    mem_limit: ${MW_ROCKETMQ_NAMESRV_MEMORY:-512m}
+    command: ["nameserver"]
+    environment:
+      TZ: ${MW_TZ:-Asia/Singapore}
+      HEAP_OPTS: "-Xms${MW_ROCKETMQ_NAMESRV_HEAP:-256m} -Xmx${MW_ROCKETMQ_NAMESRV_HEAP:-256m}"
+    ports:
+      - "${MW_BIND_ADDRESS:-0.0.0.0}:${MW_ROCKETMQ_NAMESRV_PORT:-9876}:9876"
+    volumes:
+      - ${MW_DATA_ROOT:?先运行 bootstrap.py init}/rocketmq-namesrv/logs:/home/rocketmq/logs
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9876"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 300s
+    logging: *logging
+
+  rocketmq-broker:
+    image: apache/rocketmq:5.5.0@sha256:7e8f6c9dbd9df742ed26ba69c00d4ad69e2f86a56f3ca7782ff8144dd0798132
+    restart: unless-stopped
+    mem_limit: ${MW_ROCKETMQ_BROKER_MEMORY:-2048m}
+    command: ["broker", "-c", "/home/rocketmq/config/broker.conf"]
+    environment:
+      TZ: ${MW_TZ:-Asia/Singapore}
+      NAMESRV_ADDR: rocketmq-namesrv:9876
+      # 这个变量整段替换镜像缺省的堆参数，直接内存上限也要一起带上，否则跟着堆的上限走。
+      HEAP_OPTS: "-Xms${MW_ROCKETMQ_BROKER_HEAP:-768m} -Xmx${MW_ROCKETMQ_BROKER_HEAP:-768m} -XX:MaxDirectMemorySize=${MW_ROCKETMQ_BROKER_DIRECT_MEMORY:-512m}"
+      # 下面四个给 apply.sh 与健康检查用；它们变了容器会重建，正好重读 prepare 渲染的 broker.conf。
+      ROCKETMQ_ADMIN_USERNAME: *rocketmq-admin
+      ROCKETMQ_ADMIN_PASSWORD: ${MW_ROCKETMQ_ADMIN_PASSWORD:?先运行 bootstrap.py init}
+      ROCKETMQ_BROKER_PORT: ${MW_ROCKETMQ_BROKER_PORT:-10911}
+      ROCKETMQ_ADVERTISE_HOST: ${MW_ADVERTISE_HOST:?先运行 bootstrap.py init}
+    ports:
+      # broker 把“对外主机:监听端口”登记给客户端直连，所以宿主端口与容器端口必须同号。
+      - "${MW_BIND_ADDRESS:-0.0.0.0}:${MW_ROCKETMQ_BROKER_PORT:-10911}:${MW_ROCKETMQ_BROKER_PORT:-10911}"
+    volumes:
+      - ${MW_DATA_ROOT:?先运行 bootstrap.py init}/rocketmq-broker/config:/home/rocketmq/config:ro
+      - ${MW_DATA_ROOT:?先运行 bootstrap.py init}/rocketmq-broker/logs:/home/rocketmq/logs
+      - ${MW_DATA_ROOT:?先运行 bootstrap.py init}/rocketmq-broker/store:/home/rocketmq/store
+      # bootstrap.py provision 在这个容器里执行 /fleet-init/rocketmq/apply.sh。
+      - ./init/rocketmq:/fleet-init/rocketmq:ro
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
+      rocketmq-namesrv:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/$$ROCKETMQ_BROKER_PORT"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 300s
+    logging: *logging
+
+  # 一次性任务：核对 broker 已按对外地址登记、管理员凭据可用。管理员由 broker.conf 首次启动时建；
+  # 主题、消费组与应用账号按环境建，在 bootstrap.py provision 里。
+  rocketmq-init:
+    image: apache/rocketmq:5.5.0@sha256:7e8f6c9dbd9df742ed26ba69c00d4ad69e2f86a56f3ca7782ff8144dd0798132
+    restart: "no"
+    # 镜像缺省用户不是 root，在只认主组的 NAS 上读不到绑进来的脚本。
+    user: "0:0"
+    entrypoint: ["sh", "/fleet-init/rocketmq/init.sh"]
+    environment:
+      TZ: ${MW_TZ:-Asia/Singapore}
+      NAMESRV_ADDR: rocketmq-namesrv:9876
+      ROCKETMQ_ADMIN_USERNAME: *rocketmq-admin
+      ROCKETMQ_ADMIN_PASSWORD: ${MW_ROCKETMQ_ADMIN_PASSWORD:?先运行 bootstrap.py init}
+      ROCKETMQ_BROKER_PORT: ${MW_ROCKETMQ_BROKER_PORT:-10911}
+      ROCKETMQ_ADVERTISE_HOST: ${MW_ADVERTISE_HOST:?先运行 bootstrap.py init}
+    volumes:
+      - ./init/rocketmq:/fleet-init/rocketmq:ro
+    depends_on:
+      rocketmq-broker:
+        condition: service_healthy
+    logging: *logging
+
+  seata:
+    image: apache/seata-server:2.7.0@sha256:d71dd804c7438ee4dfdb984d923c110879a8375a951eeeac4d134de069648b2e
+    restart: unless-stopped
+    mem_limit: ${MW_SEATA_MEMORY:-1024m}
+    stop_grace_period: 30s
+    command: ["sh", "/fleet-init/seata/run.sh"]
+    environment:
+      TZ: ${MW_TZ:-Asia/Singapore}
+      # 2.7.0 的客户端协议与健康检查共用这一个端口。地址和端口会写进全局事务号，客户端按它找连接，
+      # 所以要与客户端配置的地址一致，宿主端口与容器端口也要同号。
+      SEATA_IP: ${MW_ADVERTISE_HOST:?先运行 bootstrap.py init}
+      SEATA_PORT: ${MW_SEATA_PORT:-7091}
+      SEATA_STORE_FILE_DIR: /seata-server/sessionStore
+      # 两个都要给：只给 XMX 时，启动脚本的 XMS 会回到 2048m。
+      JVM_XMS: ${MW_SEATA_HEAP:-512m}
+      JVM_XMX: ${MW_SEATA_HEAP:-512m}
+      JVM_MaxDirectMemorySize: 256m
+    ports:
+      - "${MW_BIND_ADDRESS:-0.0.0.0}:${MW_SEATA_PORT:-7091}:${MW_SEATA_PORT:-7091}"
+    volumes:
+      - ./init/seata:/fleet-init/seata:ro
+      - ${MW_DATA_ROOT:?先运行 bootstrap.py init}/seata/sessionStore:/seata-server/sessionStore
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
+    healthcheck:
+      # 不健康时也回 200，状态写在响应体里，所以要看内容。
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:$$SEATA_PORT/health | tr -d '\"' | grep -qx ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 300s
+    logging: *logging
+
+  # 一次性任务：建引导 CA，给 Keycloak 与 OpenBao 签引导证书，建主环境的身份根与中间 CA，生成封印密钥与 OpenBao 配置，
+  # 导出公开材料。已有的不重建，证书只在名字变了、快到期或对不上时重签。
+  tls-init:
+    image: postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+    restart: "no"
+    user: "0:0"
+    entrypoint: ["sh", "/fleet-init/tls/init.sh"]
+    environment:
+      TZ: ${MW_TZ:-Asia/Singapore}
+      MW_HOME_ENV: ${MW_HOME_ENV:?先运行 bootstrap.py init}
+      MW_ADVERTISE_HOST: ${MW_ADVERTISE_HOST:?先运行 bootstrap.py init}
+    volumes:
+      - ${MW_DATA_ROOT:?先运行 bootstrap.py init}:/fleet-data
+      - ./init/tls:/fleet-init/tls:ro
+      - ./init/openbao:/fleet-init/openbao:ro
+      # 占住 postgres 镜像声明的数据卷，理由同 prepare。
+      - type: tmpfs
+        target: /var/lib/postgresql
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
+    logging: *logging
+
+  # 统一登录，官方镜像的生产模式。新建容器后第一次启动会先做一次构建，比预构建的镜像（MW_KEYCLOAK_IMAGE）慢。
+  # 引导管理客户端 fleet-bootstrap 只在库里还没有 master 域时建，之后改 .env 里的密钥不会改它。
+  keycloak:
+    image: ${MW_KEYCLOAK_IMAGE:-quay.io/keycloak/keycloak:26.8.2@sha256:8671e6d0c04be1cbad611282a4f01180c548af08a2b028686b00245e90c24406}
+    restart: unless-stopped
+    mem_limit: ${MW_KEYCLOAK_MEMORY:-1536m}
+    command: ["start"]
+    environment:
+      TZ: ${MW_TZ:-Asia/Singapore}
+      KC_DB: postgres
+      KC_DB_URL_HOST: postgres
+      KC_DB_URL_DATABASE: keycloak
+      KC_DB_USERNAME: keycloak
+      KC_DB_PASSWORD: ${MW_KEYCLOAK_DB_PASSWORD:?先运行 bootstrap.py init}
+      KC_DB_POOL_MAX_SIZE: "20"
+      # 令牌的签发方是它加 /realms/<环境名>；换主机名、地址或端口后，已签出的令牌全部失效。
+      KC_HOSTNAME: https://${MW_ADVERTISE_HOST:?先运行 bootstrap.py init}:${MW_KEYCLOAK_PORT:-8443}
+      KC_HTTP_ENABLED: "false"
+      KC_HTTPS_CERTIFICATE_FILE: /opt/keycloak/conf/tls/server.pem
+      KC_HTTPS_CERTIFICATE_KEY_FILE: /opt/keycloak/conf/tls/server.key
+      # 健康检查在管理端口 9000，不发布；走明文，因为镜像里没有 curl，bash 又做不了 TLS。
+      KC_HEALTH_ENABLED: "true"
+      KC_HTTP_MANAGEMENT_SCHEME: http
+      KC_BOOTSTRAP_ADMIN_CLIENT_ID: fleet-bootstrap
+      KC_BOOTSTRAP_ADMIN_CLIENT_SECRET: ${MW_KEYCLOAK_BOOTSTRAP_CLIENT_SECRET:?先运行 bootstrap.py init}
+    ports:
+      - "${MW_BIND_ADDRESS:-0.0.0.0}:${MW_KEYCLOAK_PORT:-8443}:8443"
+    volumes:
+      - ${MW_DATA_ROOT:?先运行 bootstrap.py init}/tls/keycloak:/opt/keycloak/conf/tls:ro
+    depends_on:
+      tls-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      postgres-init:
+        condition: service_completed_successfully
+    healthcheck:
+      # 用 bash 自带的 /dev/tcp 读响应的第一行。
+      test:
+        - CMD
+        - bash
+        - "-c"
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/9000 &&
+          printf 'GET /health/ready HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n' >&3 &&
+          read -r status <&3 && [[ $$status == *" 200 "* ]]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 300s
+    logging: *logging
+
+  # 服务身份的签发方，只服务主环境（MW_HOME_ENV）。存储在 PostgreSQL，静态封印，重启后自己解封。
+  openbao:
+    image: openbao/openbao:2.7.3@sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9
+    restart: unless-stopped
+    mem_limit: ${MW_OPENBAO_MEMORY:-512m}
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    command: ["server"]
+    environment:
+      TZ: ${MW_TZ:-Asia/Singapore}
+      # 口令单独走 PGPASSWORD，不进连接串。
+      BAO_PG_CONNECTION_URL: postgres://openbao@postgres:5432/openbao?sslmode=disable
+      PGPASSWORD: ${MW_OPENBAO_DB_PASSWORD:?先运行 bootstrap.py init}
+      # 目录属主由 tls-init 设好，入口脚本不用再改。
+      SKIP_CHOWN: "true"
+      # 下面三个给容器里的 bao 命令用。
+      BAO_ADDR: https://127.0.0.1:8200
+      BAO_CACERT: /openbao/tls/ca.pem
+      BAO_TLS_SERVER_NAME: openbao.${MW_HOME_ENV:?先运行 bootstrap.py init}.internal
+    ports:
+      - "${MW_BIND_ADDRESS:-0.0.0.0}:${MW_OPENBAO_PORT:-8200}:8200"
+    volumes:
+      - ${MW_DATA_ROOT:?先运行 bootstrap.py init}/openbao/config:/openbao/config:ro
+      - ${MW_DATA_ROOT:?先运行 bootstrap.py init}/openbao/seal:/openbao/seal:ro
+      - ${MW_DATA_ROOT:?先运行 bootstrap.py init}/openbao/tls:/openbao/tls:ro
+      - ${MW_DATA_ROOT:?先运行 bootstrap.py init}/openbao/plugins:/openbao/plugins:ro
+      - ${MW_DATA_ROOT:?先运行 bootstrap.py init}/openbao/audit:/openbao/audit
+    depends_on:
+      tls-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      postgres-init:
+        condition: service_completed_successfully
+    healthcheck:
+      # openbao-init 等它健康才起来，所以还没初始化也算健康，初始化过却封着才算坏；也不核对证书，
+      # 监听证书过期时要靠 openbao-init 换新的。
+      # 退出码：0 已解封，2 封着（没初始化也是），1 出错。不用 bao operator init -status，它连不上时也退出 2。
+      test:
+        - CMD-SHELL
+        - >-
+          status=$$(bao status -tls-skip-verify -format=json) ||
+          { [ $$? -eq 2 ] && echo "$$status" | grep -q '"initialized": false'; }
+      interval: 10s
+      timeout: 10s
+      retries: 6
+      start_period: 120s
+    logging: *logging
+
+  # 一次性任务：初始化 OpenBao，核对审计，把主环境的中间 CA 放进 PKI，再把监听证书换成 PKI 签的 spiffe://<主环境>/openbao；
+  # 之后每次 up 只看证书剩余时间，不到 10 天就续签。与 openbao 共用进程命名空间，换好证书后给它发 SIGHUP。
+  openbao-init:
+    image: openbao/openbao:2.7.3@sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9
+    restart: "no"
+    user: "0:0"
+    pid: "service:openbao"
+    entrypoint: ["sh", "/fleet-init/openbao/init.sh"]
+    environment:
+      TZ: ${MW_TZ:-Asia/Singapore}
+      MW_HOME_ENV: ${MW_HOME_ENV:?先运行 bootstrap.py init}
+      BAO_ADDR: https://openbao:8200
+    volumes:
+      - ./init/openbao:/fleet-init/openbao:ro
+      - ${MW_DATA_ROOT:?先运行 bootstrap.py init}/openbao:/fleet-data/openbao
+      - ${MW_DATA_ROOT:?先运行 bootstrap.py init}/tls/identity:/fleet-data/tls/identity
+    depends_on:
+      openbao:
+        condition: service_healthy
+    logging: *logging
+
+  # 可选分组 vector：在 .env 的 MW_PROFILES 里写 vector 才会起。
+  # 可选分组的服务不用必填插值：没启用时 Compose 也会解析它们。
+  # 安全缺口（合入主干前要补）：这里没有给 Qdrant 配 API key，端口又跟着 MW_BIND_ADDRESS 发布，连得到这个端口的人都能读写向量库。
+  # rag 的 Java 客户端（rag.vector.qdrant-url）还不会带 key，所以现在不能直接要求 key；补法是客户端、Nacos 地址表与这里一起加。
+  # 在那之前：只在可信网段启用 vector，或用主机防火墙把这个端口限制到跑服务的主机。
+  qdrant:
+    profiles: ["vector"]
+    image: qdrant/qdrant:v1.20.0@sha256:9bfc89f9914fc14876a88c05270685921a55b8877b254a98bcc1cc2f0a424cd2
+    restart: unless-stopped
+    mem_limit: ${MW_QDRANT_MEMORY:-2048m}
+    environment:
+      TZ: ${MW_TZ:-Asia/Singapore}
+      # 不向厂商上报使用统计。
+      QDRANT__TELEMETRY_DISABLED: "true"
+    ports:
+      - "${MW_BIND_ADDRESS:-0.0.0.0}:${MW_QDRANT_PORT:-6333}:6333"
+    volumes:
+      - ${MW_DATA_ROOT}/qdrant/storage:/qdrant/storage
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
+    healthcheck:
+      # 镜像里没有 curl，用 bash 自带的 /dev/tcp 读响应的第一行。
+      test:
+        - CMD
+        - bash
+        - "-c"
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/6333 &&
+          printf 'GET /readyz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n' >&3 &&
+          read -r status <&3 && [[ $$status == *" 200 "* ]]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 120s
+    logging: *logging
+
+  # 可选分组 console：RocketMQ 控制台，用 RocketMQ 的管理员账号登录。
+  rocketmq-dashboard:
+    profiles: ["console"]
+    image: apacherocketmq/rocketmq-dashboard:2.1.0@sha256:ce78506bd6fe01095bf1b37c954625e363ba5afae5d1539b77f395785d445e33
+    restart: unless-stopped
+    mem_limit: ${MW_ROCKETMQ_DASHBOARD_MEMORY:-768m}
+    environment:
+      TZ: ${MW_TZ:-Asia/Singapore}
+      JAVA_OPTS: "-Xmx${MW_ROCKETMQ_DASHBOARD_HEAP:-384m}"
+      ROCKETMQ_CONFIG_NAMESRVADDRS: rocketmq-namesrv:9876
+      # 缺省会改连 broker 监听口减 2 的端口，那个端口没有发布。
+      ROCKETMQ_CONFIG_ISVIPCHANNEL: "false"
+      # 拿 broker 上的 ACL 账号登录。缺省的文件方式在没有账号文件时会退回程序包自带的账号，不能用。
+      ROCKETMQ_CONFIG_LOGINREQUIRED: "true"
+      ROCKETMQ_CONFIG_AUTHMODE: acl
+      ROCKETMQ_CONFIG_ACCESSKEY: *rocketmq-admin
+      ROCKETMQ_CONFIG_SECRETKEY: ${MW_ROCKETMQ_ADMIN_PASSWORD:-}
+      ROCKETMQ_CONFIG_DATAPATH: /data
+    ports:
+      - "${MW_BIND_ADDRESS:-0.0.0.0}:${MW_ROCKETMQ_DASHBOARD_PORT:-8082}:8082"
+    volumes:
+      - ${MW_DATA_ROOT}/rocketmq-dashboard/data:/data
+      - type: tmpfs
+        target: /tmp
+    depends_on:
+      rocketmq-broker:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - "-c"
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/8082 &&
+          printf 'GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n' >&3 &&
+          read -r status <&3 && [[ $$status == HTTP/* ]]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 300s
+    logging: *logging
