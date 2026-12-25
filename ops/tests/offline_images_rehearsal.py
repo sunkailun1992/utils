@@ -108,6 +108,40 @@ def layout_of(archive):
     return "index.json 指着 " + "、".join(sorted({str(entry.get("mediaType")) for entry in top}))
 
 
+def describe(archive):
+    """一个包的结构，一行一个条目（都是镜像仓库里公开的元数据）：核对不过时打出来，看真的 Docker 存出了什么。"""
+    lines = [archive.name]
+    try:
+        with tarfile.open(str(archive)) as bundle:
+            members = bundle.getmembers()
+            names = [member.name for member in members]
+            lines.append("成员 {} 个：不是普通文件也不是目录的 {} 个，重名的 {} 个".format(
+                len(names), sum(not (member.isfile() or member.isdir()) for member in members), len(names) - len(set(names))))
+
+            def document(digest):
+                name = "blobs/sha256/" + str(digest).partition(":")[2]
+                return json.loads(bundle.extractfile(name).read().decode("utf-8")) if name in names else None
+
+            def walk(entries, depth):
+                for entry in entries:
+                    found, platform = document(entry.get("digest")), entry.get("platform") or {}
+                    lines.append("{}{} 平台 {}/{} {} 配置 {} 注解 {}".format(
+                        "  " * depth, entry.get("mediaType"), platform.get("os"), platform.get("architecture"),
+                        "在包里" if found is not None else "不在包里", ((found or {}).get("config") or {}).get("digest", "")[:19],
+                        json.dumps(entry.get("annotations") or {}, ensure_ascii=False)))
+                    if found and "manifests" in found:
+                        walk(found["manifests"], depth + 1)
+
+            if "index.json" in names:
+                walk(json.loads(bundle.extractfile("index.json").read().decode("utf-8"))["manifests"], 1)
+            if "manifest.json" in names:
+                for entry in json.loads(bundle.extractfile("manifest.json").read().decode("utf-8")):
+                    lines.append("manifest.json：Config {} RepoTags {}".format(str(entry.get("Config"))[:32], entry.get("RepoTags")))
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, tarfile.TarError) as error:
+        lines.append("读不了：" + type(error).__name__)
+    return lines
+
+
 def present(names):
     return [name for name in names if quiet("docker", "image", "inspect", name).returncode == 0]
 
@@ -116,7 +150,14 @@ def save(work):
     """能上网的那台机器：按摘要拉下全部镜像，存成包。"""
     source = work / "source"
     copy_middleware(source)
-    run(sys.executable, source / "bootstrap.py", "images", "save", "--out", work / "bundle")
+    try:
+        run(sys.executable, source / "bootstrap.py", "images", "save", "--out", work / "bundle")
+    except Failed:
+        # 存到哪个包停下的，就是最后写的那一个。
+        written = sorted((work / "bundle").glob("*.tar"), key=lambda path: path.stat().st_mtime)
+        for line in describe(written[-1]) if written else ():
+            print(line, flush=True)
+        raise
     names, archives = image_names(source), sorted((work / "bundle").glob("*.tar"))
     if len(archives) != len(names):
         raise Failed("compose.yaml 里有 {} 个镜像，存下来 {} 个包".format(len(names), len(archives)))
