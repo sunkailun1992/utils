@@ -177,8 +177,10 @@ if "exec" in WORDS:
 if "save" in WORDS:
     if "--platform" in WORDS and not STATE["save_platform"]:
         answer(error="unknown flag: --platform\n", code=125)
-    # 三种包。legacy：Docker 25 以前的，只有 manifest.json。classic：25 起经典存储的，多一份 index.json，指着一份清单。
-    # containerd：containerd 镜像存储的，index.json 指着多架构索引，里面别的平台不在包里，还带一份构建证明。
+    # 四种包。legacy：Docker 25 以前的，只有 manifest.json。classic：25 起经典存储的，多一份 index.json，指着一份清单。
+    # containerd：containerd 镜像存储不指定平台存出来的，index.json 指着多架构索引，里面别的平台不在包里，还带一份构建证明。
+    # platform：28 起 containerd 镜像存储带 --platform 存出来的（29.4.2 实测），index.json 直接指着这个平台的清单，
+    # 后面跟着它的构建证明：不带名字、不写平台，用 io.containerd.manifest.subject 指着那份清单。
     members, name = {}, WORDS[-1]
 
     def blob(document):
@@ -201,15 +203,20 @@ if "save" in WORDS:
         named = {"io.containerd.image.name": ("" if "/" in name else "docker.io/library/") + name,
                  "org.opencontainers.image.ref.name": name.rpartition(":")[2]}
         if layout == "classic":
-            top = manifest(text)
+            tops = [dict(manifest(text), annotations=named)]
+        elif layout == "platform":
+            image = manifest(text, {"architecture": "amd64", "os": "linux"})
+            evidence = manifest('{"architecture": "unknown", "os": "unknown", "rootfs": {"type": "layers", "diff_ids": []}}')
+            tops = [dict(image, annotations=named), dict(evidence, annotations={"io.containerd.manifest.subject": image["digest"]})]
         else:
             entries = [manifest(text, {"architecture": "amd64", "os": "linux"}),
                        {"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": "sha256:" + "a" * 64, "size": 1,
                         "platform": {"architecture": "riscv64", "os": "linux"}},
                        manifest('{"attestation": "of the build"}', {"architecture": "unknown", "os": "unknown"})]
             entries += [manifest(extra, {"architecture": "arm64", "os": "linux"}) for extra in STATE["extra"]]
-            top = dict(blob({"schemaVersion": 2, "manifests": entries}), mediaType="application/vnd.oci.image.index.v1+json")
-        members["index.json"] = json.dumps({"schemaVersion": 2, "manifests": [dict(top, annotations=named)]}).encode("utf-8")
+            tops = [dict(blob({"schemaVersion": 2, "manifests": entries}), mediaType="application/vnd.oci.image.index.v1+json",
+                         annotations=named)]
+        members["index.json"] = json.dumps({"schemaVersion": 2, "manifests": tops}).encode("utf-8")
         members["oci-layout"] = b'{"imageLayoutVersion": "1.0.0"}'
     members["manifest.json"] = json.dumps([{"Config": path, "RepoTags": [name], "Layers": []}]).encode("utf-8")
     with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as archive:
@@ -830,8 +837,9 @@ class OfflineImageTests(DockerCase):
 
     def test_every_layout_docker_save_writes_is_accepted(self):
         """Docker 25 以前的包只有 manifest.json；25 起多一份 index.json；containerd 镜像存储存出来的，index.json 指着
-        多架构索引，里面别的平台不在包里，还带着构建证明。"""
-        for layout in ("legacy", "classic", "containerd"):
+        多架构索引，里面别的平台不在包里，还带着构建证明；28 起带 --platform 存出来的，index.json 直接指着这个平台的清单，
+        构建证明跟在它后面。"""
+        for layout in ("legacy", "classic", "containerd", "platform"):
             with self.subTest(layout=layout):
                 self.docker(layout=layout)
                 code, output, out = self.save()
@@ -903,6 +911,55 @@ class OfflineImageTests(DockerCase):
         self.rewrite(out / "postgres_18.7.tar", change)
         self.docker()
         self.refused(out)
+
+    def test_a_name_written_another_way_is_still_a_name(self):
+        """containerd 的导入不只认 io.containerd.image.name：没有它时拿 org.opencontainers.image.ref.name 当名字，
+        以它加点开头的附加名字也算上。哪一种写法挂上的别的名字都不行。"""
+        for case, annotations in (("只有 OCI 写法", {"org.opencontainers.image.ref.name": "docker.io/library/redis:8"}),
+                                  ("附加名字", {"io.containerd.image.name": "docker.io/library/" + POSTGRES,
+                                            "io.containerd.image.name.extra": "docker.io/library/redis:8"})):
+            with self.subTest(case=case):
+                self.docker()
+                out = self.save()[2]
+
+                def change(members, annotations=annotations):
+                    index = json.loads(members["index.json"].decode("utf-8"))
+                    index["manifests"].append(dict(index["manifests"][0], annotations=annotations))
+                    members["index.json"] = json.dumps(index).encode("utf-8")
+                self.rewrite(out / "postgres_18.7.tar", change)
+                self.docker()
+                self.refused(out)
+
+    def evidence_changed(self, change):
+        """存一份带构建证明的包（28 起 containerd 镜像存储带 --platform 存出来的写法），把 index.json 里那条构建证明换成
+        change(包里的文件, 镜像的条目, 构建证明的条目) 给的。"""
+        self.docker(layout="platform")
+        code, output, out = self.save()
+        self.assertEqual(0, code, output)
+
+        def rewrite(members):
+            index = json.loads(members["index.json"].decode("utf-8"))
+            index["manifests"][1] = change(members, index["manifests"][0], index["manifests"][1])
+            members["index.json"] = json.dumps(index).encode("utf-8")
+        self.rewrite(out / "postgres_18.7.tar", rewrite)
+        self.docker(layout="platform")
+        return out
+
+    def test_build_evidence_is_only_what_points_at_this_image_and_cannot_run(self):
+        """构建证明跟在镜像后面、不算镜像。挂了名字的、指着别处的、其实能跑的，都照镜像核对：它们不是锁定的镜像，不导入。"""
+        subject = "io.containerd.manifest.subject"
+        cases = {
+            "带着这个镜像的名字": lambda members, image, evidence: dict(evidence, annotations=dict(
+                evidence["annotations"], **{"io.containerd.image.name": image["annotations"]["io.containerd.image.name"]})),
+            "带着 OCI 写法的名字": lambda members, image, evidence: dict(evidence, annotations=dict(
+                evidence["annotations"], **{"org.opencontainers.image.ref.name": "docker.io/library/" + POSTGRES})),
+            "指着别的清单": lambda members, image, evidence: dict(evidence, annotations={subject: "sha256:" + "b" * 64}),
+            "其实是能跑的镜像": lambda members, image, evidence: dict(another_image(members), annotations={subject: image["digest"]}),
+            "条目写着真实的平台": lambda members, image, evidence: dict(evidence, platform={"architecture": "amd64", "os": "linux"}),
+        }
+        for case, change in cases.items():
+            with self.subTest(case=case):
+                self.refused(self.evidence_changed(change))
 
     def test_a_file_that_appears_twice_is_not_loaded(self):
         """同名的文件出现两次，取哪一份各家实现不一样。"""

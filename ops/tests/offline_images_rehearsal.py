@@ -99,17 +99,13 @@ def image_names(directory):
     return sorted({image.name for image in compose_images((directory / "compose.yaml").read_text(encoding="utf-8")).values()})
 
 
-def layout_of(archive):
-    """这个包是哪种写法：只为了让日志说明白真的 Docker 存出了什么。"""
-    with tarfile.open(str(archive)) as bundle:
-        if "index.json" not in bundle.getnames():
-            return "只有 manifest.json"
-        top = json.loads(bundle.extractfile("index.json").read().decode("utf-8"))["manifests"]
-    return "index.json 指着 " + "、".join(sorted({str(entry.get("mediaType")) for entry in top}))
+# 注解里这几种键的值是名字与指向，照原样给；别的只留键，一行不至于几百个字。
+SHOWN = ("io.containerd.image.name", "org.opencontainers.image.ref.name", "io.containerd.manifest.subject", "vnd.docker.reference.")
 
 
 def describe(archive):
-    """一个包的结构，一行一个条目（都是镜像仓库里公开的元数据）：核对不过时打出来，看真的 Docker 存出了什么。"""
+    """一个包的结构，一行一个条目（都是镜像仓库里公开的元数据）：让日志说明白真的 Docker 在这种镜像存储上存出了什么。
+    假 docker 的用例照着这里打出来的写法造包。"""
     lines = [archive.name]
     try:
         with tarfile.open(str(archive)) as bundle:
@@ -118,25 +114,43 @@ def describe(archive):
             lines.append("成员 {} 个：不是普通文件也不是目录的 {} 个，重名的 {} 个".format(
                 len(names), sum(not (member.isfile() or member.isdir()) for member in members), len(names) - len(set(names))))
 
+            def text(name):
+                return bundle.extractfile(name).read().decode("utf-8")
+
             def document(digest):
+                """按摘要指着的那份 JSON；包里没有时是 None，读出来不是 JSON 时是一句说明。"""
                 name = "blobs/sha256/" + str(digest).partition(":")[2]
-                return json.loads(bundle.extractfile(name).read().decode("utf-8")) if name in names else None
+                if name not in names:
+                    return None
+                try:
+                    return json.loads(text(name))
+                except ValueError:
+                    return "不是 JSON"
 
             def walk(entries, depth):
                 for entry in entries:
                     found, platform = document(entry.get("digest")), entry.get("platform") or {}
-                    lines.append("{}{} 平台 {}/{} {} 配置 {} 注解 {}".format(
-                        "  " * depth, entry.get("mediaType"), platform.get("os"), platform.get("architecture"),
-                        "在包里" if found is not None else "不在包里", ((found or {}).get("config") or {}).get("digest", "")[:19],
-                        json.dumps(entry.get("annotations") or {}, ensure_ascii=False)))
-                    if found and "manifests" in found:
+                    words = ["  " * depth + str(entry.get("mediaType")), "平台 {}/{}".format(platform.get("os"), platform.get("architecture")),
+                             "不在包里" if found is None else "在包里"]
+                    if isinstance(found, dict) and isinstance(found.get("config"), dict):
+                        config = document(found["config"].get("digest"))
+                        declared = "{}/{}".format(config.get("os"), config.get("architecture")) if isinstance(config, dict) else "不是对象"
+                        words += ["配置 {} {}".format(str(found["config"].get("digest"))[:19], "不在包里" if config is None else declared),
+                                  "层 " + ("、".join(sorted({str(layer.get("mediaType")) for layer in found.get("layers") or ()})) or "无")]
+                    words.append("注解 " + json.dumps({key: str(value)[:80] if key.startswith(SHOWN) else "…" for key, value
+                                                     in sorted((entry.get("annotations") or {}).items())}, ensure_ascii=False))
+                    lines.append(" ".join(words))
+                    if isinstance(found, dict) and isinstance(found.get("manifests"), list):
                         walk(found["manifests"], depth + 1)
 
             if "index.json" in names:
-                walk(json.loads(bundle.extractfile("index.json").read().decode("utf-8"))["manifests"], 1)
+                walk(json.loads(text("index.json"))["manifests"], 1)
             if "manifest.json" in names:
-                for entry in json.loads(bundle.extractfile("manifest.json").read().decode("utf-8")):
-                    lines.append("manifest.json：Config {} RepoTags {}".format(str(entry.get("Config"))[:32], entry.get("RepoTags")))
+                for entry in json.loads(text("manifest.json")):
+                    layers = entry.get("Layers") or []
+                    lines.append("manifest.json：Config {} RepoTags {} 层 {} 个{}".format(
+                        str(entry.get("Config"))[:32], entry.get("RepoTags"), len(layers),
+                        "（{}…）".format(str(layers[0])[:24]) if layers else ""))
     except (OSError, KeyError, TypeError, ValueError, AttributeError, tarfile.TarError) as error:
         lines.append("读不了：" + type(error).__name__)
     return lines
@@ -162,7 +176,9 @@ def save(work):
     if len(archives) != len(names):
         raise Failed("compose.yaml 里有 {} 个镜像，存下来 {} 个包".format(len(names), len(archives)))
     for archive in archives:
-        print("{}：{:.0f} MB，{}".format(archive.name, archive.stat().st_size / 1e6, layout_of(archive)), flush=True)
+        print("{}：{:.0f} MB".format(archive.name, archive.stat().st_size / 1e6), flush=True)
+        for line in describe(archive)[1:]:
+            print(line, flush=True)
 
 
 def load(work, host, environment):

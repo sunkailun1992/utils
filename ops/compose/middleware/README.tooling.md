@@ -170,6 +170,7 @@ python3 bootstrap.py images load --from "<目录>"
 - 存包按锁定的摘要拉取，`--platform` 是服务器的平台，不给就按跑命令这台机器的。存下来的包和导入前的包按同一套规则对着 `images.lock` 核对，对不上的不导入：
   - 包里的两份说明都看。经典存储的 `docker load` 读 `manifest.json`，containerd 镜像存储（Docker 29 起全新安装的缺省）读 `index.json`；只看前一份，包就能让它指着锁定的镜像、让 `index.json` 指着别的。
   - 每份清单、索引与镜像配置的摘要按包里的内容重算。一个包只能有一个镜像、挂一个名字；`index.json` 里别的平台只能是 `images.lock` 登记过的。
+  - 构建证明不算镜像。Docker 28 起 containerd 镜像存储带 `--platform` 存包时，会把镜像的构建证明跟在它后面放进 `index.json`。它得指着这个包里的镜像清单、自己不带名字、也不是能在哪个平台上跑的镜像，否则照镜像核对。
   - 同一个位置出现两份文件、或者路径上有链接的包不认：解开以后是哪一份由 Docker 定，核对的那一份就不算数。
 - 导入后再读一次标签下的镜像：各层的摘要、平台，以及入口、命令、环境变量、用户、工作目录、健康检查这些定下“跑什么”的配置，要与包里核对过的那份一样。对不上就以 1 退出，并撤掉 `compose.images.yaml` 与 `images/loaded.json`，`up` 不会按标签用它；这时先 `docker image rm <镜像>`，重新存一份包再导入。
 - 导入后多一份 `compose.images.yaml`，让 Compose 按版本标签用已导入的镜像、不去拉取；`images/loaded.json` 记下导入后的镜像 ID，`status` 靠它核对。

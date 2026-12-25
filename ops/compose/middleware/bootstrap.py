@@ -657,9 +657,40 @@ _RUN_KEYS = ("User", "Env", "Entrypoint", "Cmd", "WorkingDir", "Healthcheck", "S
 _Archive = collections.namedtuple("_Archive", "tags configs config indexed named")
 
 
-def _indexed_configs(blob, descriptors, depth=0):
-    """index.json 的这些条目一路指到的镜像配置的摘要。blob(摘要) 给出包里那份 JSON，包里没有时是 None。"""
-    found = set()
+# index.json 里一个条目的注解。前两个是 containerd 导入时给镜像挂名字用的，第三个是构建证明指向它所证明的清单用的。
+_NAME, _REF_NAME, _SUBJECT = "io.containerd.image.name", "org.opencontainers.image.ref.name", "io.containerd.manifest.subject"
+
+
+def _entry_names(annotations):
+    """index.json 的一个条目导入时会挂上的名字。containerd 的导入认 io.containerd.image.name，没有它时拿
+    org.opencontainers.image.ref.name 当名字；以 io.containerd.image.name. 开头的附加名字也算上。"""
+    names = [value for key, value in annotations.items() if key == _NAME or key.startswith(_NAME + ".")]
+    if _NAME not in annotations and _REF_NAME in annotations:
+        names.append(annotations[_REF_NAME])
+    return {_short_name(name) for name in names}
+
+
+def _is_evidence(blob, descriptor, images):
+    """index.json 的这个条目是不是包里镜像的构建证明。Docker 28 起 containerd 镜像存储带 --platform 存包时，会把镜像的
+    构建证明跟在它后面：用 io.containerd.manifest.subject 指着那份镜像清单，不带名字，不写平台。
+
+    只认这样的：指着的是这个包里核对到的镜像清单（images 的键），导入时挂不上名字，条目和它的配置都没写能跑的平台。
+    按它做不了什么来认，不按它长什么样：各家构建工具的证明格式不一样。"""
+    annotations, platform = descriptor.get("annotations") or {}, descriptor.get("platform") or {}
+    if annotations.get(_SUBJECT) not in images or _entry_names(annotations):
+        return False
+    document = blob(descriptor["digest"])
+    if document is None or "manifests" in document:
+        return False
+    reference = (document.get("config") or {}).get("digest")
+    config = blob(reference) if reference else None
+    declared = [platform] + ([config] if isinstance(config, dict) else [])
+    return all(found.get(key) in (None, "", "unknown") for found in declared for key in ("os", "architecture"))
+
+
+def _indexed_images(blob, descriptors, depth=0):
+    """index.json 的这些条目一路指到的镜像：{清单的摘要: 镜像配置的摘要}。blob(摘要) 给出包里那份 JSON，包里没有时是 None。"""
+    found = {}
     for descriptor in descriptors:
         platform = descriptor.get("platform") or {}
         if depth and platform.get("os") == "unknown" and platform.get("architecture") == "unknown":
@@ -672,9 +703,9 @@ def _indexed_configs(blob, descriptors, depth=0):
         if "manifests" in document:
             if depth:
                 raise ValueError(descriptor["digest"])  # docker save 最多套一层索引
-            found |= _indexed_configs(blob, document["manifests"], depth + 1)
+            found.update(_indexed_images(blob, document["manifests"], depth + 1))
         else:
-            found.add(document["config"]["digest"])
+            found[descriptor["digest"]] = document["config"]["digest"]
     return found
 
 
@@ -723,9 +754,14 @@ def _archive_contents(path):
             index, indexed, named = read("index.json"), None, set()
             if index is not None:
                 top = json.loads(index.decode("utf-8"))["manifests"]
-                indexed = _indexed_configs(blob, top)
-                named = {_short_name(entry["annotations"]["io.containerd.image.name"]) for entry in top
-                         if "io.containerd.image.name" in (entry.get("annotations") or {})}
+
+                def claims(entry):
+                    return _SUBJECT in (entry.get("annotations") or {})
+                images = _indexed_images(blob, [entry for entry in top if not claims(entry)])
+                # 自称构建证明、其实不是的，照镜像核对：它的配置不会是锁定的那一份。
+                images.update(_indexed_images(blob, [entry for entry in top if claims(entry) and not _is_evidence(blob, entry, images)]))
+                indexed = set(images.values())
+                named = set().union(*[_entry_names(entry.get("annotations") or {}) for entry in top])
             if not all(isinstance(tag, str) for tag in tags) or (config is not None and not (
                     isinstance(config["rootfs"]["diff_ids"], list) and isinstance(config.get("config") or {}, dict))):
                 raise TypeError(path)
@@ -741,7 +777,7 @@ def _index_agrees(contents, name, expected, locked):
     """index.json 指着的也只是这个镜像：目标平台的那份在里面，别的平台只能是 images.lock 登记过的，挂的名字只能是这一个。
 
     没有 index.json 的包不用看。containerd 镜像存储的 docker save 在 28 以前不能指定平台，会把本机存着的平台都存进去，
-    所以登记过的别的平台可以带着。"""
+    所以登记过的别的平台可以带着。跟在镜像后面的构建证明不算镜像（见 _is_evidence），不在 indexed 里。"""
     if contents.indexed is None:
         return True
     allowed = {row["config"] for row in ((locked.get(name) or {}).get("platforms") or {}).values()}

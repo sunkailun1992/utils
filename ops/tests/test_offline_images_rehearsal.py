@@ -57,23 +57,52 @@ class DescribeTests(unittest.TestCase):
     INDEX = "application/vnd.oci.image.index.v1+json"
 
     def test_it_follows_the_index_down_to_each_image(self):
-        manifest = json.dumps({"config": {"digest": "sha256:" + "c" * 64}})
+        """每个条目一行：平台、内容在不在包里、镜像配置自己写的平台、各层的类型；注解只给名字与指向，别的只留键。"""
+        config = json.dumps({"os": "linux", "architecture": "amd64"})
+        manifest = json.dumps({"config": {"digest": digest(config)}, "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip"}]})
+        evidence = json.dumps({"config": {"digest": "sha256:" + "e" * 64}, "layers": [{"mediaType": "application/vnd.in-toto+json"}]})
         inner = json.dumps({"manifests": [
             {"mediaType": self.MANIFEST, "digest": digest(manifest), "platform": {"os": "linux", "architecture": "amd64"}},
             {"mediaType": self.MANIFEST, "digest": "sha256:" + "d" * 64, "platform": {"os": "linux", "architecture": "riscv64"}}]})
-        index = json.dumps({"manifests": [{"mediaType": self.INDEX, "digest": digest(inner),
-                                           "annotations": {"io.containerd.image.name": "docker.io/library/demo:1"}}]})
+        index = json.dumps({"manifests": [
+            {"mediaType": self.INDEX, "digest": digest(inner),
+             "annotations": {"io.containerd.image.name": "docker.io/library/demo:1", "org.opencontainers.image.created": "2026-01-01"}},
+            {"mediaType": self.MANIFEST, "digest": digest(evidence), "annotations": {"io.containerd.manifest.subject": digest(manifest)}}]})
+        blobs = {"blobs/sha256/" + digest(text)[7:]: text for text in (inner, manifest, config, evidence)}
         with tempfile.TemporaryDirectory() as directory:
-            lines = rehearsal.describe(archive(directory, {
-                "index.json": index, "blobs/sha256/" + digest(inner)[7:]: inner, "blobs/sha256/" + digest(manifest)[7:]: manifest,
-                "manifest.json": json.dumps([{"Config": "blobs/sha256/" + "c" * 64, "RepoTags": ["demo:1"]}])}))
+            lines = rehearsal.describe(archive(directory, dict(blobs, **{
+                "index.json": index,
+                "manifest.json": json.dumps([{"Config": "blobs/sha256/" + digest(config)[7:], "RepoTags": ["demo:1"],
+                                              "Layers": ["blobs/sha256/" + "f" * 64]}])})))
         self.assertEqual(lines, [
             "demo.tar",
-            "成员 4 个：不是普通文件也不是目录的 0 个，重名的 0 个",
-            "  " + self.INDEX + ' 平台 None/None 在包里 配置  注解 {"io.containerd.image.name": "docker.io/library/demo:1"}',
-            "    " + self.MANIFEST + " 平台 linux/amd64 在包里 配置 sha256:" + "c" * 12 + " 注解 {}",
-            "    " + self.MANIFEST + " 平台 linux/riscv64 不在包里 配置  注解 {}",
-            "manifest.json：Config blobs/sha256/" + "c" * 19 + " RepoTags ['demo:1']"])
+            "成员 6 个：不是普通文件也不是目录的 0 个，重名的 0 个",
+            "  " + self.INDEX + ' 平台 None/None 在包里 注解 {"io.containerd.image.name": "docker.io/library/demo:1", '
+            '"org.opencontainers.image.created": "…"}',
+            "    " + self.MANIFEST + " 平台 linux/amd64 在包里 配置 " + digest(config)[:19] + " linux/amd64 层 "
+            "application/vnd.oci.image.layer.v1.tar+gzip 注解 {}",
+            "    " + self.MANIFEST + " 平台 linux/riscv64 不在包里 注解 {}",
+            "  " + self.MANIFEST + " 平台 None/None 在包里 配置 sha256:" + "e" * 12 + " 不在包里 层 application/vnd.in-toto+json 注解 "
+            '{"io.containerd.manifest.subject": "' + digest(manifest) + '"}',
+            "manifest.json：Config " + ("blobs/sha256/" + digest(config)[7:])[:32] + " RepoTags ['demo:1'] 层 1 个（blobs/sha256/"
+            + "f" * 11 + "…）"])
+
+    def test_every_saved_bundle_is_described(self):
+        """存包通过时也把每个包的结构打出来：日志里留着真的 Docker 在这种镜像存储上存出了什么。"""
+        def copied(target):
+            target.mkdir(parents=True)
+            (target / "compose.yaml").write_text("services:\n  demo:\n    image: demo:1@sha256:" + "a" * 64 + "\n", encoding="utf-8")
+
+        def saved(*command):
+            bundle = Path(str(command[-1]))
+            bundle.mkdir()
+            archive(bundle, {"manifest.json": json.dumps([{"Config": "a.json", "RepoTags": ["demo:1"]}])}, "demo_1.tar")
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(rehearsal, "copy_middleware", side_effect=copied), \
+                mock.patch.object(rehearsal, "run", side_effect=saved), contextlib.redirect_stdout(io.StringIO()) as said:
+            rehearsal.save(Path(directory))
+        self.assertRegex(said.getvalue(), r"(?m)^demo_1\.tar：\d+ MB$")
+        self.assertIn("manifest.json：Config a.json RepoTags ['demo:1'] 层 0 个\n", said.getvalue())
 
     def test_a_file_it_cannot_read_is_said_so(self):
         with tempfile.TemporaryDirectory() as directory:
