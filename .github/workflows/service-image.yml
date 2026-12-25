@@ -31,6 +31,12 @@ on:
 permissions:
   contents: read
 
+env:
+  # Maven Central 对 GitHub 的公用出口限流：冷着解析依赖时会收到 429。Gradle 把 429 当暂时性错误重试，但缺省只试 3 次、
+  # 总共等 3 秒；这里调成 8 次、退避从 2 秒起翻倍（一次请求最多等约 4 分钟）。属性名出自 Gradle 9.9.1 的
+  # ErrorHandlingModuleComponentRepository，升 Gradle 大版本时核对一次。
+  GRADLE_OPTS: "-Dorg.gradle.internal.repository.max.tentatives=8 -Dorg.gradle.internal.repository.initial.backoff=2000"
+
 defaults:
   run:
     shell: bash
@@ -86,6 +92,7 @@ jobs:
           persist-credentials: false
 
       # 不用 Gradle 缓存：缓存能被同仓库别的任务写入，发布出去的制品只认这一次从源头取到的依赖。
+      # 没有缓存就每次都冷着解析：依赖仓库限流时靠顶层 GRADLE_OPTS 的重试顶住。
       - name: Set up Java
         uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
