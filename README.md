@@ -6,7 +6,7 @@
 
 ## 当前定位
 
-- 发布坐标：`com:utils:2.6.0`（服务身份核心另发 `com:fleet-identity:1.3.0`，服务间熔断与并发上限另发 `com:fleet-resilience:1.0.0`，utils 都以 api 引入；容器集成测试支撑另发 `com:fleet-test-support:1.1.0`，只进测试类路径）
+- 发布坐标：`com:utils:2.6.1`（服务身份核心另发 `com:fleet-identity:1.3.1`，服务间熔断与并发上限另发 `com:fleet-resilience:1.0.0`，utils 都以 api 引入；容器集成测试支撑另发 `com:fleet-test-support:1.1.0`，只进测试类路径）
 - Java 版本：`21`
 - Gradle：`9.9.1`（wrapper 校验官方分发 SHA-256）
 - Spring Boot：`4.1.3`
@@ -345,3 +345,11 @@ ai 随这次改动删 MinIO 类型、S3 兼容改用 AWS SDK v2（ai 2.1.5）；
 - 引导合同修订（2026-12-25，只改 `ops` 的校验脚本、测试与文档，制品不变、不另发版）：维护者定把 Nacos 的地址、命名空间、账号、口令写回各服务三个 profile 的引导配置当缺省值，同名变量照旧可以覆盖。`verify_configuration.py` 改为要求四项写成 `${变量:缺省值}`：每个 profile 的命名空间与账号缺省值只认自己的环境（`github-dev`、`github-test`、`github-prod` 与各自的 `<环境名>-app`，管理员 `nacos` 不许当缺省值），dev 与 test 必须带口令缺省值、prod 可以不带，同一个 profile 的 9 个服务缺省值逐项相同。上面“都不带默认值”的说法到此为止。
 
 公共 API 有一处不兼容：`RenewingWorkloadIdentitySource` 的构造器多一个必填的信任包指纹参数（只有 `fleet-identity` 自己的自动配置调用它）。其余向后兼容：`OpenBaoSettings` 与 `HttpSecurityPolicy` 两个记录各多了组件，原来的构造器都留着；`CertificateAuthorityClient` 多一个带缺省实现的 `bootstrapMethod()`；`HttpAccessReason` 多一个 `ANONYMOUS_PROBE`。升级步骤：先发 `fleet-identity` 再发 utils（`./gradlew :fleet-identity:publish :publish`），各服务与网关跟版本并把三个 profile 的引导配置改成新变量名；本机先停服务，私有引导文件与 `dev.env` 改键名、补 `GITHUB_NACOS_NAMESPACE`，再把 `DEFAULT_GROUP`、`FLEET_SECURITY` 两个分组各渲染、各 CAS 发布一次，都读回一致才统一启动（策略文件多了 OpenBao 地址的引用与缺省关的匿名探针开关）。回滚：代码（各服务与 kellen-workspace）、私有引导文件与这次发布的几份 dataId 同进同退，不能只退一边；Nacos 用发布前的快照反向发布，私有文件用改名前的备份恢复，顺序见 `ops/nacos/README.md` 的「回滚」。
+
+`2.6.1`（`fleet-identity` 1.3.1）修正服务在 JRE 镜像里起不来的问题，并带上镜像、Compose 与 Kubernetes 的交付配置。公共 API 不变，开发机的行为不变。
+- 续期抖动的随机源：1.3.0 用 `RandomGenerator.getDefault()` 取续期抖动，缺省算法在 `jdk.random` 模块里，只带 JRE 的镜像（`eclipse-temurin:21-jre`）没有这个模块，服务一启动就失败；开发机与 CI 的测试跑完整 JDK，所以 2.6.0 没有暴露。1.3.1 改用 `java.util.Random`（`RenewalSchedule.jitterSource()`）：抖动只为错开各实例的续期时刻，不要求密码学强度。`RenewalScheduleTest` 另起一个只带 `java.se` 模块的 JVM 守住这一点。
+- 交付配置（都在 `ops/` 与 `.github/workflows/`，不进 Maven 制品）：中间件的 Compose 定义、镜像摘要锁与初始化脚本 `ops/compose/middleware/`（NAS 与 Linux 两种主机），服务的 Compose 定义 `ops/compose/services/`，服务镜像 `ops/image/`，Helm chart `ops/k8s/fleet/`，新环境的置备脚本 `ops/scripts/provision_env.py`、`fresh_environment.py`、`terraform_env.py`，可复用的服务镜像流水线 `service-image.yml`；Keycloak 与 OpenBao 的 Terraform 改为按环境给变量。做法见 `ops/README.md` 与各目录下的 README。
+- 没有 mybatis-mate 授权的环境：`provision_env.py service-env` 在 `GITHUB_MYBATIS_GRANT`、`GITHUB_MYBATIS_LICENSE` 没给全时让服务排除 `mybatis.mate.autoconfigure.MpmAutoConfiguration`（Compose 的 `SPRING_AUTOCONFIGURE_EXCLUDE`、chart 的 `autoconfigureExclude`）并提示增强能力不可用；给全了就不排除。离线镜像包（`bootstrap.py`）只认恰好一个镜像且摘要等于锁定值。
+- `fleet-observability` 0.1.6、`fleet-resilience` 1.0.0、`fleet-test-support` 1.1.0、`traffic-canary` 0.1.1 没变，不重发。
+
+要做成镜像的服务都跟 2.6.1，只在开发机上跑的不受影响。发布：子制品先发，`./gradlew :fleet-identity:publish :publish`。回滚：退回 2.6.0，服务只能跑在完整 JDK 上。
