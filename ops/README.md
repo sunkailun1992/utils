@@ -89,11 +89,11 @@ Nacos 里的地址与端口只有一处：共享地址表 `nacos/DEFAULT_GROUP/r
 3. 发布：`sync_nacos.py --env <环境名> --group DEFAULT_GROUP --publish --previous <快照目录>/DEFAULT_GROUP`，发布后逐项读回。
 4. 重启服务：数据库、Redis、消息队列的连接在启动时建立。
 
-Nacos 自己换地址时，改的是各部署给进程的 `GITHUB_NACOS_SERVER_ADDR`（开发机的私有引导文件、服务器的环境文件、Kubernetes 的 values），Nacos 里的配置不用动。Keycloak 换地址后签发方跟着变，已经签出去的令牌全部失效，用户要重新登录；Keycloak 与 OpenBao 的服务器证书也要覆盖新的主机名。对象存储的入口在存储控制台（数据库）里改，并把新来源加进 ai 进程的 `AI_STORAGE_ALLOWED_ORIGINS`。
+Nacos 自己换地址时，改的是 9 个服务三个 profile 引导配置里 `custom.nacos-ip` 的缺省值（一起改，`verify_configuration.py` 会点名漏改的服务），以及各部署给进程的 `GITHUB_NACOS_SERVER_ADDR`（开发机的私有引导文件与 `dev.env`、服务器的环境文件、Kubernetes 的 values）；Nacos 里的配置不用动。Keycloak 换地址后签发方跟着变，已经签出去的令牌全部失效，用户要重新登录；Keycloak 与 OpenBao 的服务器证书也要覆盖新的主机名。对象存储的入口在存储控制台（数据库）里改，并把新来源加进 ai 进程的 `AI_STORAGE_ALLOWED_ORIGINS`。
 
 ## 本地启动
 
-本机 IDEA、`bootRun` 和直接执行 `java -jar` 的工作目录统一为对应服务仓库根。默认 profile 为 `dev`，Spring Boot 自动读取私有 `config/application-dev.yml`，也接受 `.yaml`。五个引导键是 `GITHUB_NACOS_SERVER_ADDR`、`GITHUB_NACOS_NAMESPACE`（环境名，开发环境是 `github-dev`）、`GITHUB_NACOS_GROUP`（`DEFAULT_GROUP`）、`GITHUB_NACOS_USERNAME` 和 `GITHUB_NACOS_PASSWORD`。直接启动时 OS 环境变量优先。显式启用 `test` 或 `prod` 时，Spring 不读取 `dev` 文件，这五个键由进程环境给出；地址与命名空间都不带默认值，没提供时服务起不来，不会连到写在仓库里的地址或别的环境。变量设成空串不算没提供：不报错，Nacos 客户端把空地址回落到 127.0.0.1:8848、把空命名空间当成 public，所以私有文件与环境里不要留空的键。
+本机 IDEA、`bootRun` 和直接执行 `java -jar` 的工作目录统一为对应服务仓库根。默认 profile 为 `dev`。五个引导键是 `GITHUB_NACOS_SERVER_ADDR`、`GITHUB_NACOS_NAMESPACE`（环境名，开发环境是 `github-dev`）、`GITHUB_NACOS_GROUP`（`DEFAULT_GROUP`）、`GITHUB_NACOS_USERNAME` 和 `GITHUB_NACOS_PASSWORD`；除分组外的四项在各服务的 `application-<profile>.yml` 里带缺省值（dev 连 `github-dev`，test 连 `github-test`，prod 连 `github-prod`；prod 的口令没有缺省值），不给就用缺省值，拉下代码就能启动。要覆盖时：OS 环境变量优先，其次是私有的 `config/application-dev.yml`（也接受 `.yaml`；只在 `dev` profile 读）。显式启用 `test` 或 `prod` 时，Spring 不读取 `dev` 文件，用该 profile 的缺省值或进程环境给的值。变量设成空串不算没提供：不报错、也不用缺省值，Nacos 客户端把空地址回落到 127.0.0.1:8848、把空命名空间当成 public，所以私有文件与环境里不要留空的键。
 
 旧 `config/application-dev.properties` 仍可用。同目录两种格式并存时，同名属性以 properties 为准。迁移后将旧文件移到 Spring 配置搜索路径之外保留。个人工作区观测入口在仅保留 YAML 时，从 YAML 读取 Nacos 地址、命名空间、group、账号和密码，profile 固定 `dev`，观测参数照旧。服务器、容器与 Kubernetes 上不用这些本机文件，五个键由进程环境变量给，并且必须另给 `APP_ENV=test` 或 `prod`：缺省的 `dev` 只适合开发机，原因见 [环境配置入口规范](../docs/ai-coding/ENVIRONMENT_CONFIG_SPEC.md)。
 

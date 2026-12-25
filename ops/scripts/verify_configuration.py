@@ -125,34 +125,73 @@ RETIRED_KEYS = {
 }
 
 
-# 服务连 Nacos 的账号只引用私有环境、不带默认值：缺值时启动即失败，不能静默回落到默认账号（默认值 nacos 即管理员，CWE-1392）。
-NACOS_CREDENTIALS = {"nacos-username": "${GITHUB_NACOS_USERNAME}", "nacos-password": "${GITHUB_NACOS_PASSWORD}"}
-# 连 Nacos 的地址同样只引用私有配置或进程环境，不带默认地址：缺了启动即失败，
-# 不能静默连到写在仓库里的地址（公开仓库也不该带私网地址）。
-NACOS_ADDRESS = "${GITHUB_NACOS_SERVER_ADDR}"
-# 命名空间就是环境名，同样只引用私有配置或进程环境、不带默认值：服务代码不认识任何环境，
-# 缺了启动即失败，不会悄悄连进开发环境。
-NACOS_NAMESPACE = "${GITHUB_NACOS_NAMESPACE}"
+# 连 Nacos 的地址、命名空间、账号、口令写在三个 profile 的引导配置里当缺省值（维护者 2026-12-25 定）：拉下代码就能启动，
+# 不靠开发机上的私有文件。四项都写成 ${变量:缺省值}，同名变量可以覆盖——服务器、容器与 Kubernetes 用进程环境变量，
+# 开发机也可以用私有引导文件。每个 profile 只连自己的环境；账号是这个环境的应用账号 <环境名>-app，
+# Nacos 管理员账号 nacos 不许当缺省值（CWE-1392）。
+PROFILE_ENVIRONMENTS = {"dev": "github-dev", "test": "github-test", "prod": "github-prod"}
+PROFILE_ENVIRONMENT_LITERAL = re.compile(r"(?<![a-z0-9])github[-_](?:dev|test|prod)(?![a-z0-9])", re.I)
+BOOTSTRAP_PLACEHOLDER = re.compile(r"\$\{([A-Z][A-Z0-9_]*)(?::([^${}\s]*))?\}")
+BOOTSTRAP_ADDRESS = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?:\d{1,5}")
+# 环境还没建、没有口令可写的 profile：口令可以不带缺省值，由部署给，缺了启动失败。
+PASSWORD_DEFAULT_OPTIONAL = frozenset({"prod"})
+PASSWORD_DEFAULT_MIN_LENGTH = 16
 
 
-def check_nacos_credentials(value, file):
+def bootstrap_default(custom, key, variable, file):
+    """custom.<key> 必须整个是 ${<变量>} 或 ${<变量>:<缺省值>}，让同名变量能覆盖；返回缺省值，没写就是 None。"""
+    value = custom.get(key)
+    match = BOOTSTRAP_PLACEHOLDER.fullmatch(value) if isinstance(value, str) else None
+    assert match and match.group(1) == variable, f"{file}：custom.{key} 必须写成 ${{{variable}:<缺省值>}}"
+    return match.group(2)
+
+
+def check_nacos_credentials(value, profile, file):
+    """返回 (账号缺省值, 口令缺省值)。报错只点名文件与键，不带出口令。"""
     custom = value["custom"]
-    for key, expected in NACOS_CREDENTIALS.items():
-        assert custom.get(key) == expected, f"{file}：custom.{key} 必须写成 {expected}，不带默认值"
+    account = PROFILE_ENVIRONMENTS[profile] + "-app"
+    username = bootstrap_default(custom, "nacos-username", "GITHUB_NACOS_USERNAME", file)
+    assert username == account, f"{file}：custom.nacos-username 的缺省值必须是 {account}（本环境的应用账号，不是管理员）"
+    password = bootstrap_default(custom, "nacos-password", "GITHUB_NACOS_PASSWORD", file)
+    if password is None:
+        assert profile in PASSWORD_DEFAULT_OPTIONAL, f"{file}：custom.nacos-password 要带本环境应用账号的口令当缺省值"
+    else:
+        assert len(password) >= PASSWORD_DEFAULT_MIN_LENGTH and password.lower() != "nacos", \
+            f"{file}：custom.nacos-password 的缺省值是空的、太短或是默认口令"
     nacos = value["spring"]["cloud"]["nacos"]
     for kind in ("config", "discovery"):
         assert nacos[kind].get("username") == "${custom.nacos-username}", f"{file}：spring.cloud.nacos.{kind}.username"
         assert nacos[kind].get("password") == "${custom.nacos-password}", f"{file}：spring.cloud.nacos.{kind}.password"
+    return username, password
 
 
 def check_nacos_address(value, file):
-    assert value["custom"].get("nacos-ip") == NACOS_ADDRESS, f"{file}：custom.nacos-ip 必须写成 {NACOS_ADDRESS}，不带默认地址"
+    """返回地址缺省值（host:port）。"""
+    address = bootstrap_default(value["custom"], "nacos-ip", "GITHUB_NACOS_SERVER_ADDR", file)
+    assert address and BOOTSTRAP_ADDRESS.fullmatch(address), f"{file}：custom.nacos-ip 的缺省值要写成 host:port"
+    return address
 
 
-def check_nacos_namespace(value, text, file):
-    assert value["custom"].get("namespace") == NACOS_NAMESPACE, f"{file}：custom.namespace 必须写成 {NACOS_NAMESPACE}，不带默认值"
+def check_nacos_namespace(value, text, profile, file):
+    environment = PROFILE_ENVIRONMENTS[profile]
+    namespace = bootstrap_default(value["custom"], "namespace", "GITHUB_NACOS_NAMESPACE", file)
+    assert namespace == environment, f"{file}：custom.namespace 的缺省值必须是 {environment}，{profile} profile 只连自己的环境"
     assert "GITHUB_NACOS_DEV_" not in text, f"{file}：不再读 GITHUB_NACOS_DEV_* 旧变量"
-    assert not ENVIRONMENT_LITERAL.search(text), f"{file}：引导配置里不写环境名，环境由 GITHUB_NACOS_NAMESPACE 给"
+    named = {match.group(0).lower().replace("_", "-") for match in PROFILE_ENVIRONMENT_LITERAL.finditer(text)}
+    assert named <= {environment}, f"{file}：引导配置里只写本 profile 自己的环境名，出现了 {'、'.join(sorted(named - {environment}))}"
+
+
+def check_bootstrap_defaults_consistent(defaults):
+    """defaults：profile → 服务 → (地址, 账号, 口令) 缺省值。同一个 profile 的各服务连同一个 Nacos、同一个账号，
+    缺省值必须逐项相同：换地址或口令时漏改的服务会被点名。报错不带出值。"""
+    for profile, services in sorted(defaults.items()):
+        for index, name in enumerate(("Nacos 地址", "账号", "口令")):
+            groups = {}
+            for service, values in sorted(services.items()):
+                groups.setdefault(values[index], []).append(service)
+            if len(groups) > 1:
+                minority = sorted(service for members in sorted(groups.values(), key=len)[:-1] for service in members)
+                raise AssertionError(f"application-{profile}.yml：{name}的缺省值不一致，与多数服务不同的是 {'、'.join(minority)}")
 
 
 def check_resource_server_audiences(config):
@@ -977,6 +1016,7 @@ def load_templates():
 def check():
     imported = set()
     consumers = {}
+    bootstrap_defaults = {}
     templates, template_groups = load_templates()
     check_environment_tokens(file for file in sorted(NACOS.rglob("*")) if file.suffix in (".yaml", ".yml", ".json"))
     for service in SERVICES:
@@ -989,10 +1029,11 @@ def check():
             documents = yaml_documents(text)
             check_local_canary_profile(service, environment, documents)
             value = documents[0]
-            check_nacos_namespace(value, text, file)
-            check_nacos_address(value, file)
+            check_nacos_namespace(value, text, environment, file)
+            address = check_nacos_address(value, file)
             assert "cfbf4c42-" not in text and "${NACOS_NAMESPACE" not in text, file
-            check_nacos_credentials(value, file)
+            bootstrap_defaults.setdefault(environment, {})[service] = (
+                address, *check_nacos_credentials(value, environment, file))
             nacos = value["spring"]["cloud"]["nacos"]
             for kind in ("config", "discovery"):
                 assert nacos[kind]["namespace"] == "${custom.namespace}", file
@@ -1007,6 +1048,7 @@ def check():
             for name in ids:
                 consumers.setdefault(name, set()).add(service)
     assert imported == set(templates), imported
+    check_bootstrap_defaults_consistent(bootstrap_defaults)
     for name, text in templates.items():
         yaml_json(text)
         check_parameter_comments(text)
