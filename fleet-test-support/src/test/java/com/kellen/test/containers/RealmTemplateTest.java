@@ -104,7 +104,7 @@ class RealmTemplateTest {
     /** user 服务改用户名时经 Admin API 同步过来；Keycloak 缺省不许改（error-user-attribute-read-only），域里要显式打开。 */
     @Test
     void usernameCanBeChangedLikeInTerraform() throws IOException {
-        Map<String, String> terraformRealm = terraformResources(Files.readString(TERRAFORM_REALM)).get("keycloak_realm.github_dev");
+        Map<String, String> terraformRealm = terraformResources(Files.readString(TERRAFORM_REALM)).get("keycloak_realm.this");
         Map<String, Object> templateRealm = realm.read("$");
 
         assertThat(terraformRealm).containsEntry("edit_username_allowed", "true");
