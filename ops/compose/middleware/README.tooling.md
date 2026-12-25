@@ -114,7 +114,7 @@ python3 bootstrap.py provision --env "<环境名>"
 | `GITHUB_GATEWAY_PUBLIC_URL` | 空，要填 | 网关对调用方公开的基址，`http(s)://主机:端口`。登录回调、mcp 与 ai-agent 登记的调用地址由它拼出 |
 | `GITHUB_ADMIN_WEB_ORIGINS` | 空，要填 | 管理台的浏览器来源，协议、主机、端口写全，多个用逗号分隔 |
 | `GITHUB_REDIS_DATABASE` | 主环境 `0`，别的环境必须给 | Redis 逻辑库号，共用一个实例的环境各用不同的号 |
-| `GITHUB_MYBATIS_GRANT`、`GITHUB_MYBATIS_LICENSE` | 空，要填 | mybatis-mate 的授权人与授权码 |
+| `GITHUB_MYBATIS_GRANT`、`GITHUB_MYBATIS_LICENSE` | 空，要填 | mybatis-mate 的授权人与授权码。没给全时 `service-env` 让服务排除它的自动配置（`SPRING_AUTOCONFIGURE_EXCLUDE`），增强能力不可用；不排除的话带它的 8 个服务一启动就失败 |
 | `GITHUB_GOOGLE_API_KEY`、`GITHUB_DEEPSEEK_API_KEY`、`GITHUB_QWEN_API_KEY` | 空，要填 | 聊天模型密钥，只进 ai-agent 的进程环境 |
 | `GITHUB_RAG_QWEN_API_KEY` | 空，要填 | 嵌入模型密钥，只进 rag 的进程环境 |
 | `GITHUB_GOOGLE_CHAT_MODEL`、`GITHUB_DEEPSEEK_MODEL`、`GITHUB_QWEN_CHAT_MODEL` | 模板的缺省模型 | 模型 ID |

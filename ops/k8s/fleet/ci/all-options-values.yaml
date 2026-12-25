@@ -18,6 +18,9 @@ extraCa:
     ZGVm
     -----END CERTIFICATE-----
 
+# 没有 mybatis-mate 授权的环境要服务排除的自动配置。
+autoconfigureExclude: mybatis.mate.autoconfigure.MpmAutoConfiguration
+
 image:
   pullSecrets:
     - registry-credentials

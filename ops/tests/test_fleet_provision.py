@@ -543,7 +543,8 @@ class ServiceEnvironmentTests(unittest.TestCase):
     ROOT = b"root certificate of the service identities"
 
     def setUp(self):
-        self.values = filled(GITHUB_GOOGLE_API_KEY="google-key", GITHUB_RAG_QWEN_API_KEY="rag-key")
+        self.values = filled(GITHUB_GOOGLE_API_KEY="google-key", GITHUB_RAG_QWEN_API_KEY="rag-key",
+                             GITHUB_MYBATIS_GRANT="someone", GITHUB_MYBATIS_LICENSE="licence-text")
         self.bundle, self.extra = certificate(self.ROOT), certificate(b"certificate authority of keycloak")
 
     def test_compose_files_carry_only_what_each_service_reads(self):
@@ -590,6 +591,21 @@ class ServiceEnvironmentTests(unittest.TestCase):
                 with self.subTest(build=build.__name__, profile=profile), self.assertRaises(provision.ProvisionError):
                     build("github-test", self.values, profile, self.bundle)
             self.assertIn("prod", "\n".join(build("github-test", self.values, "prod", self.bundle).values()))
+
+    def test_without_the_mybatis_mate_licence_the_services_exclude_its_autoconfiguration(self):
+        """mybatis-mate 的自动配置在没有授权时启动即抛错，带它的服务都起不来：授权人与授权码没给全，就让服务排除它。"""
+        exclude = "mybatis.mate.autoconfigure.MpmAutoConfiguration"
+        for case, changed, expected in (("都给了", {}, None),
+                                        ("都空着", {"GITHUB_MYBATIS_GRANT": "", "GITHUB_MYBATIS_LICENSE": ""}, exclude),
+                                        ("只有授权人", {"GITHUB_MYBATIS_LICENSE": ""}, exclude),
+                                        ("只有授权码", {"GITHUB_MYBATIS_GRANT": ""}, exclude)):
+            values = dict(self.values, **changed)
+            with self.subTest(case=case):
+                files = provision.compose_service_files("github-test", values, "test", self.bundle)
+                self.assertEqual(expected, compose_values(files["common.env"]).get("SPRING_AUTOCONFIGURE_EXCLUDE"))
+                chart = provision.k8s_service_files("github-test", values, "test", self.bundle)["values.yaml"]
+                self.assertEqual([] if expected is None else [f'autoconfigureExclude: "{exclude}"'],
+                                 [line for line in chart.splitlines() if "autoconfigureExclude" in line])
 
     def test_empty_runtime_secrets_are_still_written(self):
         # 占位符没有缺省值，进程里连变量都没有的话直接起不来。

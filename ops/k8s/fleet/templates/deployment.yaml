@@ -121,6 +121,10 @@ spec:
             {{- end }}
             - name: MANAGEMENT_ENDPOINT_HEALTH_PROBES_ENABLED
               value: "true"
+            {{- with $values.autoconfigureExclude }}
+            - name: SPRING_AUTOCONFIGURE_EXCLUDE
+              value: {{ . | quote }}
+            {{- end }}
             {{- with $service.image.tag }}
             - name: SPRING_APPLICATION_VERSION
               value: {{ . | quote }}

@@ -50,6 +50,7 @@ PLAIN = {
     "FLEET_SECURITY_IDENTITY_OPENBAO_KUBERNETES_TOKENFILE", "FLEET_SECURITY_IDENTITY_OPENBAO_URI",
     "FLEET_SECURITY_IDENTITY_OPENBAO_NAMESPACE", "MANAGEMENT_ENDPOINT_HEALTH_PROBES_ENABLED",
     "SPRING_APPLICATION_VERSION", "USE_SYSTEM_CA_CERTS", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS",
+    "SPRING_AUTOCONFIGURE_EXCLUDE",
 }
 
 # 必填项逐个清空：键是报错里应当点名的路径，值是叠在占位参数上的一层。
@@ -147,6 +148,22 @@ class FleetChartTest(unittest.TestCase):
     def assert_mentions(self, key, stderr):
         """报错里有这个键名。按整词找，services 不算提到了 service。"""
         self.assertRegex(stderr, rf"(?<![\w-]){re.escape(key)}(?![\w-])")
+
+    # ---- 要服务排除的自动配置
+
+    def test_excluded_autoconfigurations_reach_every_pod_only_when_given(self):
+        """没有 mybatis-mate 授权的环境要让服务排除它的自动配置。空着就不传：传空串会盖掉服务自己配置里的同名项。"""
+        for name, pod in pods(self.minimal).items():
+            with self.subTest(variant="只给必填项", service=name):
+                self.assertNotIn("SPRING_AUTOCONFIGURE_EXCLUDE", environment(pod))
+        for name, pod in pods(self.full).items():
+            with self.subTest(variant="可选项全开", service=name):
+                self.assertEqual(environment(pod)["SPRING_AUTOCONFIGURE_EXCLUDE"], "mybatis.mate.autoconfigure.MpmAutoConfiguration")
+
+    def test_a_value_that_is_not_a_list_of_class_names_is_refused(self):
+        for value in ("not a class", "mybatis.mate.autoconfigure.MpmAutoConfiguration,", "a.B, c.D"):
+            with self.subTest(value=value):
+                self.assert_mentions("autoconfigureExclude", self.refused({"autoconfigureExclude": value}))
 
     # ---- 有哪些资源
 

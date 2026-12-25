@@ -18,7 +18,8 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "compose" / "middleware"))
 from fleet_provision import (DEPLOY_PROFILES, RUNTIME_KEYS, ProvisionError, build_environment, compose_service_files,
-                             derived_names, environment_text, k8s_service_files, manual_values, masker,
+                             derived_names, environment_text, excluded_autoconfigurations, k8s_service_files,
+                             manual_values, masker,
                              parse_environment, parse_settings, postgres_sql, provision_nacos, read_environment,
                              report_lines, rocketmq_commands, shared_values, write_private)
 
@@ -110,6 +111,9 @@ def command_service_env(args):
         print("环境参数文件里还空着，服务拿到的也是空值：" + "、".join(empty))
     if values.get("GITHUB_FLEET_HTTP_ANONYMOUS_PROBES") != "true":
         print("注意：GITHUB_FLEET_HTTP_ANONYMOUS_PROBES 不是 true，容器的健康检查与探针会一直是 403；改好后重新渲染、发布 FLEET_SECURITY 分组")
+    if excluded_autoconfigurations(values):
+        print("注意：没有给全 mybatis-mate 的授权（GITHUB_MYBATIS_GRANT、GITHUB_MYBATIS_LICENSE），服务会排除它的自动配置，"
+              "增强能力不可用；补上以后重新渲染发布 DEFAULT_GROUP、重新生成这些文件并重启服务")
     return 0
 
 

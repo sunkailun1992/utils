@@ -39,6 +39,11 @@ identity:
 extraCa:
   pem: ""
 
+# 要服务排除的 Spring Boot 自动配置：类的全名，多个用逗号分隔、不带空格，就是 SPRING_AUTOCONFIGURE_EXCLUDE。空着就不传。
+# 这个环境没有 mybatis-mate 的授权时要给 mybatis.mate.autoconfigure.MpmAutoConfiguration：
+# 它在没有授权时启动即抛错，带它的 8 个服务都起不来。service-env 生成的那份 values.yaml 会按环境参数文件自动写上。
+autoconfigureExclude: ""
+
 image:
   # 必填。九个镜像共同的前缀：仓库地址加路径，只许小写，不带协议，不以斜杠结尾。
   registry: ""

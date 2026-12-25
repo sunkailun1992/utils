@@ -76,6 +76,11 @@
         }
       }
     },
+    "autoconfigureExclude": {
+      "description": "要服务排除的 Spring Boot 自动配置：类的全名，多个用逗号分隔，不带空格。空着就不传。",
+      "type": "string",
+      "pattern": "^$|^[A-Za-z_][A-Za-z0-9_$]*(\\.[A-Za-z_][A-Za-z0-9_$]*)+(,[A-Za-z_][A-Za-z0-9_$]*(\\.[A-Za-z_][A-Za-z0-9_$]*)+)*$"
+    },
     "extraCa": {
       "type": "object",
       "additionalProperties": false,

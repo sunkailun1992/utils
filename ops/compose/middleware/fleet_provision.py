@@ -140,7 +140,8 @@ EXTERNAL = (
      "网关对调用方公开的基址，http(s)://主机:端口；登录回调、mcp 与 ai-agent 登记的调用地址由它拼出"),
     ("GITHUB_ADMIN_WEB_ORIGINS", "", True, "管理台的浏览器来源，写全协议、主机、端口，多个用逗号分隔，不能用通配符"),
     ("GITHUB_REDIS_DATABASE", "", True, "Redis 逻辑库号；几个环境共用一个实例时各用不同的号"),
-    ("GITHUB_MYBATIS_GRANT", "", True, "mybatis-mate 授权人；没有授权时它的增强能力不可用"),
+    ("GITHUB_MYBATIS_GRANT", "", True,
+     "mybatis-mate 授权人；与授权码没给全时 service-env 让服务排除它的自动配置，增强能力不可用"),
     ("GITHUB_MYBATIS_LICENSE", "", True, "mybatis-mate 授权码"),
     ("GITHUB_GOOGLE_API_KEY", "", True, "Google 模型密钥；只进 ai-agent 的进程环境，不进 Nacos"),
     ("GITHUB_DEEPSEEK_API_KEY", "", True, "DeepSeek 密钥；只进 ai-agent 的进程环境，不进 Nacos"),
@@ -180,6 +181,11 @@ RUNTIME_KEYS = collections.OrderedDict((
     ("ai-agent", ("GITHUB_GOOGLE_API_KEY", "GITHUB_DEEPSEEK_API_KEY", "GITHUB_QWEN_API_KEY")),
     ("rag", ("GITHUB_KEYCLOAK_RAG_CLIENT_SECRET", "GITHUB_RAG_QWEN_API_KEY")),
 ))
+
+# mybatis-mate 的自动配置在没有授权时启动即抛错（please purchase activation code），带 utils 的 8 个服务都起不来。
+# 授权人与授权码没给全的环境，让服务排除这个自动配置；现在没有代码用它的增强能力，排除以后行为不变。
+MYBATIS_MATE_KEYS = ("GITHUB_MYBATIS_GRANT", "GITHUB_MYBATIS_LICENSE")
+MYBATIS_MATE_AUTOCONFIGURATION = "mybatis.mate.autoconfigure.MpmAutoConfiguration"
 
 
 # ---------------------------------------------------------------- 随机值、遮值、私有文件
@@ -750,6 +756,11 @@ def _nacos_bootstrap(name, values):
             required(values, "GITHUB_NACOS_USERNAME"), required(values, "GITHUB_NACOS_PASSWORD"))
 
 
+def excluded_autoconfigurations(values):
+    """这个环境要让服务排除的 Spring Boot 自动配置：类的全名，逗号分隔；没有就是空串。"""
+    return "" if all(values.get(key) for key in MYBATIS_MATE_KEYS) else MYBATIS_MATE_AUTOCONFIGURATION
+
+
 def compose_service_files(name, values, profile, bundle, extra_ca=None):
     """服务器上的 Compose 用：common.env 加 9 个 <服务>.env，返回 {文件名: 正文}。管理员账号不在里面。
 
@@ -772,6 +783,9 @@ def compose_service_files(name, values, profile, bundle, extra_ca=None):
     if extra_ca is not None:
         certificates(extra_ca, "额外 CA")
         common.append(("USE_SYSTEM_CA_CERTS", "1"))
+    excluded = excluded_autoconfigurations(values)
+    if excluded:
+        common.append(("SPRING_AUTOCONFIGURE_EXCLUDE", excluded))
     header = "# provision_env.py service-env 生成，含私有值，不进 Git；改环境参数文件后重新生成，不手改。\n"
     files = collections.OrderedDict()
     files["common.env"] = header + "".join(_compose_line(key, value) + "\n" for key, value in common)
@@ -816,8 +830,11 @@ def k8s_service_files(name, values, profile, bundle, extra_ca=None):
         "    audience: " + _yaml_text("openbao"),
         "extraCa:",
         "  pem: " + _yaml_text(extra_ca or ""),
-        "services:",
     ]
+    excluded = excluded_autoconfigurations(values)
+    if excluded:
+        chart.append("autoconfigureExclude: " + _yaml_text(excluded))
+    chart.append("services:")
     for service in RUNTIME_KEYS:
         chart += ["  {}:".format(service), "    existingSecret: " + _yaml_text("fleet-" + service)]
     return collections.OrderedDict((("secrets.yaml", manifest), ("values.yaml", "\n".join(chart) + "\n")))

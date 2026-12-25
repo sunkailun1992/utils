@@ -143,6 +143,8 @@ helm upgrade --install fleet ops/k8s/fleet -n <命名空间> \
 
 `extraCa.pem`（或 `--set-file extraCa.pem=bootstrap-ca.pem`）是 JVM 要额外信任的 CA：Keycloak 的证书由私有 CA 签发时要给，入口的证书也是私有 CA 签的就一起放进来。可以有几张，每张都要有 CN。
 
+`autoconfigureExclude` 是要服务排除的 Spring Boot 自动配置。环境里没有 mybatis-mate 的授权时要给 `mybatis.mate.autoconfigure.MpmAutoConfiguration`：它在没有授权时启动即抛错，带它的 8 个服务都起不来。`service-env` 会按环境参数文件自动写上；授权补齐后重新生成，就没有这一项了。
+
 9 个 JVM 一起启动很吃 CPU。机器小的时候分批：先把一部分服务的副本数设成 0（例如 `--set services.rag.replicas=0`），前一批就绪后再放开。
 
 ## 更新

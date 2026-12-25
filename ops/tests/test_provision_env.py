@@ -181,7 +181,8 @@ class ServiceEnvironmentTests(CommandCase):
     def setUp(self):
         super().setUp()
         self.values = filled(GITHUB_FLEET_HTTP_ANONYMOUS_PROBES="true", GITHUB_GOOGLE_API_KEY="google-key",
-                             GITHUB_DEEPSEEK_API_KEY="deepseek-key", GITHUB_QWEN_API_KEY="qwen-key", GITHUB_RAG_QWEN_API_KEY="rag-key")
+                             GITHUB_DEEPSEEK_API_KEY="deepseek-key", GITHUB_QWEN_API_KEY="qwen-key", GITHUB_RAG_QWEN_API_KEY="rag-key",
+                             GITHUB_MYBATIS_GRANT="someone", GITHUB_MYBATIS_LICENSE="licence-text")
         self.path = self.write(values=self.values)
         self.bundle, self.extra = self.root / "trust-bundle.pem", self.root / "bootstrap-ca.pem"
         self.bundle.write_text(certificate(b"root of the service identities"))
@@ -214,6 +215,7 @@ class ServiceEnvironmentTests(CommandCase):
         self.assertEqual(0, code)
         self.assertIn("GITHUB_FLEET_HTTP_ANONYMOUS_PROBES 不是 true", output)
         self.assertIn("GITHUB_RAG_QWEN_API_KEY", output)
+        self.assertIn("没有给全 mybatis-mate 的授权", output)
 
     def test_a_form_has_exactly_one_way_to_get_its_identity(self):
         for kind, own, other in (("compose", "approle", "kubernetes"), ("k8s", "kubernetes", "approle")):
