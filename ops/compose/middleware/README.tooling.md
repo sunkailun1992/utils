@@ -167,8 +167,13 @@ python3 bootstrap.py images save --out "<目录>" --platform linux/amd64
 python3 bootstrap.py images load --from "<目录>"
 ```
 
-- 存包按锁定的摘要拉取，导入前再按 `images.lock` 核对一遍包里的内容，对不上的不导入。`--platform` 是服务器的平台，不给就按跑命令这台机器的。
+- 存包按锁定的摘要拉取，`--platform` 是服务器的平台，不给就按跑命令这台机器的。存下来的包和导入前的包按同一套规则对着 `images.lock` 核对，对不上的不导入：
+  - 包里的两份说明都看。经典存储的 `docker load` 读 `manifest.json`，containerd 镜像存储（Docker 29 起全新安装的缺省）读 `index.json`；只看前一份，包就能让它指着锁定的镜像、让 `index.json` 指着别的。
+  - 每份清单、索引与镜像配置的摘要按包里的内容重算。一个包只能有一个镜像、挂一个名字；`index.json` 里别的平台只能是 `images.lock` 登记过的。
+  - 同一个位置出现两份文件、或者路径上有链接的包不认：解开以后是哪一份由 Docker 定，核对的那一份就不算数。
+- 导入后再读一次标签下的镜像：各层的摘要、平台，以及入口、命令、环境变量、用户、工作目录、健康检查这些定下“跑什么”的配置，要与包里核对过的那份一样。对不上就以 1 退出，并撤掉 `compose.images.yaml` 与 `images/loaded.json`，`up` 不会按标签用它；这时先 `docker image rm <镜像>`，重新存一份包再导入。
 - 导入后多一份 `compose.images.yaml`，让 Compose 按版本标签用已导入的镜像、不去拉取；`images/loaded.json` 记下导入后的镜像 ID，`status` 靠它核对。
+- 两种镜像存储之间可以互相导入。`.github/workflows/middleware-rehearsal.yml` 的 `offline-images` 任务每次用真的 Docker 把四种组合各走一遍：存包、清掉本机镜像、导入、`up`、`status`。
 - 升级了镜像版本要重新存、重新导入，没做的话 `up` 与 `status` 都以 3 退出。要改回在线拉取，删掉 `compose.images.yaml`。
 - 只包含中间件。`fresh_environment.py` 第一次跑还要下载 Gradle、Nacos SDK 与 Terraform 的 provider，完全不能上网的话，要先把这几样的缓存带过来。
 

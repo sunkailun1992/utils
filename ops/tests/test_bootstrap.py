@@ -10,6 +10,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 import warnings
@@ -67,9 +68,32 @@ def digest(text):
     return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def config_text(name):
+    """一份镜像配置的原文：层的摘要定下文件系统，入口、命令、环境变量、用户与工作目录定下跑什么。"""
+    return json.dumps({"architecture": "amd64", "os": "linux", "note": "config of " + name,
+                       "config": {"Entrypoint": ["/entry"], "Cmd": ["serve"], "Env": ["PATH=/bin"], "User": "", "WorkingDir": "/"},
+                       "rootfs": {"type": "layers", "diff_ids": [digest("layer of " + name)]}}, sort_keys=True)
+
+
+def stored(members, document):
+    """把一份内容按摘要放进镜像包，返回指向它的条目（摘要与长度）。"""
+    data = document if isinstance(document, bytes) else json.dumps(document).encode("utf-8")
+    value = hashlib.sha256(data).hexdigest()
+    members["blobs/sha256/" + value] = data
+    return {"digest": "sha256:" + value, "size": len(data)}
+
+
+def another_image(members, platform=None):
+    """往镜像包里多放一个没锁定的镜像，返回指向它清单的条目。"""
+    config = stored(members, config_text("another image").encode("utf-8"))
+    found = dict(stored(members, {"schemaVersion": 2, "config": config, "layers": []}),
+                 mediaType="application/vnd.oci.image.manifest.v1+json")
+    return dict(found, platform=platform) if platform else found
+
+
 POSTGRES, KEYCLOAK = "postgres:18.7", "quay.io/keycloak/keycloak:26.8.2"
 INDEX = {name: digest("index of " + name) for name in (POSTGRES, KEYCLOAK)}
-CONFIG = {name: digest("config of " + name) for name in (POSTGRES, KEYCLOAK)}
+CONFIG = {name: digest(config_text(name)) for name in (POSTGRES, KEYCLOAK)}
 LOCK = {name: {"index": INDEX[name],
                "platforms": {"linux/amd64": {"manifest": digest("manifest of " + name), "config": CONFIG[name]}}}
         for name in (POSTGRES, KEYCLOAK)}
@@ -153,16 +177,53 @@ if "exec" in WORDS:
 if "save" in WORDS:
     if "--platform" in WORDS and not STATE["save_platform"]:
         answer(error="unknown flag: --platform\n", code=125)
-    config = ("config of " + WORDS[-1]).encode("utf-8")
-    path = "blobs/sha256/" + hashlib.sha256(config).hexdigest()
-    manifest = json.dumps([{"Config": path, "RepoTags": [WORDS[-1]], "Layers": []}]).encode("utf-8")
+    # 三种包。legacy：Docker 25 以前的，只有 manifest.json。classic：25 起经典存储的，多一份 index.json，指着一份清单。
+    # containerd：containerd 镜像存储的，index.json 指着多架构索引，里面别的平台不在包里，还带一份构建证明。
+    members, name = {}, WORDS[-1]
+
+    def blob(document):
+        data = document if isinstance(document, bytes) else json.dumps(document).encode("utf-8")
+        value = hashlib.sha256(data).hexdigest()
+        members["blobs/sha256/" + value] = data
+        return {"digest": "sha256:" + value, "size": len(data)}
+
+    def manifest(text, platform=None):
+        found = dict(blob({"schemaVersion": 2, "config": blob(text.encode("utf-8")), "layers": []}),
+                     mediaType="application/vnd.oci.image.manifest.v1+json")
+        return dict(found, platform=platform) if platform else found
+
+    layout, text = STATE["layout"], STATE["configs"][name]
+    path = "blobs/sha256/" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+    if layout == "legacy":
+        path = path.rpartition("/")[2] + ".json"
+        members[path] = text.encode("utf-8")
+    else:
+        named = {"io.containerd.image.name": ("" if "/" in name else "docker.io/library/") + name,
+                 "org.opencontainers.image.ref.name": name.rpartition(":")[2]}
+        if layout == "classic":
+            top = manifest(text)
+        else:
+            entries = [manifest(text, {"architecture": "amd64", "os": "linux"}),
+                       {"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": "sha256:" + "a" * 64, "size": 1,
+                        "platform": {"architecture": "riscv64", "os": "linux"}},
+                       manifest('{"attestation": "of the build"}', {"architecture": "unknown", "os": "unknown"})]
+            entries += [manifest(extra, {"architecture": "arm64", "os": "linux"}) for extra in STATE["extra"]]
+            top = dict(blob({"schemaVersion": 2, "manifests": entries}), mediaType="application/vnd.oci.image.index.v1+json")
+        members["index.json"] = json.dumps({"schemaVersion": 2, "manifests": [dict(top, annotations=named)]}).encode("utf-8")
+        members["oci-layout"] = b'{"imageLayoutVersion": "1.0.0"}'
+    members["manifest.json"] = json.dumps([{"Config": path, "RepoTags": [name], "Layers": []}]).encode("utf-8")
     with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as archive:
-        for name, data in ((path, config), ("manifest.json", manifest)):
-            member = tarfile.TarInfo(name)
+        for path, data in members.items():
+            member = tarfile.TarInfo(path)
             member.size = len(data)
             archive.addfile(member, io.BytesIO(data))
 if has(WORDS, "image", "inspect"):
-    answer("sha256:" + "9" * 64 + "\n")
+    # 读回导入的镜像：内容照镜像配置给，inspect 里写的项盖过去。
+    document = json.loads(STATE["configs"].get(WORDS[-1]) or "{}")
+    shown = {"Id": "sha256:" + "9" * 64, "Os": document.get("os"), "Architecture": document.get("architecture"),
+             "Config": document.get("config"),
+             "RootFS": {"Type": "layers", "Layers": (document.get("rootfs") or {}).get("diff_ids")}}
+    answer(json.dumps(dict(shown, **STATE["inspect"])) + "\n")
 answer()
 '''
 
@@ -384,7 +445,9 @@ class DockerCase(HostCase):
     def docker(self, *rounds, **state):
         """定下假 docker 的应答，并把调用记录清空。"""
         defaults = {"compose": "2.39.1", "daemon": True, "skew": 0, "config": 0, "create": 0, "up": [0], "hang": 0, "exec": {},
-                    "save_platform": True, "secret": self.server()["MW_REDIS_PASSWORD"], "rounds": list(rounds) or [HEALTHY]}
+                    "save_platform": True, "secret": self.server()["MW_REDIS_PASSWORD"], "rounds": list(rounds) or [HEALTHY],
+                    "layout": "classic", "configs": {name: config_text(name) for name in (POSTGRES, KEYCLOAK)}, "extra": [],
+                    "inspect": {}}
         (self.root / "state.json").write_text(json.dumps(dict(defaults, **state)), encoding="utf-8")
         (self.root / "calls.jsonl").write_text("", encoding="utf-8")
 
@@ -745,6 +808,189 @@ class OfflineImageTests(DockerCase):
         self.assertEqual(1, code)
         self.assertEqual([], self.calls("load"))
         self.assertFalse((self.directory / "compose.images.yaml").exists())
+
+    def rewrite(self, archive, change):
+        """把镜像包里的文件读出来交给 change 改，再写回去。"""
+        with tarfile.open(str(archive)) as source:
+            members = {member.name: source.extractfile(member).read() for member in source.getmembers() if member.isfile()}
+        change(members)
+        with tarfile.open(str(archive), "w") as target:
+            for name, data in members.items():
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                target.addfile(info, io.BytesIO(data))
+
+    def refused(self, out):
+        """这个目录里的包导入不了：没有调 docker load，也没有写出让 Compose 用导入镜像的文件。"""
+        code, output = self.run_command("images", "load", "--from", out)
+        self.assertEqual(1, code, output)
+        self.assertEqual([], self.calls("load"))
+        self.assertFalse((self.directory / "compose.images.yaml").exists())
+        return output
+
+    def test_every_layout_docker_save_writes_is_accepted(self):
+        """Docker 25 以前的包只有 manifest.json；25 起多一份 index.json；containerd 镜像存储存出来的，index.json 指着
+        多架构索引，里面别的平台不在包里，还带着构建证明。"""
+        for layout in ("legacy", "classic", "containerd"):
+            with self.subTest(layout=layout):
+                self.docker(layout=layout)
+                code, output, out = self.save()
+                self.assertEqual(0, code, output)
+                with tarfile.open(str(out / "postgres_18.7.tar")) as archive:
+                    self.assertEqual(layout != "legacy", "index.json" in archive.getnames())
+                code, output = self.run_command("images", "load", "--from", out)
+                self.assertEqual(0, code, output)
+                self.assertEqual(2, len(self.calls("load")))
+
+    def test_an_index_that_points_at_another_image_is_not_loaded(self):
+        """经典存储的 docker load 看 manifest.json，containerd 镜像存储的看 index.json。只核对前一份，
+        包就能让它指着锁定的镜像、让 index.json 指着别的。"""
+        out = self.save()[2]
+
+        def change(members):
+            index = json.loads(members["index.json"].decode("utf-8"))
+            index["manifests"][0].update(another_image(members))
+            members["index.json"] = json.dumps(index).encode("utf-8")
+        self.rewrite(out / "postgres_18.7.tar", change)
+        self.docker()
+        self.assertIn("没有导入", self.refused(out))
+
+    def test_an_index_that_carries_one_more_image_for_this_machine_is_not_loaded(self):
+        """多架构索引里除了锁定的那份，又放了一份同平台的清单：拿哪一份起容器，要看那台机器上的实现。"""
+        self.docker(layout="containerd")
+        out = self.save()[2]
+
+        def change(members):
+            index = json.loads(members["index.json"].decode("utf-8"))
+            inner = json.loads(members["blobs/sha256/" + index["manifests"][0]["digest"].partition(":")[2]].decode("utf-8"))
+            inner["manifests"].insert(0, another_image(members, {"architecture": "amd64", "os": "linux"}))
+            index["manifests"][0].update(stored(members, inner))
+            members["index.json"] = json.dumps(index).encode("utf-8")
+        self.rewrite(out / "postgres_18.7.tar", change)
+        self.docker(layout="containerd")
+        self.refused(out)
+
+    def test_a_manifest_without_a_platform_still_counts_at_the_top_of_the_index(self):
+        """构建证明只出现在多架构索引里面；index.json 自己的条目就算写着 unknown 平台也照样核对。"""
+        out = self.save()[2]
+
+        def change(members):
+            index = json.loads(members["index.json"].decode("utf-8"))
+            index["manifests"].append(another_image(members, {"architecture": "unknown", "os": "unknown"}))
+            members["index.json"] = json.dumps(index).encode("utf-8")
+        self.rewrite(out / "postgres_18.7.tar", change)
+        self.docker()
+        self.refused(out)
+
+    def test_content_that_does_not_match_its_digest_is_not_loaded(self):
+        out = self.save()[2]
+
+        def change(members):
+            index = json.loads(members["index.json"].decode("utf-8"))
+            members["blobs/sha256/" + index["manifests"][0]["digest"].partition(":")[2]] += b" "
+        self.rewrite(out / "postgres_18.7.tar", change)
+        self.docker()
+        self.refused(out)
+
+    def test_a_second_name_in_the_index_is_not_loaded(self):
+        """index.json 里再挂一个名字，导入时会把别的镜像的标签一起改掉。"""
+        out = self.save()[2]
+
+        def change(members):
+            index = json.loads(members["index.json"].decode("utf-8"))
+            index["manifests"].append(dict(index["manifests"][0], annotations={"io.containerd.image.name": "docker.io/library/redis:8"}))
+            members["index.json"] = json.dumps(index).encode("utf-8")
+        self.rewrite(out / "postgres_18.7.tar", change)
+        self.docker()
+        self.refused(out)
+
+    def test_a_file_that_appears_twice_is_not_loaded(self):
+        """同名的文件出现两次，取哪一份各家实现不一样。"""
+        out = self.save()[2]
+        archive = out / "postgres_18.7.tar"
+        with tarfile.open(str(archive)) as source:
+            index = source.extractfile("index.json").read()
+        with tarfile.open(str(archive), "a") as target:
+            info = tarfile.TarInfo("index.json")
+            info.size = len(index)
+            target.addfile(info, io.BytesIO(index))
+        self.docker()
+        self.refused(out)
+
+    def test_another_platform_in_the_bundle_must_be_a_locked_one(self):
+        """containerd 镜像存储的 docker save 在 28 以前不能指定平台，会把本机存着的平台都存进去：
+        登记在 images.lock 里的可以带着，别的不行，存的时候就报出来。"""
+        arm = config_text("the same image for arm64")
+        self.docker(layout="containerd", extra=[arm])
+        code, output, _ = self.save()
+        self.assertEqual(1, code)
+        self.assertIn("index.json", output)
+        both = json.loads(json.dumps(LOCK))
+        for name in (POSTGRES, KEYCLOAK):
+            both[name]["platforms"]["linux/arm64"] = {"manifest": digest("arm64 manifest of " + name), "config": digest(arm)}
+        self.write_lock(both)
+        self.docker(layout="containerd", extra=[arm])
+        code, output, out = self.save()
+        self.assertEqual(0, code, output)
+        self.assertEqual(0, self.run_command("images", "load", "--from", out)[0])
+
+    def test_the_image_under_the_tag_after_loading_must_be_the_one_that_was_checked(self):
+        """docker load 之后再读一次：标签下的镜像，层、平台和启动命令都要与包里核对过的那份镜像配置一样。"""
+        out = self.save()[2]
+        config = json.loads(config_text(POSTGRES))["config"]
+        for field, shown in (("RootFS.Layers", {"RootFS": {"Type": "layers", "Layers": [digest("another layer")]}}),
+                             ("Architecture", {"Architecture": "arm64"}),
+                             ("Config.Entrypoint", {"Config": dict(config, Entrypoint=["/bin/sh"])}),
+                             ("Config.Env", {"Config": dict(config, Env=["PATH=/bin", "LD_PRELOAD=/tmp/x.so"])}),
+                             ("Config.Healthcheck", {"Config": dict(config, Healthcheck={"Test": ["CMD", "/tmp/x"]})})):
+            with self.subTest(field=field):
+                self.docker(inspect=shown)
+                code, output = self.run_command("images", "load", "--from", out)
+                self.assertEqual(1, code, output)
+                self.assertIn(field, output)
+                self.assertEqual(1, len(self.calls("load")))
+                self.assertFalse((self.directory / "compose.images.yaml").exists())
+                self.assertFalse((self.directory / "images" / "loaded.json").exists())
+
+    def test_an_empty_value_and_a_missing_one_are_the_same_after_loading(self):
+        """镜像配置里的空串与空列表，读回时可能是 null，也可能没有这一项。"""
+        out = self.save()[2]
+        config = json.loads(config_text(POSTGRES))["config"]
+        self.docker(inspect={"Config": {key: value for key, value in config.items() if value}})
+        code, output = self.run_command("images", "load", "--from", out)
+        self.assertEqual(0, code, output)
+
+    def test_a_link_where_a_checked_file_sits_is_not_loaded(self):
+        """解包时，后来的链接会顶掉同一个位置上先前的文件或目录：核对的是一份，Docker 读到的可以是另一份。"""
+        for position in ("manifest.json", "blobs"):
+            with self.subTest(position=position):
+                self.docker()
+                out = self.save()[2]
+                archive = out / "postgres_18.7.tar"
+                with tarfile.open(str(archive)) as source:
+                    copy = source.extractfile("manifest.json").read()
+                with tarfile.open(str(archive), "a") as target:
+                    info = tarfile.TarInfo("elsewhere")
+                    info.size = len(copy)
+                    target.addfile(info, io.BytesIO(copy))
+                    link = tarfile.TarInfo(position)
+                    link.type, link.linkname = tarfile.SYMTYPE, "elsewhere"
+                    target.addfile(link)
+                self.docker()
+                self.refused(out)
+
+    def test_a_mismatch_after_loading_turns_the_offline_switch_off(self):
+        """导入过一次以后再导入，读回对不上：标签已经指着没核对过的镜像，up 不能再按标签用它。"""
+        out = self.save()[2]
+        self.assertEqual(0, self.run_command("images", "load", "--from", out)[0])
+        self.assertTrue((self.directory / "compose.images.yaml").is_file())
+        self.assertTrue((self.directory / "images" / "loaded.json").is_file())
+        self.docker(inspect={"Architecture": "arm64"})
+        code, output = self.run_command("images", "load", "--from", out)
+        self.assertEqual(1, code, output)
+        self.assertIn("docker image rm " + POSTGRES, output)
+        self.assertFalse((self.directory / "compose.images.yaml").exists())
+        self.assertFalse((self.directory / "images" / "loaded.json").exists())
 
     def test_a_missing_archive_is_named(self):
         out = self.save()[2]

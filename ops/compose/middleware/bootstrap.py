@@ -22,6 +22,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import shlex
 import subprocess
@@ -627,19 +628,144 @@ def _archive_name(name):
     return re.sub(r"[^A-Za-z0-9._-]+", "_", name) + ".tar"
 
 
+def _short_name(name):
+    """docker.io/library/postgres:18.7 与 postgres:18.7 是同一个名字。"""
+    return re.sub(r"^docker\.io/(library/)?", "", name)
+
+
+def _member_key(name):
+    """包里一个成员解开以后落在哪：./a、/a、b/../a 都是 a。"""
+    return posixpath.normpath("/" + name).lstrip("/")
+
+
+def _plain(value):
+    """空串、空表、0、false 与没有这一项，在镜像配置和 Docker 的几种输出里是一回事：去掉了再比。"""
+    if isinstance(value, dict):
+        return {key: _plain(item) for key, item in value.items() if item not in (None, "", [], 0)} or None
+    return value or None
+
+
+# 清单、索引与镜像配置都是小 JSON；层可以有几个 G，不往内存里读。
+_DOCUMENT_LIMIT = 8 * 1024 * 1024
+
+# 镜像配置的 config 里定下“跑什么”的项；文件系统由 rootfs 里各层的摘要定。
+_RUN_KEYS = ("User", "Env", "Entrypoint", "Cmd", "WorkingDir", "Healthcheck", "Shell", "StopSignal", "Volumes", "ExposedPorts",
+             "Labels", "OnBuild")
+
+# tags、configs：manifest.json 里的标签与它指向的镜像配置的摘要；config：那份镜像配置的内容。
+# indexed、named：index.json 一路指到的镜像配置的摘要与它挂的名字；包里没有 index.json（Docker 25 以前）时 indexed 是 None。
+_Archive = collections.namedtuple("_Archive", "tags configs config indexed named")
+
+
+def _indexed_configs(blob, descriptors, depth=0):
+    """index.json 的这些条目一路指到的镜像配置的摘要。blob(摘要) 给出包里那份 JSON，包里没有时是 None。"""
+    found = set()
+    for descriptor in descriptors:
+        platform = descriptor.get("platform") or {}
+        if depth and platform.get("os") == "unknown" and platform.get("architecture") == "unknown":
+            continue  # 多架构索引里的构建证明：没有哪台机器按这个平台起容器。index.json 自己的条目不跳过。
+        document = blob(descriptor["digest"])
+        if document is None:
+            if not depth:
+                raise KeyError(descriptor["digest"])  # index.json 直接指着的内容必须在包里
+            continue  # 多架构索引里别的平台：存包时没有带上，导入后也用不了
+        if "manifests" in document:
+            if depth:
+                raise ValueError(descriptor["digest"])  # docker save 最多套一层索引
+            found |= _indexed_configs(blob, document["manifests"], depth + 1)
+        else:
+            found.add(document["config"]["digest"])
+    return found
+
+
 def _archive_contents(path):
-    """docker save 的包里有什么：(标签, 镜像配置的摘要)。摘要按包里的内容重算，只读不解包。"""
+    """docker save 的包里有什么。摘要都按包里的内容重算，只读不解包。
+
+    经典存储的 docker load 只看 manifest.json；containerd 镜像存储的（Docker 29 起全新安装的缺省）看 index.json。
+    两份都读出来：只核对前一份，包就能让它指着锁定的镜像、让 index.json 指着别的。"""
     try:
         with tarfile.open(str(path)) as archive:
-            entries = json.loads(archive.extractfile("manifest.json").read().decode("utf-8"))
+            members = collections.defaultdict(list)
+            for member in archive.getmembers():
+                members[_member_key(member.name)].append(member)
+
+            def read(name):
+                """包里这个位置上的文件，没有时是 None。同一个位置出现两次，或者路径上有不是目录的成员（比如链接），
+                解开以后是哪一份由解包的实现定：不认。"""
+                parts = _member_key(name).split("/")
+                for depth in range(1, len(parts)):
+                    if any(not member.isdir() for member in members.get("/".join(parts[:depth]), ())):
+                        raise ValueError(name)
+                found = members.get("/".join(parts))
+                if not found:
+                    return None
+                if len(found) != 1 or not found[0].isfile() or found[0].size > _DOCUMENT_LIMIT:
+                    raise ValueError(name)
+                return archive.extractfile(found[0]).read()
+
+            def blob(reference):
+                """按摘要指着的一份 JSON，包里没有时是 None；内容与摘要对不上就不认。"""
+                value = reference[len("sha256:"):] if reference.startswith("sha256:") else ""
+                if not re.fullmatch(r"[0-9a-f]{64}", value):
+                    raise ValueError(reference)
+                data = read("blobs/sha256/" + value)
+                if data is None:
+                    return None
+                if hashlib.sha256(data).hexdigest() != value:
+                    raise ValueError(reference)
+                return json.loads(data.decode("utf-8"))
+
+            entries = json.loads(read("manifest.json").decode("utf-8"))
             tags = {tag for entry in entries for tag in entry.get("RepoTags") or ()}
-            configs = {"sha256:" + hashlib.sha256(archive.extractfile(entry["Config"]).read()).hexdigest() for entry in entries}
-    except (OSError, KeyError, TypeError, ValueError, AttributeError, tarfile.TarError):
-        raise ProvisionError("{} 不是 docker save 出来的镜像包".format(path), 1) from None
+            texts = [read(entry["Config"]) for entry in entries]
+            configs = {"sha256:" + hashlib.sha256(text).hexdigest() for text in texts}
+            config = json.loads(texts[0].decode("utf-8")) if len(entries) == 1 else None
+            index, indexed, named = read("index.json"), None, set()
+            if index is not None:
+                top = json.loads(index.decode("utf-8"))["manifests"]
+                indexed = _indexed_configs(blob, top)
+                named = {_short_name(entry["annotations"]["io.containerd.image.name"]) for entry in top
+                         if "io.containerd.image.name" in (entry.get("annotations") or {})}
+            if not all(isinstance(tag, str) for tag in tags) or (config is not None and not (
+                    isinstance(config["rootfs"]["diff_ids"], list) and isinstance(config.get("config") or {}, dict))):
+                raise TypeError(path)
+    except (OSError, EOFError, KeyError, TypeError, ValueError, AttributeError, tarfile.TarError):
+        raise ProvisionError("{} 不是 docker save 出来的镜像包（缺文件、同一个位置有两份，或者内容与摘要对不上）".format(path), 1) from None
     if len(entries) != 1:
         # 包里带着第二个镜像时，标签可以指着没锁定的那一个：只认恰好一个镜像的包。
         raise ProvisionError("{} 里不是恰好一个镜像（有 {} 个）".format(path, len(entries)), 1)
-    return tags, configs
+    return _Archive(tags, configs, config, indexed, named)
+
+
+def _index_agrees(contents, name, expected, locked):
+    """index.json 指着的也只是这个镜像：目标平台的那份在里面，别的平台只能是 images.lock 登记过的，挂的名字只能是这一个。
+
+    没有 index.json 的包不用看。containerd 镜像存储的 docker save 在 28 以前不能指定平台，会把本机存着的平台都存进去，
+    所以登记过的别的平台可以带着。"""
+    if contents.indexed is None:
+        return True
+    allowed = {row["config"] for row in ((locked.get(name) or {}).get("platforms") or {}).values()}
+    return expected in contents.indexed and contents.indexed <= allowed and contents.named <= {name}
+
+
+def _loaded_identity(docker, name, config):
+    """docker load 之后再读一次这个标签下的镜像，返回它的镜像 ID；与包里核对过的镜像配置对不上就报错。
+
+    两种镜像存储显示的镜像 ID 不一样（配置的摘要，或者清单、索引的摘要），跨存储导入时还会新生成清单，所以不比 ID，
+    比内容：各层的摘要定下文件系统，平台与 config 里的各项定下跑什么。"""
+    text = docker.must(docker.command + ["image", "inspect", "--format", "{{json .}}", name], "读回 {} ".format(name))
+    try:
+        shown = json.loads(text)
+        ours, theirs = config.get("config") or {}, shown.get("Config") or {}
+        different = [] if _plain(config["rootfs"]["diff_ids"]) == _plain((shown.get("RootFS") or {}).get("Layers")) else ["RootFS.Layers"]
+        different += [key for key in ("Os", "Architecture") if _plain(config.get(key.lower())) != _plain(shown.get(key))]
+        different += ["Config." + key for key in _RUN_KEYS if _plain(ours.get(key)) != _plain(theirs.get(key))]
+        identity = shown["Id"]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise ProvisionError("读回 {} 得到的不是镜像信息".format(name), 1) from None
+    if different or not isinstance(identity, str) or not identity:
+        raise ProvisionError("导入后 {} 这个标签下的镜像与包里核对过的不一样（{}）".format(name, "、".join(different) or "Id"), 1)
+    return identity
 
 
 def _locked_config(locked, name, platform):
@@ -684,8 +810,12 @@ def command_images_save(args, directory):
                 break
         else:
             raise ProvisionError("保存 {} 没有成功：{}".format(name, docker.last_line(saved.err)), 1)
-        if expected not in _archive_contents(archive)[1]:
+        contents = _archive_contents(archive)
+        if expected not in contents.configs:
             raise ProvisionError("{} 存下来的不是 images.lock 锁定的 {} 镜像".format(name, platform), 1)
+        if not _index_agrees(contents, name, expected, locked):
+            raise ProvisionError("{0} 存下来的包里，index.json 指着的不只是 images.lock 锁定的这一个镜像：本机还存着它没登记的平台，"
+                                 "或者同名的别的镜像。docker image rm {0} 后再存一次".format(name), 1)
         say("{}：已保存 {}".format(name, archive.name))
     write_private(out / "images.lock", (directory / "images.lock").read_text(encoding="utf-8"), 0o644)
     say("{} 的镜像都在 {}，整个目录拷到目标机器，再跑 images load --from".format(platform, out))
@@ -693,7 +823,8 @@ def command_images_save(args, directory):
 
 
 def command_images_load(args, directory):
-    """在不能上网的机器上导入：先按 images.lock 核对包的内容，再 docker load，最后让 Compose 按标签用、不去拉取。"""
+    """在不能上网的机器上导入：先按 images.lock 核对包的内容（manifest.json 与 index.json 两份都看），再 docker load，
+    读回标签下的镜像确实是核对过的那一个，最后让 Compose 按标签用、不去拉取。"""
     values, source = load_server(directory), Path(args.source).resolve()
     docker = Docker(directory, values, offline=False)  # 旧的 compose.images.yaml 可能已经对不上，这里不用它
     platform, locked, enabled = docker.preflight()[0], read_lock(directory / "images.lock"), set(docker.services())
@@ -705,12 +836,19 @@ def command_images_load(args, directory):
             if any(image.service in enabled for image in used):
                 raise ProvisionError("{} 里没有 {}（{}）".format(source, archive.name, name))
             continue
-        expected, (tags, configs) = _locked_config(locked, name, platform), _archive_contents(archive)
-        if configs != {expected} or {re.sub(r"^docker\.io/(library/)?", "", tag) for tag in tags} != {name}:
+        expected, contents = _locked_config(locked, name, platform), _archive_contents(archive)
+        if (contents.configs != {expected} or {_short_name(tag) for tag in contents.tags} != {name}
+                or not _index_agrees(contents, name, expected, locked)):
             raise ProvisionError("{} 的内容不是 images.lock 锁定的 {}（{}），没有导入".format(archive.name, name, platform), 1)
         docker.must(docker.command + ["load", "--input", str(archive)], "导入 {} ".format(name))
-        identity = docker.must(docker.command + ["image", "inspect", "--format", "{{.Id}}", name], "读回 {} ".format(name)).strip()
-        loaded[name] = {"id": identity, "config": expected}
+        try:
+            loaded[name] = {"id": _loaded_identity(docker, name, contents.config), "config": expected}
+        except ProvisionError as error:
+            # 标签已经被 docker load 动过，却确认不了它指着核对过的镜像：关掉离线开关，up 就不会按标签用它。
+            for stale in (directory / OFFLINE, directory / "images" / "loaded.json"):
+                stale.unlink(missing_ok=True)
+            raise ProvisionError("{}。已撤掉 {} 与 images/loaded.json，up 不会按标签用导入的镜像；docker image rm {} 后再导入一次，"
+                                 "还是这样就不要用这份包".format(error, OFFLINE, name), error.code) from None
         override += [(image.service, name) for image in used]
         say("{}：已核对并导入".format(name))
     write_private(directory / "images" / "loaded.json", json.dumps(loaded, indent=2) + "\n")

@@ -17,6 +17,7 @@ on:
       - ops/nacos/**
       - ops/openbao/**
       - ops/scripts/**
+      - ops/tests/offline_images_rehearsal.py
       - ops/tests/rehearsal_checks.py
       - ops/tools/nacos-sync/**
   workflow_dispatch:
@@ -143,3 +144,45 @@ jobs:
           name: middleware-rehearsal-diagnostics
           path: ${{ runner.temp }}/diagnostics
           retention-days: 7
+
+  # 离线导入的真机演练。假 docker 的用例定下该拒绝什么；这里证明真的 docker save、docker load 出来的东西过得了那些核对，
+  # 并且只靠导入的镜像就能把整套中间件起来。两种镜像存储（经典的，和 Docker 29 起全新安装缺省的 containerd）存出来的包
+  # 不一样，导入时走的代码也不一样：四种组合都走一遍，一种失败不带停别的。
+  offline-images:
+    name: Offline images (${{ matrix.save }} to ${{ matrix.load }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        save: [classic, containerd]
+        load: [classic, containerd]
+
+    steps:
+      - name: Checkout the repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Resolve the address of this runner and the work directory
+        run: |
+          address="$(ip -4 route get 192.0.2.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')"
+          test -n "$address"
+          echo "ADVERTISE_HOST=$address" >> "$GITHUB_ENV"
+          echo "WORK_DIR=$RUNNER_TEMP/offline" >> "$GITHUB_ENV"
+
+      # “能上网的那台机器”：按摘要拉下 compose.yaml 里的全部镜像，存成包。
+      - name: Save every locked image
+        timeout-minutes: 15
+        env:
+          IMAGE_STORE: ${{ matrix.save }}
+        run: |
+          python3 ops/tests/offline_images_rehearsal.py store "$IMAGE_STORE"
+          python3 ops/tests/offline_images_rehearsal.py save --work-dir "$WORK_DIR"
+
+      # “不能上网的那台机器”：本机一个要用的镜像都没有，只靠那些包导入，再 up、status。
+      - name: Load them into an empty image store and start everything
+        timeout-minutes: 20
+        env:
+          IMAGE_STORE: ${{ matrix.load }}
+        run: |
+          python3 ops/tests/offline_images_rehearsal.py store "$IMAGE_STORE"
+          python3 ops/tests/offline_images_rehearsal.py load --work-dir "$WORK_DIR" --advertise-host "$ADVERTISE_HOST" --env github-ci

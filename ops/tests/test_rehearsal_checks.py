@@ -456,6 +456,22 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.document["permissions"], {"contents": "read"})
         self.assertNotIn("secrets.", self.text)
 
+    def test_offline_images_are_rehearsed_between_both_image_stores(self):
+        """两种镜像存储存出来的包不一样，导入走的代码也不一样：存与导入各两种，四种组合都要有，一种失败不带停别的。"""
+        job = self.document["jobs"]["offline-images"]
+        self.assertEqual(job["strategy"]["matrix"], {"save": ["classic", "containerd"], "load": ["classic", "containerd"]})
+        self.assertIs(job["strategy"]["fail-fast"], False)
+        for side, name in (("save", "Save every locked image"),
+                           ("load", "Load them into an empty image store and start everything")):
+            with self.subTest(side=side):
+                step = self.steps[name]
+                self.assertEqual(step["env"], {"IMAGE_STORE": "${{ matrix.%s }}" % side})
+                lines = [line.strip() for line in step["run"].splitlines() if line.strip()]
+                # 先把 Docker 换到这一侧的镜像存储并确认换过去了，再做这一侧的事。
+                self.assertEqual(lines[0], 'python3 ops/tests/offline_images_rehearsal.py store "$IMAGE_STORE"')
+                self.assertTrue(lines[1].startswith("python3 ops/tests/offline_images_rehearsal.py " + side + " "), lines[1])
+        self.assertIn("ops/tests/offline_images_rehearsal.py", self.triggers["push"]["paths"])
+
 
 if __name__ == "__main__":
     unittest.main()
