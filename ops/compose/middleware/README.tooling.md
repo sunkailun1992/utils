@@ -151,7 +151,26 @@ python3 ops/scripts/provision_env.py rocketmq --env "<新环境>" --env-file "<�
   | docker exec -i "<broker 容器>" sh -c 'cd "$ROCKETMQ_HOME/bin" && exec sh'
 ```
 
-后两条的输出含口令，只能交给管道或重定向到 0600 的文件，直接打到终端会被拒绝。RocketMQ 那条要求容器的 `conf/tools.yml` 里有管理员账号；它的命令行工具出错也以 0 退出，执行完要看输出。
+后两条的输出含口令，只能交给管道或重定向到 0600 的文件，直接打到终端会被拒绝。
+
+RocketMQ 那条管道有三个前提：
+
+- 管理员账号写在 broker 容器的 `$ROCKETMQ_HOME/conf/tools.yml` 里。镜像自带的那份只是样例；别的编排可能把管理员凭据放在别处（例如挂载进来的配置目录），这时这条管道用不上管理员账号。
+- broker 容器的内存上限里还留得出 1 GB：镜像自带的 `mqadmin` 脚本每条命令都按 1 GB 堆起一个 JVM。
+- 命令里的 NameServer 地址取自参数文件，集群名缺省是 `DefaultCluster`。从 broker 容器里连不上那个地址，或者集群名不同，就给 `docker exec` 加 `-e NAMESRV=<地址>`、`-e CLUSTER=<集群名>`。
+
+执行完逐条看打回来的输出（这个命令行工具出错也可能以 0 退出），再用 `listAcl`、`listUser` 读回。`listUser` 的第二列是明文口令，只取第一列看账号名。
+
+前两个前提有一个不满足，就改在 broker 容器里执行本目录的 `init/rocketmq/apply.sh`（`bootstrap.py provision` 用的同一份）：
+
+- 输入是同一份期望状态的文字形式，由 `fleet_provision.rocketmq_lines(<环境名>, <参数表>)` 给出，参数表用同一个模块的 `read_environment(<参数文件>, <环境名>)` 读。每行一条 `topic`、`group`、`user`、`acl`，格式见 `apply.sh` 的文件头。`user` 行带口令，同样只交给标准输入或 0600 的文件。
+- `apply.sh` 与 `lib.sh` 放进容器里的同一个目录（0700 的临时目录，用完删；可以打成 tar 从标准输入交给容器里的 `tar -x`）。执行时带上路径：`sh <目录>/apply.sh`，它按自己的路径找 `lib.sh`。
+- 环境变量：`NAMESRV_ADDR` 是从 broker 容器里连 NameServer 的地址；`ROCKETMQ_BROKER_PORT` 是 broker 在容器里的监听端口（脚本固定连 `127.0.0.1`；参数文件里的 `GITHUB_ROCKETMQ_PORT` 是 NameServer 的端口，不是这个）；`ROCKETMQ_ADMIN_USERNAME`、`ROCKETMQ_ADMIN_PASSWORD` 是管理员账号，在容器里取（例如从挂载进来的 `tools.yml`）、在容器里导出，不用 `docker exec -e` 写在宿主的命令行上。`ROCKETMQ_HOME` 镜像里已有。
+- 它每条命令只用 128 MB 堆，可以重复执行：缺的新建，口令或授权不同的改成一致；已有主题与消费组的参数不比也不改，多出来的账号、主题、授权不删。逐项报 `created`、`updated`、`unchanged`、`failed`，末行是合计。退出码是 0、合计又等于期望状态的条数（一个环境 7 条）才算做完：输入是空的它也以 0 退出。
+
+两种做法建出的消费组不一样：`apply.sh` 带 `-m true -d true`（从最小位点消费、广播消费两个开关，与 broker 自动建的组相同），管道那条不带。写账号的那几秒，两种做法都会让口令出现在进程列表的 `java` 参数上。
+
+NAS 上测试环境的主题与账号是用 `apply.sh` 建的，见 [ops/README.md](../../README.md) 的“消息队列”。
 
 ## 离线镜像
 

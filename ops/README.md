@@ -44,9 +44,13 @@ user 的 `V1__baseline.sql` 种子段只建立通用租户、管理员角色及�
 个人服务的消息队列是 NAS 上的 RocketMQ 5.5，用法与规则见 [消息队列规范](../docs/ai-coding/MQ_SPEC.md)。RabbitMQ 已于 2026-11-20 退役（数据与定义备份在 NAS 编排目录的 `backups/` 下）。
 
 - 容器：`orb-rocketmq-namesrv`（9876）、`orb-rocketmq-broker`（10911，单 broker、异步刷盘、文件保留 48 小时）、`orb-rocketmq-dashboard`（宿主 18082，须登录）；`orb-rocketmq-prepare` 与 `orb-rocketmq-init` 是一次性任务，分别准备数据卷与写入主题、账号和授权，可重复执行。镜像按摘要固定。
-- broker 开 ACL 2.0 认证与授权、关自动建主题、开属性过滤（SQL92 订阅要用）。新主题与账号写进初始化任务后重跑它，不在 dashboard 上手工建。
-- 账号：`github-dev-user`（发送）、`github-dev-message`（消费），另有只给 dashboard 与初始化任务用的管理账号。授权规则见消息队列规范的「命名与账号」。utils 的 RocketMQ 测试自 2.4.0 起在 CI 起容器，原来给真库测试用的账号 `github-dev-utils-test` 与两个 `github-dev-utils-live-test*` 主题已于 2026-12-15 删除，初始化任务也不再建它们。
-- 私有变量：dev.env 里的 `GITHUB_ROCKETMQ_HOST`、`GITHUB_ROCKETMQ_PORT`、`GITHUB_ROCKETMQ_USER_ACCESS_KEY`、`GITHUB_ROCKETMQ_USER_SECRET_KEY`、`GITHUB_ROCKETMQ_MESSAGE_ACCESS_KEY`、`GITHUB_ROCKETMQ_MESSAGE_SECRET_KEY`。管理账号与 dashboard 口令只在 NAS 编排与本机私有文件里，不进 Git 与 Wiki。
+- broker 开 ACL 2.0 认证与授权、关自动建主题、开属性过滤（SQL92 订阅要用）。开发环境的主题与账号在初始化任务里，要加就写进去后重跑它；测试环境的另有做法，见下面“测试环境”一条。都不在 dashboard 上手工建。
+- 账号：`github-dev-user`（发送）、`github-dev-message`（消费），另有只给 dashboard、初始化任务与下面说的 `apply.sh` 用的管理账号。授权规则见消息队列规范的「命名与账号」。utils 的 RocketMQ 测试自 2.4.0 起在 CI 起容器，原来给真库测试用的账号 `github-dev-utils-test` 与两个 `github-dev-utils-live-test*` 主题已于 2026-12-15 删除，初始化任务也不再建它们。
+- 测试环境 `github-test`（2026-12-26 建）共用这一套 broker，靠名字与账号分开：主题 `github-test-user-account-created`、消费组 `github-test-message-user-account-created`、账号 `github-test-user`（发送）与 `github-test-message`（消费），口令与开发环境的不同。
+  - 它们由 [`apply.sh`](compose/middleware/init/rocketmq/apply.sh) 按 test.env 的期望状态在 broker 容器里建（它自己按 128 MB 堆起 Java，不走镜像里固定 1 GB 堆的 `mqadmin` 脚本，所以能在 broker 容器里执行），做法见 [命令行工具与参数文件](compose/middleware/README.tooling.md) 的“再加一个环境”，可以重复执行。初始化任务不知道它们：broker 的数据目录从零重建后要再执行一遍。
+  - 与开发环境的两处不同：主题是 8 个队列（开发环境那个是初始化任务建的，4 个）；开发环境两个账号各多一条系统轨迹主题的发送授权，服务没有开消息轨迹，测试环境没有给。
+  - 建好当天用四个业务账号实测：各自环境里发送、订阅的权限分开；访问对方环境的主题，broker 都按“没有匹配的授权”拒绝（`CODE: 16`）。
+- 私有变量：dev.env 与 test.env 里的 `GITHUB_ROCKETMQ_HOST`、`GITHUB_ROCKETMQ_PORT`、`GITHUB_ROCKETMQ_USER_ACCESS_KEY`、`GITHUB_ROCKETMQ_USER_SECRET_KEY`、`GITHUB_ROCKETMQ_MESSAGE_ACCESS_KEY`、`GITHUB_ROCKETMQ_MESSAGE_SECRET_KEY`（主机与端口两边相同，账号与口令各是各的）。管理账号与 dashboard 口令只在 NAS 编排与本机私有文件里，不进 Git 与 Wiki。
 - 内存：2026-11-20 上线后 NAS 可用内存约 5.1GB、交换区已用约 4.0GB（新基线；涨的是闲置服务被挤出的冷页，RocketMQ 自身几乎不用交换）。以后按“可用内存不低于 3.5GB、`vmstat` 持续采样没有换出（so 为 0）”判断，不以交换区已用量本身为准。
 - 只读查询（集群、主题、消费进度与堆积、在线消费者、账号授权、按 key 查消息）与定向重投（`resend`，与 dashboard 的“重新投递”同一接口，消费方按事件 ID 去重）用本机私有工具目录里的 `nas_mq.py`：在 compose 网络上起临时容器执行 `mqadmin`，不在 broker 容器里执行（`mqadmin` 的堆固定 1GB）。
 
