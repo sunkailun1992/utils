@@ -83,6 +83,20 @@ public class RpcAccessPolicy {
     }
 
     /**
+     * 这个接口由哪个服务提供。
+     *
+     * @param interfaceName 接口全名
+     * @return 策略表里写的提供方服务名；框架自带接口、表里没有的接口为空
+     */
+    public Optional<String> providerOf(String interfaceName) {
+        if (isFrameworkInterface(interfaceName)) {
+            return Optional.empty();
+        }
+        return Optional.ofNullable(properties.get().getServices().get(interfaceName))
+                .map(RpcSecurityProperties.ServiceRule::getProvider);
+    }
+
+    /**
      * 信任域内任意已认证身份：宽松模式下，策略表里没有的接口用它作期望。
      *
      * @return 当前信任域的 {@link AnyInTrustDomain}

@@ -14,7 +14,7 @@ plugins {
 group = 'com'
 
 // 设置 Maven version，必须保持与消费者项目依赖版本一致。
-version = '2.6.1'
+version = '2.7.0'
 
 // 设置项目描述，便于发布后的元数据识别。
 description = 'utils'
@@ -179,6 +179,7 @@ configurations.configureEach {
 
 // 声明项目依赖。
 dependencies {
+    // 灰度规则（名单、比例、服务清单）与路由凭据：不依赖 Dubbo 与 Servlet，网关可以单独引用该子制品。
     api project(':traffic-canary')
     // 轻量 HTTP 观测的唯一源码；网关与 Agent 可以单独引用该子制品。
     api project(':fleet-observability')
@@ -304,15 +305,17 @@ dependencies {
 
 // 配置测试任务。
 tasks.named('test') {
+    dependsOn ':traffic-canary:test'
     dependsOn ':fleet-observability:test'
     dependsOn ':fleet-identity:test'
     dependsOn ':fleet-resilience:test'
     // 使用 JUnit Platform，兼容 JUnit 5 测试；打了 tls 标签的测试只在 tlsTest 里跑。
     useJUnitPlatform { excludeTags 'tls' }
     // 这几个测试直接读运维文件（看板、告警、Nacos 模板）：声明成输入，只改它们时测试也重跑。
-    // DashboardMetricContractTest、StructuredLogPrivacyTest、ResilienceTemplateTest、ResilienceMetricContractTest。
+    // DashboardMetricContractTest、StructuredLogPrivacyTest、ResilienceTemplateTest、ResilienceMetricContractTest、CanaryTemplateTest。
     inputs.files('ops/observability/grafana/dashboards/fleet.json', 'ops/observability/alerts.yaml',
             'ops/nacos/DEFAULT_GROUP/logging.yml', 'ops/nacos/DEFAULT_GROUP/traffic-governance.yaml',
+            'ops/nacos/DEFAULT_GROUP/canary.yaml',
             'ops/nacos/DEFAULT_GROUP/redis.yaml', 'ops/nacos/DEFAULT_GROUP/rag-spring.yaml')
             .withPropertyName('opsFiles').withPathSensitivity(PathSensitivity.RELATIVE)
 }
@@ -395,6 +398,7 @@ allprojects {
 }
 
 tasks.named('check') {
+    dependsOn ':traffic-canary:check'
     dependsOn ':fleet-observability:check'
     dependsOn ':fleet-identity:check'
     dependsOn ':fleet-test-support:check'
@@ -403,6 +407,7 @@ tasks.named('check') {
     dependsOn testing.suites.integrationTest
 }
 tasks.named('publishToMavenLocal') {
+    dependsOn ':traffic-canary:publishToMavenLocal'
     dependsOn ':fleet-observability:publishToMavenLocal'
     dependsOn ':fleet-identity:publishToMavenLocal'
     dependsOn ':fleet-test-support:publishToMavenLocal'

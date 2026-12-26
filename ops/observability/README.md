@@ -165,7 +165,7 @@ CI 还原生校验主机 Collector 配置。回放只覆盖实际配置的处理
 
 ### 灰度选路排障
 
-在 Grafana 的“运行日志（Explore / Elasticsearch）”中按 `event:"traffic.route.decision"` 查询。追加 `AND traffic_route_mode:"canary"` 查看灰度，追加 `AND traffic_route_decision:"unavailable"` 定位无可用目标。用 `traffic_route_hop` 区分 `gateway`、`http_provider`、`dubbo_consumer` 和 `dubbo_provider`，再沿同一 `trace_id` 打开链路。日志摘要使用固定格式 `traffic route <hop> <mode> <decision>`，不包含授权内容、身份、原始请求头、标签、地址或 URL。
+在 Grafana 的“运行日志（Explore / Elasticsearch）”中按 `event:"traffic.route.decision"` 查询。追加 `AND traffic_route_mode:"canary"` 查看灰度，追加 `AND traffic_route_decision:"unavailable"` 定位无可用目标。用 `traffic_route_hop` 区分 `gateway`、`http_provider`、`dubbo_consumer` 和 `dubbo_provider`，再沿同一 `trace_id` 打开链路。内部 HTTP 的调用端也记了这条日志（`http_consumer`），但这个值还没进 Collector 与隐私扩展的白名单，`hop` 与摘要会被去掉；这一跳看接收方的 `http_provider`。谁走灰度、各种报错的意思见 [灰度规范](../../docs/ai-coding/CANARY_SPEC.md)。日志摘要使用固定格式 `traffic route <hop> <mode> <decision>`，不包含授权内容、身份、原始请求头、标签、地址或 URL。
 
 在 Jaeger 原生 UI 选服务后按 `traffic.route.mode=canary` 和 `traffic.route.decision=unavailable` 等标签查询。Grafana 的 Jaeger 数据源可用已知 Trace ID 查看该链路。查看前需要目标 JVM 使用隐私扩展 0.1.2 或更新版本，两级 Collector 使用本版白名单，并核对运行日志索引的三个关键词字段。应用、Collector 和索引分别验收。Prometheus 不使用这些字段作为指标标签。
 

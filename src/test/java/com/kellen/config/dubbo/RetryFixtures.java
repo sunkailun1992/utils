@@ -1,6 +1,9 @@
 package com.kellen.config.dubbo;
 
 import com.kellen.resilience.FleetResilience;
+import com.kellen.security.rpc.RpcAccessPolicy;
+import com.kellen.security.rpc.RpcSecurityProperties;
+import com.kellen.traffic.CanaryPolicy;
 import org.apache.dubbo.common.URL;
 import org.apache.dubbo.common.constants.CommonConstants;
 import org.apache.dubbo.rpc.AsyncRpcResult;
@@ -43,6 +46,9 @@ import java.util.function.Function;
 final class RetryFixtures {
 
     static final String INTERFACE = Service.class.getName();
+
+    /** 提供测试服务的服务名（策略表里的 {@code provider}）。 */
+    static final String PROVIDER = "user";
 
     private RetryFixtures() {
     }
@@ -138,6 +144,34 @@ final class RetryFixtures {
         clusterFilter(module, "kellenCircuitBreaker", CircuitBreakerClusterFilter.class).setFleetResilience(resilience);
         clusterFilter(module, "kellenConsumerRetry", ConsumerRetryClusterFilter.class).setFleetResilience(resilience);
         clusterFilter(module, "kellenCallerLimit", CallerLimitClusterFilter.class).setFleetResilience(resilience);
+    }
+
+    /**
+     * 把灰度选路过滤器接上规则和策略表（测试服务由 {@value #PROVIDER} 提供），代替运行时 Dubbo 从 Spring 按名字注入。
+     *
+     * @param module       调用端所在的模块
+     * @param canaryPolicy 灰度规则
+     */
+    static void useCanary(ModuleModel module, CanaryPolicy canaryPolicy) {
+        RpcSecurityProperties.ServiceRule rule = new RpcSecurityProperties.ServiceRule();
+        rule.setProvider(PROVIDER);
+        useCanary(module, canaryPolicy, Map.of(INTERFACE, rule));
+    }
+
+    /**
+     * 把灰度选路过滤器接上规则和给定的策略表。
+     *
+     * @param module       调用端所在的模块
+     * @param canaryPolicy 灰度规则
+     * @param services     策略表里的接口
+     */
+    static void useCanary(ModuleModel module, CanaryPolicy canaryPolicy,
+                          Map<String, RpcSecurityProperties.ServiceRule> services) {
+        RpcSecurityProperties rpc = new RpcSecurityProperties();
+        rpc.setServices(services);
+        DubboCanaryClusterFilter filter = clusterFilter(module, "kellenCanaryRouting", DubboCanaryClusterFilter.class);
+        filter.setCanaryPolicy(canaryPolicy);
+        filter.setRpcAccessPolicy(new RpcAccessPolicy(() -> rpc));
     }
 
     /**

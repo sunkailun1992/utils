@@ -1,0 +1,28 @@
+# dataId：canary.yaml | group：DEFAULT_GROUP | namespace：${FLEET_ENV}
+# 配置分类：安全与可观测性
+# 用途：灰度规则，写明哪些服务有灰度实例、谁走灰度、其余人按多大比例走。
+# 导入服务：ai、ai-agent、ai-memory、gateway、mcp、message、rag、report、user。
+# 缺省：没有服务有灰度实例，也没有人走灰度，全部请求走正常实例。
+# 生效：发布后立刻生效，不用重启。整组校验通过才换上，有一项写错就保留旧的一组并记 ERROR；启动时写错，正常实例按没有灰度处理，灰度实例启动失败。
+# 开灰度：先起灰度实例（APP_ENV=prod,canary），再把服务加进 services，最后加名单或比例。
+# 关灰度：先清空名单和比例，等灰度消费组没有积压，再从 services 去掉，最后停灰度实例。
+# 换标签：先清空名单和比例，再改标签，重启全部灰度实例，最后加回名单。
+
+# utils 与网关的流量治理参数。
+traffic:
+  # 灰度与泳道治理；其余开关见 traffic-governance.yaml。
+  governance:
+    # 灰度规则，9 个服务读同一份。
+    canary:
+      # 总开关；关掉后不再有新的灰度请求，已经在路上的走完。
+      enabled: true
+      # 灰度标签：小写字母、数字和中划线，不能是 stable。灰度实例的注册名（<服务>-canary-<标签>）、Dubbo 标签和消费组后缀都用它。
+      tag: gray
+      # 路由凭据的签名密钥，网关与各服务共用；由私有输入文件的 GITHUB_PERSONAL_CANARY_SIGNING_KEY 渲染写入，缺少时渲染失败，不发布空密钥。
+      signing-key: ${GITHUB_PERSONAL_CANARY_SIGNING_KEY}
+      # 有灰度实例的服务名，逗号分隔，如 "message,user"；灰度请求调用这里的服务时去灰度实例，实例没起来就报错，不悄悄换成正常实例；不在这里的去正常实例。空值等于没有灰度。
+      services: ${GITHUB_CANARY_SERVICES:}
+      # 走灰度的登录名，逗号分隔，不分大小写；空值表示没有指定的人。登录名只写在 Nacos 和私有输入文件里，不进仓库。
+      users: ${GITHUB_CANARY_USERS:}
+      # 名单以外的登录用户走灰度的百分比，0–100 的整数；同一个人固定在一边，调大时原来走灰度的人还在灰度。没登录的请求一律走正常实例。
+      percent: ${GITHUB_CANARY_PERCENT:0}

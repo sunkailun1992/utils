@@ -43,6 +43,22 @@
       ]
     },
     {
+      "dataId": "canary.yaml",
+      "description": "灰度规则，写明哪些服务有灰度实例、谁走灰度、其余人按多大比例走；个人 ${FLEET_ENV} 配置，签名密钥由私有环境注入。",
+      "category": "安全与可观测性",
+      "consumers": [
+        "ai",
+        "ai-agent",
+        "ai-memory",
+        "gateway",
+        "mcp",
+        "message",
+        "rag",
+        "report",
+        "user"
+      ]
+    },
+    {
       "dataId": "dubbo.yaml",
       "description": "Dubbo Triple 协议和个人 namespace/group 隔离；个人 ${FLEET_ENV} 配置，凭据由私有环境注入。",
       "category": "共享基础设施",
@@ -206,23 +222,7 @@
     },
     {
       "dataId": "traffic-governance.yaml",
-      "description": "灰度治理开关、服务发现泳道元数据与服务间熔断限流；个人 ${FLEET_ENV} 配置，凭据由私有环境注入。",
-      "category": "安全与可观测性",
-      "consumers": [
-        "ai",
-        "ai-agent",
-        "ai-memory",
-        "gateway",
-        "mcp",
-        "message",
-        "rag",
-        "report",
-        "user"
-      ]
-    },
-    {
-      "dataId": "local-canary.yaml",
-      "description": "个人本地 dev 的灰度标签、就绪标记和短时授权配置。仅由 dev profile 导入。",
+      "description": "流量治理上下文开关、服务发现泳道元数据与服务间熔断限流；个人 ${FLEET_ENV} 配置，凭据由私有环境注入。",
       "category": "安全与可观测性",
       "consumers": [
         "ai",

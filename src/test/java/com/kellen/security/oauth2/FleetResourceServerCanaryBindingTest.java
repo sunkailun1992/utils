@@ -6,8 +6,10 @@ import com.kellen.security.oauth2.test.FakeIssuer;
 import com.kellen.security.oauth2.test.StubSecurityContextRpcService;
 import jakarta.servlet.DispatcherType;
 import jakarta.servlet.RequestDispatcher;
+import com.kellen.traffic.CanaryAutoConfiguration;
 import com.kellen.traffic.CanaryContext;
 import com.kellen.traffic.CanaryGrant;
+import com.kellen.traffic.CanaryTestPolicies;
 import com.kellen.traffic.TrafficGovernanceContext;
 import com.kellen.traffic.TrafficGovernanceHeaders;
 import org.junit.jupiter.api.AfterAll;
@@ -70,10 +72,11 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
                 "spring.security.oauth2.resourceserver.jwt.jws-algorithms=RS256",
                 "spring.security.oauth2.resourceserver.jwt.audiences=github-api",
                 "fleet.security.oauth2.context-cache-ttl=0s",
+                "spring.application.name=probe",
+                "spring.cloud.nacos.discovery.metadata.[traffic.lane]=canary",
                 "traffic.governance.canary.enabled=true",
-                "traffic.governance.canary.require-grant=true",
-                "traffic.governance.canary.service=probe",
-                "traffic.governance.canary.http-tag=gray"
+                "traffic.governance.canary.tag=gray",
+                "traffic.governance.canary.signing-key=" + CanaryTestPolicies.KEY
         }
 )
 @AutoConfigureMockMvc
@@ -81,15 +84,9 @@ class FleetResourceServerCanaryBindingTest {
 
     static final FakeIssuer KEYCLOAK = FakeIssuer.start();
 
-    /**
-     * 测试用签名密钥：32 字节全零，只在本测试里使用。
-     */
-    static final String KEY = Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
-
     @DynamicPropertySource
     static void properties(DynamicPropertyRegistry registry) {
         registry.add("spring.security.oauth2.resourceserver.jwt.issuer-uri", KEYCLOAK::issuer);
-        registry.add("traffic.governance.canary.signing-key", () -> KEY);
     }
 
     @AfterAll
@@ -121,7 +118,7 @@ class FleetResourceServerCanaryBindingTest {
 
         assertThat(provider.canaries).hasSize(1);
         assertThat(provider.canaries.get(0)).as("resolve 时的灰度上下文").isNotNull();
-        assertThat(provider.canaries.get(0).grant().tag()).isEqualTo("gray");
+        assertThat(provider.canaries.get(0).tag()).isEqualTo("gray");
         assertThat(provider.traffic.get(0)).as("resolve 时的流量治理上下文").isNotNull();
         assertThat(provider.traffic.get(0).lane()).isEqualTo("blue");
     }
@@ -134,7 +131,7 @@ class FleetResourceServerCanaryBindingTest {
         String otherKey = Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[] {
                 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1});
         for (String grant : List.of(CanaryGrant.issue("probe", "gray", Instant.now().plusSeconds(30), otherKey),
-                CanaryGrant.issue("probe", "gray", Instant.now().minusSeconds(1), KEY))) {
+                CanaryGrant.issue("probe", "gray", Instant.now().minusSeconds(1), CanaryTestPolicies.KEY))) {
             provider.reset();
 
             mockMvc.perform(get("/api/probe")
@@ -268,7 +265,7 @@ class FleetResourceServerCanaryBindingTest {
      * @return 本服务、本标签、30 秒内有效的灰度授权
      */
     private static String grant() {
-        return CanaryGrant.issue("probe", "gray", Instant.now().plusSeconds(30), KEY);
+        return CanaryTestPolicies.grantFor("probe");
     }
 
     /**
@@ -305,6 +302,7 @@ class FleetResourceServerCanaryBindingTest {
             HttpMessageConvertersAutoConfiguration.class,
             DispatcherServletAutoConfiguration.class,
             WebMvcAutoConfiguration.class,
+            CanaryAutoConfiguration.class,
             FleetResourceServerAutoConfiguration.class,
             OAuth2ResourceServerAutoConfiguration.class, OAuth2ResourceServerWebSecurityAutoConfiguration.class,
             SecurityAutoConfiguration.class,

@@ -15,7 +15,7 @@ import com.kellen.security.oauth2.UserContextRpcService;
 import com.kellen.security.rpc.RpcCallerContext;
 import com.kellen.security.txn.test.TestTxnTokens;
 import com.kellen.traffic.CanaryContext;
-import com.kellen.traffic.CanaryGrant;
+import com.kellen.traffic.CanaryTestPolicies;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Metrics;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -161,8 +161,7 @@ class TxnSecurityContextSourceTest {
         source.load("u1", "t1", session());
 
         TxnTokenSession canarySession = session();
-        CanaryContext.Snapshot canary = new CanaryContext.Snapshot(new CanaryGrant("probe", "gray", NOW.plusSeconds(30)), "synthetic-grant");
-        CanaryContext.callWith(canary, () -> source.load("u1", "t1", canarySession));
+        CanaryContext.callWith(CanaryTestPolicies.MARKED, () -> source.load("u1", "t1", canarySession));
 
         assertThat(canarySession.acquired()).isTrue();
         assertThat(userContext.boundSessions()).hasSize(2);

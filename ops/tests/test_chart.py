@@ -42,6 +42,9 @@ PORTS = {
 # 有运行期私有值的服务，Secret 叫 fleet-<服务>。
 WITH_SECRET = {"gateway", "user", "ai", "ai-agent", "rag"}
 
+# 第二份占位参数里另起了灰度实例的服务。
+WITH_CANARY = {"user", "message"}
+
 # 可以把值直接写在清单里的变量；不在这里的只能引用 Secret。
 PLAIN = {
     "APP_ENV", "GITHUB_NACOS_SERVER_ADDR", "GITHUB_NACOS_NAMESPACE", "GITHUB_NACOS_GROUP",
@@ -56,7 +59,6 @@ PLAIN = {
 # 必填项逐个清空：键是报错里应当点名的路径，值是叠在占位参数上的一层。
 REQUIRED = {
     "environment": {"environment": ""},
-    "profile": {"profile": ""},
     "nacos.serverAddr": {"nacos": {"serverAddr": ""}},
     "nacos.existingSecret": {"nacos": {"existingSecret": ""}},
     "identity.trustBundle": {"identity": {"trustBundle": ""}},
@@ -118,6 +120,11 @@ def container(pod):
     return pod["containers"][0]
 
 
+def service_of(name):
+    """Deployment 是哪个服务的。灰度实例叫 <服务>-canary，身份、端口、私有值都用那个服务的。"""
+    return name.removesuffix("-canary")
+
+
 def environment(pod):
     """环境变量表；来自 Secret 的记成 (Secret 名, 键)。"""
     variables = {}
@@ -168,15 +175,17 @@ class FleetChartTest(unittest.TestCase):
     # ---- 有哪些资源
 
     def test_nine_deployments_and_accounts_but_one_service(self):
-        """九个 Deployment、九个同名 ServiceAccount，只有网关有 Service；清单里不带 Secret，也没有别的种类。"""
+        """九个 Deployment、九个同名 ServiceAccount，只有网关有 Service；清单里不带 Secret，也没有别的种类。灰度实例只多出 Deployment。"""
         for variant, resources in self.variants.items():
             with self.subTest(variant=variant):
                 kinds = {}
                 for resource in resources:
                     kinds.setdefault(resource["kind"], []).append(resource["metadata"]["name"])
-                config_maps = ["fleet-trust-bundle"] if resources is self.minimal else ["fleet-extra-ca", "fleet-trust-bundle"]
+                minimal = resources is self.minimal
+                config_maps = ["fleet-trust-bundle"] if minimal else ["fleet-extra-ca", "fleet-trust-bundle"]
+                canaries = [] if minimal else [name + "-canary" for name in WITH_CANARY]
                 self.assertEqual({kind: sorted(names) for kind, names in kinds.items()},
-                                 {"Deployment": sorted(PORTS), "ServiceAccount": sorted(PORTS), "Service": ["gateway"],
+                                 {"Deployment": sorted([*PORTS, *canaries]), "ServiceAccount": sorted(PORTS), "Service": ["gateway"],
                                   "ConfigMap": config_maps})
                 self.assertEqual({resource["metadata"]["namespace"] for resource in resources}, {NAMESPACE})
 
@@ -230,10 +239,11 @@ class FleetChartTest(unittest.TestCase):
         """默认令牌两处都不挂；身份令牌的受众是 openbao、600 秒。变量里的路径就是挂载出来的路径，信任包的键名也对得上。"""
         for variant, name, pod in self.every_pod():
             with self.subTest(variant=variant, service=name):
-                account = of_kind(self.variants[variant], "ServiceAccount")[name]
+                account = of_kind(self.variants[variant], "ServiceAccount")[service_of(name)]
                 self.assertIs(account["automountServiceAccountToken"], False)
                 self.assertIs(pod["automountServiceAccountToken"], False)
-                self.assertEqual(pod["serviceAccountName"], name)
+                # OpenBao 按 ServiceAccount 的名字认服务，灰度实例也得是同一个。
+                self.assertEqual(pod["serviceAccountName"], service_of(name))
                 self.assertEqual([volume["projected"] for volume in pod["volumes"] if "projected" in volume],
                                  [{"sources": [{"serviceAccountToken": {
                                      "audience": "openbao", "expirationSeconds": 600, "path": "token"}}]}])
@@ -252,7 +262,7 @@ class FleetChartTest(unittest.TestCase):
         for variant, name, pod in self.every_pod():
             with self.subTest(variant=variant, service=name):
                 spec = container(pod)
-                self.assertEqual({port["name"]: port["containerPort"] for port in spec["ports"]}, PORTS[name])
+                self.assertEqual({port["name"]: port["containerPort"] for port in spec["ports"]}, PORTS[service_of(name)])
                 target = "management" if name == "gateway" else "main"
                 for probe, group in (("startupProbe", "liveness"), ("livenessProbe", "liveness"), ("readinessProbe", "readiness")):
                     self.assertEqual(spec[probe]["httpGet"],
@@ -285,8 +295,9 @@ class FleetChartTest(unittest.TestCase):
                         self.assertEqual(set(entry["valueFrom"]), {"secretKeyRef"})
                 self.assertEqual(environment(pod)["GITHUB_NACOS_USERNAME"], ("fleet-nacos", "username"))
                 self.assertEqual(environment(pod)["GITHUB_NACOS_PASSWORD"], ("fleet-nacos", "password"))
+                service = service_of(name)
                 self.assertEqual(container(pod).get("envFrom", []),
-                                 [{"secretRef": {"name": "fleet-" + name}}] if name in WITH_SECRET else [])
+                                 [{"secretRef": {"name": "fleet-" + service}}] if service in WITH_SECRET else [])
 
     def test_blank_optional_values_are_left_out(self):
         """可选项空着就不出现：空地址、空命名空间不会报错，只会让客户端悄悄连到别处。命名空间缺省是环境名。"""
@@ -347,12 +358,52 @@ class FleetChartTest(unittest.TestCase):
                       environment(pods(self.full)["user"])["JDK_JAVA_OPTIONS"].split())
         self.assertEqual(named(self.refused({"defaults": {"otel": {"enabled": True}}})), ["defaults.otel.endpoint"])
 
+    # ---- 灰度实例
+
+    def test_a_canary_differs_only_in_its_profile_and_version(self):
+        """灰度实例靠 APP_ENV=prod,canary 换注册名与泳道；除了它与版本号，环境变量、资源、挂载都与正常实例相同。"""
+        for name, pod in pods(self.full).items():
+            with self.subTest(service=name):
+                self.assertEqual(environment(pod)["APP_ENV"], "prod,canary" if name.endswith("-canary") else "prod")
+        for name in WITH_CANARY:
+            with self.subTest(service=name):
+                stable, canary = pods(self.full)[name], pods(self.full)[name + "-canary"]
+                mine, theirs = environment(canary), environment(stable)
+                self.assertEqual({key for key in mine.keys() | theirs.keys() if mine.get(key) != theirs.get(key)},
+                                 {"APP_ENV", "SPRING_APPLICATION_VERSION", "JDK_JAVA_OPTIONS"})
+                self.assertEqual(mine["SPRING_APPLICATION_VERSION"], "1.1.0")
+                options = mine["JDK_JAVA_OPTIONS"].split()
+                self.assertIn("-Dotel.service.name=" + name, options)
+                self.assertIn("-Dotel.resource.attributes=service.version=1.1.0,deployment.environment.name=example", options)
+                for spec, own in ((canary, {"containers"}), (container(canary), {"name", "image", "env"})):
+                    other = stable if spec is canary else container(stable)
+                    self.assertEqual({key: value for key, value in spec.items() if key not in own},
+                                     {key: value for key, value in other.items() if key not in own})
+
+    def test_a_canary_has_its_own_image_and_replica_count(self):
+        """正常实例钉着摘要、灰度只给了标签时，按灰度的标签拉，不能悄悄用回正常实例那一版；副本数也不跟着正常实例。"""
+        images = {name: container(pod)["image"] for name, pod in pods(self.full).items()}
+        self.assertEqual(images["user"], "registry.example.com/fleet/user@" + DIGEST)
+        self.assertEqual(images["user-canary"], "registry.example.com/fleet/user:1.1.0")
+        self.assertEqual(images["message-canary"], "registry.example.com/fleet/message@sha256:" + "1" * 64)
+        replicas = {name: deployment["spec"]["replicas"] for name, deployment in of_kind(self.full, "Deployment").items()}
+        self.assertEqual((replicas["message"], replicas["message-canary"], replicas["user-canary"]), (0, 2, 1))
+        scaled = documents(EXAMPLE, {"defaults": {"replicas": 3},
+                                     "services": {"user": {"replicas": 5, "canary": {"image": {"tag": "1.1.0"}}}}})
+        self.assertEqual(of_kind(scaled, "Deployment")["user-canary"]["spec"]["replicas"], 1)
+
+    def test_a_canary_without_an_image_and_a_gateway_canary_are_refused(self):
+        """没写镜像就不知道灰度的是哪一版；网关按规则选路，自己没有灰度实例。"""
+        self.assertEqual(named(self.refused({"services": {"user": {"canary": {"image": {"tag": ""}}}}})), ["services.user.canary.image"])
+        self.assert_mentions("image", self.refused({"services": {"user": {"canary": {"replicas": 1}}}}))
+        self.assert_mentions("canary", self.refused({"services": {"gateway": {"canary": {"image": {"tag": "1.1.0"}}}}}))
+
     # ---- 可调的参数
 
     def test_service_settings_override_defaults(self):
         """副本数写 0 不当成没给；资源逐项合并，而且不漏到排在后面的服务；JVM 参数与 /tmp 的大小整项替换。"""
         replicas = {name: deployment["spec"]["replicas"] for name, deployment in of_kind(self.full, "Deployment").items()}
-        self.assertEqual(replicas, {**dict.fromkeys(PORTS, 1), "gateway": 2, "message": 0})
+        self.assertEqual({name: replicas[name] for name in PORTS}, {**dict.fromkeys(PORTS, 1), "gateway": 2, "message": 0})
         rag, user = pods(self.full)["rag"], pods(self.full)["user"]
         resources = container(rag)["resources"]
         self.assertEqual(str(resources["requests"]["cpu"]), "1")
@@ -414,15 +465,6 @@ class FleetChartTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(sorted(named(result.stderr)), sorted(REQUIRED.keys() - {"nacos.existingSecret"}))
 
-    def test_dev_profile_is_refused(self):
-        """dev 有两道拦截：结构校验先拦；跳过结构校验时模板照样拦。"""
-        stderr = self.refused({"profile": "dev"})
-        self.assert_mentions("profile", stderr)
-        self.assertEqual(named(stderr), [])
-        stderr = self.refused({"profile": "dev"}, options=["--skip-schema-validation"])
-        self.assertEqual(named(stderr), ["profile"])
-        self.assertIn('"dev"', stderr)
-
     def test_certificates_are_checked(self):
         """信任包恰好一张，并且对得上指纹；两处都不收私钥。对不上时不打印算出来的指纹，免得照抄了事。"""
         root = certificate(b"abc")
@@ -442,6 +484,7 @@ class FleetChartTest(unittest.TestCase):
         """写错的键不能悄悄不生效，口令没有地方可填，非网关的服务不能开 Service，九个服务一个都不能少。"""
         for key, layer in (
                 ("enviroment", {"enviroment": "example"}),
+                ("profile", {"profile": "prod"}),
                 ("password", {"nacos": {"password": "example"}}),
                 ("gatway", {"services": {"gatway": {"replicas": 1}}}),
                 ("service", {"services": {"user": {"service": {"type": "NodePort", "port": 80}}}}),
@@ -482,7 +525,7 @@ class FleetChartTest(unittest.TestCase):
         files = k8s_service_files("example", {
             "GITHUB_NACOS_SERVER_ADDR": "nacos.example.com:8848", "GITHUB_NACOS_USERNAME": "example-app",
             "GITHUB_NACOS_PASSWORD": "example", "GITHUB_OPENBAO_URI": "https://openbao.example.com:8200",
-        }, "test", certificate(b"root"), certificate(b"bootstrap"))
+        }, certificate(b"root"), certificate(b"bootstrap"))
         images = {"image": {"registry": "registry.example.com/fleet"},
                   "services": {name: {"image": {"digest": DIGEST}} for name in SERVICES}}
         generated = {secret["metadata"]["name"]: set(secret["stringData"]) for secret in yaml_documents(files["secrets.yaml"])}

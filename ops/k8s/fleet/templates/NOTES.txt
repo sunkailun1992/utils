@@ -1,4 +1,10 @@
-fleet 已提交到命名空间 {{ .Release.Namespace }}：环境 {{ .Values.environment }}，profile {{ .Values.profile }}，{{ len .Values.services }} 个服务。
+{{- $canaries := list -}}
+{{- range $name, $service := .Values.services -}}
+{{- if $service.canary -}}
+{{- $canaries = append $canaries $name -}}
+{{- end -}}
+{{- end -}}
+fleet 已提交到命名空间 {{ .Release.Namespace }}：环境 {{ .Values.environment }}，{{ len .Values.services }} 个服务，灰度实例{{ if $canaries }}：{{ join "、" $canaries }}{{ else }}没有{{ end }}。
 
 看就绪情况：
 

@@ -7,3 +7,4 @@ kellenTxnTokenProvider=com.kellen.config.dubbo.tls.TxnTokenProviderFilter
 kellenProviderLimit=com.kellen.config.dubbo.ProviderLimitFilter
 kellenProviderException=com.kellen.config.dubbo.ProviderExceptionFilter
 kellenProviderTraceContextCapture=com.kellen.config.dubbo.ProviderTraceContextCapture
+kellenCanaryProviderGuard=com.kellen.config.dubbo.DubboCanaryProviderGuard

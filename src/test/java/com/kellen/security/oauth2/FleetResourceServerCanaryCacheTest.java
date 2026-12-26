@@ -3,7 +3,9 @@ package com.kellen.security.oauth2;
 import com.kellen.config.web.ReqConfig;
 import com.kellen.security.oauth2.test.FakeIssuer;
 import com.kellen.security.oauth2.test.StubSecurityContextRpcService;
+import com.kellen.traffic.CanaryAutoConfiguration;
 import com.kellen.traffic.CanaryGrant;
+import com.kellen.traffic.CanaryTestPolicies;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -64,10 +66,11 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
                 "spring.security.oauth2.resourceserver.jwt.jws-algorithms=RS256",
                 "spring.security.oauth2.resourceserver.jwt.audiences=github-api",
                 "fleet.security.oauth2.context-cache-ttl=0s",
+                "spring.application.name=probe",
+                "spring.cloud.nacos.discovery.metadata.[traffic.lane]=canary",
                 "traffic.governance.canary.enabled=true",
-                "traffic.governance.canary.require-grant=true",
-                "traffic.governance.canary.service=probe",
-                "traffic.governance.canary.http-tag=gray"
+                "traffic.governance.canary.tag=gray",
+                "traffic.governance.canary.signing-key=" + CanaryTestPolicies.KEY
         }
 )
 @AutoConfigureMockMvc
@@ -76,12 +79,7 @@ class FleetResourceServerCanaryCacheTest {
     static final FakeIssuer KEYCLOAK = FakeIssuer.start();
 
     /**
-     * 测试用签名密钥：32 字节全零，只在本测试里使用。
-     */
-    static final String KEY = Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
-
-    /**
-     * 另一把测试密钥，用来签出签名对不上的授权。
+     * 另一把测试密钥，用来签出签名对不上的凭据。
      */
     static final String OTHER_KEY = Base64.getUrlEncoder().withoutPadding().encodeToString(filled(32, (byte) 1));
 
@@ -90,7 +88,6 @@ class FleetResourceServerCanaryCacheTest {
     @DynamicPropertySource
     static void properties(DynamicPropertyRegistry registry) {
         registry.add("spring.security.oauth2.resourceserver.jwt.issuer-uri", KEYCLOAK::issuer);
-        registry.add("traffic.governance.canary.signing-key", () -> KEY);
     }
 
     @AfterAll
@@ -140,7 +137,7 @@ class FleetResourceServerCanaryCacheTest {
         for (int i = 0; i < 2; i++) {
             mockMvc.perform(get("/api/probe")
                             .header("Authorization", "Bearer " + KEYCLOAK.userToken("u1"))
-                            .header(CanaryGrant.HEADER, CanaryGrant.issue("probe", "gray", Instant.now().plusSeconds(30), KEY)))
+                            .header(CanaryGrant.HEADER, CanaryTestPolicies.grantFor("probe")))
                     .andExpect(status().isOk());
         }
 
@@ -167,6 +164,7 @@ class FleetResourceServerCanaryCacheTest {
             HttpMessageConvertersAutoConfiguration.class,
             DispatcherServletAutoConfiguration.class,
             WebMvcAutoConfiguration.class,
+            CanaryAutoConfiguration.class,
             FleetResourceServerAutoConfiguration.class,
             OAuth2ResourceServerAutoConfiguration.class, OAuth2ResourceServerWebSecurityAutoConfiguration.class,
             SecurityAutoConfiguration.class,

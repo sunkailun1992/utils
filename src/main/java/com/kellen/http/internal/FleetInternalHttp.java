@@ -1,6 +1,5 @@
 package com.kellen.http.internal;
 
-import com.kellen.http.internal.CanaryTargetResolver.CanaryRoutingException;
 import com.kellen.observability.fleet.TrafficRouteObservation;
 import com.kellen.resilience.AttemptPermit;
 import com.kellen.resilience.CallRejectedException;
@@ -15,6 +14,9 @@ import com.kellen.security.identity.WorkloadIdentitySource;
 import com.kellen.security.mtls.FleetTlsContexts;
 import com.kellen.traffic.CanaryContext;
 import com.kellen.traffic.CanaryGrant;
+import com.kellen.traffic.CanaryPolicy;
+import com.kellen.traffic.CanaryRoute;
+import com.kellen.traffic.CanaryRules;
 import org.springframework.cloud.client.ServiceInstance;
 import org.springframework.cloud.client.loadbalancer.LoadBalancerClient;
 import org.springframework.cloud.client.loadbalancer.LoadBalancerInterceptor;
@@ -63,15 +65,15 @@ import java.util.concurrent.CopyOnWriteArrayList;
  *
  * <ul>
  *   <li>经服务发现（Nacos）加 Spring Cloud LoadBalancer 选实例，基址是 {@code https://<服务>}（HTTP 启动模式 off 时 {@code http://}）。</li>
- *   <li>灰度照网关：先按 {@link CanaryTargetResolver} 把目标改成 {@code <服务>-canary-<标签>}、给目标重签授权并剥掉调用方带来的授权头，
- *   再交给 LoadBalancer；选不到实例就失败，不回落稳定实例。</li>
+ *   <li>灰度请求先问 {@link CanaryPolicy} 去向，再交给 LoadBalancer：目标有灰度实例就把地址改成 {@code <服务>-canary-<标签>}，选不到实例
+ *   就失败，不回落正常实例；目标没有灰度实例就去正常实例。两种都带一张现签给目标服务的凭据。调用方自己写的凭据头一律剥掉。</li>
  *   <li>每个目标服务一个连接池（一个 JDK {@link HttpClient}），带本服务的客户端证书，按目标服务的稳定身份
  *   {@code spiffe://<信任域>/<服务>} 核对对端（灰度实例出示的也是稳定身份）；不符时握手失败、请求不发出，记
  *   {@code fleet.http.identity.decisions{side=client, reason=server_mismatch}}。</li>
  *   <li>TLS 模式下负载均衡之后地址必须是 https：注册中心的实例没声明 TLS（Nacos 没有 secure 元数据时 LoadBalancer 会把 https 基址
  *   重建成 http）就抛 {@link InsecureInstanceException}、请求不发出，记 {@code reason=insecure_instance}（终审 C1）。走不走 TLS 由本服务的
  *   模式决定，注册中心的自报信息只可能导致拒绝，不可能导致降级。</li>
- *   <li>熔断（{@link FleetResilience}）按“目标 + 泳道”各一个：目标是稳定服务名，泳道是 {@code stable} 或灰度标签，由灰度过滤器写进请求属性。
+ *   <li>熔断（{@link FleetResilience}）按“目标 + 泳道”各一个：目标是稳定服务名，泳道看实际去了哪种实例，是 {@code stable} 或灰度标签，由灰度过滤器写进请求属性。
  *   只看到响应头为止：没按时收到响应头、连接断开或连不上、对方回 429/502/503/504 算失败，其余状态码（含 500）算对方答了；负载均衡选不到
  *   实例、证书或身份不符、连接池排队超时、调用方取消不计（{@link HttpFailures}）。流式应答开始以后再中断，不计。</li>
  *   <li>并发上限：{@link #restClient} 每个目标、每个泳道同时在途的调用数（{@code fleet.resilience.max-concurrent-calls}），过熔断之前占名额，
@@ -90,25 +92,23 @@ import java.util.concurrent.CopyOnWriteArrayList;
  * → 灰度 → 选实例 → 熔断 → 核对身份 → 发送。取令牌在熔断外面：Keycloak 变慢不算目标服务的失败。</p>
  *
  * <p>响应式调用在订阅时可能已换线程，排在灰度过滤器前面的过滤器也可能换线程（取访问令牌在 {@code boundedElastic} 线程上）：
- * {@link #webClient} 建请求时（{@code get()} 等）就把当前线程上的灰度授权快照放进 {@link #CANARY_ATTRIBUTE}，调用方也可以自己带；
- * 都没有时取灰度过滤器所在线程上的灰度授权。</p>
+ * {@link #webClient} 建请求时（{@code get()} 等）就把当前线程上的灰度标记放进 {@link #CANARY_ATTRIBUTE}，调用方也可以自己带；
+ * 都没有时取灰度过滤器所在线程上的灰度标记。</p>
  */
 public class FleetInternalHttp implements AutoCloseable {
 
-    /** 请求属性：调用方带来的灰度授权快照（{@link CanaryContext.Snapshot}）。 */
+    /** 请求属性：调用方带来的灰度标记（{@link CanaryContext.Snapshot}）。 */
     public static final String CANARY_ATTRIBUTE = FleetInternalHttp.class.getName() + ".canary";
 
     /** 请求属性：灰度过滤器定下的泳道，熔断按它分开统计。 */
     private static final String LANE_ATTRIBUTE = FleetInternalHttp.class.getName() + ".lane";
-
-    private static final String STABLE_LANE = "stable";
 
     /** 对方回 429、502、503、504 时记的失败类别。 */
     private static final String OVERLOADED = "overloaded";
 
     private static final String HOP = "http_consumer";
 
-    private final CanaryTargetResolver canary;
+    private final CanaryPolicy canary;
 
     private final ReactiveLoadBalancer.Factory<ServiceInstance> loadBalancers;
 
@@ -132,7 +132,7 @@ public class FleetInternalHttp implements AutoCloseable {
     private final List<Runnable> disposers = new CopyOnWriteArrayList<>();
 
     /**
-     * @param canary        灰度目标
+     * @param canary        灰度规则
      * @param loadBalancers 响应式 LoadBalancer
      * @param loadBalancer  阻塞式 LoadBalancer
      * @param identity      身份来源；HTTP 启动模式 off 时为 {@code null}（明文）
@@ -140,7 +140,7 @@ public class FleetInternalHttp implements AutoCloseable {
      * @param resilience    熔断与并发上限；不要时传 {@link FleetResilience#disabled()}
      * @param properties    各段超时与连接池
      */
-    public FleetInternalHttp(CanaryTargetResolver canary, ReactiveLoadBalancer.Factory<ServiceInstance> loadBalancers,
+    public FleetInternalHttp(CanaryPolicy canary, ReactiveLoadBalancer.Factory<ServiceInstance> loadBalancers,
                              LoadBalancerClient loadBalancer, WorkloadIdentitySource identity, String trustDomain,
                              FleetResilience resilience, FleetInternalHttpProperties properties) {
         this.canary = Objects.requireNonNull(canary, "canary");
@@ -238,7 +238,7 @@ public class FleetInternalHttp implements AutoCloseable {
     }
 
     /**
-     * 建请求时（{@code webClient.get()} 等）记下当前线程上的灰度授权：排在灰度过滤器前面的过滤器可能换线程（取访问令牌在
+     * 建请求时（{@code webClient.get()} 等）记下当前线程上的灰度标记：排在灰度过滤器前面的过滤器可能换线程（取访问令牌在
      * {@code boundedElastic} 线程上），到灰度过滤器时线程变量里已经没有了。调用方之后自己设的 {@link #CANARY_ATTRIBUTE} 覆盖它。
      */
     private static void rememberCanary(WebClient.RequestHeadersSpec<?> request) {
@@ -253,43 +253,27 @@ public class FleetInternalHttp implements AutoCloseable {
             CanaryContext.Snapshot snapshot = request.attribute(CANARY_ATTRIBUTE)
                     .filter(CanaryContext.Snapshot.class::isInstance).map(CanaryContext.Snapshot.class::cast)
                     .orElseGet(CanaryContext::get);
-            CanaryTarget target;
-            try {
-                target = canary.resolve(service, snapshot);
-            } catch (CanaryRoutingException e) {
-                TrafficRouteObservation.record(HOP, "canary", "rejected");
-                return Mono.error(e);
-            }
-            ClientRequest routed = ClientRequest.from(request).url(withHost(request.url(), target.discoveryName()))
-                    .headers(headers -> {
-                        headers.remove(CanaryGrant.HEADER);
-                        target.grantHeader().ifPresent(grant -> headers.set(CanaryGrant.HEADER, grant));
-                    })
-                    .attribute(LANE_ATTRIBUTE, lane(snapshot)).build();
+            CanaryRoute route = canary.route(service, snapshot);
+            ClientRequest routed = ClientRequest.from(request).url(withHost(request.url(), route.discoveryName()))
+                    .headers(headers -> replaceGrant(headers, route))
+                    .attribute(LANE_ATTRIBUTE, route.lane()).build();
             if (snapshot == null) {
                 return next.exchange(routed);
             }
             return next.exchange(routed)
-                    .doOnNext(response -> TrafficRouteObservation.record(HOP, "canary",
+                    .doOnNext(response -> TrafficRouteObservation.record(HOP, mode(route),
                             response.statusCode().value() == 503 ? "unavailable" : "selected"))
-                    .doOnError(error -> TrafficRouteObservation.record(HOP, "canary", "failed"));
+                    .doOnError(error -> TrafficRouteObservation.record(HOP, mode(route), "failed"));
         };
     }
 
     private ClientHttpRequestInterceptor canaryInterceptor(String service) {
         return (request, body, execution) -> {
             CanaryContext.Snapshot snapshot = CanaryContext.get();
-            CanaryTarget target;
-            try {
-                target = canary.resolve(service, snapshot);
-            } catch (CanaryRoutingException e) {
-                TrafficRouteObservation.record(HOP, "canary", "rejected");
-                throw e;
-            }
-            request.getHeaders().remove(CanaryGrant.HEADER);
-            target.grantHeader().ifPresent(grant -> request.getHeaders().set(CanaryGrant.HEADER, grant));
-            request.getAttributes().put(LANE_ATTRIBUTE, lane(snapshot));
-            URI routedUri = withHost(request.getURI(), target.discoveryName());
+            CanaryRoute route = canary.route(service, snapshot);
+            replaceGrant(request.getHeaders(), route);
+            request.getAttributes().put(LANE_ATTRIBUTE, route.lane());
+            URI routedUri = withHost(request.getURI(), route.discoveryName());
             HttpRequest routed = new HttpRequestWrapper(request) {
                 @Override
                 public URI getURI() {
@@ -301,18 +285,25 @@ public class FleetInternalHttp implements AutoCloseable {
             }
             try {
                 var response = execution.execute(routed, body);
-                TrafficRouteObservation.record(HOP, "canary", "selected");
+                TrafficRouteObservation.record(HOP, mode(route), "selected");
                 return response;
             } catch (IOException | RuntimeException e) {
-                TrafficRouteObservation.record(HOP, "canary", e instanceof IllegalStateException ? "unavailable" : "failed");
+                TrafficRouteObservation.record(HOP, mode(route), e instanceof IllegalStateException ? "unavailable" : "failed");
                 throw e;
             }
         };
     }
 
-    /** 灰度目标解析成功之后的泳道：没有灰度授权是 {@code stable}，有就是授权里的标签。 */
-    private static String lane(CanaryContext.Snapshot snapshot) {
-        return snapshot == null ? STABLE_LANE : snapshot.grant().tag();
+    /** 剥掉调用方带来的凭据头；灰度请求换成现签给目标服务的。 */
+    private static void replaceGrant(HttpHeaders headers, CanaryRoute route) {
+        headers.remove(CanaryGrant.HEADER);
+        if (route.token() != null) {
+            headers.set(CanaryGrant.HEADER, route.token());
+        }
+    }
+
+    private static String mode(CanaryRoute route) {
+        return route.canary() ? CanaryRules.CANARY_LANE : CanaryRules.STABLE_LANE;
     }
 
     /**
@@ -400,7 +391,7 @@ public class FleetInternalHttp implements AutoCloseable {
     }
 
     private static String laneOf(Object attribute) {
-        return attribute instanceof String lane ? lane : STABLE_LANE;
+        return attribute instanceof String lane ? lane : CanaryRules.STABLE_LANE;
     }
 
     /** 响应式：LoadBalancer 重建地址之后（官方扩展点 {@link LoadBalancerClientRequestTransformer}）核对仍是 https。 */

@@ -63,7 +63,7 @@ class FreshEnvironmentTests(unittest.TestCase):
     def expected(self, settings=(), previous=False):
         """整条从头到尾的命令。"""
         settings = [part for item in settings for part in ("--set", item)]
-        service = ["R/ops/scripts/provision_env.py", "service-env", *ENVIRONMENT, "--profile", "test", "--trust-bundle",
+        service = ["R/ops/scripts/provision_env.py", "service-env", *ENVIRONMENT, "--trust-bundle",
                    "W/data/public/trust-bundle.pem", "--extra-ca", "W/data/public/bootstrap-ca.pem"]
         return [
             [BOOTSTRAP, "init", "--host-type", "linux", "--advertise-host", "192.0.2.10", "--env", "github-ci", "--data-root", "W/data"],

@@ -5,6 +5,7 @@ import com.kellen.config.dubbo.RetryFixtures.FakeProvider;
 import com.kellen.config.dubbo.RetryFixtures.Service;
 import com.kellen.traffic.CanaryContext;
 import com.kellen.traffic.CanaryGrant;
+import com.kellen.traffic.CanaryTestPolicies;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Metrics;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -46,10 +47,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * （TESTING_SPEC「测试稳定性」）：退避等待之后一定再试一次，没有重试就没有等过。</p>
  */
 class ConsumerRetryClusterFilterTest {
-
-    private static final String CANARY_TAG = "retry-canary";
-
-    private static final String GRANT_TOKEN = "retry-test-grant";
 
     private FrameworkModel framework;
 
@@ -118,7 +115,7 @@ class ConsumerRetryClusterFilterTest {
     @Test
     void canaryTagWithoutMatchingProviderFailsFast() {
         FakeProvider stable = new FakeProvider(provider(31001));
-        Invoker<Service> cluster = cluster(consumer("traffic.canary.enabled", "true"), stable);
+        Invoker<Service> cluster = cluster(consumer(), stable);
         bindCanary();
 
         assertThatThrownBy(() -> cluster.invoke(RetryFixtures.invocation("read")))
@@ -133,19 +130,21 @@ class ConsumerRetryClusterFilterTest {
     void retriesKeepTheCanaryGrantAndRouting() {
         FakeProvider stable = new FakeProvider(provider(31001));
         AtomicReference<String> grantSeen = new AtomicReference<>();
-        FakeProvider canary = new FakeProvider(provider(31002, CommonConstants.TAG_KEY, CANARY_TAG))
+        FakeProvider canary = new FakeProvider(provider(31002, CommonConstants.TAG_KEY, CanaryTestPolicies.TAG))
                 .availableAfter(Duration.ofMillis(300))
                 .thenReturn(invocation -> {
                     grantSeen.set(invocation.getAttachment(CanaryGrant.ATTACHMENT));
                     return AsyncRpcResult.newDefaultAsyncResult("canary", invocation);
                 });
-        Invoker<Service> cluster = cluster(consumer("traffic.canary.enabled", "true"), stable, canary);
+        Invoker<Service> cluster = cluster(consumer(), stable, canary);
         bindCanary();
 
         Result result = cluster.invoke(RetryFixtures.invocation("read"));
 
         assertThat(result.getValue()).isEqualTo("canary");
-        assertThat(grantSeen.get()).isEqualTo(GRANT_TOKEN);
+        CanaryGrant grant = CanaryGrant.verify(grantSeen.get(), CanaryTestPolicies.KEY, Instant.now());
+        assertThat(grant).isNotNull();
+        assertThat(grant.service()).isEqualTo(RetryFixtures.PROVIDER);
         assertThat(stable.calls()).isZero();
     }
 
@@ -265,7 +264,7 @@ class ConsumerRetryClusterFilterTest {
     @Test
     void onlyTheBreakerSitsInsideTheRetries() {
         List<ClusterFilter> filters = module.getExtensionLoader(ClusterFilter.class).getActivateExtension(
-                consumer("traffic.canary.enabled", "true"), CommonConstants.REFERENCE_FILTER_KEY, CommonConstants.CONSUMER);
+                consumer(), CommonConstants.REFERENCE_FILTER_KEY, CommonConstants.CONSUMER);
 
         assertThat(filters).extracting(filter -> filter.getClass().getSimpleName())
                 .contains("ConsumerContextFilter", "DubboCanaryClusterFilter")
@@ -306,8 +305,9 @@ class ConsumerRetryClusterFilterTest {
         return RetryFixtures.cluster(application, consumer, providers);
     }
 
-    private static void bindCanary() {
-        CanaryGrant grant = new CanaryGrant("retry-test-provider", CANARY_TAG, Instant.now().plusSeconds(120));
-        CanaryContext.set(new CanaryContext.Snapshot(grant, GRANT_TOKEN));
+    /** 当前线程上是灰度请求，测试服务有灰度实例。 */
+    private void bindCanary() {
+        RetryFixtures.useCanary(module, CanaryTestPolicies.stable("ai", RetryFixtures.PROVIDER));
+        CanaryContext.set(CanaryTestPolicies.MARKED);
     }
 }

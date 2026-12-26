@@ -124,6 +124,7 @@ class TenantHttpIsolationTest {
             org.springframework.boot.security.autoconfigure.web.servlet.SecurityFilterAutoConfiguration.class,
             org.springframework.boot.webmvc.autoconfigure.DispatcherServletAutoConfiguration.class,
             org.springframework.boot.webmvc.autoconfigure.WebMvcAutoConfiguration.class,
+            com.kellen.traffic.CanaryAutoConfiguration.class,
             FleetResourceServerAutoConfiguration.class,
             org.springframework.boot.security.oauth2.server.resource.autoconfigure.OAuth2ResourceServerAutoConfiguration.class, org.springframework.boot.security.oauth2.server.resource.autoconfigure.web.OAuth2ResourceServerWebSecurityAutoConfiguration.class,
             org.springframework.boot.security.autoconfigure.SecurityAutoConfiguration.class,

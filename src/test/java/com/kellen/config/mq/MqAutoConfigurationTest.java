@@ -1,5 +1,6 @@
 package com.kellen.config.mq;
 
+import com.kellen.traffic.CanaryAutoConfiguration;
 import com.kellen.utils.mq.MqTemplate;
 import org.apache.rocketmq.spring.autoconfigure.RocketMQAutoConfiguration;
 import org.junit.jupiter.api.Test;
@@ -15,13 +16,14 @@ class MqAutoConfigurationTest {
 
     /** rocketmq-spring 与 fleet 装配按服务里的顺序加载。 */
     private final ApplicationContextRunner runner = new ApplicationContextRunner()
-            .withConfiguration(AutoConfigurations.of(RocketMQAutoConfiguration.class, MqAutoConfiguration.class));
+            .withConfiguration(AutoConfigurations.of(CanaryAutoConfiguration.class, RocketMQAutoConfiguration.class,
+                    MqAutoConfiguration.class));
 
     @Test
     void nothingCreatedWithoutNameServer() {
         runner.run(context -> {
             assertThat(context).hasNotFailed();
-            assertThat(context).doesNotHaveBean(MqInstanceLane.class);
+            assertThat(context).doesNotHaveBean(MqRocketMqInitializer.class);
             assertThat(context).doesNotHaveBean(MqTemplate.class);
         });
     }
@@ -29,22 +31,19 @@ class MqAutoConfigurationTest {
     @Test
     void templateCreatedWithProducerGroup() {
         runner.withPropertyValues("rocketmq.name-server=127.0.0.1:9876",
-                        "rocketmq.producer.group=github-dev-utils-test-producer",
-                        "spring.cloud.nacos.discovery.metadata[traffic.lane]=canary",
-                        "spring.cloud.nacos.discovery.metadata[canary.tag]=kellen-local")
+                        "rocketmq.producer.group=github-dev-utils-test-producer")
                 .run(context -> {
                     assertThat(context).hasNotFailed();
                     assertThat(context).hasSingleBean(MqTemplate.class);
-                    assertThat(context.getBean(MqInstanceLane.class)).isEqualTo(new MqInstanceLane("canary", "kellen-local"));
                 });
     }
 
     @Test
-    void consumerOnlyServiceHasLaneButNoTemplate() {
+    void consumerOnlyServiceHasNoTemplate() {
         runner.withPropertyValues("rocketmq.name-server=127.0.0.1:9876")
                 .run(context -> {
                     assertThat(context).hasNotFailed();
-                    assertThat(context).hasSingleBean(MqInstanceLane.class);
+                    assertThat(context).hasSingleBean(MqRocketMqInitializer.class);
                     assertThat(context).doesNotHaveBean(MqTemplate.class);
                 });
     }

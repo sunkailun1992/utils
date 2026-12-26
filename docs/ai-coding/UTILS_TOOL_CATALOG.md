@@ -46,7 +46,7 @@
 - `com.kellen.security.rpc`：服务间调用的安全策略。`RpcSecurityProperties`（配置前缀 `fleet.security.rpc`：模式、策略表；信任域 2.2.0 起取共用的 `fleet.security.trust-domain`）、`RpcAccessPolicy`（2.2.5 起另给出接口的 `UserContextRule` 与申请方要的范围 `requesterScope`）、`RpcCallerContext`（提供方读调用方身份）。
 - `com.kellen.config.dubbo.tls`：Dubbo mTLS 接入。`FleetCertProvider`（证书 SPI）、`ServiceIdentityFilter`（提供方放行调用方）、`ServerExpectationFilter` 与 `ServerIdentityClientStreamFactory`（消费方核对服务端），`patch` 子包是四处过渡补丁（各有删除条件与守护测试）。2.2.5 起另有事务令牌的两个过滤器：`TxnTokenConsumerFilter`（消费方给要求用户上下文的接口带上本请求的令牌）、`TxnTokenProviderFilter`（`kellenTxnTokenProvider`，提供方验令牌、核对范围、租户与方法权限码后建立用户上下文）。
 - `com.kellen.security.txn`（2.2.5 起）：用户上下文令牌。
-  - 令牌与验证：`TxnTokens`（声明名、类型、头与附件名、端点路径）、`TxnTokenVerifier` 与 `VerifiedTxnToken`、`TxnJwkSources` / `RemoteTxnJwkSetSource`（按本实例所在的泳道从 user 取公钥集合）、`SignedContextCodec`（签名的业务上下文）。
+  - 令牌与验证：`TxnTokens`（声明名、类型、头与附件名、端点路径）、`TxnTokenVerifier` 与 `VerifiedTxnToken`、`TxnJwkSources` / `RemoteTxnJwkSetSource`（从 user 取公钥集合，灰度实例在 user 也有灰度实例时取灰度 user）、`SignedContextCodec`（签名的业务上下文）。
   - 申请方：`TxnTokenSession`（每个外部请求一张、用到才申请）、`TxnTokenSessions`（资源服务器开会话、核对入站 `Txn-Token` 头）、`TxnTokenBinding`（会话绑在处理请求的线程上）、`HttpTxnTokenServiceClient`（向 user 的令牌服务申请）、`TxnSecurityContextSource`（凭令牌取业务上下文）。
   - 提供方与模式：`TxnTokenContext`（读本次调用验过的令牌）、`UserContextModes`（`fleet.security.user-context.mode`）、`UserContextGuard`（业务核对按模式处置）、`UserContextDecisions`（`fleet.user.context.decisions`）。
   - 自动配置：`FleetUserContextAutoConfiguration`（总是注册）、`FleetTxnTokenAutoConfiguration`（配了信任域才生效）。详见 [认证规范](AUTH_SPEC.md)「用户上下文令牌」。
@@ -56,7 +56,8 @@
 - 身份只来自 Keycloak 访问令牌（Dubbo 提供方经 user 按访问令牌签发的事务令牌得知用户，2.2.5 起）；自签 JWT（jjwt、`JwtUtils`）与旧 Redis token 用户模式已在第5阶段删除。
 - 密钥、token、签名串不得写入普通业务日志。
 
-- `com.kellen.http.internal`（2.2.0 起）：`FleetInternalHttp`（服务之间的内部 HTTP 客户端：`webClient(服务)`、`restClient(服务)`，经 Nacos 加 Spring Cloud LoadBalancer 选实例、灰度不回落、mTLS 按目标服务核对身份；2.5.0 起按“服务 + 泳道”熔断并限制并发，拒绝时抛原因为 `CallRejectedIOException` 的 I/O 失败）、`FleetInternalHttpProperties`（2.5.0 起，各段超时与连接池，前缀 `fleet.http.internal`）、`CanaryTargetResolver`、`InstanceCanaryLane`（本实例所在的灰度泳道，给没有外部请求可跟的内部调用定目标；2.2.6 起）。
+- `com.kellen.http.internal`（2.2.0 起）：`FleetInternalHttp`（服务之间的内部 HTTP 客户端：`webClient(服务)`、`restClient(服务)`，经 Nacos 加 Spring Cloud LoadBalancer 选实例、灰度不回落、mTLS 按目标服务核对身份；2.5.0 起按“服务 + 泳道”熔断并限制并发，拒绝时抛原因为 `CallRejectedIOException` 的 I/O 失败）、`FleetInternalHttpProperties`（2.5.0 起，各段超时与连接池，前缀 `fleet.http.internal`）。灰度去向由 `CanaryPolicy` 决定（2.7.0 起，原来的 `CanaryTargetResolver`、`InstanceCanaryLane` 已删）。
+- `com.kellen.traffic`（子制品 `com:traffic-canary`，2.7.0 起重写）：`CanaryPolicy`（谁走灰度、这一跳去哪、收到的凭据认不认，都问它；规则来自 Nacos `canary.yaml`，推送后立刻换新）、`CanaryRules`（一组校验过的规则）、`CanaryRoute`（一跳的去向）、`CanaryContext`（当前请求的灰度标记，换线程用 `callWith` 带着走）、`CanaryGrant`（45 秒的签名凭据）。业务代码一般不直接用，见 [灰度规范](CANARY_SPEC.md)。
 - `com.kellen.http.sse.SseHeartbeat`（2.5.0 起）：`keepAlive(流)` 给 `Flux<ServerSentEvent<T>>` 加心跳，一订阅就发一行注释（`:keep-alive`），之后每 15 秒一行；原来的流结束、报错或被取消时一起停，读得慢时多出来的心跳丢掉。流式对话的接收方据此分清“还在想”和“卡死了”。servlet 服务用它要 2.5.1 起：2.5.0 的第一行偶尔和 Spring Security 补写安全头、观测过滤器读响应头撞在一起，响应被截断。
 
 ## 三、租户、数据源与 MyBatis-Plus
@@ -194,13 +195,13 @@ utils 当前没有切面。原有的请求日志切面与防重复提交从未�
 - `com.kellen.utils.mq.MqHeaders`：消息属性名（`fleet_` 前缀）：租户、操作人用户与部门、数据源标记、泳道与灰度标签。
 - `com.kellen.config.mq.MqRocketMqInitializer`：Bean 后置处理器（照芋道的 `TenantRocketMQInitializer`），给生产者挂发送钩子、给每个监听容器的消费者挂消费钩子，并按实例泳道改写消费组与订阅。
 - `com.kellen.config.mq.MqContextSendMessageHook`、`MqContextConsumeMessageHook`：发送时补上下文属性；消费前还原租户、操作人与数据源标记，消费后恢复原值。
-- `com.kellen.config.mq.MqInstanceLane`、`MqLaneSelector`：本实例的泳道与灰度标签（Nacos 注册元数据 `traffic.lane`、`canary.tag`），以及按泳道算出的消费组名与 SQL92 订阅。
+- `com.kellen.config.mq.MqLaneSelector`：灰度实例的消费组名与 SQL92 订阅，以及一条消息归不归本服务的灰度实例处理（2.7.0 起；原来的 `MqInstanceLane` 已删）。
 
 使用原则：
 
 - 发送用 `MqTemplate`，消费用 `@RocketMQMessageListener` 加 `RocketMQListener<T>`；不直接用 RocketMQ 原生客户端，不用 `RocketMQTemplate` 的异步发送与单向发送。
-- 只支持单条消费；消费必须幂等；消费逻辑不调需要灰度授权的 RPC。
-- 配置、命名、账号授权与泳道规则见 [消息队列规范](MQ_SPEC.md)。
+- 只支持单条消费；消费必须幂等。
+- 配置、命名、账号授权与灰度消息见 [消息队列规范](MQ_SPEC.md)。
 
 ## 十一、收敛原则
 

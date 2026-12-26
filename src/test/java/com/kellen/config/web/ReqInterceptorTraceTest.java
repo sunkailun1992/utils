@@ -1,6 +1,7 @@
 package com.kellen.config.web;
 
 import com.kellen.security.config.TenantProperties;
+import com.kellen.traffic.CanaryTestPolicies;
 import com.kellen.traffic.TrafficGovernanceProperties;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.SpanContext;
@@ -32,6 +33,6 @@ class ReqInterceptorTraceTest {
     }
     private ReqInterceptor interceptor() {
         var tenant = new TenantProperties(); tenant.setEnabled(false);
-        return new ReqInterceptor(tenant, new TrafficGovernanceProperties());
+        return new ReqInterceptor(tenant, new TrafficGovernanceProperties(), CanaryTestPolicies.stable("probe"));
     }
 }

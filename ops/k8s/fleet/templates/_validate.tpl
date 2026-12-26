@@ -14,12 +14,6 @@ helm lint 把 fail 当成一条提示、不算失败，所以查缺项要用 hel
 {{- $problems = append $problems "environment：环境名" -}}
 {{- end -}}
 
-{{- if not $values.profile -}}
-{{- $problems = append $problems "profile：test 或 prod" -}}
-{{- else if not (has $values.profile (list "test" "prod")) -}}
-{{- $problems = append $problems (printf "profile：不接受 %s，只能是 test 或 prod（dev 是开发机形态，网关只监听 127.0.0.1，其余服务注册成灰度名字）" (quote $values.profile)) -}}
-{{- end -}}
-
 {{- if not $values.nacos.serverAddr -}}
 {{- $problems = append $problems "nacos.serverAddr：Nacos 地址，主机:端口，要从 Pod 里连得上" -}}
 {{- end -}}
@@ -61,6 +55,11 @@ helm lint 把 fail 当成一条提示、不算失败，所以查缺项要用 hel
 {{- range $name, $service := $values.services -}}
 {{- if not (or $service.image.digest $service.image.tag) -}}
 {{- $problems = append $problems (printf "services.%s.image：digest（sha256:…）与 tag 至少给一个" $name) -}}
+{{- end -}}
+{{- with $service.canary -}}
+{{- if not (or .image.digest .image.tag) -}}
+{{- $problems = append $problems (printf "services.%s.canary.image：灰度实例跑哪一版，digest（sha256:…）与 tag 至少给一个" $name) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 

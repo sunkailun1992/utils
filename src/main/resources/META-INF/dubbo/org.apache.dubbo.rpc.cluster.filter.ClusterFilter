@@ -1,3 +1,4 @@
 kellenConsumerRetry=com.kellen.config.dubbo.ConsumerRetryClusterFilter
 kellenCallerLimit=com.kellen.config.dubbo.CallerLimitClusterFilter
 kellenCircuitBreaker=com.kellen.config.dubbo.CircuitBreakerClusterFilter
+kellenCanaryRouting=com.kellen.config.dubbo.DubboCanaryClusterFilter

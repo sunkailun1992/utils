@@ -1,5 +1,6 @@
 package com.kellen.http.internal;
 
+import com.kellen.observability.fleet.TrafficRouteObservation;
 import com.kellen.resilience.FleetResilienceAutoConfiguration;
 import com.kellen.security.http.FleetHttpSecurityAutoConfiguration;
 import com.kellen.security.identity.FakeIdentitySource;
@@ -8,8 +9,10 @@ import com.kellen.security.identity.SecurityStartupModes;
 import com.kellen.security.identity.SpiffeId;
 import com.kellen.security.identity.TestPki;
 import com.kellen.security.identity.WorkloadIdentitySource;
+import com.kellen.traffic.CanaryAutoConfiguration;
 import com.kellen.traffic.CanaryContext;
 import com.kellen.traffic.CanaryGrant;
+import com.kellen.traffic.CanaryTestPolicies;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Metrics;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -20,6 +23,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.cloud.client.DefaultServiceInstance;
@@ -43,29 +47,27 @@ import javax.net.ssl.KeyManager;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManager;
 import java.net.InetAddress;
-import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Base64;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mockStatic;
 
 /**
- * 内部 HTTP 客户端（设计第二期）：经服务发现加 LoadBalancer 选实例；带灰度授权时只选 {@code <服务>-canary-<标签>}，选不到就失败、
- * 不回落；按目标服务的稳定身份核对对端，不符时请求不发出并记 {@code server_mismatch}。用 SimpleDiscoveryClient 登记稳定与灰度实例，
- * 各为一个出示指定身份的 TLS MockWebServer。熔断（{@code enforce} 档的两条）：身份不符不计，稳定与灰度两个泳道各算各的。
+ * 内部 HTTP 客户端（设计第二期）：经服务发现加 LoadBalancer 选实例；灰度请求去有灰度实例的服务时只选 {@code <服务>-canary-<标签>}，
+ * 选不到就失败、不回落，去没有灰度实例的服务时选正常实例、照样带凭据；按目标服务的稳定身份核对对端，不符时请求不发出并记
+ * {@code server_mismatch}。用 SimpleDiscoveryClient 登记稳定与灰度实例，各为一个出示指定身份的 TLS MockWebServer。
+ * 熔断（{@code enforce} 档的两条）：身份不符不计，稳定与灰度两个泳道各算各的。
  */
 @Tag("tls")
 class FleetInternalHttpTest {
 
     private static final TestPki PKI = TestPki.create("github-dev");
-
-    private static final String KEY = randomKey();
 
     private final FakeIdentitySource ai = new FakeIdentitySource(PKI, "ai");
 
@@ -105,17 +107,32 @@ class FleetInternalHttpTest {
     }
 
     @Test
-    void canaryContextSelectsOnlyTheCanaryInstancesAndResignsTheGrantForTheTarget() throws Exception {
+    void canaryContextSelectsOnlyTheCanaryInstancesAndSignsTheGrantForTheTarget() throws Exception {
         tlsInstances("ai-agent", "ai-agent");
 
         runner().run(context -> {
-            assertThat(withCanary("ai", "kellen-local", () -> webGet(context, "ai-agent"))).isEqualTo(200);
-            RecordedRequest request = canary.takeRequest(5, TimeUnit.SECONDS);
-            CanaryGrant grant = CanaryGrant.verify(request.getHeaders().get(CanaryGrant.HEADER), KEY, Instant.now());
-            assertThat(grant).isNotNull();
-            assertThat(grant.service()).isEqualTo("ai-agent");
-            assertThat(grant.tag()).isEqualTo("kellen-local");
+            assertThat(withCanary(() -> webGet(context, "ai-agent"))).isEqualTo(200);
+            assertSignedForAiAgent(canary.takeRequest(5, TimeUnit.SECONDS));
             assertThat(stable.getRequestCount()).isZero();
+        });
+    }
+
+    /** 目标没有灰度实例：由正常实例处理，凭据照样签给它，它再往下一跳还能回到灰度。两种客户端一样，都记一条去了正常实例。 */
+    @Test
+    void aTargetWithoutACanaryIsServedByTheNormalInstanceAndKeepsTheMark() throws Exception {
+        tlsInstances("ai-agent", "ai-agent");
+
+        runner().withPropertyValues("traffic.governance.canary.services=rag").run(context -> {
+            try (MockedStatic<TrafficRouteObservation> observation = mockStatic(TrafficRouteObservation.class)) {
+                assertThat(withCanary(() -> restGet(context, "ai-agent"))).isEqualTo(200);
+                observation.verify(() -> TrafficRouteObservation.record("http_consumer", "stable", "selected"));
+                observation.verifyNoMoreInteractions();
+            }
+            assertThat(withCanary(() -> webGet(context, "ai-agent"))).isEqualTo(200);
+
+            assertSignedForAiAgent(stable.takeRequest(5, TimeUnit.SECONDS));
+            assertSignedForAiAgent(stable.takeRequest(5, TimeUnit.SECONDS));
+            assertThat(canary.getRequestCount()).isZero();
         });
     }
 
@@ -124,9 +141,8 @@ class FleetInternalHttpTest {
         tlsInstances("ai-agent", "ai-agent");
 
         runner().run(context -> {
-            CanaryContext.Snapshot snapshot = snapshot("ai", "kellen-local");
             Integer status = Mono.defer(() -> context.getBean(FleetInternalHttp.class).webClient("ai-agent").build()
-                            .get().uri("/probe").attribute(FleetInternalHttp.CANARY_ATTRIBUTE, snapshot)
+                            .get().uri("/probe").attribute(FleetInternalHttp.CANARY_ATTRIBUTE, CanaryTestPolicies.MARKED)
                             .retrieve().toBodilessEntity().map(response -> response.getStatusCode().value()))
                     .subscribeOn(Schedulers.boundedElastic()).block(Duration.ofSeconds(10));
             assertThat(status).isEqualTo(200);
@@ -148,7 +164,7 @@ class FleetInternalHttpTest {
                     .publishOn(Schedulers.boundedElastic()).flatMap(next::exchange);
             WebClient client = context.getBean(FleetInternalHttp.class).webClient("ai-agent")
                     .filters(filters -> filters.add(0, switchThreads)).build();
-            Integer status = withCanary("ai", "kellen-local", () -> client.get().uri("/probe").retrieve().toBodilessEntity()
+            Integer status = withCanary(() -> client.get().uri("/probe").retrieve().toBodilessEntity()
                     .map(response -> response.getStatusCode().value()).block(Duration.ofSeconds(10)));
             assertThat(status).isEqualTo(200);
             assertThat(canary.getRequestCount()).isEqualTo(1);
@@ -156,12 +172,13 @@ class FleetInternalHttpTest {
         });
     }
 
+    /** 清单里写着有灰度实例、实际没起来（这里换个标签，登记的灰度实例就对不上了）：报错，不悄悄去正常实例。 */
     @Test
-    void noCanaryInstanceFailsWithoutFallingBackToStable() throws Exception {
+    void aCanaryThatIsNotRunningFailsWithoutFallingBackToStable() throws Exception {
         tlsInstances("ai-agent", "ai-agent");
 
-        runner().run(context -> {
-            assertThatThrownBy(() -> withCanary("ai", "missing", () -> webGet(context, "ai-agent")))
+        runner().withPropertyValues("traffic.governance.canary.tag=missing").run(context -> {
+            assertThatThrownBy(() -> withCanary(() -> webGet(context, "ai-agent")))
                     .as("LoadBalancer 选不到灰度实例回 503，不查稳定服务名")
                     .isInstanceOf(org.springframework.web.reactive.function.client.WebClientResponseException.ServiceUnavailable.class);
             assertThat(stable.getRequestCount()).isZero();
@@ -171,10 +188,10 @@ class FleetInternalHttpTest {
 
     @Test
     void canaryInstanceIsVerifiedAgainstTheStableServiceIdentity() throws Exception {
-        tlsInstances("ai-agent", "ai-agent-canary-kellen-local");
+        tlsInstances("ai-agent", "ai-agent-canary-gray");
 
         runner().run(context -> {
-            assertThatThrownBy(() -> withCanary("ai", "kellen-local", () -> webGet(context, "ai-agent")))
+            assertThatThrownBy(() -> withCanary(() -> webGet(context, "ai-agent")))
                     .hasRootCauseInstanceOf(java.security.cert.CertificateException.class);
             assertThat(canary.getRequestCount()).as("灰度实例的身份写成灰度名就拒绝").isZero();
         });
@@ -198,10 +215,8 @@ class FleetInternalHttpTest {
         runner().run(context -> {
             assertThat(restGet(context, "ai-agent")).isEqualTo(200);
             assertThat(stable.getRequestCount()).isEqualTo(1);
-            assertThat(withCanary("ai", "kellen-local", () -> restGet(context, "ai-agent"))).isEqualTo(200);
-            CanaryGrant grant = CanaryGrant.verify(canary.takeRequest(5, TimeUnit.SECONDS).getHeaders().get(CanaryGrant.HEADER),
-                    KEY, Instant.now());
-            assertThat(grant.service()).isEqualTo("ai-agent");
+            assertThat(withCanary(() -> restGet(context, "ai-agent"))).isEqualTo(200);
+            assertSignedForAiAgent(canary.takeRequest(5, TimeUnit.SECONDS));
             assertThat(stable.getRequestCount()).isEqualTo(1);
         });
     }
@@ -301,10 +316,10 @@ class FleetInternalHttpTest {
 
         runner().withPropertyValues("fleet.resilience.mode=enforce").run(context -> {
             for (int i = 0; i < 5; i++) {
-                assertThatThrownBy(() -> withCanary("ai", "kellen-local", () -> webGet(context, "ai-agent")))
+                assertThatThrownBy(() -> withCanary(() -> webGet(context, "ai-agent")))
                         .isInstanceOf(org.springframework.web.reactive.function.client.WebClientResponseException.ServiceUnavailable.class);
             }
-            assertThatThrownBy(() -> withCanary("ai", "kellen-local", () -> webGet(context, "ai-agent")))
+            assertThatThrownBy(() -> withCanary(() -> webGet(context, "ai-agent")))
                     .isInstanceOf(org.springframework.web.reactive.function.client.WebClientRequestException.class)
                     .hasCauseInstanceOf(CallRejectedIOException.class);
             assertThat(canary.getRequestCount()).isEqualTo(5);
@@ -347,7 +362,7 @@ class FleetInternalHttpTest {
                 .withPropertyValues(properties())
                 .withPropertyValues(
                         "spring.cloud.discovery.client.simple.instances.ai-agent[0].uri=https://localhost:" + stable.getPort(),
-                        "spring.cloud.discovery.client.simple.instances.ai-agent-canary-kellen-local[0].uri=https://localhost:"
+                        "spring.cloud.discovery.client.simple.instances.ai-agent-canary-gray[0].uri=https://localhost:"
                                 + canary.getPort());
     }
 
@@ -409,13 +424,16 @@ class FleetInternalHttpTest {
                 org.springframework.cloud.client.loadbalancer.LoadBalancerAutoConfiguration.class,
                 org.springframework.cloud.loadbalancer.config.LoadBalancerAutoConfiguration.class,
                 BlockingLoadBalancerClientAutoConfiguration.class, ReactorLoadBalancerClientAutoConfiguration.class,
-                FleetHttpSecurityAutoConfiguration.class, FleetResilienceAutoConfiguration.class,
+                FleetHttpSecurityAutoConfiguration.class, FleetResilienceAutoConfiguration.class, CanaryAutoConfiguration.class,
                 FleetInternalHttpAutoConfiguration.class);
     }
 
+    /** 本服务是 ai 的正常实例，ai-agent 有灰度实例。 */
     private static String[] properties() {
         return new String[]{"spring.application.name=ai", "fleet.security.trust-domain=github-dev",
-                "traffic.governance.canary.signing-key=" + KEY, "spring.cloud.loadbalancer.cache.enabled=false"};
+                "traffic.governance.canary.enabled=true", "traffic.governance.canary.tag=" + CanaryTestPolicies.TAG,
+                "traffic.governance.canary.signing-key=" + CanaryTestPolicies.KEY, "traffic.governance.canary.services=ai-agent",
+                "spring.cloud.loadbalancer.cache.enabled=false"};
     }
 
     /** 稳定实例与灰度实例各一个，分别出示 {@code stableIdentity}、{@code canaryIdentity} 的证书。 */
@@ -469,13 +487,16 @@ class FleetInternalHttpTest {
                 .retrieve().toBodilessEntity().getStatusCode().value();
     }
 
-    private static <T> T withCanary(String service, String tag, java.util.function.Supplier<T> action) {
-        return CanaryContext.callWith(snapshot(service, tag), action);
+    /** 以灰度请求的身份调用。 */
+    private static <T> T withCanary(java.util.function.Supplier<T> action) {
+        return CanaryContext.callWith(CanaryTestPolicies.MARKED, action);
     }
 
-    private static CanaryContext.Snapshot snapshot(String service, String tag) {
-        String token = CanaryGrant.issue(service, tag, Instant.now().plusSeconds(30), KEY);
-        return new CanaryContext.Snapshot(CanaryGrant.verify(token, KEY, Instant.now()), token);
+    private static void assertSignedForAiAgent(RecordedRequest request) {
+        CanaryGrant grant = CanaryGrant.verify(request.getHeaders().get(CanaryGrant.HEADER), CanaryTestPolicies.KEY, Instant.now());
+        assertThat(grant).as("凭据有效").isNotNull();
+        assertThat(grant.service()).isEqualTo("ai-agent");
+        assertThat(grant.tag()).isEqualTo(CanaryTestPolicies.TAG);
     }
 
     private double serverMismatches(String route) {
@@ -486,11 +507,5 @@ class FleetInternalHttpTest {
         Counter counter = registry.find("fleet.http.identity.decisions").tags("side", "client", "route", route,
                 "result", "rejected", "reason", reason).counter();
         return counter == null ? 0 : counter.count();
-    }
-
-    private static String randomKey() {
-        byte[] bytes = new byte[32];
-        new SecureRandom().nextBytes(bytes);
-        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
     }
 }

@@ -1,14 +1,14 @@
 # 配置分类：安全与可观测性
 # dataId：traffic-governance.yaml | group：DEFAULT_GROUP | namespace：${FLEET_ENV}
-# 用途：灰度治理开关、服务发现泳道元数据与服务间熔断限流。
+# 用途：流量治理上下文开关、服务发现泳道元数据与服务间熔断限流。
 # 导入服务：ai、ai-agent、ai-memory、gateway、mcp、message、rag、report、user。
 # 维护：只整理注释；配置值、占位符、列表顺序保持既有语义，真实凭据不进 Git。
 
 # utils 与网关的流量治理参数。
 traffic:
-  # 灰度与泳道治理；本机灰度实例的覆盖值见 local-canary.yaml。
+  # 流量治理；灰度规则在 canary.yaml。
   governance:
-    # 关闭流量灰度治理；仍保留 discovery 泳道元数据供识别。
+    # 是否按请求头传递发布版本、泳道等只用于观测的上下文；关闭时不读也不传，不影响 canary.yaml 的灰度。
     enabled: false
 # Spring Cloud 设置，这里只补服务发现元数据。
 spring:
@@ -18,10 +18,10 @@ spring:
     nacos:
       # Nacos 服务注册与发现。
       discovery:
-        # 注册到 Nacos 的实例元数据，网关和 Dubbo 选路时读取。
+        # 注册到 Nacos 的实例元数据。
         metadata:
-          # 服务实例的个人开发泳道标签，不接受公网请求随意指定实例权重。
-          traffic.lane: ${FLEET_ENV}
+          # 实例的泳道：正常实例是 stable；灰度实例由服务自己的 canary 段改成 canary，服务据此判断自己是不是灰度实例。
+          traffic.lane: stable
 # 服务间熔断与并发上限，由 utils fleet-resilience 读取（Dubbo 调用、内部 HTTP 调用与网关共用）；整组校验通过才换上，不合法时保留旧值并记 ERROR，改了不用重启。
 fleet:
   # 熔断与并发上限；没有这一段时按 off。

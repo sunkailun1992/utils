@@ -10,11 +10,18 @@ import java.util.Base64;
 import java.util.regex.Pattern;
 
 /**
- * Short-lived routing authorization signed by a trusted ingress. It never replaces business authentication.
+ * 短时路由凭据：由上一跳签给目标服务，证明“这是灰度请求”。只管选路，不代替登录、权限与租户校验。
+ *
+ * @param service   签给哪个服务
+ * @param tag       灰度标签
+ * @param expiresAt 到期时刻
  */
 public record CanaryGrant(String service, String tag, Instant expiresAt) {
 
+    /** HTTP 请求头。 */
     public static final String HEADER = "X-Traffic-Canary-Grant";
+
+    /** Dubbo 附件。 */
     public static final String ATTACHMENT = "traffic.canary.grant";
 
     private static final long MAX_LIFETIME_SECONDS = 60;

@@ -141,7 +141,7 @@ class WorkDirectoryTests(unittest.TestCase):
             "GITHUB_NACOS_SERVER_ADDR=" + self.fake.address,
             f"GITHUB_NACOS_USERNAME={ENVIRONMENT}-app", "GITHUB_NACOS_PASSWORD=" + APP_PASSWORD,
             "GITHUB_NACOS_ADMIN_USERNAME=nacos", "GITHUB_NACOS_ADMIN_PASSWORD=" + ADMIN_PASSWORD)) + "\n")
-        self.write(self.layout.service_env / "compose/common.env", "APP_ENV=test\n")
+        self.write(self.layout.service_env / "compose/common.env", "APP_ENV=prod\n")
         self.write(self.layout.public / "trust-bundle.pem", "公开的根证书\n")
         for group in checks.GROUPS:
             for template in (OPS / "nacos" / group).iterdir():

@@ -6,13 +6,13 @@
 
 ## 共享变量
 
-| dataId | 用途 | 当前 dev 导入服务 |
+| dataId | 用途 | 导入服务 |
 |---|---|---|
 | [reuse-configuration.yaml](DEFAULT_GROUP/reuse-configuration.yaml) | 跨 dataId 引用的基础设施地址与 RPC 分组 | ai、ai-agent、ai-memory、gateway、mcp、message、rag、report、user |
 
 ## 共享基础设施
 
-| dataId | 用途 | 当前 dev 导入服务 |
+| dataId | 用途 | 导入服务 |
 |---|---|---|
 | [dubbo.yaml](DEFAULT_GROUP/dubbo.yaml) | Dubbo Triple 协议和个人 namespace/group 隔离 | ai、ai-agent、ai-memory、mcp、message、rag、report、user |
 | [mybatis-plus.yaml](DEFAULT_GROUP/mybatis-plus.yaml) | MyBatis-Plus 映射、逻辑删除和 MyBatis-Mate 授权 | ai、ai-agent、ai-memory、mcp、message、rag、report、user |
@@ -21,19 +21,19 @@
 
 ## 安全与可观测性
 
-| dataId | 用途 | 当前 dev 导入服务 |
+| dataId | 用途 | 导入服务 |
 |---|---|---|
 | [actuator.yaml](DEFAULT_GROUP/actuator.yaml) | 管理端点访问令牌、暴露范围与健康详情策略 | ai、ai-agent、ai-memory、gateway、mcp、message、rag、report、user |
 | [logging.yml](DEFAULT_GROUP/logging.yml) | 全局日志等级与安全结构化 HTTP/AI 投影白名单 | ai、ai-agent、ai-memory、gateway、mcp、message、rag、report、user |
-| [local-canary.yaml](DEFAULT_GROUP/local-canary.yaml) | 本地灰度标签、就绪标记和授权，只有 dev 导入 | ai、ai-agent、ai-memory、gateway、mcp、message、rag、report、user |
+| [canary.yaml](DEFAULT_GROUP/canary.yaml) | 灰度规则，写明哪些服务有灰度实例、谁走灰度、其余人按多大比例走 | ai、ai-agent、ai-memory、gateway、mcp、message、rag、report、user |
 | [security-auth.yaml](DEFAULT_GROUP/security-auth.yaml) | 数据权限与租户隔离 | ai-memory、mcp、message、rag、report、user |
 | [swagger.yaml](DEFAULT_GROUP/swagger.yaml) | OpenAPI 文档和 Swagger UI 暴露开关 | ai、ai-agent、ai-memory、gateway、mcp、message、rag、report、user |
-| [traffic-governance.yaml](DEFAULT_GROUP/traffic-governance.yaml) | 灰度治理开关、服务发现泳道元数据与服务间熔断限流 | ai、ai-agent、ai-memory、gateway、mcp、message、rag、report、user |
+| [traffic-governance.yaml](DEFAULT_GROUP/traffic-governance.yaml) | 流量治理上下文开关、服务发现泳道元数据与服务间熔断限流 | ai、ai-agent、ai-memory、gateway、mcp、message、rag、report、user |
 | [fleet-security-policy.yaml](FLEET_SECURITY/fleet-security-policy.yaml)（分组 `FLEET_SECURITY`） | 服务间调用、内部 HTTP 与用户上下文的安全模式、信任域与调用方白名单；导入写 `nacos:fleet-security-policy.yaml?group=FLEET_SECURITY&refreshEnabled=true`，必须存在 | ai、ai-agent、ai-memory、gateway、mcp、message、rag、report、user |
 
 ## 服务配置
 
-| dataId | 用途 | 当前 dev 导入服务 |
+| dataId | 用途 | 导入服务 |
 |---|---|---|
 | [ai-agent-spring.yaml](DEFAULT_GROUP/ai-agent-spring.yaml) | Agent 模型、注册、Prompt 同步、Keycloak 资源服务器和 Spring AI 模型实现选择 | ai-agent |
 | [ai-memory-spring.yaml](DEFAULT_GROUP/ai-memory-spring.yaml) | ai-memory 的主/灰度数据源；均引用个人 schema | ai-memory |
@@ -53,6 +53,20 @@
 - 模型虚拟 key：`${GITHUB_GOOGLE_API_KEY}`、`${GITHUB_DEEPSEEK_API_KEY}`、`${GITHUB_QWEN_API_KEY}`（ai-agent），`${GITHUB_RAG_QWEN_API_KEY}`（rag）。
 
 其余的值都能由模板加私有输入文件完整渲染出来，没有只存在于远端的值，换一个环境照样渲染即可。2.6.0 之前模型网关与 RAG 引擎的地址、`rag.vector.hybrid-write-enabled`、`rag.vector.default-knowledge-base` 只维护在远端，现在都写进私有输入文件。
+
+## 灰度的名单与比例改哪里
+
+`canary.yaml` 里会经常改的三项来自私有输入文件，不写就是没有灰度：
+
+| 变量 | 内容 |
+|---|---|
+| `GITHUB_CANARY_SERVICES` | 已经起了灰度实例的服务名，逗号分隔，如 `message,user` |
+| `GITHUB_CANARY_USERS` | 走灰度的登录名，逗号分隔 |
+| `GITHUB_CANARY_PERCENT` | 名单以外的登录用户走灰度的百分比，0–100 的整数 |
+
+改完照下面的发布步骤发 `DEFAULT_GROUP`，只有 `canary.yaml` 一份不同，发布后立刻生效、不用重启。先改哪一项、后改哪一项见 [灰度规范](../../docs/ai-coding/CANARY_SPEC.md)「开、关、换标签」。
+
+急着退回时，直接在控制台把名单清空、比例改成 0 也立刻生效；事后要把私有输入文件改成一样，否则下次发布会把旧名单写回去。
 
 ## 发布步骤
 
@@ -96,7 +110,7 @@ python3 scripts/sync_nacos.py --env <环境名> --group FLEET_SECURITY --directo
 
 ## 退役项
 
-退役 dataId 及原因见 [retired-dataids.json](retired-dataids.json)。`elasticsearch.yaml`、`rabbitmq.yaml`、`a2a.yaml`、`qdrant.yaml`、`ai-model-secrets.yaml`、`storage.yaml`、`xxl-job.yaml` 没有服务导入或代码读取，已从模板和远端删除；Git 外私有快照保留，恢复须重新发布并恢复对应服务的导入。
+退役 dataId 及原因见 [retired-dataids.json](retired-dataids.json)。`elasticsearch.yaml`、`rabbitmq.yaml`、`a2a.yaml`、`qdrant.yaml`、`ai-model-secrets.yaml`、`storage.yaml`、`xxl-job.yaml` 没有服务导入或代码读取，已从模板和远端删除；Git 外私有快照保留，恢复须重新发布并恢复对应服务的导入。`local-canary.yaml` 从 2.7.0 起由 `canary.yaml` 接替；2.6.1 及更早的服务必需导入它，全部服务升级以后才能从远端删除。
 
 同批删除的无用键（无代码绑定、无 `${}` 引用，或框架已不再提供）：
 
@@ -104,7 +118,6 @@ python3 scripts/sync_nacos.py --env <环境名> --group FLEET_SECURITY --directo
 |---|---|---|
 | mybatis-plus.yaml | `mybatis-plus.typeEnumsPackage`、`mybatis-plus.global-config.field-strategy` | MyBatis-Plus 3.5.18.1 已无这两个属性 |
 | rag-spring.yaml | `rag.engine.retrieval-enabled`、`rag.engine.graph-enabled` | `RagEngineProperties` 无对应字段，仅远端残留 |
-| local-canary.yaml | `traffic.governance.instance.tag` | 无引用，服务直接使用 `local-canary.tag` |
 | redis.yaml | `redis.hostName`、`redis.port`、`redis.database`、`redis.password` | 只被同文件 `spring.data.redis.*` 转引，连接改为只声明一次 |
 | swagger.yaml | `swagger.enable` | 无读取方，文档开关以 `springdoc.*` 为准 |
 | user、ai-memory、message、ai、mcp、rag、report 的 `-spring.yaml` | `postgresql.*`、`postgresql-gray.*` | utils 1.6.9 起数据源改由 `spring.datasource.dynamic.datasource.master/gray` 读取，旧键无读取方、无 `${}` 引用（第3阶段删除） |

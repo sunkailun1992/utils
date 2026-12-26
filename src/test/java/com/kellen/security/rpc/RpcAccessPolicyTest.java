@@ -75,6 +75,14 @@ class RpcAccessPolicyTest {
                 .isEqualTo(INTERFACE_NOT_IN_POLICY);
     }
 
+    /** 灰度按它找目标服务：框架自带接口和表里没有的接口都没有提供方。 */
+    @Test
+    void theProviderComesFromThePolicyTable() {
+        assertThat(policy.providerOf(SECURITY_CONTEXT)).contains("user");
+        assertThat(policy.providerOf("com.kellen.rpc.Unknown")).isEmpty();
+        assertThat(policy.providerOf("org.apache.dubbo.metadata.MetadataService")).isEmpty();
+    }
+
     @Test
     void anyInTrustDomainUsesTheConfiguredTrustDomain() {
         assertThat(policy.anyInTrustDomain()).isEqualTo(new AnyInTrustDomain("github-dev"));

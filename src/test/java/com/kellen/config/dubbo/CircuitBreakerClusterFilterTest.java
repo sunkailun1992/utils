@@ -14,7 +14,7 @@ import com.kellen.resilience.ResilienceSettings;
 import com.kellen.resilience.ResilienceSettings.Limits;
 import com.kellen.resilience.ResilienceSettings.WindowType;
 import com.kellen.traffic.CanaryContext;
-import com.kellen.traffic.CanaryGrant;
+import com.kellen.traffic.CanaryTestPolicies;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Timer;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -44,7 +44,6 @@ import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 
 import java.time.Duration;
-import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
@@ -78,9 +77,7 @@ class CircuitBreakerClusterFilterTest {
 
     private static final String STABLE = "stable";
 
-    private static final String CANARY_TAG = "canary-a";
-
-    private static final String GRANT_TOKEN = "breaker-test-grant";
+    private static final String CANARY_TAG = CanaryTestPolicies.TAG;
 
     /** 足够长：用例期间熔断不会自己转成试探。 */
     private static final Duration STAYS_OPEN = Duration.ofSeconds(10);
@@ -281,7 +278,7 @@ class CircuitBreakerClusterFilterTest {
     @Test
     void missingProvidersAreNotCounted() {
         Invoker<Service> empty = wired(RetryFixtures.join(new EmptyDirectory(consumer().setScopeModel(module))));
-        Invoker<Service> stableOnly = wired(consumer("traffic.canary.enabled", "true"), new FakeProvider(provider(31001)));
+        Invoker<Service> stableOnly = wired(consumer(), new FakeProvider(provider(31001)));
 
         for (int i = 0; i < 10; i++) {
             assertThatThrownBy(() -> empty.invoke(RetryFixtures.invocation("read"))).isInstanceOfSatisfying(RpcException.class,
@@ -490,7 +487,7 @@ class CircuitBreakerClusterFilterTest {
         for (int i = 0; i < 5; i++) {
             canary.thenThrow(unavailableAfterSend());
         }
-        Invoker<Service> cluster = wired(consumer("traffic.canary.enabled", "true"), stable, canary);
+        Invoker<Service> cluster = wired(consumer(), stable, canary);
 
         bindCanary();
         for (int i = 0; i < 5; i++) {
@@ -703,8 +700,9 @@ class CircuitBreakerClusterFilterTest {
         return RetryFixtures.providerUrl(module, port, keyValues);
     }
 
-    private static void bindCanary() {
-        CanaryGrant grant = new CanaryGrant("retry-test-provider", CANARY_TAG, Instant.now().plusSeconds(120));
-        CanaryContext.set(new CanaryContext.Snapshot(grant, GRANT_TOKEN));
+    /** 当前线程上是灰度请求，测试服务有灰度实例。 */
+    private void bindCanary() {
+        RetryFixtures.useCanary(module, CanaryTestPolicies.stable("ai", RetryFixtures.PROVIDER));
+        CanaryContext.set(CanaryTestPolicies.MARKED);
     }
 }

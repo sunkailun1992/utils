@@ -1,8 +1,10 @@
 package com.kellen.utils.mq;
 
-import com.kellen.config.mq.MqInstanceLane;
 import com.kellen.security.SecurityUser;
 import com.kellen.security.UserContextHolder;
+import com.kellen.traffic.CanaryContext;
+import com.kellen.traffic.CanaryPolicy;
+import com.kellen.traffic.CanaryTestPolicies;
 import com.kellen.utils.context.DynamicSourceTtl;
 import com.kellen.utils.context.TenantContextHolder;
 import org.apache.rocketmq.client.producer.SendResult;
@@ -17,7 +19,6 @@ import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.messaging.Message;
 import org.springframework.messaging.MessagingException;
-import org.springframework.mock.env.MockEnvironment;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.AbstractPlatformTransactionManager;
 import org.springframework.transaction.support.DefaultTransactionStatus;
@@ -54,6 +55,7 @@ class MqTemplateTest {
         TenantContextHolder.clear();
         UserContextHolder.clear();
         DynamicSourceTtl.clear();
+        CanaryContext.clear();
     }
 
     @Test
@@ -68,7 +70,18 @@ class MqTemplateTest {
                 .containsEntry(MqHeaders.DEPT_ID, "d1")
                 .containsEntry(MqHeaders.DATASOURCE, "gray")
                 .containsEntry(MqHeaders.LANE, "canary")
-                .containsEntry(MqHeaders.CANARY_TAG, "kellen-local");
+                .containsEntry(MqHeaders.CANARY_TAG, "gray");
+    }
+
+    /** 灰度请求经过正常实例时，它发出的消息仍是灰度消息。 */
+    @Test
+    void canaryRequestMarksTheMessageOnAStableInstance() {
+        stubSendOk();
+        CanaryContext.set(CanaryTestPolicies.MARKED);
+        template(stable()).send(TOPIC, "payload");
+        assertThat(captureSyncSend(TOPIC).getHeaders())
+                .containsEntry(MqHeaders.LANE, "canary")
+                .containsEntry(MqHeaders.CANARY_TAG, "gray");
     }
 
     @Test
@@ -116,13 +129,16 @@ class MqTemplateTest {
         MqTemplate template = template(stable());
         new TransactionTemplate(new NoOpTransactionManager()).executeWithoutResult(status -> {
             setContext("t1", "u1", "d1", null);
+            CanaryContext.set(CanaryTestPolicies.MARKED);
             template.sendAfterCommit(TOPIC, "payload");
             clearContext();
             verify(rocketMQTemplate, never()).syncSend(anyString(), any(Message.class));
         });
         assertThat(captureSyncSend(TOPIC).getHeaders())
                 .containsEntry(MqHeaders.TENANT_ID, "t1")
-                .containsEntry(MqHeaders.USER_ID, "u1");
+                .containsEntry(MqHeaders.USER_ID, "u1")
+                .containsEntry(MqHeaders.LANE, "canary")
+                .containsEntry(MqHeaders.CANARY_TAG, "gray");
     }
 
     @Test
@@ -166,34 +182,16 @@ class MqTemplateTest {
                 .isInstanceOf(MqSendException.class);
     }
 
-    @Test
-    void instanceLaneDefaultsToStable() {
-        assertThat(MqInstanceLane.resolve(new MockEnvironment())).isEqualTo(new MqInstanceLane("stable", null));
-        MockEnvironment canary = new MockEnvironment()
-                .withProperty("spring.cloud.nacos.discovery.metadata[traffic.lane]", "canary")
-                .withProperty("spring.cloud.nacos.discovery.metadata[canary.tag]", "kellen-local");
-        assertThat(MqInstanceLane.resolve(canary)).isEqualTo(new MqInstanceLane("canary", "kellen-local"));
+    private MqTemplate template(CanaryPolicy canaryPolicy) {
+        return new MqTemplate(rocketMQTemplate, canaryPolicy);
     }
 
-    @Test
-    void invalidLaneIsRejected() {
-        MockEnvironment environment = new MockEnvironment()
-                .withProperty("spring.cloud.nacos.discovery.metadata[traffic.lane]", "canary' OR '1'='1");
-        assertThatThrownBy(() -> MqInstanceLane.resolve(environment))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("traffic.lane");
+    private static CanaryPolicy stable() {
+        return CanaryTestPolicies.stable("user");
     }
 
-    private MqTemplate template(MqInstanceLane lane) {
-        return new MqTemplate(rocketMQTemplate, lane);
-    }
-
-    private static MqInstanceLane stable() {
-        return new MqInstanceLane("stable", null);
-    }
-
-    private static MqInstanceLane canary() {
-        return new MqInstanceLane("canary", "kellen-local");
+    private static CanaryPolicy canary() {
+        return CanaryTestPolicies.canary("user");
     }
 
     private static void setContext(String tenant, String user, String dept, String dataSource) {

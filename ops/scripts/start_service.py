@@ -10,8 +10,8 @@ from fleet_environment import (DEFAULT_ENVIRONMENT, add_environment_argument, ch
                                default_env_file, resolve_environment)
 
 SERVICES = ("gateway", "user", "message", "report", "ai", "ai-agent", "ai-memory", "rag", "mcp")
-# Spring profile 与环境名是两回事：profile 只决定导入哪些配置（dev 另外导入本地灰度），环境名决定连哪个命名空间。
-PROFILES = ("dev", "test", "prod")
+# 服务只有一个 prod profile；灰度实例再叠一个 canary，换注册名与泳道。这与环境名是两回事：环境名决定连哪个命名空间。
+NORMAL, CANARY = "prod", "prod,canary"
 
 
 def private_environment(path):
@@ -31,9 +31,9 @@ def private_environment(path):
     return values
 
 
-def service_environment(base, values, name=DEFAULT_ENVIRONMENT, profile="dev"):
-    """服务进程的环境：继承的环境加私有值，再定死 profile 与环境名；Nacos 管理员账号一律不给服务。"""
-    merged = {**base, **values, "APP_ENV": profile, "GITHUB_NACOS_NAMESPACE": name}
+def service_environment(base, values, name=DEFAULT_ENVIRONMENT, canary=False):
+    """服务进程的环境：继承的环境加私有值，再定死正常还是灰度、连哪个环境；Nacos 管理员账号一律不给服务。"""
+    merged = {**base, **values, "APP_ENV": CANARY if canary else NORMAL, "GITHUB_NACOS_NAMESPACE": name}
     return {key: value for key, value in merged.items() if not key.startswith("GITHUB_NACOS_ADMIN_")}
 
 
@@ -41,11 +41,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("service", choices=SERVICES)
     add_environment_argument(parser)
-    parser.add_argument("--profile", choices=PROFILES, default="dev", help="Spring profile（APP_ENV），缺省 dev")
+    parser.add_argument("--canary", action="store_true",
+                        help="起灰度实例；同一台机器上已有正常实例时，先用 SERVER_PORT 换个端口")
     parser.add_argument("--env-file", type=Path, help="私有环境文件，缺省按环境名取（github-dev 用 dev.env）")
     parser.add_argument("--repos-root", type=Path, default=Path(__file__).resolve().parents[3])
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
+    if args.canary and args.service == "gateway":
+        parser.error("网关按规则选路，没有灰度实例")
     name = resolve_environment(args, parser)
     values = private_environment(args.env_file or default_env_file(name))
     check_private_environment(values, name)
@@ -57,7 +60,7 @@ if __name__ == "__main__":
     if len(jars) != 1:
         raise ValueError("请先完成对应服务 bootJar，build/libs 必须只有一个可部署 jar")
     command = ["java", "-jar", str(jars[0])]
-    print(f"{args.service}: profile={args.profile}, namespace={name}; 私有值不输出", flush=True)
+    print(f"{args.service}：{'灰度' if args.canary else '正常'}实例，命名空间 {name}；私有值不输出", flush=True)
     if not args.dry_run:
         raise SystemExit(subprocess.call(command, cwd=repo,
-                                         env=service_environment(os.environ, values, name, args.profile)))
+                                         env=service_environment(os.environ, values, name, args.canary)))

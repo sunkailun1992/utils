@@ -3,7 +3,7 @@ package com.kellen.security.oauth2;
 import com.kellen.config.web.CanaryGrantBindingFilter;
 import com.kellen.security.SecurityUser;
 import com.kellen.traffic.CanaryContext;
-import com.kellen.traffic.CanaryGrant;
+import com.kellen.traffic.CanaryTestPolicies;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.ObjectProvider;
@@ -14,7 +14,6 @@ import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
 
 import java.time.Duration;
-import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -24,7 +23,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * 转换器在请求时才取业务上下文提供方：启动检查保证它存在，万一请求时仍取不到，按 user 服务不可用处理（503），
- * 不再当成用户不存在。业务上下文按请求的灰度路由分开缓存：认证阶段的查询按当时的灰度授权路由，结果存在同一路由下。
+ * 不再当成用户不存在。业务上下文按请求的灰度路由分开缓存：认证阶段的查询按当时的灰度标记路由，结果存在同一路由下。
  */
 class FleetJwtAuthenticationConverterTest {
 
@@ -45,12 +44,12 @@ class FleetJwtAuthenticationConverterTest {
     void canaryAndStableRequestsLoadSeparately() {
         RecordingContextService service = new RecordingContextService();
         FleetJwtAuthenticationConverter converter = converter(new SecurityUserCache(null, Duration.ofSeconds(30)), service);
-        CanaryContext.set(canary("gray"));
+        CanaryContext.set(CanaryTestPolicies.MARKED);
         converter.convert(jwt());
         CanaryContext.clear();
         converter.convert(jwt());
         assertThat(service.tagsSeen).containsExactly("gray", null);
-        CanaryContext.set(canary("gray"));
+        CanaryContext.set(CanaryTestPolicies.MARKED);
         converter.convert(jwt());
         CanaryContext.clear();
         converter.convert(jwt());
@@ -64,7 +63,7 @@ class FleetJwtAuthenticationConverterTest {
     void cacheRouteMatchesTheRouteSeenByResolve() {
         SecurityUserCache grayCache = new SecurityUserCache(null, Duration.ofSeconds(30));
         RecordingContextService grayService = new RecordingContextService();
-        CanaryContext.set(canary("gray"));
+        CanaryContext.set(CanaryTestPolicies.MARKED);
         converter(grayCache, grayService).convert(jwt());
         CanaryContext.clear();
         assertThat(grayService.tagsSeen).containsExactly("gray");
@@ -118,10 +117,6 @@ class FleetJwtAuthenticationConverterTest {
         return Jwt.withTokenValue("t").header("alg", "RS256").subject("kc-1").claim("user_id", "u1").build();
     }
 
-    private static CanaryContext.Snapshot canary(String tag) {
-        return new CanaryContext.Snapshot(new CanaryGrant("probe", tag, Instant.now().plusSeconds(30)), "synthetic-grant");
-    }
-
     /**
      * 该路由下是否已有缓存：探测用的加载器返回停用结果，停用结果不缓存，探测本身不留痕。
      */
@@ -144,7 +139,7 @@ class FleetJwtAuthenticationConverterTest {
         @Override
         public SecurityContextResult resolve(String userId, String requestedTenantId) {
             CanaryContext.Snapshot canary = CanaryContext.get();
-            tagsSeen.add(canary == null ? null : canary.grant().tag());
+            tagsSeen.add(canary == null ? null : canary.tag());
             return SecurityContextResult.ok(SecurityUser.builder().userId(userId).username("name-" + userId).tenantId("t1")
                     .authorities(List.of("perm:read")).enabled(true).tenantIds(List.of("t1")).idpSubject("kc-1").build());
         }

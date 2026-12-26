@@ -101,6 +101,12 @@
       "replacement": null,
       "reason": "第5阶段各服务改为 Keycloak 资源服务器（utils 2.0 起），签发方与受众在 {service}-spring.yaml 的 spring.security.oauth2.resourceserver.*，共享签名密钥不再使用；源码已无服务导入、无代码读取。线上 dataId 在切换完成后删除（第5阶段任务 23），Git 外私有快照保留。",
       "kind": "unused-retirement"
+    },
+    {
+      "dataId": "local-canary.yaml",
+      "replacement": "canary.yaml",
+      "reason": "dev、test、prod 三个 profile 合并成一个 prod（utils 2.7.0），本机固定灰度改成按登录名名单和比例选路，规则写在 canary.yaml，9 个服务都导入；local-canary.* 与 http-tag、service、instance.lane 不再读取。线上 dataId 等全部服务换到新版本之后删除，Git 外私有快照保留。",
+      "kind": "canary-consolidation"
     }
   ]
 }

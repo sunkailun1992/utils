@@ -2,6 +2,8 @@ package com.kellen.config.mq;
 
 import com.kellen.security.SecurityUser;
 import com.kellen.security.UserContextHolder;
+import com.kellen.traffic.CanaryContext;
+import com.kellen.traffic.CanaryTestPolicies;
 import com.kellen.utils.context.DynamicSourceTtl;
 import com.kellen.utils.context.TenantContextHolder;
 import com.kellen.utils.mq.MqHeaders;
@@ -20,19 +22,20 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * 收发钩子：发送时补上缺的上下文属性；消费时按属性还原租户、操作人与数据源，处理后恢复原值。
+ * 收发钩子：发送时补上缺的上下文属性；消费时按属性还原租户、操作人、数据源与灰度标记，处理后恢复原值。
  */
 class MqContextHooksTest {
 
-    private final MqContextSendMessageHook sendHook = new MqContextSendMessageHook(new MqInstanceLane("canary", "kellen-local"));
+    private final MqContextSendMessageHook sendHook = new MqContextSendMessageHook(CanaryTestPolicies.canary("user"));
 
-    private final MqContextConsumeMessageHook consumeHook = new MqContextConsumeMessageHook();
+    private final MqContextConsumeMessageHook consumeHook = new MqContextConsumeMessageHook(CanaryTestPolicies.stable("message"));
 
     @AfterEach
     void clearContext() {
         TenantContextHolder.clear();
         UserContextHolder.clear();
         DynamicSourceTtl.clear();
+        CanaryContext.clear();
     }
 
     @Test
@@ -47,9 +50,26 @@ class MqContextHooksTest {
         assertThat(message.getUserProperty(MqHeaders.DEPT_ID)).isEqualTo("d1");
         assertThat(message.getUserProperty(MqHeaders.DATASOURCE)).isEqualTo("gray");
         assertThat(message.getUserProperty(MqHeaders.LANE)).isEqualTo("canary");
-        assertThat(message.getUserProperty(MqHeaders.CANARY_TAG)).isEqualTo("kellen-local");
+        assertThat(message.getUserProperty(MqHeaders.CANARY_TAG)).isEqualTo("gray");
     }
 
+    /** 正常实例：灰度请求里发出的消息带灰度标签，平常的不带。 */
+    @Test
+    void sendHookMarksMessagesOfACanaryRequest() {
+        MqContextSendMessageHook hook = new MqContextSendMessageHook(CanaryTestPolicies.stable("user"));
+        Message plain = new Message("github-dev-utils-test-topic", "body".getBytes(StandardCharsets.UTF_8));
+        hook.sendMessageBefore(sendContext(plain));
+        assertThat(plain.getUserProperty(MqHeaders.LANE)).isEqualTo("stable");
+        assertThat(plain.getUserProperty(MqHeaders.CANARY_TAG)).isNull();
+
+        CanaryContext.set(CanaryTestPolicies.MARKED);
+        Message marked = new Message("github-dev-utils-test-topic", "body".getBytes(StandardCharsets.UTF_8));
+        hook.sendMessageBefore(sendContext(marked));
+        assertThat(marked.getUserProperty(MqHeaders.LANE)).isEqualTo("canary");
+        assertThat(marked.getUserProperty(MqHeaders.CANARY_TAG)).isEqualTo("gray");
+    }
+
+    /** 泳道与标签成对写：消息已经标成普通的，不能只补一个灰度标签。 */
     @Test
     void sendHookKeepsExistingProperties() {
         TenantContextHolder.setTenantId("t1");
@@ -59,6 +79,24 @@ class MqContextHooksTest {
         sendHook.sendMessageBefore(sendContext(message));
         assertThat(message.getUserProperty(MqHeaders.TENANT_ID)).isEqualTo("x");
         assertThat(message.getUserProperty(MqHeaders.LANE)).isEqualTo("stable");
+        assertThat(message.getUserProperty(MqHeaders.CANARY_TAG)).isNull();
+    }
+
+    /** 灰度消息处理期间是灰度请求，往下调用接着走灰度；处理完恢复线程上原来的。 */
+    @Test
+    void consumeHookRestoresTheCanaryMark() {
+        ConsumeMessageContext marked = consumeContext(messageWith(Map.of(MqHeaders.LANE, "canary", MqHeaders.CANARY_TAG, "gray")));
+        consumeHook.consumeMessageBefore(marked);
+        assertThat(CanaryContext.get()).isEqualTo(CanaryTestPolicies.MARKED);
+        consumeHook.consumeMessageAfter(marked);
+        assertThat(CanaryContext.get()).isNull();
+
+        CanaryContext.set(CanaryTestPolicies.MARKED);
+        ConsumeMessageContext plain = consumeContext(messageWith(Map.of(MqHeaders.LANE, "stable")));
+        consumeHook.consumeMessageBefore(plain);
+        assertThat(CanaryContext.get()).as("普通消息不沿用线程上的灰度标记").isNull();
+        consumeHook.consumeMessageAfter(plain);
+        assertThat(CanaryContext.get()).isEqualTo(CanaryTestPolicies.MARKED);
     }
 
     @Test

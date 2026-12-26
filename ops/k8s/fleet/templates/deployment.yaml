@@ -1,8 +1,21 @@
 {{- include "fleet.validate" . -}}
 {{- $values := .Values -}}
 {{- $defaults := $values.defaults -}}
-{{- range $name, $service := $values.services }}
-{{- $context := dict "root" $ "name" $name "service" $service }}
+{{- range $name, $settings := $values.services }}
+{{- /*
+每个服务一份正常实例；写了 canary 的再加一份灰度实例，叫 <服务>-canary。两份只差 Deployment 的名字与标签、副本数、镜像、APP_ENV：
+ServiceAccount 是同一个，OpenBao 才会发同一个服务身份的证书。
+镜像在这里整项换掉，不与正常实例的合并：灰度只给了标签时，正常实例的摘要不能留下来，否则跑的还是旧版本。
+*/}}
+{{- $instances := list (dict "workload" $name "profiles" "prod" "service" $settings) }}
+{{- with $settings.canary }}
+{{- $image := dict "repository" $settings.image.repository "digest" (dig "digest" "" .image) "tag" (dig "tag" "" .image) }}
+{{- $canary := merge (dict "image" $image "replicas" (dig "replicas" 1 .)) (omit $settings "image" "replicas" "canary") }}
+{{- $instances = append $instances (dict "workload" (printf "%s-canary" $name) "profiles" "prod,canary" "service" $canary) }}
+{{- end }}
+{{- range $instance := $instances }}
+{{- $service := $instance.service }}
+{{- $context := dict "root" $ "name" $name "workload" $instance.workload "service" $service }}
 {{- $managementPort := int $service.ports.management }}
 {{- $dubboPort := int $service.ports.dubbo }}
 {{- /* 有独立管理端口的服务，Actuator 只在那个端口上；没有的就在主端口上。 */}}
@@ -11,7 +24,7 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ $name }}
+  name: {{ $instance.workload }}
   namespace: {{ $.Release.Namespace }}
   labels:
     {{- include "fleet.labels" $context | nindent 4 }}
@@ -80,7 +93,7 @@ spec:
           {{- /* 可选项空着就不出现，不能渲染成空变量：空地址会让 Nacos 客户端回落到本机的 8848 端口，空命名空间会被当成 public。 */}}
           env:
             - name: APP_ENV
-              value: {{ $values.profile | quote }}
+              value: {{ $instance.profiles | quote }}
             - name: GITHUB_NACOS_SERVER_ADDR
               value: {{ $values.nacos.serverAddr | quote }}
             - name: GITHUB_NACOS_NAMESPACE
@@ -212,4 +225,5 @@ spec:
           configMap:
             name: fleet-extra-ca
         {{- end }}
+{{- end }}
 {{- end }}

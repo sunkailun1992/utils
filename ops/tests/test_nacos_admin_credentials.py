@@ -15,12 +15,12 @@ VALUES = {"GITHUB_NACOS_SERVER_ADDR": "http://nacos.test:8848",
 class NacosAdminCredentialsTest(unittest.TestCase):
     def test_service_process_never_receives_nacos_admin_credentials(self):
         inherited = {"PATH": "/usr/bin", "GITHUB_NACOS_ADMIN_PASSWORD": "inherited-admin-password"}
-        environment = start_service.service_environment(inherited, VALUES, "github-test", "test")
+        environment = start_service.service_environment(inherited, VALUES, "github-ci")
         self.assertNotIn("GITHUB_NACOS_ADMIN_USERNAME", environment)
         self.assertNotIn("GITHUB_NACOS_ADMIN_PASSWORD", environment)
         self.assertEqual(environment["GITHUB_NACOS_USERNAME"], "unit-app")
         self.assertEqual(environment["GITHUB_NACOS_PASSWORD"], "unit-app-password")
-        self.assertEqual((environment["APP_ENV"], environment["GITHUB_NACOS_NAMESPACE"]), ("test", "github-test"))
+        self.assertEqual((environment["APP_ENV"], environment["GITHUB_NACOS_NAMESPACE"]), ("prod", "github-ci"))
         self.assertNotIn("GITHUB_NACOS_DEV_NAMESPACE", environment)
         self.assertEqual(environment["PATH"], "/usr/bin")
 
@@ -32,9 +32,11 @@ class NacosAdminCredentialsTest(unittest.TestCase):
         self.assertIn('"--namespace"', source)
         self.assertNotIn("github-dev", source)
 
-    def test_the_default_service_environment_is_the_development_one(self):
-        environment = start_service.service_environment({}, VALUES)
-        self.assertEqual((environment["APP_ENV"], environment["GITHUB_NACOS_NAMESPACE"]), ("dev", "github-dev"))
+    def test_an_instance_is_normal_unless_a_canary_is_asked_for(self):
+        # 继承来的 APP_ENV 不算数：是哪一种只看命令行。
+        for canary, expected in ((False, "prod"), (True, "prod,canary")):
+            environment = start_service.service_environment({"APP_ENV": "dev"}, VALUES, canary=canary)
+            self.assertEqual((environment["APP_ENV"], environment["GITHUB_NACOS_NAMESPACE"]), (expected, "github-dev"))
 
 
 if __name__ == "__main__":

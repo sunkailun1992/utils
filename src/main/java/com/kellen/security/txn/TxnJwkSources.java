@@ -34,7 +34,7 @@ public final class TxnJwkSources {
      * 限频挡下时最近一次真的去取若是失败的，报公钥集合暂不可用，不当成不认识的钥（见 {@link #cached}）。
      *
      * @param http 内部 HTTP 客户端
-     * @param lane 本实例泳道的灰度授权快照，每次取时调用（见 {@link RemoteTxnJwkSetSource}）
+     * @param lane 本实例自己的灰度标记，每次取时调用（见 {@link RemoteTxnJwkSetSource}）
      * @return 从 user 取的公钥集合；用完要关（{@link java.io.Closeable}）
      */
     public static JWKSource<SecurityContext> remote(FleetInternalHttp http, Supplier<CanaryContext.Snapshot> lane) {

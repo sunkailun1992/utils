@@ -1,8 +1,11 @@
 package com.kellen.utils.mq;
 
-import com.kellen.config.mq.MqInstanceLane;
+import com.kellen.config.mq.MqLaneSelector;
 import com.kellen.security.SecurityUser;
 import com.kellen.security.UserContextHolder;
+import com.kellen.traffic.CanaryContext;
+import com.kellen.traffic.CanaryPolicy;
+import com.kellen.traffic.CanaryRules;
 import com.kellen.utils.context.DynamicSourceTtl;
 import com.kellen.utils.context.TenantContextHolder;
 import lombok.extern.slf4j.Slf4j;
@@ -20,7 +23,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 /**
  * fleet 的 RocketMQ 发送工具，底层是 {@link RocketMQTemplate}，方法形状也照它来。
  *
- * <p>每次发送都按调用线程写上租户、操作人、数据源标记，以及本实例的泳道与灰度标签（见 {@link MqHeaders}）；
+ * <p>每次发送都按调用线程写上租户、操作人、数据源标记与灰度标记（见 {@link MqHeaders}）；
  * tag、key、延时、顺序通过 {@link MqSendOptions} 指定。业务代码经它发送，不直接用 RocketMQ 原生客户端。</p>
  */
 @Slf4j
@@ -29,18 +32,18 @@ public class MqTemplate {
     /** 实际发送消息的 rocketmq-spring 模板。 */
     private final RocketMQTemplate rocketMQTemplate;
 
-    /** 本实例的泳道与灰度标签。 */
-    private final MqInstanceLane lane;
+    /** 判断消息带不带灰度标记。 */
+    private final MqLaneSelector lanes;
 
     /**
      * 创建发送工具。
      *
      * @param rocketMQTemplate rocketmq-spring 模板
-     * @param lane             本实例的泳道与灰度标签
+     * @param canaryPolicy     灰度规则
      */
-    public MqTemplate(RocketMQTemplate rocketMQTemplate, MqInstanceLane lane) {
+    public MqTemplate(RocketMQTemplate rocketMQTemplate, CanaryPolicy canaryPolicy) {
         this.rocketMQTemplate = rocketMQTemplate;
-        this.lane = lane;
+        this.lanes = new MqLaneSelector(canaryPolicy);
     }
 
     /**
@@ -63,7 +66,7 @@ public class MqTemplate {
      * @throws MqSendException 发送失败或 broker 没有返回 {@code SEND_OK}
      */
     public void send(String topic, Object payload, MqSendOptions options) {
-        doSend(topic, payload, options, ContextSnapshot.capture());
+        doSend(topic, payload, options, ContextSnapshot.capture(lanes));
     }
 
     /**
@@ -87,7 +90,7 @@ public class MqTemplate {
      * @param options 发送选项
      */
     public void sendAfterCommit(String topic, Object payload, MqSendOptions options) {
-        ContextSnapshot snapshot = ContextSnapshot.capture();
+        ContextSnapshot snapshot = ContextSnapshot.capture(lanes);
         if (!TransactionSynchronizationManager.isSynchronizationActive()) {
             sendQuietly(topic, payload, options, snapshot);
             return;
@@ -142,8 +145,9 @@ public class MqTemplate {
         setIfPresent(builder, MqHeaders.USER_ID, snapshot.userId());
         setIfPresent(builder, MqHeaders.DEPT_ID, snapshot.deptId());
         setIfPresent(builder, MqHeaders.DATASOURCE, snapshot.dataSource());
-        builder.setHeader(MqHeaders.LANE, lane.lane());
-        setIfPresent(builder, MqHeaders.CANARY_TAG, lane.canaryTag());
+        CanaryContext.Snapshot canary = snapshot.canary();
+        builder.setHeader(MqHeaders.LANE, canary == null ? CanaryRules.STABLE_LANE : CanaryRules.CANARY_LANE);
+        setIfPresent(builder, MqHeaders.CANARY_TAG, canary == null ? null : canary.tag());
         if (!options.keys().isEmpty()) {
             builder.setHeader(RocketMQHeaders.KEYS, String.join(" ", options.keys()));
         }
@@ -167,15 +171,18 @@ public class MqTemplate {
      * @param userId     操作人用户ID
      * @param deptId     操作人部门ID
      * @param dataSource 数据源标记
+     * @param canary     灰度标记，普通消息为 null
      */
-    private record ContextSnapshot(String tenantId, String userId, String deptId, String dataSource) {
+    private record ContextSnapshot(String tenantId, String userId, String deptId, String dataSource,
+                                   CanaryContext.Snapshot canary) {
 
-        private static ContextSnapshot capture() {
+        private static ContextSnapshot capture(MqLaneSelector lanes) {
             SecurityUser user = UserContextHolder.get();
             return new ContextSnapshot(TenantContextHolder.getTenantId(),
                     user == null ? null : user.getUserId(),
                     user == null ? null : user.getDeptId(),
-                    DynamicSourceTtl.peek());
+                    DynamicSourceTtl.peek(),
+                    lanes.outgoing());
         }
     }
 }

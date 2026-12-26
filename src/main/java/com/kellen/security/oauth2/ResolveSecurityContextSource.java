@@ -54,7 +54,7 @@ public final class ResolveSecurityContextSource implements SecurityContextSource
             return loader.get();
         }
         CanaryContext.Snapshot canary = CanaryContext.get();
-        return cache.get(userId, requestedTenantId, SecurityUserCache.route(canary == null ? null : canary.grant().tag()), loader);
+        return cache.get(userId, requestedTenantId, SecurityUserCache.route(canary == null ? null : canary.tag()), loader);
     }
 
     private static boolean rejectedByCanaryRules() {

@@ -2,6 +2,9 @@ package com.kellen.config.mq;
 
 import com.kellen.security.SecurityUser;
 import com.kellen.security.UserContextHolder;
+import com.kellen.traffic.CanaryContext;
+import com.kellen.traffic.CanaryPolicy;
+import com.kellen.traffic.CanaryRules;
 import com.kellen.utils.context.DynamicSourceTtl;
 import com.kellen.utils.context.TenantContextHolder;
 import com.kellen.utils.mq.MqHeaders;
@@ -18,16 +21,16 @@ import org.apache.rocketmq.common.message.Message;
  */
 public class MqContextSendMessageHook implements SendMessageHook {
 
-    /** 本实例的泳道与灰度标签。 */
-    private final MqInstanceLane lane;
+    /** 判断消息带不带灰度标记。 */
+    private final MqLaneSelector lanes;
 
     /**
      * 创建发送钩子。
      *
-     * @param lane 本实例的泳道与灰度标签
+     * @param canaryPolicy 灰度规则
      */
-    public MqContextSendMessageHook(MqInstanceLane lane) {
-        this.lane = lane;
+    public MqContextSendMessageHook(CanaryPolicy canaryPolicy) {
+        this.lanes = new MqLaneSelector(canaryPolicy);
     }
 
     @Override
@@ -48,8 +51,12 @@ public class MqContextSendMessageHook implements SendMessageHook {
             putIfAbsent(message, MqHeaders.DEPT_ID, user.getDeptId());
         }
         putIfAbsent(message, MqHeaders.DATASOURCE, DynamicSourceTtl.peek());
-        putIfAbsent(message, MqHeaders.LANE, lane.lane());
-        putIfAbsent(message, MqHeaders.CANARY_TAG, lane.canaryTag());
+        // 泳道与标签成对写：已经标成普通的消息，不能只补上一个灰度标签。
+        if (message.getUserProperty(MqHeaders.LANE) == null) {
+            CanaryContext.Snapshot canary = lanes.outgoing();
+            message.putUserProperty(MqHeaders.LANE, canary == null ? CanaryRules.STABLE_LANE : CanaryRules.CANARY_LANE);
+            putIfAbsent(message, MqHeaders.CANARY_TAG, canary == null ? null : canary.tag());
+        }
     }
 
     @Override

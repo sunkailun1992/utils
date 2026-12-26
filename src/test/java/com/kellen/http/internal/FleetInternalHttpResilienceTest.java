@@ -9,6 +9,7 @@ import com.kellen.resilience.ResilienceSettings.WindowType;
 import com.kellen.security.identity.SecurityMode;
 import com.kellen.security.identity.SecurityStartupModes;
 import com.kellen.security.oauth2.client.FleetOAuth2Clients;
+import com.kellen.traffic.CanaryAutoConfiguration;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Timer;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -421,7 +422,7 @@ class FleetInternalHttpResilienceTest {
                 org.springframework.cloud.client.loadbalancer.LoadBalancerAutoConfiguration.class,
                 org.springframework.cloud.loadbalancer.config.LoadBalancerAutoConfiguration.class,
                 BlockingLoadBalancerClientAutoConfiguration.class, ReactorLoadBalancerClientAutoConfiguration.class,
-                FleetInternalHttpAutoConfiguration.class);
+                CanaryAutoConfiguration.class, FleetInternalHttpAutoConfiguration.class);
     }
 
     /** 换下全部熔断器，从关闭重新统计。 */

@@ -1,12 +1,12 @@
 # 消息队列规范（RocketMQ）
 
-> 涉及消息收发、主题与消费组、RocketMQ 账号或泳道时必读。Nacos 配置注释遵循 [Nacos 注释与归类规范](NACOS_COMMENT_SPEC.md)。
+> 涉及消息收发、主题与消费组、RocketMQ 账号或灰度消息时必读。Nacos 配置注释遵循 [Nacos 注释与归类规范](NACOS_COMMENT_SPEC.md)。
 
 ## 定位
 
 - 个人项目的消息队列是 NAS 上的 RocketMQ 5.5（NameServer、单 broker、dashboard，开 ACL 2.0），编排与账号见 [个人环境说明](../../ops/README.md)。
 - utils 的消息模块基于 rocketmq-spring 2.3.6（`rocketmq-spring-boot-starter`），客户端锁 5.5.1，与服务端同一版本线；做法照芋道的 `TenantRocketMQInitializer`。
-- 模块提供三样东西：发送工具 `MqTemplate`；收发钩子（租户、操作人、数据源标记随消息传递）；按实例泳道隔离消费组与订阅。消费直接用 rocketmq-spring 的 `@RocketMQMessageListener`。
+- 模块提供三样东西：发送工具 `MqTemplate`；收发钩子（租户、操作人、数据源标记与灰度标记随消息传递）；灰度消息交给灰度实例处理（2.7.0 起）。消费直接用 rocketmq-spring 的 `@RocketMQMessageListener`。
 - 只在服务配置了 `rocketmq.name-server` 时生效。没配的服务不建任何 RocketMQ Bean，也不连 RocketMQ。
 
 ## 服务接入
@@ -66,7 +66,7 @@ fleet:
   - `withKeys(k1, k2...)`：消息 key，便于在 dashboard 按 key 查消息；放事件 ID 等，不放个人信息；
   - `withDelay(Duration)`：延时投递，按秒取整，1 秒到 3 天；
   - `withOrderKey(key)`：同一顺序键的消息进同一个队列，配合顺序消费；不能与延时同时用。
-- 每条消息带上这些属性（属性名统一 `fleet_` 前缀，可直接用在 SQL 过滤里）：租户 `fleet_tenant_id`、操作人 `fleet_user_id` 与 `fleet_dept_id`、数据源标记 `fleet_datasource`（有才写），以及本实例的泳道 `fleet_lane` 与灰度标签 `fleet_canary_tag`。灰度授权与 Seata XID 不传。
+- 每条消息带上这些属性（属性名统一 `fleet_` 前缀，可直接用在 SQL 过滤里）：租户 `fleet_tenant_id`、操作人 `fleet_user_id` 与 `fleet_dept_id`、数据源标记 `fleet_datasource`（有才写），以及灰度标记：灰度请求里发出的、灰度实例自己发起的消息写 `fleet_lane=canary` 与 `fleet_canary_tag=<标签>`，其余写 `fleet_lane=stable`。灰度凭据与 Seata XID 不传。
 - 也可以直接注入 `RocketMQTemplate` 做同步发送，发送钩子同样补上这些属性。不要用它的 `asyncSend*`、`sendOneWay*`：客户端在自己的线程里执行发送钩子，读不到调用方的租户与操作人。
 
 ## 消费
@@ -89,24 +89,25 @@ public class UserAccountCreatedConsumer implements RocketMQListener<UserAccountC
 
 - 主题与消费组用 `${...}` 引用 Nacos 配置。
 - 只支持单条消费，不调大 `consumeMessageBatchMaxSize`（缺省 1）：消费钩子按单条还原上下文，批量时抛异常。
-- `onMessage` 执行前，钩子已按消息还原租户（`TenantContextHolder`）、操作人（`SecurityUser`，只有用户 ID、租户与部门，没有角色和权限）和数据源标记；执行后恢复原值。
+- `onMessage` 执行前，钩子已按消息还原租户（`TenantContextHolder`）、操作人（`SecurityUser`，只有用户 ID、租户与部门，没有角色和权限）、数据源标记和灰度标记；执行后恢复原值。处理灰度消息时再调别的服务、再发消息，接着走灰度，业务代码不用管。
 - 必须幂等：RocketMQ 至少投递一次，重试与重新负载均衡都会重复投递。用事件 ID 做唯一约束（如部分唯一索引），撞上时当作已处理。
 - 抛出异常就重试，`maxReconsumeTimes` 次后进死信主题 `%DLQ%<消费组>`；不该重试的错误自己记日志后正常返回。
-- 消费逻辑不调需要灰度授权的 RPC（灰度授权不随消息传递）。消费线程上没有 HTTP 请求的数据权限上下文，需要按数据权限查询时按还原的操作人自己处理。
+- 消费线程上没有 HTTP 请求的数据权限上下文，需要按数据权限查询时按还原的操作人自己处理。
 - 顺序消费用 `consumeMode = ConsumeMode.ORDERLY`，发送方用 `withOrderKey`。
 
-## 泳道
+## 灰度消息（2.7.0 起）
 
-- 泳道与灰度标签取本实例的 Nacos 注册元数据 `traffic.lane`（缺省 `stable`）与 `canary.tag`，不看请求头。
-- 稳定实例：消费组名不变，只收 `fleet_lane` 为空或为 `stable` 的消息。
-- 其他泳道：消费组名自动加 `-<泳道>-<标签>`（没有标签只加泳道），只收本泳道、本标签的消息。
-- 订阅统一改成 SQL92，监听器原有的 tag 过滤并进同一条 SQL；broker 须开 `enablePropertyFilter=true`（NAS 已开）。
-- 所以灰度实例发出的消息只有同泳道、同标签的消费者收。没有这样的消费者在线时没人处理；之后才上线的新消费组可能从最新位点开始，读不到之前的消息。
+谁走灰度、怎么开关见 [灰度规范](CANARY_SPEC.md)，这里只写消息这一段：
+
+- 正常实例：消费组名与订阅都不变，收全部消息。遇到归本服务灰度实例处理的（带当前标签，且灰度规则的 `services` 里有本服务），确认后跳过，不执行 `onMessage`。
+- 灰度实例：消费组名自动加 `-canary-<标签>`，订阅改成 SQL92，只收本标签的灰度消息；监听器原有的 tag 过滤并进同一条 SQL。broker 须开 `enablePropertyFilter=true`（NAS 已开）。
+- 消费方没有灰度实例时，灰度消息由正常实例处理，不会没人收。
+- 灰度消费组第一次启用前、停了一段时间再启用前，把它的位点重置到最新，免得把正常实例处理过的再收一遍。
 
 ## 命名与账号
 
 - 主题 `github-dev-<生产方>-<事件>`；消费组 `github-dev-<消费方>-<事件>`；生产者组 `github-dev-<服务>-producer`；账号 `github-dev-<服务>`。
-- broker 关了自动建主题（`autoCreateTopicEnable=false`）：新主题在 NAS 编排的初始化任务里建并授权。消费组由 broker 自动创建，账号按 `Group:github-dev-<服务>-*` 前缀授权，灰度后缀也在前缀内。
+- broker 关了自动建主题（`autoCreateTopicEnable=false`）：新主题在 NAS 编排的初始化任务里建并授权。消费组由 broker 自动创建，账号按 `Group:github-dev-<服务>-*` 前缀授权，灰度实例的消费组多一个后缀 `-canary-<标签>`，也在前缀内；用置备脚本建环境时两个消费组一起建好。
 - 授权（ACL 2.0）：生产者对主题 `Pub`；消费者对主题 `Sub,Get`（新消费组第一次启动要查队列最大位点，这个请求要 `Get`），对消费组 `Sub`。同一个资源只写在一条授权里：`updateAcl` 按资源整条替换动作，分两条写会互相覆盖。
 
 ## 分包
@@ -116,9 +117,9 @@ public class UserAccountCreatedConsumer implements RocketMQListener<UserAccountC
 
 ## 禁止事项
 
-- 不直接用 `DefaultMQProducer`、`DefaultMQPushConsumer` 等原生客户端：绕开了上下文、泳道与账号配置。
+- 不直接用 `DefaultMQProducer`、`DefaultMQPushConsumer` 等原生客户端：绕开了上下文、灰度与账号配置。
 - 不用 `RocketMQTemplate` 的异步发送与单向发送。
-- 不批量消费；不在消费逻辑里调需要灰度授权的 RPC。
+- 不批量消费。
 - 消息里不放口令、令牌等凭据，也不放完整个人信息（手机号、证件号、住址等）。
 
 ## 测试

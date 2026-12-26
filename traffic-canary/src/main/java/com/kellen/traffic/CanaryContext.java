@@ -3,7 +3,7 @@ package com.kellen.traffic;
 import java.util.function.Supplier;
 
 /**
- * Keeps a verified grant scoped to the current HTTP or RPC operation.
+ * 当前 HTTP、RPC 或消息处理的灰度上下文：有值表示这是灰度请求。入口核对过凭据才写入，之后信任到处理结束。
  */
 public final class CanaryContext {
 
@@ -28,7 +28,14 @@ public final class CanaryContext {
         CURRENT.remove();
     }
 
-    /** Binds only during a synchronous action on the actual execution thread. */
+    /**
+     * 只在同步执行 {@code action} 期间绑定到当前线程，结束后恢复原来的。
+     *
+     * @param snapshot 灰度上下文；null 表示按普通请求执行
+     * @param action   要执行的动作
+     * @param <T>      返回值类型
+     * @return {@code action} 的返回值
+     */
     public static <T> T callWith(Snapshot snapshot, Supplier<T> action) {
         Snapshot previous = get();
         set(snapshot);
@@ -39,6 +46,11 @@ public final class CanaryContext {
         }
     }
 
-    public record Snapshot(CanaryGrant grant, String token) {
+    /**
+     * 灰度上下文的一份快照，换线程时带着走。只有标签：每往下一跳都现签凭据（{@link CanaryPolicy#route}），不沿用收到的那张。
+     *
+     * @param tag 灰度标签
+     */
+    public record Snapshot(String tag) {
     }
 }

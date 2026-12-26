@@ -2,13 +2,15 @@ package com.kellen.security.txn;
 
 import com.kellen.http.internal.FleetInternalHttp;
 import com.kellen.http.internal.FleetInternalHttpAutoConfiguration;
-import com.kellen.http.internal.InstanceCanaryLane;
 import com.kellen.security.http.FleetHttpSecurityAutoConfiguration;
 import com.kellen.security.identity.SecurityMode;
 import com.kellen.security.identity.SecurityStartupModes;
 import com.kellen.security.txn.test.TestTxnTokens;
+import com.kellen.traffic.CanaryAutoConfiguration;
 import com.kellen.traffic.CanaryContext;
 import com.kellen.traffic.CanaryGrant;
+import com.kellen.traffic.CanaryPolicy;
+import com.kellen.traffic.CanaryTestPolicies;
 import com.nimbusds.jose.KeySourceException;
 import com.nimbusds.jose.jwk.JWK;
 import com.nimbusds.jose.jwk.JWKMatcher;
@@ -38,11 +40,9 @@ import org.springframework.cloud.client.loadbalancer.reactive.ReactorLoadBalance
 import org.springframework.cloud.loadbalancer.config.BlockingLoadBalancerClientAutoConfiguration;
 
 import java.net.InetAddress;
-import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Base64;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
@@ -52,14 +52,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 /**
- * 远端公钥集合：经内部 HTTP 客户端从 user 的固定路径取，按本实例所在的泳道选 user（任务 18 取舍，修正计划取舍 9）——稳定实例取稳定 user，
- * 灰度泳道实例取本泳道的 user、选不到不回落；都不看请求的灰度（公钥缓存是全局的，不能随触发它的那个请求走灰度）。
+ * 远端公钥集合：经内部 HTTP 客户端从 user 的固定路径取，按本实例所在的泳道选 user（任务 18 取舍，修正计划取舍 9）——正常实例取正常 user，
+ * 灰度实例取灰度 user（没起来不回落；user 没有灰度实例时取正常的，两边用同一把签名钥）；都不看请求的灰度（公钥缓存是全局的，
+ * 不能随触发它的那个请求走灰度）。
  * 取的结果按 {@code fleet.txn.jwks.fetches{result}} 计数，失败以 {@link KeySourceException} 交给 Nimbus。
  * 用 SimpleDiscoveryClient 登记稳定与灰度两个 user 实例（HTTP 模式 off，明文 MockWebServer），记下每个实例收到几次请求。
  */
 class RemoteTxnJwkSetSourceTest {
-
-    private static final String KEY = randomKey();
 
     private final List<MockWebServer> servers = new ArrayList<>();
 
@@ -110,71 +109,48 @@ class RemoteTxnJwkSetSourceTest {
         });
     }
 
-    /**
-     * 任务 18 取舍：灰度泳道实例（本机 dev 的各服务）取公钥集合走本实例的泳道——落到 user-canary-&lt;标签&gt;，
-     * 带发给 user、标签为本泳道的授权，稳定 user 收不到。
-     */
+    /** 灰度实例取公钥走自己的泳道（这时线程上没有请求）：落到灰度 user，带签给 user 的凭据，正常 user 收不到。 */
     @Test
-    void aLaneInstanceFetchesFromUserInItsOwnLane() throws Exception {
+    void aCanaryInstanceFetchesFromTheCanaryUser() throws Exception {
         stable = server(jwks());
         canary = server(jwks());
 
-        laneRunner("kellen-local").run(context -> {
+        canaryInstance().run(context -> {
             assertThat(keyV1(context)).hasSize(1);
 
-            assertThat(stable.getRequestCount()).as("不回落稳定 user").isZero();
+            assertThat(stable.getRequestCount()).isZero();
             assertThat(canary.getRequestCount()).isEqualTo(1);
             RecordedRequest request = canary.takeRequest(5, TimeUnit.SECONDS);
             assertThat(request.getUrl().encodedPath()).isEqualTo(TxnTokens.JWKS_PATH);
-            CanaryGrant grant = CanaryGrant.verify(request.getHeaders().get(CanaryGrant.HEADER), KEY, Instant.now());
-            assertThat(grant).as("带发给 user、标签为本泳道的授权").isNotNull();
+            CanaryGrant grant = CanaryGrant.verify(request.getHeaders().get(CanaryGrant.HEADER), CanaryTestPolicies.KEY,
+                    Instant.now());
+            assertThat(grant).as("带签给 user 的凭据").isNotNull();
             assertThat(grant.service()).isEqualTo("user");
-            assertThat(grant.tag()).isEqualTo("kellen-local");
             assertThat(fetches("success")).isEqualTo(1.0);
         });
     }
 
-    /** 泳道实例上请求带着别的泳道的授权：取公钥集合仍走本实例的泳道，不随触发它的那个请求。 */
+    /** user 没有灰度实例时，灰度实例取正常 user 的公钥：只给一个服务上灰度，它照样验得了事务令牌。 */
     @Test
-    void aLaneInstanceIgnoresTheRequestCanaryToo() throws Exception {
-        stable = server(jwks());
-        canary = server(jwks());
-        MockWebServer other = server(jwks());
-
-        laneRunner("kellen-local").withPropertyValues(
-                        "spring.cloud.discovery.client.simple.instances.user-canary-other-lane[0].uri=http://localhost:" + other.getPort())
-                .run(context -> {
-                    assertThat(withCanary("other-lane", () -> keyV1(context))).hasSize(1);
-
-                    assertThat(canary.getRequestCount()).isEqualTo(1);
-                    assertThat(other.getRequestCount()).as("不随请求的泳道").isZero();
-                    assertThat(stable.getRequestCount()).isZero();
-                    assertThat(CanaryContext.get()).as("取完不改动调用方线程上的灰度授权").isNull();
-                });
-    }
-
-    /** 本泳道没有 user 实例：取不到就失败（交给 Nimbus 的缓存与限频层），不回落稳定 user。 */
-    @Test
-    void aLaneInstanceDoesNotFallBackToTheStableUser() throws Exception {
+    void aCanaryInstanceUsesTheNormalUserWhenUserHasNoCanary() throws Exception {
         stable = server(jwks());
         canary = server(jwks());
 
-        laneRunner("lonely-lane").run(context -> {
-            assertThatThrownBy(() -> keyV1(context)).hasCauseInstanceOf(KeySourceException.class);
+        canaryInstance().withPropertyValues("traffic.governance.canary.services=ai").run(context -> {
+            assertThat(keyV1(context)).hasSize(1);
 
-            assertThat(stable.getRequestCount()).isZero();
+            assertThat(stable.getRequestCount()).isEqualTo(1);
             assertThat(canary.getRequestCount()).isZero();
-            assertThat(fetches("failure")).isEqualTo(1.0);
         });
     }
 
-    /** 泳道实例的灰度签名钥无效：签不出本泳道的授权就失败，同样不回落稳定 user。 */
+    /** 清单里写着 user 有灰度实例、实际没起来：取不到就失败（交给 Nimbus 的缓存与限频层），不回落正常 user。 */
     @Test
-    void aLaneInstanceWithoutAValidSigningKeyFailsClosed() throws Exception {
+    void aCanaryInstanceDoesNotFallBackWhenTheCanaryUserIsNotRunning() throws Exception {
         stable = server(jwks());
         canary = server(jwks());
 
-        laneRunner("kellen-local").withPropertyValues("traffic.governance.canary.signing-key=not-a-key").run(context -> {
+        canaryInstance().withPropertyValues("traffic.governance.canary.tag=missing").run(context -> {
             assertThatThrownBy(() -> keyV1(context)).hasCauseInstanceOf(KeySourceException.class);
 
             assertThat(stable.getRequestCount()).isZero();
@@ -247,6 +223,7 @@ class RemoteTxnJwkSetSourceTest {
         });
     }
 
+    /** ai 的正常实例，user 有灰度实例。 */
     private ApplicationContextRunner runner() {
         return new ApplicationContextRunner()
                 .withConfiguration(AutoConfigurations.of(org.springframework.cloud.commons.util.UtilAutoConfiguration.class,
@@ -255,23 +232,24 @@ class RemoteTxnJwkSetSourceTest {
                         org.springframework.cloud.client.loadbalancer.LoadBalancerAutoConfiguration.class,
                         org.springframework.cloud.loadbalancer.config.LoadBalancerAutoConfiguration.class,
                         BlockingLoadBalancerClientAutoConfiguration.class, ReactorLoadBalancerClientAutoConfiguration.class,
-                        FleetHttpSecurityAutoConfiguration.class, FleetInternalHttpAutoConfiguration.class,
-                        FleetTxnTokenAutoConfiguration.class))
+                        FleetHttpSecurityAutoConfiguration.class, CanaryAutoConfiguration.class,
+                        FleetInternalHttpAutoConfiguration.class, FleetTxnTokenAutoConfiguration.class))
                 .withPropertyValues("spring.application.name=ai", "fleet.security.trust-domain=github-dev",
-                        "traffic.governance.canary.signing-key=" + KEY, "spring.cloud.loadbalancer.cache.enabled=false",
+                        "traffic.governance.canary.enabled=true", "traffic.governance.canary.tag=" + CanaryTestPolicies.TAG,
+                        "traffic.governance.canary.signing-key=" + CanaryTestPolicies.KEY,
+                        "traffic.governance.canary.services=user", "spring.cloud.loadbalancer.cache.enabled=false",
                         "spring.cloud.discovery.client.simple.instances.user[0].uri=http://localhost:" + stable.getPort(),
-                        "spring.cloud.discovery.client.simple.instances.user-canary-kellen-local[0].uri=http://localhost:"
+                        "spring.cloud.discovery.client.simple.instances.user-canary-gray[0].uri=http://localhost:"
                                 + canary.getPort());
     }
 
     private static RemoteTxnJwkSetSource source(AssertableApplicationContext context) {
-        return new RemoteTxnJwkSetSource(context.getBean(FleetInternalHttp.class), context.getBean(InstanceCanaryLane.class)::snapshot);
+        return new RemoteTxnJwkSetSource(context.getBean(FleetInternalHttp.class), context.getBean(CanaryPolicy.class)::ownLane);
     }
 
-    /** 灰度泳道实例：与本机灰度实例的 local-canary.yaml 一样开启灰度、配 HTTP 标签。 */
-    private ApplicationContextRunner laneRunner(String tag) {
-        return runner().withPropertyValues("traffic.governance.canary.enabled=true", "traffic.governance.canary.service=ai",
-                "traffic.governance.canary.http-tag=" + tag);
+    /** ai 的灰度实例。 */
+    private ApplicationContextRunner canaryInstance() {
+        return runner().withPropertyValues("spring.cloud.nacos.discovery.metadata.[traffic.lane]=canary");
     }
 
     /** 经自动配置的 {@code txnJwkSource} 取 v1 那把钥（第一次用才真的去取）；取不到时把 {@link KeySourceException} 包成非受检异常。 */
@@ -310,22 +288,11 @@ class RemoteTxnJwkSetSourceTest {
     }
 
     private static <T> T withCanary(Supplier<T> action) {
-        return withCanary("kellen-local", action);
-    }
-
-    private static <T> T withCanary(String tag, Supplier<T> action) {
-        String token = CanaryGrant.issue("ai", tag, Instant.now().plusSeconds(30), KEY);
-        return CanaryContext.callWith(new CanaryContext.Snapshot(CanaryGrant.verify(token, KEY, Instant.now()), token), action);
+        return CanaryContext.callWith(CanaryTestPolicies.MARKED, action);
     }
 
     private double fetches(String result) {
         Counter counter = registry.find("fleet.txn.jwks.fetches").tag("result", result).counter();
         return counter == null ? 0 : counter.count();
-    }
-
-    private static String randomKey() {
-        byte[] bytes = new byte[32];
-        new SecureRandom().nextBytes(bytes);
-        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
     }
 }

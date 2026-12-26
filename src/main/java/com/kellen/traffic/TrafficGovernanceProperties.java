@@ -4,14 +4,11 @@ import lombok.Getter;
 import lombok.Setter;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
-import java.util.Map;
-import java.util.Set;
-
 /**
- * 流量治理配置。
+ * 流量治理配置：发布版本、泳道等只用于观测的上下文。
  *
- * <p>默认值保证本地开发无需配置即可带稳定版本和稳定泳道；生产灰度比例由 Nacos/Dubbo
- * 治理规则和实例元数据控制，不信任公网客户端提交的权重。</p>
+ * <p>默认值保证不写配置也带正常版本和正常泳道。谁走灰度由 {@link CanaryRules} 决定（{@code traffic.governance.canary.*}），
+ * 不看这里的字段，也不信任客户端提交的权重。</p>
  */
 @Getter
 @Setter
@@ -27,19 +24,6 @@ public class TrafficGovernanceProperties {
      * 请求侧配置。
      */
     private Request request = new Request();
-
-    private Canary canary = new Canary();
-
-    @Getter
-    @Setter
-    public static class Canary {
-        private boolean enabled;
-        private String signingKey;
-        private String service;
-        private String httpTag;
-        private boolean requireGrant;
-        private Map<String, Set<String>> rpcSources = Map.of();
-    }
 
     /**
      * 请求侧配置。

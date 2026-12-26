@@ -2,10 +2,10 @@ package com.kellen.security.txn;
 
 import com.kellen.http.internal.FleetInternalHttp;
 import com.kellen.http.internal.FleetInternalHttpAutoConfiguration;
-import com.kellen.http.internal.InstanceCanaryLane;
 import com.kellen.security.identity.FleetWorkloadIdentityAutoConfiguration;
 import com.kellen.security.rpc.FleetRpcSecurityPolicyAutoConfiguration;
 import com.kellen.security.rpc.RpcAccessPolicy;
+import com.kellen.traffic.CanaryPolicy;
 import com.nimbusds.jose.jwk.source.JWKSource;
 import com.nimbusds.jose.proc.SecurityContext;
 import org.springframework.beans.factory.ObjectProvider;
@@ -37,15 +37,15 @@ public class FleetTxnTokenAutoConfiguration {
     /**
      * 经内部 HTTP 客户端按本实例所在的泳道从 user 取的公钥集合。
      *
-     * @param http 内部 HTTP 客户端
-     * @param lane 本实例所在的灰度泳道
+     * @param http   内部 HTTP 客户端
+     * @param canary 灰度规则（本实例所在的泳道）
      * @return 从 user 取的公钥集合（带缓存与重取限频；容器关闭时关掉）
      */
     @Bean(JWK_SOURCE)
     @ConditionalOnMissingBean(name = JWK_SOURCE)
     @ConditionalOnBean(FleetInternalHttp.class)
-    public JWKSource<SecurityContext> txnJwkSource(FleetInternalHttp http, InstanceCanaryLane lane) {
-        return TxnJwkSources.remote(http, lane::snapshot);
+    public JWKSource<SecurityContext> txnJwkSource(FleetInternalHttp http, CanaryPolicy canary) {
+        return TxnJwkSources.remote(http, canary::ownLane);
     }
 
     /**

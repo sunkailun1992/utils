@@ -1,10 +1,14 @@
 {{/*
 这里的模板都收一个字典：root 是渲染时的顶层对象，name 是服务名；要读服务参数的另带 service（services.<服务> 那一段）。
+Deployment 另带 workload，就是它自己的名字：正常实例与服务同名，灰度实例是 <服务>-canary。
 */}}
 
-{{/* 选择器标签。Deployment 的 selector 建好后不能改，所以只放不随版本变的两个。 */}}
+{{/*
+选择器标签。Deployment 的 selector 建好后不能改，所以只放不随版本变的两个。
+灰度实例用自己的名字，两个 Deployment 才不会互相认走对方的 Pod。
+*/}}
 {{- define "fleet.selectorLabels" -}}
-app.kubernetes.io/name: {{ .name }}
+app.kubernetes.io/name: {{ .workload | default .name }}
 app.kubernetes.io/instance: {{ .root.Release.Name | quote }}
 {{- end -}}
 

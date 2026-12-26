@@ -103,7 +103,7 @@ python3 bootstrap.py provision --env "<环境名>"
 | `GITHUB_ROCKETMQ_MESSAGE_ACCESS_KEY`、`GITHUB_ROCKETMQ_MESSAGE_SECRET_KEY` | `<环境名>-message`、随机 | message 的消息账号，只许订阅 |
 | `GITHUB_KEYCLOAK_GATEWAY_CLIENT_SECRET`、`GITHUB_KEYCLOAK_AI_CLIENT_SECRET`、`GITHUB_KEYCLOAK_RAG_CLIENT_SECRET`、`GITHUB_KEYCLOAK_USER_ADMIN_CLIENT_SECRET` | 随机 | Keycloak 客户端密钥，依次只进 gateway、ai、rag、user 的进程环境，不进 Nacos |
 | `GITHUB_KEYCLOAK_PROMETHEUS_CLIENT_SECRET`、`GITHUB_KEYCLOAK_OPENBAO_CLIENT_SECRET` | 随机 | 只给 Terraform，不进服务 |
-| `GITHUB_PERSONAL_CANARY_SIGNING_KEY` | 随机，32 字节 | 本地灰度签名；只有 `dev` profile 用，但渲染 `DEFAULT_GROUP` 必须有 |
+| `GITHUB_PERSONAL_CANARY_SIGNING_KEY` | 随机，32 字节 | 灰度凭据的签名密钥，网关和各服务共用一把（进 `canary.yaml`）；没在用灰度也要有，渲染 `DEFAULT_GROUP` 时必须给 |
 
 各服务的引导配置（`application-<profile>.yml`）给 Nacos 的地址、命名空间、账号、口令带缺省值，开发机上不给变量直接启动用的就是它们，哪个 profile 指哪个环境见 [环境配置入口规范](../../../docs/ai-coding/ENVIRONMENT_CONFIG_SPEC.md)。建的正是其中一个环境、那里又写着口令时，`GITHUB_NACOS_PASSWORD` 不能用随机生成的：`env-file` 之后、`provision` 之前改成引导配置里的口令；已经建好的，改完再跑一次 `provision`。用 Compose 或 chart 部署的服务不看缺省值，这四项由 `service-env` 的产物显式给。
 
@@ -219,7 +219,7 @@ python3 bootstrap.py images load --from "<目录>"
 
    ```bash
    python3 ops/scripts/provision_env.py service-env --env "<环境名>" --env-file "<参数文件>" \
-     --format compose --profile test --trust-bundle "<数据根目录>/public/trust-bundle.pem" \
+     --format compose --trust-bundle "<数据根目录>/public/trust-bundle.pem" \
      --extra-ca "<数据根目录>/public/bootstrap-ca.pem" --out "<服务环境变量目录>"
    ```
 

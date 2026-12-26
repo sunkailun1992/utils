@@ -70,7 +70,7 @@ public final class TxnSecurityContextSource implements SecurityContextSource {
         }
         try {
             CanaryContext.Snapshot canary = CanaryContext.get();
-            String route = SecurityUserCache.route(canary == null ? null : canary.grant().tag());
+            String route = SecurityUserCache.route(canary == null ? null : canary.tag());
             return cache.getSigned(userId, requestedTenantId, route, () -> fetch(session)).result();
         } catch (TxnTokenDeniedException e) {
             Optional<SecurityContextResult.Status> status = e.status();

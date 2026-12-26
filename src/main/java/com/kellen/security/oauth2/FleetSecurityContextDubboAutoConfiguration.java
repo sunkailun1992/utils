@@ -42,7 +42,7 @@ public class FleetSecurityContextDubboAutoConfiguration {
 
     /**
      * user 服务的业务上下文接口；参数沿用各服务既有引用的写法：启动时不初始化（{@code init = false}，Dubbo 默认在启动时初始化
-     * 全部引用，没配注册中心的上下文会因此起不来），第一次调用才初始化并连接，不在启动时检查提供方，3 秒超时，跟随灰度路由。
+     * 全部引用，没配注册中心的上下文会因此起不来），第一次调用才初始化并连接，不在启动时检查提供方，3 秒超时。
      * 连接类失败由 utils 的 Dubbo 调用端统一重试处理（{@link com.kellen.config.dubbo.ConsumerRetryClusterFilter}）：请求还没发出时
      * 退避重试到这 3 秒用完为止；user 在提供方把 {@code resolve} 声明为幂等，请求发出后的连接类失败也按次数与预算重试。
      * 统一重试在每次尝试里都把 Dubbo 自己的重试设为 0，这里的 {@code retries = 0} 与之一致。
@@ -52,8 +52,7 @@ public class FleetSecurityContextDubboAutoConfiguration {
      */
     @Bean
     @ConditionalOnMissingBean(SecurityContextRpcService.class)
-    @DubboReference(init = false, check = false, lazy = true, timeout = 3000, retries = 0,
-            parameters = {"traffic.canary.enabled", "true"})
+    @DubboReference(init = false, check = false, lazy = true, timeout = 3000, retries = 0)
     public ReferenceBean<SecurityContextRpcService> securityContextRpcService() {
         return new ReferenceBean<>();
     }
@@ -66,8 +65,7 @@ public class FleetSecurityContextDubboAutoConfiguration {
      */
     @Bean
     @ConditionalOnMissingBean(UserContextRpcService.class)
-    @DubboReference(init = false, check = false, lazy = true, timeout = 3000, retries = 0,
-            parameters = {"traffic.canary.enabled", "true"})
+    @DubboReference(init = false, check = false, lazy = true, timeout = 3000, retries = 0)
     public ReferenceBean<UserContextRpcService> userContextRpcService() {
         return new ReferenceBean<>();
     }

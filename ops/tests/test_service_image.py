@@ -309,7 +309,7 @@ class CheckImageScriptTests(unittest.TestCase):
 
     def test_a_wrong_configuration_is_rejected(self):
         for config in ({'User': ''}, {'User': '0:0'}, {'Entrypoint': None}, {'Cmd': ['java', '-jar', 'other.jar']},
-                       {'Env': ['APP_ENV=dev']}, {'Env': ['JAVA_TOOL_OPTIONS=-Xmx1g']}):
+                       {'Env': ['APP_ENV=prod']}, {'Env': ['JAVA_TOOL_OPTIONS=-Xmx1g']}):
             self.assert_rejected(config=config)
 
     def test_an_entrypoint_that_does_not_import_the_certificate_is_rejected(self):

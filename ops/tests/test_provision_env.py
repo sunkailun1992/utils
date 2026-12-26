@@ -81,7 +81,7 @@ class EnvironmentFileTests(CommandCase):
                 self.assertEqual(expected == "0", "GITHUB_REDIS_DATABASE" in output)
 
     def test_an_application_password_decided_beforehand_is_kept(self):
-        """测试环境应用账号的口令已经写在各服务的 application-test.yml 里，建账号要用同一个值：第一次用 --set 给，或者已经在文件里。"""
+        """应用账号的口令有时先定好（服务引导配置里的缺省值就是），建账号要用同一个值：第一次用 --set 给，或者已经在文件里。"""
         decided = "decided-beforehand"
         for given, extra in (("set", ("--set", f"GITHUB_NACOS_PASSWORD={decided}")), ("file", ())):
             with self.subTest(given=given):
@@ -127,7 +127,7 @@ class EnvironmentFileTests(CommandCase):
         bundle.write_text(certificate(b"root"))
         for arguments in (("init-env-file", "--env", "github-test", "--out", inside / "x.env"),
                           ("service-env", "--env", "github-test", "--env-file", environment, "--format", "compose", "--out", inside,
-                           "--profile", "test", "--trust-bundle", bundle)):
+                           "--trust-bundle", bundle)):
             with self.subTest(command=arguments[0]):
                 code, output = self.run_command(*arguments)
                 self.assertEqual(2, code)
@@ -190,7 +190,7 @@ class ServiceEnvironmentTests(CommandCase):
 
     def service_env(self, kind, *arguments):
         return self.run_command("service-env", "--env", "github-test", "--env-file", self.path, "--format", kind,
-                                "--out", self.root / "out" / kind, "--profile", "test", "--trust-bundle", self.bundle, *arguments)
+                                "--out", self.root / "out" / kind, "--trust-bundle", self.bundle, *arguments)
 
     def test_both_forms_are_private_complete_and_repeatable(self):
         admin = self.values["GITHUB_NACOS_ADMIN_PASSWORD"]
@@ -200,7 +200,7 @@ class ServiceEnvironmentTests(CommandCase):
                 self.assertEqual(0, code, output)
                 out = self.root / "out" / kind
                 written = {file.name: file.read_text(encoding="utf-8") for file in out.iterdir()}
-                self.assertEqual(dict(build("github-test", self.values, "test", self.bundle.read_text(), self.extra.read_text())), written)
+                self.assertEqual(dict(build("github-test", self.values, self.bundle.read_text(), self.extra.read_text())), written)
                 self.assertEqual({0o600}, {file.stat().st_mode & 0o777 for file in out.iterdir()})
                 self.assertEqual(0o700, out.stat().st_mode & 0o777)
                 self.assertNotIn(admin, "".join(written.values()))
@@ -224,10 +224,7 @@ class ServiceEnvironmentTests(CommandCase):
                 self.assertFalse((self.root / "out" / kind).exists())
                 self.assertEqual(0, self.service_env(kind, "--bootstrap", own)[0])
 
-    def test_the_development_profile_and_a_missing_bundle_are_refused(self):
-        with self.assertRaises(SystemExit) as caught:
-            self.service_env("compose", "--profile", "dev")
-        self.assertEqual(2, caught.exception.code)
+    def test_a_missing_bundle_is_refused(self):
         self.bundle.unlink()
         code, output = self.service_env("compose")
         self.assertEqual(2, code)

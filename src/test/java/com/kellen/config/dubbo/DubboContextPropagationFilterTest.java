@@ -4,9 +4,10 @@ import com.baomidou.dynamic.datasource.toolkit.DynamicDataSourceContextHolder;
 import com.kellen.observability.fleet.TrafficRouteObservation;
 import com.kellen.traffic.CanaryContext;
 import com.kellen.traffic.CanaryGrant;
+import com.kellen.traffic.CanaryPolicy;
+import com.kellen.traffic.CanaryTestPolicies;
 import com.kellen.traffic.TrafficGovernanceContext;
 import com.kellen.traffic.TrafficGovernanceHeaders;
-import com.kellen.traffic.TrafficGovernanceProperties;
 import com.kellen.utils.context.DynamicSourceTtl;
 import com.kellen.utils.context.TenantContextHolder;
 import org.apache.seata.core.context.RootContext;
@@ -21,9 +22,7 @@ import org.apache.dubbo.rpc.RpcInvocation;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
-import java.time.Instant;
-import java.util.Map;
-import java.util.Set;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
@@ -33,7 +32,6 @@ import static org.mockito.Mockito.mockStatic;
 
 class DubboContextPropagationFilterTest {
 
-    private static final String SIGNING_KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     private final DubboContextPropagationFilter filter = new DubboContextPropagationFilter();
 
     @AfterEach
@@ -118,31 +116,84 @@ class DubboContextPropagationFilterTest {
         return new RpcInvocation("test", "TestService", "", new Class<?>[0], new Object[0]);
     }
 
+    /** 正常实例：普通请求和带有效凭据的灰度请求都收，后者的标记写进上下文、留给下一跳。 */
     @Test
-    void providerObservesSelectedStableAndCanaryRoutesAndRejectedGrant() {
-        var properties = new TrafficGovernanceProperties();
-        var canary = properties.getCanary();
-        canary.setEnabled(true);
-        canary.setSigningKey(SIGNING_KEY);
-        canary.setRpcSources(Map.of(Object.class.getName(), Set.of("report")));
-        filter.setTrafficGovernanceProperties(properties);
-        var stable = new TestInvoker(CommonConstants.PROVIDER, ignored -> new AppResponse("stable"));
-        var tagged = new TestInvoker(CommonConstants.PROVIDER, "gray", ignored -> new AppResponse("canary"));
-        var granted = invocation();
-        granted.setAttachment(CanaryGrant.ATTACHMENT,
-                CanaryGrant.issue("report", "gray", Instant.now().plusSeconds(30), SIGNING_KEY));
-        var forged = invocation();
-        forged.setAttachment(CanaryGrant.ATTACHMENT, "forged");
+    void aNormalInstanceServesPlainAndMarkedCalls() {
+        filter.setCanaryPolicy(CanaryTestPolicies.stable("report", "user"));
+        AtomicReference<CanaryContext.Snapshot> seen = new AtomicReference<>();
 
         try (var observation = mockStatic(TrafficRouteObservation.class)) {
-            assertThat(filter.invoke(stable, invocation()).getValue()).isEqualTo("stable");
-            assertThat(filter.invoke(tagged, granted).getValue()).isEqualTo("canary");
-            assertThatThrownBy(() -> filter.invoke(tagged, forged)).isInstanceOf(RpcException.class);
+            filter.invoke(recordingProvider(seen), invocation());
+            assertThat(seen).hasValue(null);
+            observation.verifyNoInteractions();
+
+            filter.invoke(recordingProvider(seen), granted(CanaryTestPolicies.grantFor("report")));
+            assertThat(seen).hasValue(CanaryTestPolicies.MARKED);
             observation.verify(() -> TrafficRouteObservation.record("dubbo_provider", "stable", "selected"));
-            observation.verify(() -> TrafficRouteObservation.record("dubbo_provider", "canary", "selected"));
-            observation.verify(() -> TrafficRouteObservation.record("dubbo_provider", "canary", "rejected"));
             observation.verifyNoMoreInteractions();
         }
+        assertThat(CanaryContext.get()).as("处理完不留在线程上").isNull();
+    }
+
+    /** 灰度实例只收带有效凭据的调用：绕过选路直接连过来的普通请求进不来。 */
+    @Test
+    void aCanaryInstanceServesOnlyMarkedCalls() {
+        filter.setCanaryPolicy(CanaryTestPolicies.canary("report"));
+        AtomicReference<CanaryContext.Snapshot> seen = new AtomicReference<>();
+
+        try (var observation = mockStatic(TrafficRouteObservation.class)) {
+            assertForbidden(recordingProvider(seen), invocation(), "requires a grant");
+            assertThat(seen).hasValue(null);
+            filter.invoke(recordingProvider(seen), granted(CanaryTestPolicies.grantFor("report")));
+            assertThat(seen).hasValue(CanaryTestPolicies.MARKED);
+            observation.verify(() -> TrafficRouteObservation.record("dubbo_provider", "canary", "rejected"));
+            observation.verify(() -> TrafficRouteObservation.record("dubbo_provider", "canary", "selected"));
+            observation.verifyNoMoreInteractions();
+        }
+    }
+
+    /** 伪造的、签给别的服务的凭据，两种实例都拒绝，不当普通请求放过去；没有接上 Spring 时什么凭据都不认。 */
+    @Test
+    void invalidGrantsAreRefusedByEveryInstance() {
+        AtomicReference<CanaryContext.Snapshot> seen = new AtomicReference<>();
+        for (CanaryPolicy policy : List.of(CanaryTestPolicies.stable("report", "report"), CanaryTestPolicies.canary("report"))) {
+            filter.setCanaryPolicy(policy);
+            for (String token : List.of("forged", CanaryTestPolicies.grantFor("user"))) {
+                assertForbidden(recordingProvider(seen), granted(token), "Invalid canary grant");
+            }
+        }
+        DubboContextPropagationFilter detached = new DubboContextPropagationFilter();
+        assertThatThrownBy(() -> detached.invoke(recordingProvider(seen), granted(CanaryTestPolicies.grantFor("report"))))
+                .isInstanceOf(RpcException.class);
+        assertThat(seen).as("一次也没进到业务里").hasValue(null);
+    }
+
+    /** 取元数据这类框架自带的接口没有灰度之分：灰度实例上不带凭据也能调。 */
+    @Test
+    void frameworkInterfacesNeedNoGrant() {
+        filter.setCanaryPolicy(CanaryTestPolicies.canary("report"));
+        TestInvoker metadata = new TestInvoker(CommonConstants.PROVIDER, "org.apache.dubbo.metadata.MetadataService",
+                ignored -> new AppResponse("ok"));
+
+        assertThat(filter.invoke(metadata, invocation()).getValue()).isEqualTo("ok");
+    }
+
+    private void assertForbidden(TestInvoker provider, RpcInvocation invocation, String message) {
+        assertThatThrownBy(() -> filter.invoke(provider, invocation)).isInstanceOfSatisfying(RpcException.class,
+                failure -> assertThat(failure.getCode()).isEqualTo(RpcException.FORBIDDEN_EXCEPTION)).hasMessageContaining(message);
+    }
+
+    private static TestInvoker recordingProvider(AtomicReference<CanaryContext.Snapshot> seen) {
+        return new TestInvoker(CommonConstants.PROVIDER, ignored -> {
+            seen.set(CanaryContext.get());
+            return new AppResponse("ok");
+        });
+    }
+
+    private RpcInvocation granted(String token) {
+        RpcInvocation invocation = invocation();
+        invocation.setAttachment(CanaryGrant.ATTACHMENT, token);
+        return invocation;
     }
 
     private static class TestInvoker implements Invoker<Object> {
@@ -152,13 +203,11 @@ class DubboContextPropagationFilterTest {
         private final Function<Invocation, Result> handler;
 
         private TestInvoker(String side, Function<Invocation, Result> handler) {
-            this(side, null, handler);
+            this(side, "com.kellen.TestService", handler);
         }
 
-        private TestInvoker(String side, String tag, Function<Invocation, Result> handler) {
-            URL address = URL.valueOf("tri://127.0.0.1:20880/com.kellen.TestService")
-                    .addParameter(CommonConstants.SIDE_KEY, side);
-            this.url = tag == null ? address : address.addParameter(CommonConstants.TAG_KEY, tag);
+        private TestInvoker(String side, String interfaceName, Function<Invocation, Result> handler) {
+            this.url = URL.valueOf("tri://127.0.0.1:20880/" + interfaceName).addParameter(CommonConstants.SIDE_KEY, side);
             this.handler = handler;
         }
 

@@ -8,6 +8,8 @@ import com.kellen.security.UserContextHolder;
 import com.kellen.traffic.TrafficGovernanceContext;
 import com.kellen.traffic.TrafficGovernanceProperties;
 import com.kellen.traffic.CanaryContext;
+import com.kellen.traffic.CanaryPolicy;
+import com.kellen.traffic.CanaryRules;
 import com.kellen.utils.context.TenantContextHolder;
 import org.apache.commons.lang3.StringUtils;
 import com.kellen.observability.TraceContextSnapshot;
@@ -24,8 +26,8 @@ import jakarta.servlet.http.HttpServletResponse;
  * 任何 HTTP 头都不能覆盖或补足租户；没有认证用户的请求（公开入口、机器调用）不带租户上下文。
  * Dubbo/MQ 的上下文协议不由此 MVC 拦截器修改。请求结束后清理上下文。</p>
  *
- * <p>灰度授权：认证之前已由 {@link CanaryGrantBindingFilter} 写入（只写入、不拒绝），让认证阶段的 Dubbo 调用按灰度路由；
- * 这里在认证之后用同一套规则（{@link CanaryRequestContext}）再核验一次，负责拒绝没带或无效的授权，并写入同样的结果。</p>
+ * <p>灰度：认证之前已由 {@link CanaryGrantBindingFilter} 核对凭据并写入上下文（只写入、不拒绝），让认证阶段的 Dubbo 调用
+ * 按灰度路由；这里在认证之后按同一次核对的结果（{@link CanaryRequestContext}）拒绝没通过的请求，并再写入一次。</p>
  *
  * @author 孙凯伦
  */
@@ -42,14 +44,22 @@ public class ReqInterceptor implements AsyncHandlerInterceptor {
     private final TrafficGovernanceProperties trafficGovernanceProperties;
 
     /**
+     * 灰度规则。
+     */
+    private final CanaryPolicy canaryPolicy;
+
+    /**
      * 构造 HTTP 请求上下文拦截器。
      *
-     * @param tenantProperties             租户配置属性
+     * @param tenantProperties            租户配置属性
      * @param trafficGovernanceProperties 流量治理配置属性
+     * @param canaryPolicy                灰度规则
      */
-    public ReqInterceptor(TenantProperties tenantProperties, TrafficGovernanceProperties trafficGovernanceProperties) {
+    public ReqInterceptor(TenantProperties tenantProperties, TrafficGovernanceProperties trafficGovernanceProperties,
+                          CanaryPolicy canaryPolicy) {
         this.tenantProperties = tenantProperties; // 保存租户配置，决定是否建立租户上下文。
         this.trafficGovernanceProperties = trafficGovernanceProperties; // 保存流量治理配置，供请求头解析使用。
+        this.canaryPolicy = canaryPolicy;
     }
 
     /**
@@ -64,8 +74,8 @@ public class ReqInterceptor implements AsyncHandlerInterceptor {
     @Override
     public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) throws Exception {
         CanaryContext.clear();
-        if (!bindCanaryGrant(request)) {
-            TrafficRouteObservation.record("http_provider", "canary", "rejected");
+        if (!bindCanaryContext(request)) {
+            TrafficRouteObservation.record("http_provider", lane(), "rejected");
             response.setStatus(HttpServletResponse.SC_FORBIDDEN);
             return false;
         }
@@ -77,7 +87,7 @@ public class ReqInterceptor implements AsyncHandlerInterceptor {
             return false;
         }
         if (CanaryContext.get() != null) {
-            TrafficRouteObservation.record("http_provider", "canary", "selected");
+            TrafficRouteObservation.record("http_provider", lane(), "selected");
         }
         initTrafficGovernanceContext(request); // 从请求头初始化发布版本、泳道和灰度 tag 上下文。
         String traceId = TraceContextSnapshot.capture().traceId();
@@ -122,12 +132,25 @@ public class ReqInterceptor implements AsyncHandlerInterceptor {
         CanaryContext.clear();
     }
 
-    private boolean bindCanaryGrant(HttpServletRequest request) {
-        CanaryRequestContext.Check check = CanaryRequestContext.check(request, trafficGovernanceProperties.getCanary());
+    /**
+     * 按入口核对的结果写入灰度上下文。
+     *
+     * @param request 当前HTTP请求
+     * @return false 表示核对没通过，应拒绝请求
+     */
+    private boolean bindCanaryContext(HttpServletRequest request) {
+        CanaryRequestContext.Check check = CanaryRequestContext.check(request, canaryPolicy);
         if (check.snapshot() != null) {
             CanaryContext.set(check.snapshot());
         }
         return check.accepted();
+    }
+
+    /**
+     * @return 本实例所在的泳道，观测用
+     */
+    private String lane() {
+        return canaryPolicy.rules().instance() ? CanaryRules.CANARY_LANE : CanaryRules.STABLE_LANE;
     }
 
     /**

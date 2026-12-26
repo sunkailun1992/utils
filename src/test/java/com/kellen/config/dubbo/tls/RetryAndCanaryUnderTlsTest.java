@@ -1,12 +1,13 @@
 package com.kellen.config.dubbo.tls;
 
+import com.kellen.config.dubbo.DubboCanaryClusterFilter;
 import com.kellen.config.dubbo.DubboContextPropagationFilter;
 import com.kellen.config.dubbo.InterruptingTcpProxy;
 import com.kellen.config.dubbo.RetryProbeProvider;
 import com.kellen.config.dubbo.RetryProbeService;
+import com.kellen.security.rpc.RpcAccessPolicy;
 import com.kellen.traffic.CanaryContext;
-import com.kellen.traffic.CanaryGrant;
-import com.kellen.traffic.TrafficGovernanceProperties;
+import com.kellen.traffic.CanaryTestPolicies;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Metrics;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -20,6 +21,7 @@ import org.apache.dubbo.rpc.StatusRpcException;
 import org.apache.dubbo.rpc.TriRpcStatus;
 import org.apache.dubbo.rpc.cluster.ClusterInvoker;
 import org.apache.dubbo.rpc.cluster.directory.StaticDirectory;
+import org.apache.dubbo.rpc.cluster.filter.ClusterFilter;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.ModuleModel;
 import org.junit.jupiter.api.AfterEach;
@@ -30,11 +32,7 @@ import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.time.Duration;
-import java.time.Instant;
-import java.util.Base64;
 import java.util.List;
-import java.util.Map;
-import java.util.Set;
 import java.util.function.BooleanSupplier;
 
 import static com.kellen.config.dubbo.tls.TlsDubboHarness.SERVICE;
@@ -50,12 +48,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  */
 @Tag("tls")
 class RetryAndCanaryUnderTlsTest {
-
-    private static final String CANARY_TAG = "blue-v2";
-
-    private static final String GRANT_SOURCE = "report";
-
-    private static final String SIGNING_KEY = Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
 
     private final SimpleMeterRegistry registry = new SimpleMeterRegistry();
 
@@ -128,22 +120,22 @@ class RetryAndCanaryUnderTlsTest {
     }
 
     /**
-     * 带灰度授权的调用只选到灰度实例（两个实例的证书身份都是 user，核对照常通过）；没有灰度实例就失败，不退回稳定实例。
+     * 灰度请求只选到灰度实例（两个实例的证书身份都是 user，核对照常通过），灰度实例核对凭据后放行；灰度实例没起来就失败，不退回正常实例；
+     * 同一个引用上的普通请求照常去正常实例。
      */
     @Test
     void canaryTaggedProviderIsSelectedUnderTls() {
         RetryProbeProvider canary = new RetryProbeProvider();
         ServiceConfig<RetryProbeService> stableService = harness.export(user(), provider);
-        ServiceConfig<RetryProbeService> canaryService = harness.export(user(), RetryProbeService.class, canary, CANARY_TAG);
-        acceptCanaryGrants(canaryService);
+        ServiceConfig<RetryProbeService> canaryService = harness.export(user(), RetryProbeService.class, canary, CanaryTestPolicies.TAG);
+        extension((ModuleModel) canaryService.getScopeModel(), Filter.class, "kellenContextPropagation",
+                DubboContextPropagationFilter.class).setCanaryPolicy(CanaryTestPolicies.canary("user"));
         ApplicationModel ai = ai();
         // 稳定实例排第一：直连目录的地址取第一个实例的。
-        RetryProbeService both = canaryReference(ai,
-                address(stableService) + ";" + address(canaryService) + "?" + CommonConstants.TAG_KEY + "=" + CANARY_TAG);
+        RetryProbeService both = canaryReference(ai, address(stableService) + ";" + address(canaryService) + "?"
+                + CommonConstants.TAG_KEY + "=" + CanaryTestPolicies.TAG);
         RetryProbeService stableOnly = canaryReference(ai, address(stableService));
-        Instant expiresAt = Instant.now().plusSeconds(30);
-        CanaryContext.set(new CanaryContext.Snapshot(new CanaryGrant(GRANT_SOURCE, CANARY_TAG, expiresAt),
-                CanaryGrant.issue(GRANT_SOURCE, CANARY_TAG, expiresAt, SIGNING_KEY)));
+        CanaryContext.set(CanaryTestPolicies.MARKED);
 
         assertThat(both.read("k")).isEqualTo("read:k");
         assertThat(canary.calls("read")).isEqualTo(1);
@@ -151,6 +143,11 @@ class RetryAndCanaryUnderTlsTest {
 
         assertThatThrownBy(() -> stableOnly.read("k")).isInstanceOf(RpcException.class);
         assertThat(provider.calls("read")).isZero();
+
+        CanaryContext.clear();
+        assertThat(both.read("k")).isEqualTo("read:k");
+        assertThat(provider.calls("read")).isEqualTo(1);
+        assertThat(canary.calls("read")).isEqualTo(1);
     }
 
     private ApplicationModel user() {
@@ -162,26 +159,22 @@ class RetryAndCanaryUnderTlsTest {
     }
 
     /**
-     * 开了灰度的引用。直连引用的静态目录不建路由链（ReferenceConfig#createInvoker，注册中心目录才建），这里补上，标签路由
-     * 才和经注册中心发现时一样生效。
+     * 知道 user 有灰度实例的引用（生产由 Spring 注入灰度规则与策略表；这里不经 Spring，直接设到该模块的过滤器实例上）。直连引用的静态目录
+     * 不建路由链（ReferenceConfig#createInvoker，注册中心目录才建），这里补上，标签路由才和经注册中心发现时一样生效。
      */
     private RetryProbeService canaryReference(ApplicationModel application, String url) {
         ReferenceConfig<RetryProbeService> reference = harness.reference(application, RetryProbeService.class, url);
-        reference.setParameters(Map.of("traffic.canary.enabled", "true"));
         RetryProbeService proxied = reference.get();
         ((StaticDirectory<?>) ((ClusterInvoker<?>) reference.getInvoker()).getDirectory()).buildRouterChain();
+        DubboCanaryClusterFilter routing = extension((ModuleModel) reference.getScopeModel(), ClusterFilter.class,
+                "kellenCanaryRouting", DubboCanaryClusterFilter.class);
+        routing.setCanaryPolicy(CanaryTestPolicies.stable("ai", "user"));
+        routing.setRpcAccessPolicy(new RpcAccessPolicy(() -> harness.policy));
         return proxied;
     }
 
-    /** 灰度实例按签名密钥核对授权（生产由 Spring 注入流量治理配置；这里不经 Spring，直接设到该模块的过滤器实例上）。 */
-    private static void acceptCanaryGrants(ServiceConfig<?> canaryService) {
-        TrafficGovernanceProperties properties = new TrafficGovernanceProperties();
-        properties.getCanary().setEnabled(true);
-        properties.getCanary().setSigningKey(SIGNING_KEY);
-        properties.getCanary().setRpcSources(Map.of(SERVICE, Set.of(GRANT_SOURCE)));
-        ModuleModel module = (ModuleModel) canaryService.getScopeModel();
-        ((DubboContextPropagationFilter) module.getExtensionLoader(Filter.class).getExtension("kellenContextPropagation"))
-                .setTrafficGovernanceProperties(properties);
+    private static <E, T extends E> T extension(ModuleModel module, Class<E> point, String name, Class<T> type) {
+        return type.cast(module.getExtensionLoader(point).getExtension(name));
     }
 
     private static Invoker<?> connectionInvoker(ReferenceConfig<?> reference) {

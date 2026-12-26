@@ -80,7 +80,7 @@ class ContextInheritanceTest {
 
     @Test
     void newThreadDoesNotInheritTrafficSnapshot() throws InterruptedException {
-        TrafficGovernanceContext.set(new TrafficGovernanceContext.Snapshot("v2", "canary", "kellen-local", null));
+        TrafficGovernanceContext.set(new TrafficGovernanceContext.Snapshot("v2", "canary", "gray", null));
         AtomicReference<Object> seen = new AtomicReference<>("未执行");
 
         runInNewThread(() -> seen.set(TrafficGovernanceContext.get()));
@@ -90,7 +90,7 @@ class ContextInheritanceTest {
 
     @Test
     void ttlRunnableStillPropagatesDataSourceAndTraffic() throws InterruptedException {
-        TrafficGovernanceContext.Snapshot snapshot = new TrafficGovernanceContext.Snapshot("v2", "canary", "kellen-local", null);
+        TrafficGovernanceContext.Snapshot snapshot = new TrafficGovernanceContext.Snapshot("v2", "canary", "gray", null);
         DynamicSourceTtl.push(DynamicSourceTtl.SLAVE_DATASOURCE);
         TrafficGovernanceContext.set(snapshot);
         AtomicReference<Object> dataSource = new AtomicReference<>("未执行");

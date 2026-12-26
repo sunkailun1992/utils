@@ -1,66 +1,104 @@
 package com.kellen.config.mq;
 
+import com.kellen.traffic.CanaryContext;
+import com.kellen.traffic.CanaryPolicy;
+import com.kellen.traffic.CanaryRules;
+import com.kellen.utils.mq.MqHeaders;
+import org.apache.rocketmq.common.message.Message;
 import org.apache.rocketmq.spring.annotation.SelectorType;
 
 import java.util.Arrays;
 import java.util.stream.Collectors;
 
 /**
- * 按本实例泳道算消费组名与 SQL92 订阅表达式（阿里 MSE 消息灰度的做法）。
+ * 灰度消息怎么标、归谁收（阿里 MSE 消息灰度的做法：灰度消费者另用一个消费组；消费方没有灰度实例时由正常实例收）。
  *
  * <ul>
- *     <li>稳定实例：消费组名不变，只收不带泳道或泳道为 {@code stable} 的消息；</li>
- *     <li>其他泳道：消费组名加 {@code -<泳道>-<标签>} 后缀（没有标签只加泳道），只收本泳道、本标签的消息。</li>
+ *     <li>发送：灰度请求发出的，和灰度实例自己发起的，都带灰度标签；</li>
+ *     <li>灰度实例：消费组名加 {@code -canary-<标签>}，订阅改成只收本标签的消息；</li>
+ *     <li>正常实例：消费组名与订阅都不变，收到归灰度实例的消息就跳过。有灰度实例的服务清单能随时换，所以收到时才判断，不写进订阅。</li>
  * </ul>
  *
- * <p>原有的 tag 订阅合并成同一条 SQL；对已经处理过的名字与表达式再算一次结果不变。broker 须开 {@code enablePropertyFilter}。</p>
+ * <p>清单刚换的那一小会儿，同一条消息可能两边都收到，但不会两边都不收；消费方本来就要幂等。灰度实例的订阅是 SQL92，
+ * broker 须开 {@code enablePropertyFilter}。</p>
  */
 public final class MqLaneSelector {
 
-    /** 本实例的泳道与灰度标签。 */
-    private final MqInstanceLane lane;
+    /** 灰度规则。 */
+    private final CanaryPolicy canaryPolicy;
 
     /**
      * 创建选择器。
      *
-     * @param lane 本实例的泳道与灰度标签
+     * @param canaryPolicy 灰度规则
      */
-    public MqLaneSelector(MqInstanceLane lane) {
-        this.lane = lane;
+    public MqLaneSelector(CanaryPolicy canaryPolicy) {
+        this.canaryPolicy = canaryPolicy;
+    }
+
+    /**
+     * 当前线程发出的消息带的灰度标记：在灰度请求里用请求的，否则灰度实例用自己的。
+     *
+     * @return 灰度标记；普通消息为 null
+     */
+    public CanaryContext.Snapshot outgoing() {
+        CanaryContext.Snapshot request = CanaryContext.get();
+        return request != null ? request : canaryPolicy.ownLane();
+    }
+
+    /**
+     * 收到的消息上的灰度标记。
+     *
+     * @param message 收到的消息
+     * @return 灰度标记；普通消息，或带的是已经换掉的旧标签，返回 null
+     */
+    CanaryContext.Snapshot incoming(Message message) {
+        CanaryRules rules = canaryPolicy.rules();
+        return marked(rules, message) ? new CanaryContext.Snapshot(rules.tag()) : null;
+    }
+
+    /**
+     * 正常实例收到的这条消息，是不是该留给本服务的灰度实例。
+     *
+     * @param message 收到的消息
+     * @return 本服务有灰度实例，而且这是灰度消息
+     */
+    boolean leftToCanary(Message message) {
+        CanaryRules rules = canaryPolicy.rules();
+        return rules.hasCanary(rules.service()) && marked(rules, message);
     }
 
     /**
      * 本实例用的消费组名。
      *
      * @param original 配置里的消费组名
-     * @return 稳定实例原样返回；其他泳道加后缀，已带后缀的不再加
+     * @return 正常实例原样返回；灰度实例加后缀，已带后缀的不再加
      */
-    public String consumerGroup(String original) {
-        if (lane.stable()) {
+    String consumerGroup(String original) {
+        CanaryContext.Snapshot own = canaryPolicy.ownLane();
+        if (own == null) {
             return original;
         }
-        String suffix = "-" + lane.lane() + (lane.canaryTag() == null ? "" : "-" + lane.canaryTag());
+        String suffix = "-" + CanaryRules.CANARY_LANE + "-" + own.tag();
         return original.endsWith(suffix) ? original : original + suffix;
     }
 
     /**
-     * 本实例用的 SQL92 订阅表达式。
+     * 灰度实例用的 SQL92 订阅表达式：监听器原有的过滤条件，加上“只收本标签的消息”。
      *
      * @param originalType       监听器原有的选择器类型
      * @param originalExpression 监听器原有的表达式（tag 写法如 {@code a || b}，{@code *} 表示全部）
-     * @return 合并了泳道条件的 SQL92 表达式
+     * @return SQL92 表达式；已经合并过的原样返回
      */
-    public String sqlExpression(SelectorType originalType, String originalExpression) {
-        String condition = laneCondition();
+    String canarySubscription(SelectorType originalType, String originalExpression) {
+        String condition = "(" + MqHeaders.LANE + " = '" + CanaryRules.CANARY_LANE + "' AND "
+                + MqHeaders.CANARY_TAG + " = '" + canaryPolicy.rules().tag() + "')";
         String expression = originalExpression == null ? "" : originalExpression.trim();
-        if (originalType == SelectorType.SQL92) {
-            if (expression.isEmpty() || expression.endsWith(condition)) {
-                return expression.isEmpty() ? condition : expression;
-            }
-            return "(" + expression + ") AND " + condition;
-        }
         if (expression.isEmpty() || "*".equals(expression)) {
             return condition;
+        }
+        if (originalType == SelectorType.SQL92) {
+            return expression.endsWith(condition) ? expression : "(" + expression + ") AND " + condition;
         }
         String tags = Arrays.stream(expression.split("\\|\\|"))
                 .map(String::trim)
@@ -70,13 +108,8 @@ public final class MqLaneSelector {
         return "(TAGS IN (" + tags + ")) AND " + condition;
     }
 
-    private String laneCondition() {
-        if (lane.stable()) {
-            return "(fleet_lane IS NULL OR fleet_lane = 'stable')";
-        }
-        if (lane.canaryTag() == null) {
-            return "(fleet_lane = '" + lane.lane() + "')";
-        }
-        return "(fleet_lane = '" + lane.lane() + "' AND fleet_canary_tag = '" + lane.canaryTag() + "')";
+    private static boolean marked(CanaryRules rules, Message message) {
+        return CanaryRules.CANARY_LANE.equals(message.getUserProperty(MqHeaders.LANE))
+                && rules.tag().equals(message.getUserProperty(MqHeaders.CANARY_TAG));
     }
 }

@@ -41,10 +41,20 @@ services:
       port: 80
       annotations:
         example.com/owner: fleet
+  # 灰度实例的两种写法：只给标签；摘要、标签、副本数都给。
+  user:
+    canary:
+      image:
+        tag: 1.1.0
   message:
     image:
       tag: 1.0.0
     replicas: 0
+    canary:
+      image:
+        digest: sha256:1111111111111111111111111111111111111111111111111111111111111111
+        tag: 1.1.0
+      replicas: 2
   rag:
     image:
       tag: 1.0.0

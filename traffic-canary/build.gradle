@@ -1,15 +1,20 @@
+// 灰度规则的核心：一份配置快照（开关、标签、哪些服务有灰度实例、名单、比例）、路由凭据的签发与核对、请求的灰度上下文。
+// 不依赖 Dubbo、Servlet 与 Reactor：utils 以 api 引入它，网关（WebFlux、不依赖 utils）单独引入它，两边用同一套规则。
 plugins {
     id 'java-library'
     id 'maven-publish'
+    // 与根项目同一套 BOM 管理依赖版本；插件已由根项目加载，这里不写版本。
+    id 'io.spring.dependency-management'
 }
 
 group = 'com'
-version = '0.1.1'
-description = 'Signed canary request context and Dubbo consumer routing'
+version = '0.2.0'
+description = 'Canary rules, signed routing grants and request context of the personal Java fleet'
 
 repositories {
     mavenLocal()
     mavenCentral()
+    maven { url = 'https://maven.aliyun.com/repository/public' }
 }
 
 java {
@@ -18,22 +23,67 @@ java {
     withJavadocJar()
 }
 
-tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
-tasks.withType(Javadoc).configureEach { options.encoding = 'UTF-8' }
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = 21
+}
+
+tasks.withType(Javadoc).configureEach {
+    options.encoding = 'UTF-8'
+    options.charSet = 'UTF-8'
+    options.docEncoding = 'UTF-8'
+    // 与根项目一致：JavaDoc 报错即构建失败。
+    failOnError = true
+}
+
+// 与根项目一致：不发 Gradle Module Metadata，消费者只读 POM。
+tasks.withType(GenerateModuleMetadata).configureEach {
+    enabled = false
+}
+
+// 版本跟随根项目的 Spring Boot 与 Spring Cloud。
+dependencyManagement {
+    imports {
+        mavenBom "org.springframework.boot:spring-boot-dependencies:${rootProject.springBootVersion}"
+        mavenBom "org.springframework.cloud:spring-cloud-dependencies:${rootProject.springCloudVersion}"
+    }
+}
 
 dependencies {
-    compileOnly 'org.apache.dubbo:dubbo-rpc-api:3.3.7'
-    compileOnly 'org.apache.dubbo:dubbo-common:3.3.7'
-    implementation project(':fleet-observability')
+    // 自动配置、配置绑定（Binder）与条件注解。
+    api 'org.springframework.boot:spring-boot-autoconfigure'
+    implementation 'org.slf4j:slf4j-api'
+    // Nacos 推送后的 EnvironmentChangeEvent（各服务与网关都有 Spring Cloud；没有时不注册刷新监听）。
+    compileOnly 'org.springframework.cloud:spring-cloud-context'
+
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+    testImplementation 'org.springframework.cloud:spring-cloud-context'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+tasks.named('test') {
+    useJUnitPlatform()
 }
 
 publishing {
     publications {
         mavenJava(MavenPublication) {
             from components.java
+            artifactId = 'traffic-canary'
+            pom { name = 'traffic-canary'; description = project.description }
+            // 把 BOM 管理出的真实版本写进 POM，消费者不用同一套 BOM 也能解析。
+            versionMapping {
+                usage('java-api') {
+                    fromResolutionOf('runtimeClasspath')
+                }
+                usage('java-runtime') {
+                    fromResolutionResult()
+                }
+            }
         }
     }
     repositories {
+        mavenLocal()
         def target = providers.gradleProperty('privateMavenUrl').orElse(providers.environmentVariable('PRIVATE_MAVEN_URL'))
         if (target.isPresent()) {
             maven {
@@ -41,11 +91,36 @@ publishing {
                 url = uri(target.get())
                 credentials {
                     username = providers.gradleProperty('privateMavenUsername')
-                            .orElse(providers.environmentVariable('PRIVATE_MAVEN_USERNAME')).orNull
+                            .orElse(providers.environmentVariable('PRIVATE_MAVEN_USERNAME')).getOrNull()
                     password = providers.gradleProperty('privateMavenPassword')
-                            .orElse(providers.environmentVariable('PRIVATE_MAVEN_PASSWORD')).orNull
+                            .orElse(providers.environmentVariable('PRIVATE_MAVEN_PASSWORD')).getOrNull()
                 }
             }
         }
     }
 }
+
+// 发布合同验收用实际生成的 POM、jar 与运行时类路径（照 fleet-resilience 的同名任务）：网关引入本模块时，
+// 不能因此多带 Servlet、Reactor、Netty、Dubbo、Redis 或 JDBC；jar 里要有自动配置的登记，网关不经 utils 也能拿到 Bean。
+def canaryJar = tasks.named('jar').flatMap { it.archiveFile }
+tasks.register('verifyLightweightPublication') {
+    dependsOn 'generatePomFileForMavenJavaPublication', 'jar'
+    doLast {
+        def imports = 'META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports'
+        new java.util.zip.ZipFile(canaryJar.get().asFile).withCloseable { zip ->
+            def entry = zip.getEntry(imports)
+            assert entry != null : "traffic-canary 的 jar 里没有 ${imports}"
+            def registered = zip.getInputStream(entry).getText('UTF-8').readLines()*.trim()
+            assert registered.contains('com.kellen.traffic.CanaryAutoConfiguration')
+        }
+        def pom = new groovy.xml.XmlSlurper(false, false).parse(layout.buildDirectory.file('publications/mavenJava/pom-default.xml').get().asFile)
+        assert pom.groupId.text() == 'com' && pom.artifactId.text() == 'traffic-canary' && pom.version.text() == project.version
+        def artifacts = pom.dependencies.dependency.collect { it.artifactId.text() } as Set
+        assert artifacts == ['spring-boot-autoconfigure', 'slf4j-api'] as Set
+        def forbidden = configurations.runtimeClasspath.resolvedConfiguration.resolvedArtifacts.findAll {
+            it.name =~ /(?i)(servlet|reactor|netty|dubbo|redis|jdbc)/
+        }.collect { it.moduleVersion.id.toString() }
+        assert forbidden.empty : "traffic-canary 的运行时依赖不该有这些：${forbidden}"
+    }
+}
+tasks.named('check') { dependsOn 'verifyLightweightPublication' }

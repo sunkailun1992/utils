@@ -7,8 +7,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from verify_configuration import (check_route, route_destination, check_catalog,
-                                  check_parameter_comments, effective_configuration)
+from verify_configuration import check_route, route_destination, check_catalog, check_parameter_comments
 import verify_configuration as configuration
 from render_nacos import yaml_json, render_document
 from fleet_environment import read_template
@@ -373,18 +372,9 @@ class NacosOrganizationTests(unittest.TestCase):
             configuration.check_model_credential_scope(active, catalog, {"retired": [
                 {"dataId": "ai-model-secrets.yaml", "replacement": "ai-agent-spring.yaml"}]})
 
-    def test_mapping_merge_preserves_later_override_and_ordered_lists(self):
-        templates = {"shared.yaml": "spring:\n  enabled: true\n  ports: [1, 2]\n",
-                     "service.yaml": "spring:\n  ports: [2, 1]\nservice:\n  enabled: false\n"}
-        value = effective_configuration(["nacos:shared.yaml", "optional:nacos:service.yaml?refreshEnabled=true"], templates)
-        self.assertEqual(value["spring"], {"enabled": True, "ports": [2, 1]})
-        self.assertIs(value["service"]["enabled"], False)
-        reversed_value = effective_configuration(["nacos:service.yaml", "nacos:shared.yaml"], templates)
-        self.assertNotEqual(value, reversed_value)
-
-    def test_yaml_duplicate_keys_are_not_hidden_by_consolidation(self):
+    def test_yaml_duplicate_keys_are_rejected(self):
         with self.assertRaises(ValueError):
-            effective_configuration(["nacos:a.yaml"], {"a.yaml": "enabled: true\nenabled: false\n"})
+            yaml_json("enabled: true\nenabled: false\n")
 
     def test_each_leaf_and_list_requires_an_adjacent_comment(self):
         check_parameter_comments("service:\n  # 毫秒超时。\n  timeout: 500\n  # 有序目标。\n  hosts: [a, b]\n")
@@ -460,8 +450,188 @@ class NacosOrganizationTests(unittest.TestCase):
             check_catalog(templates, catalog, retired, {"service.yaml": {"service"}})
 
 
+class SingleProfileTests(unittest.TestCase):
+    """每个服务只有一份 application-prod.yml：公共段给正常实例，canary 段（APP_ENV=prod,canary）只写灰度实例的差别；网关没有灰度实例。"""
+
+    TAG = "${traffic.governance.canary.tag}"
+    PROVIDERS = {"user", "rag", "ai-memory"}
+    # 各服务的 canary 段除了注册名与泳道之外还要写什么。
+    EXTRA = {
+        "message": {}, "report": {},
+        "user": {"dubbo": {"provider": {"tag": TAG}}},
+        "rag": {"dubbo": {"provider": {"tag": TAG}}},
+        "ai-memory": {"dubbo": {"provider": {"tag": TAG}}},
+        "ai": {"ai": {"bootstrap": {"seed-demo-content": False}}},
+        "ai-agent": {"ai": {"agent": {"registry": {"enabled": False}}, "prompts": {"sync": {"enabled": False}}}},
+        "mcp": {"mcp": {"server": {"registry": {"enabled": False}}, "agent": {"registry": {"enabled": False}}}},
+    }
+
+    def documents(self, service):
+        common = {"spring": {"config": {"import": ["nacos:reuse-configuration.yaml?refreshEnabled=true",
+                                                   "nacos:canary.yaml?refreshEnabled=true",
+                                                   "nacos:traffic-governance.yaml?refreshEnabled=true"]}}}
+        if service == "gateway":
+            return [common]
+        section = {"spring": {"config": {"activate": {"on-profile": "canary"}},
+                              "cloud": {"nacos": {"discovery": {
+                                  "service": "${spring.application.name}-canary-" + self.TAG,
+                                  "metadata": {"[traffic.lane]": "canary", "[canary.tag]": self.TAG}}}}}}
+        return copy.deepcopy([common, {**section, **self.EXTRA[service]}])
+
+    def check(self, service, documents):
+        configuration.check_canary_profile(service, documents, self.PROVIDERS)
+
+    def test_every_service_passes_with_its_own_canary_section(self):
+        self.assertEqual(set(configuration.SERVICES), set(self.EXTRA) | {"gateway"})
+        for service in configuration.SERVICES:
+            with self.subTest(service=service):
+                self.check(service, self.documents(service))
+
+    def test_the_gateway_has_no_canary_section_and_the_others_must_have_one(self):
+        with self.assertRaisesRegex(AssertionError, "gateway"):
+            self.check("gateway", self.documents("gateway") + self.documents("message")[1:])
+        with self.assertRaisesRegex(AssertionError, "message"):
+            self.check("message", self.documents("message")[:1])
+
+    def test_a_canary_provider_without_its_dubbo_tag_is_rejected(self):
+        # 没有标签的提供方会被普通请求选中。
+        documents = self.documents("user")
+        del documents[1]["dubbo"]
+        with self.assertRaisesRegex(AssertionError, "user"):
+            self.check("user", documents)
+
+    def test_a_canary_instance_never_registers_or_seeds_what_the_normal_instance_owns(self):
+        for service, path in (("ai", ("ai", "bootstrap", "seed-demo-content")), ("ai-agent", ("ai", "agent", "registry", "enabled")),
+                              ("ai-agent", ("ai", "prompts", "sync", "enabled")), ("mcp", ("mcp", "server", "registry", "enabled")),
+                              ("mcp", ("mcp", "agent", "registry", "enabled"))):
+            for value in (True, None):
+                documents = self.documents(service)
+                node = documents[1]
+                for part in path[:-1]:
+                    node = node[part]
+                if value is None:
+                    del node[path[-1]]
+                else:
+                    node[path[-1]] = value
+                with self.subTest(service=service, path=path, value=value), self.assertRaisesRegex(AssertionError, service):
+                    self.check(service, documents)
+
+    def test_anything_else_in_the_canary_section_is_rejected(self):
+        # 灰度实例只有身份不同，其余配置与正常实例相同，差别不许藏在这一段里。
+        documents = self.documents("message")
+        documents[1]["server"] = {"port": 7401}
+        with self.assertRaisesRegex(AssertionError, "message"):
+            self.check("message", documents)
+
+    def test_the_rules_must_be_imported_with_refresh_and_not_as_optional(self):
+        for replacement in ("nacos:canary.yaml?refreshEnabled=false", "optional:nacos:canary.yaml?refreshEnabled=true", None):
+            documents = self.documents("message")
+            imports = documents[0]["spring"]["config"]["import"]
+            if replacement is None:
+                imports.pop(1)
+            else:
+                imports[1] = replacement
+            with self.subTest(replacement=replacement), self.assertRaisesRegex(AssertionError, "canary.yaml"):
+                self.check("message", documents)
+
+    def test_another_profile_file_or_default_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            resources = Path(directory)
+            for name in ("application.yml", "application-prod.yml", "logback-spring.xml"):
+                (resources / name).write_text("")
+            configuration.check_profile_files(resources)
+            for name in ("application-dev.yml", "application-test.yaml", "application-canary.properties"):
+                (resources / name).write_text("")
+                with self.subTest(name=name), self.assertRaisesRegex(AssertionError, name):
+                    configuration.check_profile_files(resources)
+                (resources / name).unlink()
+        configuration.check_default_profile({"spring": {"profiles": {"active": "${APP_ENV:prod}"}}}, "svc/application.yml")
+        for active in ("${APP_ENV:dev}", "prod", "${APP_ENV}"):
+            with self.subTest(active=active), self.assertRaisesRegex(AssertionError, r"svc/application\.yml"):
+                configuration.check_default_profile({"spring": {"profiles": {"active": active}}}, "svc/application.yml")
+
+
+class CanaryTemplateTests(unittest.TestCase):
+    """提交的灰度模板缺省没有灰度：名单和比例只从私有输入文件来，签名密钥没有缺省值。"""
+
+    def setUp(self):
+        self.source = read_template(configuration.CONFIG / configuration.CANARY_DATA_ID)
+
+    def test_the_committed_template_passes(self):
+        configuration.check_canary_template(self.source)
+
+    def test_rules_written_into_the_repository_are_rejected(self):
+        for old, new in (("services: ${GITHUB_CANARY_SERVICES:}", "services: message"),
+                         ("users: ${GITHUB_CANARY_USERS:}", "users: someone"),
+                         ("percent: ${GITHUB_CANARY_PERCENT:0}", "percent: 5"),
+                         ("signing-key: ${GITHUB_PERSONAL_CANARY_SIGNING_KEY}", "signing-key: ${GITHUB_PERSONAL_CANARY_SIGNING_KEY:}"),
+                         ("enabled: true", "enabled: 1"), ("tag: gray", "tag: stable"),
+                         ("tag: gray", "tag: gray\n      routes: {}")):
+            self.assertIn(old, self.source)
+            with self.subTest(new=new), self.assertRaisesRegex(AssertionError, "canary.yaml"):
+                configuration.check_canary_template(self.source.replace(old, new))
+
+    def test_normal_instances_register_in_the_stable_lane(self):
+        template = yaml_json(read_template(configuration.CONFIG / "traffic-governance.yaml"))
+        self.assertEqual(template["spring"]["cloud"]["nacos"]["discovery"]["metadata"], {"traffic.lane": "stable"})
+
+    def test_a_private_list_is_rendered_into_the_template(self):
+        key = "A" * 43
+        values = {"GITHUB_PERSONAL_CANARY_SIGNING_KEY": key, "GITHUB_CANARY_SERVICES": "message,user", "GITHUB_CANARY_USERS": "1001"}
+        canary = yaml_json(render_document(self.source, values))["traffic"]["governance"]["canary"]
+        # 全是数字的登录名渲染后带引号，不会读成整数。
+        self.assertEqual(canary, {"enabled": True, "tag": "gray", "signing-key": key, "services": "message,user", "users": "1001",
+                                  "percent": "0"})
+        with self.assertRaisesRegex(ValueError, "GITHUB_PERSONAL_CANARY_SIGNING_KEY"):
+            render_document(self.source, {})
+
+
+class ObservabilityTemplateTests(unittest.TestCase):
+    """指标与结构化日志只许出现已核准的键、类型和值：多一个输出字段就可能把正文写进日志。"""
+
+    def setUp(self):
+        self.templates = {name: read_template(configuration.CONFIG / name) for name in ("actuator.yaml", "logging.yml")}
+
+    def rejects(self, name, path, value, message):
+        document = yaml_json(self.templates[name])
+        node = document
+        for part in path[:-1]:
+            node = node.setdefault(part, {})
+        node[path[-1]] = value
+        with self.subTest(name=name, path=path, value=value), self.assertRaisesRegex(AssertionError, message):
+            configuration.check_observability_templates({**self.templates, name: json.dumps(document)})
+
+    def test_the_committed_templates_pass(self):
+        configuration.check_observability_templates(self.templates)
+
+    def test_unapproved_log_output_is_rejected(self):
+        include = configuration.APPROVED_STRUCTURED_INCLUDE
+        for path, value in ((("extra",), "unapproved"), (("format", "file"), "logstash"), (("json", "add"), {"sensitive": "x"}),
+                            (("format", "console"), ["ecs"]), (("format", "console"), "ecs"), (("json", "include"), ["@timestamp"]),
+                            (("json", "include"), include + ",message"), (("json", "include"), include + ",ai_input"),
+                            (("json", "context", "include"), True), (("json", "context", "include"), "false"),
+                            (("json", "context", "include"), 0), (("json",), []), (("format",), "ecs"), (("ecs",), []),
+                            (("ecs", "service", "version"), "unapproved"), (("ecs", "service", "environment"), ["github-dev"]),
+                            (("ecs", "service", "extra"), "unapproved")):
+            self.rejects("logging.yml", ("logging", "structured", *path), value, "structured logging")
+
+    def test_model_payload_loggers_stay_off(self):
+        for logger in ("org.springframework.ai.chat.model.MessageAggregator",
+                       "org.springframework.ai.model.observation.ErrorLoggingObservationHandler"):
+            self.rejects("logging.yml", ("logging", "level", logger), "ERROR", "Spring AI")
+
+    def test_only_the_approved_histogram_and_endpoints_are_accepted(self):
+        for distribution in ({"percentiles-histogram": {"http.server.requests": False}},
+                             {"percentiles-histogram": {"http.server.requests": "true"}},
+                             {"percentiles-histogram": {"http.server.requests": 1}},
+                             {"percentiles-histogram": {"http.server.requests": True, "all": True}},
+                             {"percentiles-histogram": {"http.server.requests": True}, "percentiles": {"all": 0.95}}):
+            self.rejects("actuator.yaml", ("management", "metrics", "distribution"), distribution, "metrics")
+        self.rejects("actuator.yaml", ("management", "endpoints", "web", "exposure", "include"), "health,info,prometheus,env", "端点")
+
+
 class NacosCredentialTests(unittest.TestCase):
-    """连 Nacos 的账号口令写在引导配置里当缺省值、同名变量可覆盖；缺省账号是本环境的应用账号，不能是管理员 nacos。"""
+    """连 Nacos 的账号口令写在引导配置里当缺省值、同名变量可覆盖；缺省账号是缺省环境的应用账号，不能是管理员 nacos。"""
 
     PASSWORD = "probe-Password_0123456789"
 
@@ -472,39 +642,32 @@ class NacosCredentialTests(unittest.TestCase):
                                                       "password": "${custom.nacos-password}"}
                                                for kind in ("config", "discovery")}}}}
 
-    def test_each_profile_defaults_to_its_own_application_account(self):
-        for profile, account in (("dev", "github-dev-app"), ("test", "github-test-app"), ("prod", "github-prod-app")):
-            with self.subTest(profile=profile):
-                self.assertEqual(configuration.check_nacos_credentials(
-                    self.profile("${GITHUB_NACOS_USERNAME:" + account + "}", "${GITHUB_NACOS_PASSWORD:" + self.PASSWORD + "}"),
-                    profile, f"svc/application-{profile}.yml"), (account, self.PASSWORD))
+    def test_the_default_is_the_application_account(self):
+        self.assertEqual(configuration.check_nacos_credentials(
+            self.profile("${GITHUB_NACOS_USERNAME:github-dev-app}", "${GITHUB_NACOS_PASSWORD:" + self.PASSWORD + "}"),
+            "svc/application-prod.yml"), ("github-dev-app", self.PASSWORD))
 
     def test_the_administrator_or_another_environments_account_is_rejected(self):
         for username in ("${GITHUB_NACOS_USERNAME:nacos}", "${GITHUB_NACOS_USERNAME:github-test-app}",
                          "${GITHUB_NACOS_USERNAME}", "github-dev-app"):
             with self.subTest(username=username), self.assertRaisesRegex(AssertionError, r"custom\.nacos-username"):
                 configuration.check_nacos_credentials(
-                    self.profile(username, "${GITHUB_NACOS_PASSWORD:" + self.PASSWORD + "}"), "dev", "svc/application-dev.yml")
+                    self.profile(username, "${GITHUB_NACOS_PASSWORD:" + self.PASSWORD + "}"), "svc/application-prod.yml")
 
     def test_a_missing_default_or_weak_password_is_rejected_without_printing_it(self):
         for password in ("${GITHUB_NACOS_PASSWORD}", "${GITHUB_NACOS_PASSWORD:}", "${GITHUB_NACOS_PASSWORD:nacos}",
                          "${GITHUB_NACOS_PASSWORD:short-Secret1}", self.PASSWORD):
             with self.subTest(password=password), self.assertRaisesRegex(AssertionError, r"custom\.nacos-password") as raised:
                 configuration.check_nacos_credentials(
-                    self.profile("${GITHUB_NACOS_USERNAME:github-dev-app}", password), "dev", "svc/application-dev.yml")
+                    self.profile("${GITHUB_NACOS_USERNAME:github-dev-app}", password), "svc/application-prod.yml")
             self.assertNotIn("short-Secret1", str(raised.exception))
             self.assertNotIn(self.PASSWORD, str(raised.exception))
-
-    def test_an_environment_that_is_not_built_yet_may_leave_the_password_to_the_deployment(self):
-        self.assertEqual(configuration.check_nacos_credentials(
-            self.profile("${GITHUB_NACOS_USERNAME:github-prod-app}", "${GITHUB_NACOS_PASSWORD}"),
-            "prod", "svc/application-prod.yml"), ("github-prod-app", None))
 
     def test_connection_blocks_must_reuse_the_profile_credentials(self):
         value = self.profile("${GITHUB_NACOS_USERNAME:github-dev-app}", "${GITHUB_NACOS_PASSWORD:" + self.PASSWORD + "}")
         value["spring"]["cloud"]["nacos"]["discovery"]["password"] = "${GITHUB_NACOS_PASSWORD}"
         with self.assertRaisesRegex(AssertionError, r"spring\.cloud\.nacos\.discovery\.password"):
-            configuration.check_nacos_credentials(value, "dev", "svc/application-dev.yml")
+            configuration.check_nacos_credentials(value, "svc/application-prod.yml")
 
 
 class NacosAddressTests(unittest.TestCase):
@@ -518,59 +681,56 @@ class NacosAddressTests(unittest.TestCase):
         for address in ("nacos.invalid:8848", "192.0.2.10:8848", "nacos:8848"):
             with self.subTest(address=address):
                 self.assertEqual(configuration.check_nacos_address(
-                    self.profile("${GITHUB_NACOS_SERVER_ADDR:" + address + "}"), "svc/application-dev.yml"), address)
+                    self.profile("${GITHUB_NACOS_SERVER_ADDR:" + address + "}"), "svc/application-prod.yml"), address)
 
     def test_an_address_without_a_default_or_without_an_override_is_rejected(self):
         for value in ("${GITHUB_NACOS_SERVER_ADDR}", "${GITHUB_NACOS_SERVER_ADDR:}", "nacos.invalid:8848",
                       "${GITHUB_NACOS_SERVER_ADDR:nacos.invalid}", "${GITHUB_NACOS_SERVER_ADDR:http://nacos.invalid:8848}"):
-            with self.subTest(value=value), self.assertRaisesRegex(AssertionError, r"svc/application-dev\.yml：custom\.nacos-ip"):
-                configuration.check_nacos_address(self.profile(value), "svc/application-dev.yml")
+            with self.subTest(value=value), self.assertRaisesRegex(AssertionError, r"svc/application-prod\.yml：custom\.nacos-ip"):
+                configuration.check_nacos_address(self.profile(value), "svc/application-prod.yml")
 
     def test_the_old_development_only_variable_is_rejected(self):
         with self.assertRaisesRegex(AssertionError, r"custom\.nacos-ip"):
             configuration.check_nacos_address(
-                self.profile("${GITHUB_NACOS_DEV_SERVER_ADDR:${GITHUB_NACOS_SERVER_ADDR}}"), "svc/application-dev.yml")
+                self.profile("${GITHUB_NACOS_DEV_SERVER_ADDR:${GITHUB_NACOS_SERVER_ADDR}}"), "svc/application-prod.yml")
 
 
 class NacosNamespaceTests(unittest.TestCase):
-    """命名空间就是环境名：每个 profile 缺省连自己的环境（dev 连 github-dev，test 连 github-test，prod 连 github-prod），变量可覆盖。"""
+    """命名空间就是环境名：引导配置缺省连 github-dev 这一个环境，变量可覆盖；文件里不出现别的环境名。"""
 
     @staticmethod
     def profile(namespace):
         return {"custom": {"namespace": namespace}}
 
-    def test_each_profile_defaults_to_its_own_environment(self):
-        for profile in ("dev", "test", "prod"):
-            with self.subTest(profile=profile):
-                line = "${GITHUB_NACOS_NAMESPACE:github-" + profile + "}"
-                configuration.check_nacos_namespace(self.profile(line), "namespace: " + line, profile,
-                                                    f"svc/application-{profile}.yml")
+    def test_the_default_is_the_only_environment(self):
+        line = "${GITHUB_NACOS_NAMESPACE:github-dev}"
+        configuration.check_nacos_namespace(self.profile(line), "namespace: " + line, "svc/application-prod.yml")
 
     def test_another_environment_or_a_fixed_namespace_is_rejected(self):
-        for value in ("${GITHUB_NACOS_NAMESPACE:github-dev}", "${GITHUB_NACOS_NAMESPACE}",
-                      "${GITHUB_NACOS_DEV_NAMESPACE:github-test}", "github-test"):
+        for value in ("${GITHUB_NACOS_NAMESPACE:github-prod}", "${GITHUB_NACOS_NAMESPACE}",
+                      "${GITHUB_NACOS_DEV_NAMESPACE:github-dev}", "github-dev"):
             with self.subTest(value=value), self.assertRaisesRegex(
-                    AssertionError, r"svc/application-test\.yml：custom\.namespace"):
-                configuration.check_nacos_namespace(self.profile(value), "", "test", "svc/application-test.yml")
+                    AssertionError, r"svc/application-prod\.yml：custom\.namespace"):
+                configuration.check_nacos_namespace(self.profile(value), "", "svc/application-prod.yml")
 
     def test_old_variables_and_other_environment_names_in_the_profile_text_are_rejected(self):
-        ok = self.profile("${GITHUB_NACOS_NAMESPACE:github-test}")
+        ok = self.profile("${GITHUB_NACOS_NAMESPACE:github-dev}")
         with self.assertRaisesRegex(AssertionError, "GITHUB_NACOS_DEV_"):
-            configuration.check_nacos_namespace(ok, "# 先读 GITHUB_NACOS_DEV_SERVER_ADDR", "test", "svc/application-test.yml")
-        with self.assertRaisesRegex(AssertionError, "只写本 profile 自己的环境名"):
-            configuration.check_nacos_namespace(ok, "# 仅在 github-dev 启动时读取", "test", "svc/application-test.yml")
-        configuration.check_nacos_namespace(ok, "# 测试环境的应用账号 github-test-app", "test", "svc/application-test.yml")
+            configuration.check_nacos_namespace(ok, "# 先读 GITHUB_NACOS_DEV_SERVER_ADDR", "svc/application-prod.yml")
+        with self.assertRaisesRegex(AssertionError, "github-test"):
+            configuration.check_nacos_namespace(ok, "# 仅在 github-test 启动时读取", "svc/application-prod.yml")
+        configuration.check_nacos_namespace(ok, "# 应用账号 github-dev-app", "svc/application-prod.yml")
 
 
 class BootstrapDefaultConsistencyTests(unittest.TestCase):
-    """同一个 profile 的各服务连同一个 Nacos、同一个账号：缺省值逐项相同，换地址或口令时漏改的服务会被点名。"""
+    """各服务连同一个 Nacos、同一个账号：缺省值逐项相同，换地址或口令时漏改的服务会被点名。"""
 
     @staticmethod
     def defaults(**overrides):
         values = {service: ("nacos.invalid:8848", "github-dev-app", "probe-Password_0123456789")
                   for service in ("gateway", "user", "message")}
         values.update(overrides)
-        return {"dev": values}
+        return values
 
     def test_identical_defaults_pass(self):
         configuration.check_bootstrap_defaults_consistent(self.defaults())
@@ -580,7 +740,7 @@ class BootstrapDefaultConsistencyTests(unittest.TestCase):
                  "口令": ("nacos.invalid:8848", "github-dev-app", "probe-Password_previous_01")}
         for name, stale in cases.items():
             with self.subTest(name=name), self.assertRaisesRegex(
-                    AssertionError, rf"application-dev\.yml：{name}的缺省值不一致.*user") as raised:
+                    AssertionError, rf"application-prod\.yml：{name}的缺省值不一致.*user") as raised:
                 configuration.check_bootstrap_defaults_consistent(self.defaults(user=stale))
             self.assertNotIn("probe-Password", str(raised.exception))
             self.assertNotIn("nacos-old.invalid", str(raised.exception))

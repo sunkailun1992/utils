@@ -9,8 +9,9 @@ import com.kellen.security.oauth2.SecurityContextResult;
 import com.kellen.security.rpc.RpcAccessPolicy;
 import com.kellen.security.rpc.RpcSecurityMode;
 import com.kellen.security.rpc.RpcSecurityProperties;
+import com.kellen.traffic.CanaryAutoConfiguration;
 import com.kellen.traffic.CanaryContext;
-import com.kellen.traffic.CanaryGrant;
+import com.kellen.traffic.CanaryTestPolicies;
 import com.kellen.utils.json.JsonUtil;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Metrics;
@@ -36,11 +37,8 @@ import tools.jackson.databind.JsonNode;
 import java.net.InetAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
-import java.security.SecureRandom;
 import java.time.Duration;
-import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -57,8 +55,6 @@ import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
  * 结果按 {@code fleet.txn.token.acquisitions{result}} 计数。用 SimpleDiscoveryClient 登记稳定与灰度两个 user（HTTP 模式 off，明文）。
  */
 class HttpTxnTokenServiceClientTest {
-
-    private static final String CANARY_KEY = randomKey();
 
     private final List<MockWebServer> servers = new ArrayList<>();
 
@@ -261,23 +257,22 @@ class HttpTxnTokenServiceClientTest {
         });
     }
 
-    /** Review Focus 2：按原请求的灰度选 user；那个灰度没有实例时失败，不回落稳定实例。 */
+    /** Review Focus 2：按原请求的灰度选 user；灰度 user 没起来时失败，不回落正常实例。 */
     @Test
     void acquisitionFollowsTheRequestCanaryWithoutFallback() {
         canary.enqueue(issued("canary-txn-token"));
+        TxnTokenRequest marked = new TxnTokenRequest("subject-access-token", "t1", null, "https", CanaryTestPolicies.MARKED);
 
         runner().run(context -> {
-            TxnTokenServiceClient client = client(context.getBean(FleetInternalHttp.class), "ai");
-
-            assertThat(client.request(new TxnTokenRequest("subject-access-token", "t1", null, "https",
-                    canary("kellen-local")))).isEqualTo("canary-txn-token");
-            assertThatThrownBy(() -> client.request(new TxnTokenRequest("subject-access-token", "t1", null, "https",
-                    canary("absent")))).isInstanceOf(TxnTokenUnavailableException.class);
-
-            assertThat(canary.getRequestCount()).isEqualTo(1);
-            assertThat(stable.getRequestCount()).as("不回落稳定实例").isZero();
-            assertThat(CanaryContext.get()).as("不改动调用方线程上的灰度授权").isNull();
+            assertThat(client(context.getBean(FleetInternalHttp.class), "ai").request(marked)).isEqualTo("canary-txn-token");
+            assertThat(CanaryContext.get()).as("不改动调用方线程上的灰度标记").isNull();
         });
+        runner().withPropertyValues("traffic.governance.canary.tag=missing").run(context ->
+                assertThatThrownBy(() -> client(context.getBean(FleetInternalHttp.class), "ai").request(marked))
+                        .isInstanceOf(TxnTokenUnavailableException.class));
+
+        assertThat(canary.getRequestCount()).isEqualTo(1);
+        assertThat(stable.getRequestCount()).as("不回落正常实例").isZero();
     }
 
     @Test
@@ -321,11 +316,14 @@ class HttpTxnTokenServiceClientTest {
                         org.springframework.cloud.client.loadbalancer.LoadBalancerAutoConfiguration.class,
                         org.springframework.cloud.loadbalancer.config.LoadBalancerAutoConfiguration.class,
                         BlockingLoadBalancerClientAutoConfiguration.class, ReactorLoadBalancerClientAutoConfiguration.class,
-                        FleetHttpSecurityAutoConfiguration.class, FleetInternalHttpAutoConfiguration.class))
+                        FleetHttpSecurityAutoConfiguration.class, CanaryAutoConfiguration.class,
+                        FleetInternalHttpAutoConfiguration.class))
                 .withPropertyValues("spring.application.name=ai", "fleet.security.trust-domain=github-dev",
-                        "traffic.governance.canary.signing-key=" + CANARY_KEY, "spring.cloud.loadbalancer.cache.enabled=false",
+                        "traffic.governance.canary.enabled=true", "traffic.governance.canary.tag=" + CanaryTestPolicies.TAG,
+                        "traffic.governance.canary.signing-key=" + CanaryTestPolicies.KEY,
+                        "traffic.governance.canary.services=user", "spring.cloud.loadbalancer.cache.enabled=false",
                         "spring.cloud.discovery.client.simple.instances.user[0].uri=http://localhost:" + stable.getPort(),
-                        "spring.cloud.discovery.client.simple.instances.user-canary-kellen-local[0].uri=http://localhost:"
+                        "spring.cloud.discovery.client.simple.instances.user-canary-gray[0].uri=http://localhost:"
                                 + canary.getPort());
     }
 
@@ -406,19 +404,8 @@ class HttpTxnTokenServiceClientTest {
         return values;
     }
 
-    private static CanaryContext.Snapshot canary(String tag) {
-        String token = CanaryGrant.issue("ai", tag, Instant.now().plusSeconds(30), CANARY_KEY);
-        return new CanaryContext.Snapshot(CanaryGrant.verify(token, CANARY_KEY, Instant.now()), token);
-    }
-
     private double acquisitions(String result) {
         Counter counter = registry.find("fleet.txn.token.acquisitions").tag("result", result).counter();
         return counter == null ? 0 : counter.count();
-    }
-
-    private static String randomKey() {
-        byte[] bytes = new byte[32];
-        new SecureRandom().nextBytes(bytes);
-        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
     }
 }

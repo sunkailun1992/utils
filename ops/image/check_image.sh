@@ -51,9 +51,9 @@ docker run --rm "${limits[@]}" --env USE_SYSTEM_CA_CERTS=1 \
   ' || fail "非 root 加只读根文件系统下，入口脚本没有把额外的 CA 并入 JVM 信任库，或者镜像里没有 curl"
 
 # 服务的引导配置里带着 Nacos 的缺省地址，这里换成容器里没有程序在听的端口：不换的话，在连得到那台 Nacos 的机器上核对，
-# 会真的往测试环境起一个实例。
+# 会真的往那个环境里起一个实例。不给 APP_ENV，就是正常实例。
 docker run --detach --name "${container}" "${limits[@]}" --memory 768m \
-  --env APP_ENV=test --env GITHUB_NACOS_SERVER_ADDR=127.0.0.1:1 --env JAVA_TOOL_OPTIONS=-Duser.home=/tmp \
+  --env GITHUB_NACOS_SERVER_ADDR=127.0.0.1:1 --env JAVA_TOOL_OPTIONS=-Duser.home=/tmp \
   "${image}" >/dev/null
 for _ in $(seq 180); do
   [[ "$(docker inspect --format '{{.State.Running}}' "${container}")" == "true" ]] || break

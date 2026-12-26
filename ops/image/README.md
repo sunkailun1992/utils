@@ -41,9 +41,9 @@ bash ops/image/check_image.sh "<仓库前缀>/<服务>:<标签>"
 | `/opt/otel/opentelemetry-javaagent.jar`、`/opt/otel/fleet-privacy-extension.jar` | 官方 agent 与隐私扩展，构建时核对过 SHA-256，缺省不启用 |
 | `/__cacert_entrypoint.sh` | 基础镜像自带的入口脚本，见下文 |
 
-运行用户是 `10001:10001`。镜像定义不设环境变量，没有环境名、地址、口令、证书、JVM 参数与时区，`APP_ENV` 也没有设：漏给时应用会落到 `dev`（开发机形态），所以两种部署清单都要拒绝空值与 `dev`。
+运行用户是 `10001:10001`。镜像定义不设环境变量，没有环境名、地址、口令、证书、JVM 参数与时区，`APP_ENV` 也没有设：不给就是正常实例，同一个镜像给 `prod,canary` 就是灰度实例（见 [灰度规范](../../docs/ai-coding/CANARY_SPEC.md)）。
 
-`application.jar` 里有服务自己的引导配置 `application-{dev,test,prod}.yml`，它带着 Nacos 的缺省地址、环境名、应用账号，以及开发、测试环境的账号口令（与公开的服务仓库里写的相同，见 [环境配置入口规范](../../docs/ai-coding/ENVIRONMENT_CONFIG_SPEC.md)）。没给 `GITHUB_NACOS_*` 时应用按这些缺省值去连，不会因为缺变量而停下，部署清单因此一律显式给。
+`application.jar` 里有服务自己的引导配置 `application-prod.yml`，它带着 Nacos 的缺省地址、环境名、应用账号与口令（与公开的服务仓库里写的相同，见 [环境配置入口规范](../../docs/ai-coding/ENVIRONMENT_CONFIG_SPEC.md)）。没给 `GITHUB_NACOS_*` 时应用按这些缺省值去连，不会因为缺变量而停下，部署清单因此一律显式给。
 
 ## 运行时要给什么
 
@@ -51,7 +51,7 @@ bash ops/image/check_image.sh "<仓库前缀>/<服务>:<标签>"
 
 | 要给的 | 说明 |
 |---|---|
-| 环境变量 | `APP_ENV`（只能是 `test` 或 `prod`）、四个 `GITHUB_NACOS_*` 引导变量（不给就用上面说的缺省值；`prod` 的口令没有缺省值）、服务身份的信任根、各服务自己的私有值，见 [环境配置入口规范](../../docs/ai-coding/ENVIRONMENT_CONFIG_SPEC.md) |
+| 环境变量 | 四个 `GITHUB_NACOS_*` 引导变量（不给就用上面说的缺省值）、服务身份的信任根、各服务自己的私有值，灰度实例另给 `APP_ENV=prod,canary`，见 [环境配置入口规范](../../docs/ai-coding/ENVIRONMENT_CONFIG_SPEC.md) |
 | 可写的 `/tmp` | 根文件系统可以只读，但 `/tmp` 要可写，而且不能带 `noexec`：Netty 一类的本地库要解到这里再加载。Docker 的 `--tmpfs` 缺省带 `noexec`，要写明 `exec` |
 | 可写的 `/identity` | 服务身份的私有目录，属主是 10001，目录 0700 |
 | `JAVA_TOOL_OPTIONS` | 堆大小、`-Duser.home=/tmp`（没有家目录，Nacos、Dubbo、RocketMQ 客户端的缓存与日志落在这里）等 JVM 参数 |

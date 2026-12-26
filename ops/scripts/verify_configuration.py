@@ -16,18 +16,20 @@ ROOT = Path(__file__).resolve().parents[3]
 SERVICES = ("gateway", "user", "message", "report", "ai", "ai-agent", "ai-memory", "rag", "mcp")
 NACOS = Path(__file__).resolve().parents[1] / "nacos"
 CONFIG = NACOS / DEFAULT_GROUP
-LOCAL_CANARY_DATA_ID = "local-canary.yaml"
-LOCAL_CANARY_IMPORT = f"nacos:{LOCAL_CANARY_DATA_ID}?refreshEnabled=false"
-LOCAL_CANARY_RPC_SOURCES = {
-    "ai-memory": {"[com.kellen.rpc.memory.MemoryRetrievalRpcService]": ["ai-agent"]},
-    "rag": {"[com.kellen.rpc.rag.RagRetrievalRpcService]": ["ai"]},
-    "user": {
-        "[com.kellen.rpc.user.UserRpcService]": ["message"],
-        # 各服务的资源服务器向 user 取业务上下文（第5阶段起替代旧的令牌校验 RPC）。
-        "[com.kellen.security.oauth2.SecurityContextRpcService]": ["ai", "ai-agent", "ai-memory", "mcp", "message", "rag", "report"],
-        # 凭事务令牌取签名的业务上下文（第三期），调用方同上。
-        "[com.kellen.security.oauth2.UserContextRpcService]": ["ai", "ai-agent", "ai-memory", "mcp", "message", "rag", "report"],
-    },
+
+# 每个服务只有这一份 profile 文件，也是缺省 profile（维护者 2026-12-26 定）。公共段给正常实例；canary 段在 APP_ENV=prod,canary 时
+# 叠上去，只写灰度实例与正常实例的差别。网关按规则选路，自己没有灰度实例。
+PROFILE_FILE = "application-prod.yml"
+DEFAULT_PROFILE = "${APP_ENV:prod}"
+CANARY_DATA_ID = "canary.yaml"
+# 不带 optional：缺了这一份就起不来，免得名单不生效却没人知道。
+CANARY_IMPORT = f"nacos:{CANARY_DATA_ID}?refreshEnabled=true"
+CANARY_TAG = "${traffic.governance.canary.tag}"
+# 往共享的地方登记或写数据的开关：正常实例已经在做，灰度实例一律关掉。
+CANARY_SWITCHED_OFF = {
+    "ai": {"ai": {"bootstrap": {"seed-demo-content": False}}},
+    "ai-agent": {"ai": {"agent": {"registry": {"enabled": False}}, "prompts": {"sync": {"enabled": False}}}},
+    "mcp": {"mcp": {"server": {"registry": {"enabled": False}}, "agent": {"registry": {"enabled": False}}}},
 }
 
 # 与受审计的两级Collector使用同一字段合同，仍对完整树/类型作精确匹配。
@@ -51,65 +53,52 @@ def import_dataid(item):
     return import_target(item)[1]
 
 
-def check_local_canary_profile(service, environment, documents):
-    bootstrap = documents[0]
-    imports = bootstrap["spring"]["config"]["import"]
-    if environment != "dev":
-        assert len(documents) == 1 and LOCAL_CANARY_DATA_ID not in map(import_dataid, imports), service
-        return
-    assert len(documents) == 2 and imports[-1] == LOCAL_CANARY_IMPORT, service
-    override = documents[1]
-    assert "config" not in override["spring"], service
-    discovery = override["spring"]["cloud"]["nacos"]["discovery"]
-    canary = override["traffic"]["governance"]["canary"]
+def same(value, expected):
+    """逐键、逐值、逐类型相同。Python 直接比较会把 1 当作 True，所以比 JSON 文本。"""
+    return json.dumps(value, sort_keys=True) == json.dumps(expected, sort_keys=True)
+
+
+def check_profile_files(resources):
+    """只许有 application.yml 与 application-prod.yml：多出一份 profile，就又有一套要单独维护的配置。"""
+    extra = sorted(file.name for file in Path(resources).iterdir()
+                   if re.fullmatch(r"application(?:-.+)?\.(?:ya?ml|properties)", file.name)
+                   and file.name not in ("application.yml", PROFILE_FILE))
+    assert not extra, f"{resources} 里多了配置文件：{'、'.join(extra)}；灰度实例的差别写在 {PROFILE_FILE} 的 canary 段"
+
+
+def check_default_profile(value, file):
+    assert dig(value, "spring", "profiles", "active") == DEFAULT_PROFILE, f"{file}：spring.profiles.active 要写成 {DEFAULT_PROFILE}"
+
+
+def canary_section(service, providers):
+    """灰度实例与正常实例的全部差别：换注册名与泳道，提供 Dubbo 接口的带标签，共享登记与种子数据不做。"""
+    section = {"spring": {"config": {"activate": {"on-profile": "canary"}},
+                          "cloud": {"nacos": {"discovery": {
+                              "service": "${spring.application.name}-canary-" + CANARY_TAG,
+                              "metadata": {"[traffic.lane]": "canary", "[canary.tag]": CANARY_TAG}}}}}}
+    if service in providers:
+        section["dubbo"] = {"provider": {"tag": CANARY_TAG}}
+    return {**section, **CANARY_SWITCHED_OFF.get(service, {})}
+
+
+def check_canary_profile(service, documents, providers):
+    """providers 是策略表里登记为 Dubbo 提供方的服务：它们的灰度实例必须带标签，否则普通请求也会选中。"""
+    imports = documents[0]["spring"]["config"]["import"]
+    assert [item for item in imports if import_dataid(item) == CANARY_DATA_ID] == [CANARY_IMPORT], \
+        f"{service}：要导入 {CANARY_IMPORT}"
     if service == "gateway":
-        assert discovery == {"register-enabled": False}, service
-        assert canary == {
-            "enabled": "${local-canary.ready:false}",
-            "routes": {backend: {"kellen-local": backend + "-canary-kellen-local"}
-                       for backend in SERVICES if backend != "gateway"},
-        }, service
+        assert len(documents) == 1, "gateway 没有灰度实例，不该有 canary 段"
         return
-    assert discovery["service"] == "${spring.application.name}-canary-${local-canary.tag:kellen-local}", service
-    assert discovery["register-enabled"] == "${local-canary.ready:false}", service
-    assert discovery["metadata"] == {
-        "[traffic.lane]": "${traffic.governance.instance.lane:canary}",
-        "[canary.tag]": "${local-canary.tag:kellen-local}",
-    }, service
-    assert canary["require-grant"] is True, service
-    assert canary.get("rpc-sources", {}) == LOCAL_CANARY_RPC_SOURCES.get(service, {}), service
-    if service in LOCAL_CANARY_RPC_SOURCES:
-        assert override["dubbo"]["provider"] == {
-            "tag": "${local-canary.tag:kellen-local}", "export": "${local-canary.ready:false}",
-        }, service
-    else:
-        assert "dubbo" not in override, service
-    if service == "ai":
-        assert override["ai"]["bootstrap"]["seed-demo-content"] is False, service
-        # 服务身份第二期起 ai 经内部 HTTP 客户端直连 ai-agent（灰度不回落），不再经本机网关转交，也就没有灰度网关地址。
-        assert "agent-client" not in override["ai"], service
-    if service == "ai-agent":
-        assert override["ai"]["agent"]["registry"]["enabled"] is False, service
-        assert override["ai"]["prompts"]["sync"]["enabled"] is False, service
-    if service == "mcp":
-        assert override["mcp"]["server"]["registry"]["enabled"] is False, service
-        assert override["mcp"]["agent"]["registry"]["enabled"] is False, service
+    assert len(documents) == 2, f"{service}：{PROFILE_FILE} 要有公共段和 canary 段两段"
+    assert same(documents[1], canary_section(service, providers)), f"{service}：canary 段与约定不一致，约定见 canary_section"
 
 
-def check_local_canary_template(source):
-    value = yaml_json(source)
-    assert value == {
-        "local-canary": {"tag": "${APP_CANARY_TAG:kellen-local}", "ready": True},
-        "traffic": {"governance": {
-            "instance": {"lane": "canary"},
-            "canary": {"enabled": True, "service": "${spring.application.name}",
-                       "http-tag": "${local-canary.tag}",
-                       "signing-key": "${GITHUB_PERSONAL_CANARY_SIGNING_KEY}"},
-        }},
-    }, "个人灰度模板含未核准的共享注册、鉴权或签名设置"
-    # Python 比较会把数字 1 当作 True，另外检查布尔类型。
-    assert value["local-canary"]["ready"] is True
-    assert value["traffic"]["governance"]["canary"]["enabled"] is True
+def check_canary_template(source):
+    """模板缺省没有灰度；名单里有登录名，只能从私有输入文件来，不写进公开仓库。"""
+    assert same(yaml_json(source), {"traffic": {"governance": {"canary": {
+        "enabled": True, "tag": "gray", "signing-key": "${GITHUB_PERSONAL_CANARY_SIGNING_KEY}",
+        "services": "${GITHUB_CANARY_SERVICES:}", "users": "${GITHUB_CANARY_USERS:}", "percent": "${GITHUB_CANARY_PERCENT:0}",
+    }}}}), f"{CANARY_DATA_ID} 的模板与约定不一致：名单和比例取私有输入文件，签名密钥不带缺省值"
 
 
 # 第5阶段退役的键：认证改由 Keycloak 资源服务器、客户端凭证与令牌交换负责后，下列键（含其下级键）已无读取方，模板不得再出现。
@@ -125,16 +114,12 @@ RETIRED_KEYS = {
 }
 
 
-# 连 Nacos 的地址、命名空间、账号、口令写在三个 profile 的引导配置里当缺省值（维护者 2026-12-25 定）：拉下代码就能启动，
-# 不靠开发机上的私有文件。四项都写成 ${变量:缺省值}，同名变量可以覆盖——服务器、容器与 Kubernetes 用进程环境变量，
-# 开发机也可以用私有引导文件。每个 profile 只连自己的环境；账号是这个环境的应用账号 <环境名>-app，
-# Nacos 管理员账号 nacos 不许当缺省值（CWE-1392）。
-PROFILE_ENVIRONMENTS = {"dev": "github-dev", "test": "github-test", "prod": "github-prod"}
-PROFILE_ENVIRONMENT_LITERAL = re.compile(r"(?<![a-z0-9])github[-_](?:dev|test|prod)(?![a-z0-9])", re.I)
+# 连 Nacos 的地址、命名空间、账号、口令写在引导配置里当缺省值（维护者 2026-12-25 定）：拉下代码就能启动，不靠开发机上的私有文件。
+# 四项都写成 ${变量:缺省值}，同名变量可以覆盖，服务器、容器与 Kubernetes 用进程环境变量。缺省连 github-dev：只有这一个环境，
+# 名字沿用（库、Keycloak 域、信任域都绑着它）。账号是应用账号 <环境名>-app，Nacos 管理员账号 nacos 不许当缺省值（CWE-1392）。
+ENVIRONMENT_NAME_LITERAL = re.compile(r"(?<![a-z0-9])github[-_](?:dev|test|prod)(?![a-z0-9])", re.I)
 BOOTSTRAP_PLACEHOLDER = re.compile(r"\$\{([A-Z][A-Z0-9_]*)(?::([^${}\s]*))?\}")
 BOOTSTRAP_ADDRESS = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?:\d{1,5}")
-# 环境还没建、没有口令可写的 profile：口令可以不带缺省值，由部署给，缺了启动失败。
-PASSWORD_DEFAULT_OPTIONAL = frozenset({"prod"})
 PASSWORD_DEFAULT_MIN_LENGTH = 16
 
 
@@ -146,18 +131,15 @@ def bootstrap_default(custom, key, variable, file):
     return match.group(2)
 
 
-def check_nacos_credentials(value, profile, file):
+def check_nacos_credentials(value, file):
     """返回 (账号缺省值, 口令缺省值)。报错只点名文件与键，不带出口令。"""
     custom = value["custom"]
-    account = PROFILE_ENVIRONMENTS[profile] + "-app"
+    account = DEFAULT_ENVIRONMENT + "-app"
     username = bootstrap_default(custom, "nacos-username", "GITHUB_NACOS_USERNAME", file)
-    assert username == account, f"{file}：custom.nacos-username 的缺省值必须是 {account}（本环境的应用账号，不是管理员）"
+    assert username == account, f"{file}：custom.nacos-username 的缺省值必须是 {account}（应用账号，不是管理员）"
     password = bootstrap_default(custom, "nacos-password", "GITHUB_NACOS_PASSWORD", file)
-    if password is None:
-        assert profile in PASSWORD_DEFAULT_OPTIONAL, f"{file}：custom.nacos-password 要带本环境应用账号的口令当缺省值"
-    else:
-        assert len(password) >= PASSWORD_DEFAULT_MIN_LENGTH and password.lower() != "nacos", \
-            f"{file}：custom.nacos-password 的缺省值是空的、太短或是默认口令"
+    assert password and len(password) >= PASSWORD_DEFAULT_MIN_LENGTH, \
+        f"{file}：custom.nacos-password 要带应用账号的口令当缺省值，不能是空的、太短或默认口令"
     nacos = value["spring"]["cloud"]["nacos"]
     for kind in ("config", "discovery"):
         assert nacos[kind].get("username") == "${custom.nacos-username}", f"{file}：spring.cloud.nacos.{kind}.username"
@@ -172,26 +154,24 @@ def check_nacos_address(value, file):
     return address
 
 
-def check_nacos_namespace(value, text, profile, file):
-    environment = PROFILE_ENVIRONMENTS[profile]
+def check_nacos_namespace(value, text, file):
     namespace = bootstrap_default(value["custom"], "namespace", "GITHUB_NACOS_NAMESPACE", file)
-    assert namespace == environment, f"{file}：custom.namespace 的缺省值必须是 {environment}，{profile} profile 只连自己的环境"
+    assert namespace == DEFAULT_ENVIRONMENT, f"{file}：custom.namespace 的缺省值必须是 {DEFAULT_ENVIRONMENT}"
     assert "GITHUB_NACOS_DEV_" not in text, f"{file}：不再读 GITHUB_NACOS_DEV_* 旧变量"
-    named = {match.group(0).lower().replace("_", "-") for match in PROFILE_ENVIRONMENT_LITERAL.finditer(text)}
-    assert named <= {environment}, f"{file}：引导配置里只写本 profile 自己的环境名，出现了 {'、'.join(sorted(named - {environment}))}"
+    others = {match.group(0).lower().replace("_", "-") for match in ENVIRONMENT_NAME_LITERAL.finditer(text)} - {DEFAULT_ENVIRONMENT}
+    assert not others, f"{file}：引导配置里出现了别的环境名 {'、'.join(sorted(others))}"
 
 
 def check_bootstrap_defaults_consistent(defaults):
-    """defaults：profile → 服务 → (地址, 账号, 口令) 缺省值。同一个 profile 的各服务连同一个 Nacos、同一个账号，
-    缺省值必须逐项相同：换地址或口令时漏改的服务会被点名。报错不带出值。"""
-    for profile, services in sorted(defaults.items()):
-        for index, name in enumerate(("Nacos 地址", "账号", "口令")):
-            groups = {}
-            for service, values in sorted(services.items()):
-                groups.setdefault(values[index], []).append(service)
-            if len(groups) > 1:
-                minority = sorted(service for members in sorted(groups.values(), key=len)[:-1] for service in members)
-                raise AssertionError(f"application-{profile}.yml：{name}的缺省值不一致，与多数服务不同的是 {'、'.join(minority)}")
+    """defaults：服务 → (地址, 账号, 口令) 缺省值。各服务连同一个 Nacos、同一个账号，缺省值必须逐项相同：
+    换地址或口令时漏改的服务会被点名。报错不带出值。"""
+    for index, name in enumerate(("Nacos 地址", "账号", "口令")):
+        groups = {}
+        for service, values in sorted(defaults.items()):
+            groups.setdefault(values[index], []).append(service)
+        if len(groups) > 1:
+            minority = sorted(service for members in sorted(groups.values(), key=len)[:-1] for service in members)
+            raise AssertionError(f"{PROFILE_FILE}：{name}的缺省值不一致，与多数服务不同的是 {'、'.join(minority)}")
 
 
 def check_resource_server_audiences(config):
@@ -486,102 +466,24 @@ def check_parameter_comments(source):
         assert previous >= 0 and lines[previous].lstrip().startswith("#"), f"参数缺少说明，行 {line + 1}"
 
 
-def effective_configuration(imports, templates):
-    """合并映射并保留列表整体及标量类型，用于核对配置移动前后的有效值。"""
-    def merge(left, right):
-        if not isinstance(left, dict) or not isinstance(right, dict):
-            return right
-        combined = dict(left)
-        for key, value in right.items():
-            combined[key] = merge(combined[key], value) if key in combined else value
-        return combined
-    result = {}
-    for item in imports:
-        result = merge(result, yaml_json(templates[import_dataid(item)]))
-    return result
-
-
-def check_consolidation_baseline(baseline_file):
-    """核对 Git 外的整理前模板快照；不接触真实 Nacos 值，不连接服务。"""
-    before = json.loads(baseline_file.read_text())
-    after = {file.name: read_template(file) for file in CONFIG.iterdir()}
-    retired = json.loads(read_template(CONFIG.parent / "retired-dataids.json"))["retired"]
-    removed = {item["dataId"] for item in retired}
-    expected_profiles = {f"{service}/src/main/resources/application-{environment}.yml"
-                         for service in SERVICES for environment in ("dev", "test", "prod")}
-    assert set(before["profiles"]) == expected_profiles, "旧快照必须覆盖全部 27 个 profile"
-    assert set(after) - set(before["templates"]) <= {LOCAL_CANARY_DATA_ID}, "新增项超出个人灰度 dataId"
-    assert set(before["templates"]) - set(after) <= removed, "旧快照包含缺失或未经登记的 dataId"
-    for relative, original in before["profiles"].items():
-        old_documents = yaml_documents(original)
-        new_documents = yaml_documents((ROOT / relative).read_text())
-        old, new = old_documents[0], new_documents[0]
-        added_canary = LOCAL_CANARY_DATA_ID not in before["templates"] and (
-            new["spring"]["config"]["import"][-1:] == [LOCAL_CANARY_IMPORT])
-        if added_canary:
-            assert relative.endswith("application-dev.yml"), relative
-            check_local_canary_profile(relative.split("/", 1)[0], "dev", new_documents)
-        else:
-            assert old_documents[1:] == new_documents[1:], relative + " 附加引导文档发生变化"
-        old_imports = old["spring"]["config"].pop("import")
-        new_imports = new["spring"]["config"].pop("import")
-        if added_canary:
-            new_imports = new_imports[:-1]
-        assert json.dumps(old, sort_keys=True) == json.dumps(new, sort_keys=True), relative + " 引导键发生变化"
-        assert new_imports == [item for item in old_imports if import_dataid(item) not in removed], relative + " 导入次序或选项改变"
-        old_ids = [import_dataid(item) for item in old_imports]
-        for entry in retired:
-            if entry["dataId"] not in old_ids:
-                continue
-            if entry.get("kind") == "monitoring-retirement":
-                continue
-            if entry["replacement"] is None:
-                assert yaml_json(before["templates"][entry["dataId"]]) == {}, "移除项不是空映射"
-            else:
-                index = old_ids.index(entry["dataId"])
-                assert old_ids[index + 1] == entry["replacement"], "被合并项原先并不相邻"
-                assert old_imports[index].replace(entry["dataId"], entry["replacement"], 1) == old_imports[index + 1], "导入刷新或必需性不同"
-        old_effective = effective_configuration(old_imports, before["templates"])
-        new_effective = effective_configuration(new_imports, after)
-        if "rag-spring.yaml" in [import_dataid(item) for item in new_imports]:
-            hybrid = new_effective["rag"]["vector"].get("hybrid-write-enabled")
-            if "hybrid-write-enabled" not in old_effective.get("rag", {}).get("vector", {}):
-                new_effective["rag"]["vector"].pop("hybrid-write-enabled")
-            assert hybrid == "${GITHUB_RAG_HYBRID_WRITE_ENABLED:false}", "新增混合写入开关必须默认关闭"
-        # 本批明确退役的配置可变化；其余仍按逐键/类型/列表顺序比较。
-        old_management = old_effective.get("management", {})
-        if "tracing" in old_management:
-            assert old_management.pop("tracing") == {"enabled": False}, "旧 tracing 配置不是已知关闭值"
-        old_spring = old_effective.get("spring", {})
-        if "boot" in old_spring:
-            assert old_spring.pop("boot") == {"admin": {"client": {"enabled": False}}}, "旧 Admin 配置不是已知关闭值"
-        new_management = new_effective.get("management", {})
-        assert new_management["endpoints"]["web"]["exposure"]["include"] == "health,info,prometheus"
-        new_management["endpoints"]["web"]["exposure"]["include"] = "health,info"
-        approved_metrics = {
-            "tags": {"application": "${spring.application.name}", "environment": DEFAULT_ENVIRONMENT},
-            "distribution": {"percentiles-histogram": {"http.server.requests": True}},
-        }
-        # 精确叶子与 JSON 类型匹配：拒绝全局 histogram、其它 meter 和 1/字符串冒充布尔值。
-        assert json.dumps(new_management.pop("metrics"), sort_keys=True) == json.dumps(approved_metrics, sort_keys=True), "metrics 存在未经核准的键、类型或值"
-        for logger in ("org.springframework.ai.chat.model.MessageAggregator",
-                       "org.springframework.ai.model.observation.ErrorLoggingObservationHandler"):
-            assert new_effective["logging"]["level"].pop(logger) == "OFF", "Spring AI敏感异常日志必须关闭"
-        logging = new_effective["logging"].pop("structured")
-        approved_logging = {
-            "ecs": {"service": {"name": "${spring.application.name:unknown}",
-                                  "version": "${spring.application.version:unknown}",
-                                  "environment": DEFAULT_ENVIRONMENT}},
-            "json": {"include": APPROVED_STRUCTURED_INCLUDE,
-                     "context": {"include": False}},
-        }
-        # 只豁免完整匹配的新增树；额外输出、JSON规则、键和类型变化都必须失败。
-        assert json.dumps(logging, sort_keys=True) == json.dumps(approved_logging, sort_keys=True), "structured logging 存在未经核准的键、类型或值"
-        if "rag" in old_effective:
-            for key in ("retrieval-enabled", "graph-enabled"):
-                assert old_effective["rag"]["engine"].pop(key, False) is False, "旧 Engine 开关不是已知关闭值"
-        assert json.dumps(old_effective, sort_keys=True) == json.dumps(new_effective, sort_keys=True), relative + " 未授权有效配置变化"
-    print(f"PASS: {len(before['profiles'])} profile 的参数类型、值、列表及保留导入次序等价；仅允许已核混合写入与观测/旧RAG退役差异")
+def check_observability_templates(templates):
+    """管理端点、指标与结构化日志只许出现已核准的键、类型和值：多一个输出字段就可能把正文写进日志。"""
+    management = yaml_json(templates["actuator.yaml"])["management"]
+    assert management["endpoints"]["web"]["exposure"]["include"] == "health,info,prometheus", "管理端点只暴露 health、info、prometheus"
+    # 精确叶子与类型匹配：拒绝全局 histogram、其它 meter 和用 1、字符串冒充的布尔值。
+    assert same(management["metrics"], {
+        "tags": {"application": "${spring.application.name}", "environment": DEFAULT_ENVIRONMENT},
+        "distribution": {"percentiles-histogram": {"http.server.requests": True}},
+    }), "metrics 存在未经核准的键、类型或值"
+    logging = yaml_json(templates["logging.yml"])["logging"]
+    for logger in ("org.springframework.ai.chat.model.MessageAggregator",
+                   "org.springframework.ai.model.observation.ErrorLoggingObservationHandler"):
+        assert logging["level"].get(logger) == "OFF", "Spring AI 会把模型内容写进异常日志的日志器必须关闭：" + logger
+    assert same(logging["structured"], {
+        "ecs": {"service": {"name": "${spring.application.name:unknown}", "version": "${spring.application.version:unknown}",
+                            "environment": DEFAULT_ENVIRONMENT}},
+        "json": {"include": APPROVED_STRUCTURED_INCLUDE, "context": {"include": False}},
+    }), "structured logging 存在未经核准的键、类型或值"
 
 
 def route_predicates(route):
@@ -1019,34 +921,33 @@ def check():
     bootstrap_defaults = {}
     templates, template_groups = load_templates()
     check_environment_tokens(file for file in sorted(NACOS.rglob("*")) if file.suffix in (".yaml", ".yml", ".json"))
+    policy = yaml_json(templates["fleet-security-policy.yaml"])
+    providers = {rule["provider"] for rule in policy["fleet"]["security"]["rpc"]["services"].values()}
     for service in SERVICES:
         resources = ROOT / service / "src/main/resources"
-        main = yaml_json((resources / "application.yml").read_text())
-        assert main["spring"]["profiles"]["active"] == "${APP_ENV:dev}", service
-        for environment in ("dev", "test", "prod"):
-            file = resources / f"application-{environment}.yml"
-            text = file.read_text()
-            documents = yaml_documents(text)
-            check_local_canary_profile(service, environment, documents)
-            value = documents[0]
-            check_nacos_namespace(value, text, environment, file)
-            address = check_nacos_address(value, file)
-            assert "cfbf4c42-" not in text and "${NACOS_NAMESPACE" not in text, file
-            bootstrap_defaults.setdefault(environment, {})[service] = (
-                address, *check_nacos_credentials(value, environment, file))
-            nacos = value["spring"]["cloud"]["nacos"]
-            for kind in ("config", "discovery"):
-                assert nacos[kind]["namespace"] == "${custom.namespace}", file
-                assert nacos[kind]["server-addr"] == "${custom.nacos-ip}", file
-            imports = value["spring"]["config"]["import"]
-            targets = [import_target(item) for item in imports]
-            for group, name in targets:
-                assert template_groups.get(name, group) == group, f"{file}: {name} 的导入分组与模板目录不一致"
-            ids = [name for _, name in targets]
-            assert len(ids) == len(set(ids)), file
-            imported.update(ids)
-            for name in ids:
-                consumers.setdefault(name, set()).add(service)
+        check_profile_files(resources)
+        check_default_profile(yaml_json((resources / "application.yml").read_text()), resources / "application.yml")
+        file = resources / PROFILE_FILE
+        text = file.read_text()
+        documents = yaml_documents(text)
+        check_canary_profile(service, documents, providers)
+        value = documents[0]
+        check_nacos_namespace(value, text, file)
+        address = check_nacos_address(value, file)
+        assert "cfbf4c42-" not in text and "${NACOS_NAMESPACE" not in text, file
+        bootstrap_defaults[service] = (address, *check_nacos_credentials(value, file))
+        nacos = value["spring"]["cloud"]["nacos"]
+        for kind in ("config", "discovery"):
+            assert nacos[kind]["namespace"] == "${custom.namespace}", file
+            assert nacos[kind]["server-addr"] == "${custom.nacos-ip}", file
+        targets = [import_target(item) for item in value["spring"]["config"]["import"]]
+        for group, name in targets:
+            assert template_groups.get(name, group) == group, f"{file}: {name} 的导入分组与模板目录不一致"
+        ids = [name for _, name in targets]
+        assert len(ids) == len(set(ids)), file
+        imported.update(ids)
+        for name in ids:
+            consumers.setdefault(name, set()).add(service)
     assert imported == set(templates), imported
     check_bootstrap_defaults_consistent(bootstrap_defaults)
     for name, text in templates.items():
@@ -1054,7 +955,8 @@ def check():
         check_parameter_comments(text)
         assert not re.search(r"cfbf4c42-|meilianshuke\.com|hz2y\.com", text), name
     check_addresses_centralized(templates)
-    check_local_canary_template(read_template(CONFIG / LOCAL_CANARY_DATA_ID))
+    check_canary_template(templates[CANARY_DATA_ID])
+    check_observability_templates(templates)
     check_catalog(templates,
                   json.loads(read_template(CONFIG.parent / "catalog.json")),
                   json.loads(read_template(CONFIG.parent / "retired-dataids.json")), consumers, template_groups)
@@ -1069,7 +971,6 @@ def check():
                                    json.loads(read_template(CONFIG.parent / "retired-dataids.json")))
     check_retired_keys(templates)
     check_resource_server_audiences(templates)
-    policy = yaml_json(read_template(NACOS / "FLEET_SECURITY" / "fleet-security-policy.yaml"))
     check_fleet_security_policy(policy)
     check_anonymous_probes_template(policy)
     user = yaml_json(read_template(CONFIG / "user-spring.yaml"))
@@ -1083,15 +984,11 @@ def check():
     assert not re.search(r"INSERT(?: IGNORE)? INTO auth_user\b", sql, re.I), "迁移不得预置人员账号"
     assert not re.search(r"meilianshuke\.com|hz2y\.com", sql)
     check_entity_tables(ROOT, inventory)
-    print(f"PASS: {len(SERVICES)} 服务 / 27 profile / {len(imported)} dataId / "
+    print(f"PASS: {len(SERVICES)} 服务（各一份 {PROFILE_FILE}）/ {len(imported)} dataId / "
           f"{sum(len(tables) for tables in inventory.values())} 张表（Flyway 迁移后）/ "
           f"{frontend_paths} 前端路径（apps 与 packages/auth，仅静态校验）；隔离、路由和业务种子门禁通过")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline", type=Path, help="Git 外的整理前模板/profile JSON 快照")
-    args = parser.parse_args()
+    argparse.ArgumentParser(description=__doc__).parse_args()
     check()
-    if args.baseline:
-        check_consolidation_baseline(args.baseline)

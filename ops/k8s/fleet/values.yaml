@@ -5,8 +5,6 @@
 
 # 必填。环境名：小写字母开头，只含小写字母、数字、连字符，不以连字符结尾，最长 32 位。
 environment: ""
-# 必填。test 或 prod，就是服务的 APP_ENV。不接受 dev：那是开发机形态，网关只监听 127.0.0.1，其余服务注册成灰度名字。
-profile: ""
 
 # 服务启动时连的 Nacos。其余中间件的地址都在这个环境的 Nacos 配置里，不在这里给。
 nacos:
@@ -92,6 +90,11 @@ defaults:
 #   resources          与 defaults.resources 逐项合并，只写要改的；{} 表示全用缺省
 #
 # 可选，不写就用 defaults 的：replicas（可以是 0，分批启动时用）、javaToolOptions、tmpSizeLimit。
+#
+# 可选，不写就没有灰度实例；网关不能写。写了就另起一份 <服务>-canary，除镜像与副本数外都与正常实例相同。
+# 起来以后要在 Nacos 的 canary.yaml 里登记才有请求过去，顺序见 README.md“灰度”。
+#   canary.image.digest、canary.image.tag   灰度跑哪一版，写法同 image，两个至少给一个
+#   canary.replicas                         灰度实例的个数，缺省 1，不跟着正常实例的 replicas
 services:
   gateway:
     image:

@@ -79,6 +79,12 @@ class NameTests(unittest.TestCase):
                      f"trust-domain: {names['trustDomain']}"):
             self.assertIn(line + "\n", text)
 
+    def test_the_canary_consumer_group_is_named_after_the_tag_in_the_template(self):
+        """灰度实例的消费组是正常组名加 -canary-<标签>（utils MqLaneSelector）；broker 不许自动建组，要先建好。"""
+        tag = yaml_documents(TEMPLATES["canary.yaml"])[0]["traffic"]["governance"]["canary"]["tag"]
+        normal, canary = provision.derived_names("github-ci")["rocketmqConsumerGroups"]
+        self.assertEqual(f"{normal}-canary-{tag}", canary)
+
 
 class KeyTableTests(unittest.TestCase):
     """逐键表与 ops/nacos 模板对得上：模板加了占位符而表没跟上，新环境渲染时才会发现缺键。"""
@@ -332,11 +338,12 @@ class PostgresTests(unittest.TestCase):
 
 
 class RocketmqTests(unittest.TestCase):
-    def test_state_is_one_topic_one_group_and_two_least_privilege_accounts(self):
+    def test_state_is_one_topic_a_group_for_each_lane_and_two_least_privilege_accounts(self):
         values = filled()
         self.assertEqual([
             "topic github-test-user-account-created",
             "group github-test-message-user-account-created",
+            "group github-test-message-user-account-created-canary-gray",
             "user github-test-user " + values["GITHUB_ROCKETMQ_USER_SECRET_KEY"],
             "user github-test-message " + values["GITHUB_ROCKETMQ_MESSAGE_SECRET_KEY"],
             "acl github-test-user Topic:github-test-user-account-created Pub",
@@ -352,7 +359,7 @@ class RocketmqTests(unittest.TestCase):
     def test_commands_set_the_password_even_when_the_account_exists(self):
         text = provision.rocketmq_commands("github-test", filled())
         commands = [shlex.split(line) for line in text.splitlines() if line.startswith("sh mqadmin ")]
-        self.assertEqual(["updateTopic", "updateSubGroup", "createUser", "updateUser", "createUser", "updateUser",
+        self.assertEqual(["updateTopic", "updateSubGroup", "updateSubGroup", "createUser", "updateUser", "createUser", "updateUser",
                           "updateAcl", "updateAcl", "updateAcl"], [command[2] for command in commands])
         self.assertEqual("User:github-test-message", commands[-1][commands[-1].index("-s") + 1])
         self.assertEqual("Group:github-test-message-*", commands[-1][commands[-1].index("-r") + 1])
@@ -548,10 +555,10 @@ class ServiceEnvironmentTests(unittest.TestCase):
         self.bundle, self.extra = certificate(self.ROOT), certificate(b"certificate authority of keycloak")
 
     def test_compose_files_carry_only_what_each_service_reads(self):
-        files = provision.compose_service_files("github-test", self.values, "prod", self.bundle, self.extra)
+        files = provision.compose_service_files("github-test", self.values, self.bundle, self.extra)
         self.assertEqual(["common.env"] + [service + ".env" for service in provision.SERVICES], list(files))
         self.assertEqual({
-            "APP_ENV": "prod", "GITHUB_NACOS_SERVER_ADDR": "192.0.2.10:8848", "GITHUB_NACOS_NAMESPACE": "github-test",
+            "GITHUB_NACOS_SERVER_ADDR": "192.0.2.10:8848", "GITHUB_NACOS_NAMESPACE": "github-test",
             "GITHUB_NACOS_GROUP": "DEFAULT_GROUP", "GITHUB_NACOS_USERNAME": "github-test-app",
             "GITHUB_NACOS_PASSWORD": self.values["GITHUB_NACOS_PASSWORD"], "FLEET_SECURITY_IDENTITY_DIRECTORY": "/identity",
             "FLEET_SECURITY_IDENTITY_BUNDLE_SHA256": hashlib.sha256(self.ROOT).hexdigest(),
@@ -567,8 +574,8 @@ class ServiceEnvironmentTests(unittest.TestCase):
         """按服务给私有值的表只有 5 个服务：另外 4 个照样要有自己的 env 文件（只有说明），集群里不为它们建空的 Secret。"""
         without = set(provision.SERVICES) - set(provision.RUNTIME_KEYS)
         self.assertEqual({"message", "report", "ai-memory", "mcp"}, without)
-        files = provision.compose_service_files("github-test", self.values, "test", self.bundle)
-        secrets = provision.k8s_service_files("github-test", self.values, "test", self.bundle)["secrets.yaml"]
+        files = provision.compose_service_files("github-test", self.values, self.bundle)
+        secrets = provision.k8s_service_files("github-test", self.values, self.bundle)["secrets.yaml"]
         for service in sorted(without):
             with self.subTest(service=service):
                 self.assertEqual({}, compose_values(files[service + ".env"]))
@@ -579,18 +586,17 @@ class ServiceEnvironmentTests(unittest.TestCase):
         secret = {key for key in provision.KNOWN_KEYS if re.search(r"PASSWORD$|SECRET$|SECRET_KEY$|SIGNING_KEY$", key)} - kept
         self.assertIn("GITHUB_NACOS_ADMIN_PASSWORD", secret)
         for build in (provision.compose_service_files, provision.k8s_service_files):
-            text = "\n".join(build("github-test", self.values, "test", self.bundle, self.extra).values())
+            text = "\n".join(build("github-test", self.values, self.bundle, self.extra).values())
             self.assertNotIn("GITHUB_NACOS_ADMIN", text)
             for key in secret:
                 with self.subTest(build=build.__name__, key=key):
                     self.assertNotIn(self.values[key], text)
 
-    def test_only_the_two_deployable_profiles_are_accepted(self):
+    def test_the_files_do_not_say_whether_an_instance_is_a_canary(self):
+        """正常实例与灰度实例读同一份环境变量；是哪一种由 compose.yaml 与 chart 按实例写 APP_ENV。"""
         for build in (provision.compose_service_files, provision.k8s_service_files):
-            for profile in ("dev", "", "production"):
-                with self.subTest(build=build.__name__, profile=profile), self.assertRaises(provision.ProvisionError):
-                    build("github-test", self.values, profile, self.bundle)
-            self.assertIn("prod", "\n".join(build("github-test", self.values, "prod", self.bundle).values()))
+            with self.subTest(build=build.__name__):
+                self.assertNotRegex("\n".join(build("github-test", self.values, self.bundle).values()), r"APP_ENV|profile|canary")
 
     def test_without_the_mybatis_mate_licence_the_services_exclude_its_autoconfiguration(self):
         """mybatis-mate 的自动配置在没有授权时启动即抛错，带它的服务都起不来：授权人与授权码没给全，就让服务排除它。"""
@@ -601,36 +607,36 @@ class ServiceEnvironmentTests(unittest.TestCase):
                                         ("只有授权码", {"GITHUB_MYBATIS_GRANT": ""}, exclude)):
             values = dict(self.values, **changed)
             with self.subTest(case=case):
-                files = provision.compose_service_files("github-test", values, "test", self.bundle)
+                files = provision.compose_service_files("github-test", values, self.bundle)
                 self.assertEqual(expected, compose_values(files["common.env"]).get("SPRING_AUTOCONFIGURE_EXCLUDE"))
-                chart = provision.k8s_service_files("github-test", values, "test", self.bundle)["values.yaml"]
+                chart = provision.k8s_service_files("github-test", values, self.bundle)["values.yaml"]
                 self.assertEqual([] if expected is None else [f'autoconfigureExclude: "{exclude}"'],
                                  [line for line in chart.splitlines() if "autoconfigureExclude" in line])
 
     def test_empty_runtime_secrets_are_still_written(self):
         # 占位符没有缺省值，进程里连变量都没有的话直接起不来。
-        files = provision.compose_service_files("github-test", self.values, "test", self.bundle)
+        files = provision.compose_service_files("github-test", self.values, self.bundle)
         self.assertEqual("", compose_values(files["ai-agent.env"])["GITHUB_QWEN_API_KEY"])
         self.assertNotIn("USE_SYSTEM_CA_CERTS", files["common.env"])
 
     def test_special_characters_survive_compose_or_are_refused(self):
         values = dict(self.values, GITHUB_GOOGLE_API_KEY="a$b #c")
-        files = provision.compose_service_files("github-test", values, "test", self.bundle)
+        files = provision.compose_service_files("github-test", values, self.bundle)
         self.assertEqual("a$b #c", compose_values(files["ai-agent.env"])["GITHUB_GOOGLE_API_KEY"])
         for value in ("a'b", "a\\b"):
             with self.subTest(value=value):
                 with self.assertRaises(provision.ProvisionError) as caught:
-                    provision.compose_service_files("github-test", dict(values, GITHUB_GOOGLE_API_KEY=value), "test", self.bundle)
+                    provision.compose_service_files("github-test", dict(values, GITHUB_GOOGLE_API_KEY=value), self.bundle)
                 self.assertNotIn(value, str(caught.exception))
 
     def test_a_missing_nacos_address_is_refused(self):
         # 空串不会让服务报错，只会连到本机的 8848。
         for key in ("GITHUB_NACOS_SERVER_ADDR", "GITHUB_NACOS_PASSWORD"):
             with self.subTest(key=key), self.assertRaisesRegex(provision.ProvisionError, key):
-                provision.compose_service_files("github-test", dict(self.values, **{key: ""}), "test", self.bundle)
+                provision.compose_service_files("github-test", dict(self.values, **{key: ""}), self.bundle)
 
     def test_kubernetes_files_are_secrets_and_chart_values(self):
-        files = provision.k8s_service_files("github-test", self.values, "prod", self.bundle, self.extra)
+        files = provision.k8s_service_files("github-test", self.values, self.bundle, self.extra)
         self.assertEqual(["secrets.yaml", "values.yaml"], list(files))
         secrets = {document["metadata"]["name"]: document for document in yaml_documents(files["secrets.yaml"])}
         self.assertEqual({"username": "github-test-app", "password": self.values["GITHUB_NACOS_PASSWORD"]},
@@ -639,7 +645,7 @@ class ServiceEnvironmentTests(unittest.TestCase):
                           for service, keys in provision.RUNTIME_KEYS.items()},
                          {name: document["stringData"] for name, document in secrets.items()})
         chart = yaml_documents(files["values.yaml"])[0]
-        self.assertEqual(("github-test", "prod"), (chart["environment"], chart["profile"]))
+        self.assertEqual("github-test", chart["environment"])
         self.assertEqual({"serverAddr": "192.0.2.10:8848", "namespace": "github-test", "group": "DEFAULT_GROUP",
                           "existingSecret": "fleet-nacos"}, chart["nacos"])
         self.assertEqual({"trustBundle": self.bundle, "trustBundleSha256": hashlib.sha256(self.ROOT).hexdigest(),
@@ -658,7 +664,7 @@ class ServiceEnvironmentTests(unittest.TestCase):
             with self.subTest(bundle=bundle[:40]), self.assertRaises(provision.ProvisionError):
                 provision.bundle_fingerprint(bundle)
         with self.assertRaises(provision.ProvisionError):
-            provision.compose_service_files("github-test", self.values, "test", self.bundle, self.extra + key)
+            provision.compose_service_files("github-test", self.values, self.bundle, self.extra + key)
 
 
 class MaskTests(unittest.TestCase):

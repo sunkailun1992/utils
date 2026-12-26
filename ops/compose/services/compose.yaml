@@ -1,7 +1,32 @@
 # 在一台 Linux 服务器上用 Compose 跑 9 个 Java 服务。中间件在 ../middleware/，可以在同一台机器，也可以在别的机器。
-# 参数从哪里来、怎么起、怎么换镜像见同目录 README.md。这里不写地址、环境名与口令：
+# 参数从哪里来、怎么起、怎么换镜像、怎么灰度见同目录 README.md。这里不写地址、环境名与口令：
 # 带 :? 的五个变量必须给；服务进程要的变量在 FLEET_SERVICE_ENV_DIR 里，由 ops/scripts/provision_env.py service-env 按服务裁出来。
 name: fleet-services
+
+x-environment: &environment
+  # 正常实例。灰度实例是 prod,canary：注册名、泳道与 Dubbo 标签都由服务自己配置里的 canary 段按它改。
+  APP_ENV: prod
+  FLEET_SECURITY_IDENTITY_DIRECTORY: /identity
+  MANAGEMENT_ENDPOINT_HEALTH_PROBES_ENABLED: "true"
+  # Nacos 里的 dubbo.protocol.port 是 -1（开发机上自动挑端口）。每个容器有自己的网络命名空间，固定成一个不会撞。
+  DUBBO_PROTOCOL_PORT: "20880"
+  # 让基础镜像的入口脚本把 /certificates 下的 CA 并入 JVM 信任库。
+  USE_SYSTEM_CA_CERTS: "1"
+  TZ: "${FLEET_TZ:-Asia/Singapore}"
+  # 堆取内存上限的一半，另一半留给元空间、线程、直接内存和 /tmp。
+  # 根文件系统只读，user.home 指到 /tmp，Nacos、Dubbo、RocketMQ 客户端的缓存与日志落在那里；
+  # 后三项限制这些日志：按客户端的缺省值（Nacos 四个文件各 10MB 留 7 份，RocketMQ 单个 64MB 留 10 份）会把 /tmp 写满。
+  JAVA_TOOL_OPTIONS: >-
+    -XX:MaxRAMPercentage=50.0
+    -XX:+ExitOnOutOfMemoryError
+    -Duser.home=/tmp
+    -DJM.LOG.FILE.SIZE=2MB
+    -DJM.LOG.RETAIN.COUNT=1
+    -Drocketmq.log.file.maxIndex=1
+
+x-canary-environment: &canary-environment
+  <<: *environment
+  APP_ENV: prod,canary
 
 x-healthcheck: &healthcheck
   interval: 10s
@@ -15,42 +40,17 @@ x-service: &service
   # 应用排空请求每个阶段最多 30 秒，留出余量再强杀。
   stop_grace_period: 60s
   # 先查必填变量，再启动应用。它们在 env_file 里，Compose 的 :? 看不到，只能在容器里查：
-  # 漏给 APP_ENV 会落到 dev（开发机形态），进程照样起得来，但网关只听本机回环、其余服务用灰度名注册，互相找不到；
-  # 漏给 Nacos 的地址、命名空间或账号，应用会用镜像里该 profile 的缺省值，悄悄连到缺省的那个环境；
+  # 漏给 Nacos 的地址、命名空间或账号，应用会用镜像里的缺省值，悄悄连到缺省的那个环境；
   # 地址与命名空间给成空串也不报错，会去连本机的 8848、读 public 命名空间。
   command:
     - sh
     - -c
     - |
-      case "$${APP_ENV:-}" in
-        test | prod) ;;
-        *)
-          echo "APP_ENV 必须是 test 或 prod，现在是：$${APP_ENV:-没有给}" >&2
-          exit 64
-          ;;
-      esac
       : "$${GITHUB_NACOS_SERVER_ADDR:?没有给}" "$${GITHUB_NACOS_NAMESPACE:?没有给}"
       : "$${GITHUB_NACOS_USERNAME:?没有给}" "$${GITHUB_NACOS_PASSWORD:?没有给}"
       : "$${FLEET_SECURITY_IDENTITY_BUNDLE_SHA256:?没有给}"
       exec java -jar application.jar
-  environment:
-    FLEET_SECURITY_IDENTITY_DIRECTORY: /identity
-    MANAGEMENT_ENDPOINT_HEALTH_PROBES_ENABLED: "true"
-    # Nacos 里的 dubbo.protocol.port 是 -1（开发机上自动挑端口）。每个容器有自己的网络命名空间，固定成一个不会撞。
-    DUBBO_PROTOCOL_PORT: "20880"
-    # 让基础镜像的入口脚本把 /certificates 下的 CA 并入 JVM 信任库。
-    USE_SYSTEM_CA_CERTS: "1"
-    TZ: "${FLEET_TZ:-Asia/Singapore}"
-    # 堆取内存上限的一半，另一半留给元空间、线程、直接内存和 /tmp。
-    # 根文件系统只读，user.home 指到 /tmp，Nacos、Dubbo、RocketMQ 客户端的缓存与日志落在那里；
-    # 后三项限制这些日志：按客户端的缺省值（Nacos 四个文件各 10MB 留 7 份，RocketMQ 单个 64MB 留 10 份）会把 /tmp 写满。
-    JAVA_TOOL_OPTIONS: >-
-      -XX:MaxRAMPercentage=50.0
-      -XX:+ExitOnOutOfMemoryError
-      -Duser.home=/tmp
-      -DJM.LOG.FILE.SIZE=2MB
-      -DJM.LOG.RETAIN.COUNT=1
-      -Drocketmq.log.file.maxIndex=1
+  environment: *environment
   read_only: true
   # 内存盘，用掉的部分算在 mem_limit 里。Docker 缺省给它加 noexec，本地库解压后就加载不了，所以写明 exec。
   tmpfs:
@@ -82,7 +82,7 @@ x-service: &service
 # 不带客户端证书能通过，靠的是策略文件里的匿名探针开关（GITHUB_FLEET_HTTP_ANONYMOUS_PROBES=true 后发布），没开就一直是 403。
 # 起的顺序：user（其余服务都向它取业务上下文）→ message、report、mcp、ai-memory、rag → ai-agent → ai → gateway。
 services:
-  user:
+  user: &user
     <<: *service
     image: "${FLEET_USER_IMAGE:-${FLEET_IMAGE_REGISTRY:?镜像仓库前缀}/user:${FLEET_IMAGE_TAG:?镜像标签}}"
     env_file:
@@ -92,7 +92,7 @@ services:
       <<: *healthcheck
       test: ["CMD", "curl", "-ksSf", "-m", "5", "-o", "/dev/null", "https://localhost:7500/actuator/health/readiness"]
 
-  message:
+  message: &message
     <<: *service
     image: "${FLEET_MESSAGE_IMAGE:-${FLEET_IMAGE_REGISTRY:?镜像仓库前缀}/message:${FLEET_IMAGE_TAG:?镜像标签}}"
     env_file:
@@ -105,7 +105,7 @@ services:
       user:
         condition: service_healthy
 
-  report:
+  report: &report
     <<: *service
     image: "${FLEET_REPORT_IMAGE:-${FLEET_IMAGE_REGISTRY:?镜像仓库前缀}/report:${FLEET_IMAGE_TAG:?镜像标签}}"
     env_file:
@@ -118,7 +118,7 @@ services:
       user:
         condition: service_healthy
 
-  mcp:
+  mcp: &mcp
     <<: *service
     image: "${FLEET_MCP_IMAGE:-${FLEET_IMAGE_REGISTRY:?镜像仓库前缀}/mcp:${FLEET_IMAGE_TAG:?镜像标签}}"
     env_file:
@@ -131,7 +131,7 @@ services:
       user:
         condition: service_healthy
 
-  ai-memory:
+  ai-memory: &ai-memory
     <<: *service
     image: "${FLEET_AI_MEMORY_IMAGE:-${FLEET_IMAGE_REGISTRY:?镜像仓库前缀}/ai-memory:${FLEET_IMAGE_TAG:?镜像标签}}"
     env_file:
@@ -144,7 +144,7 @@ services:
       user:
         condition: service_healthy
 
-  rag:
+  rag: &rag
     <<: *service
     image: "${FLEET_RAG_IMAGE:-${FLEET_IMAGE_REGISTRY:?镜像仓库前缀}/rag:${FLEET_IMAGE_TAG:?镜像标签}}"
     env_file:
@@ -161,7 +161,7 @@ services:
       user:
         condition: service_healthy
 
-  ai-agent:
+  ai-agent: &ai-agent
     <<: *service
     image: "${FLEET_AI_AGENT_IMAGE:-${FLEET_IMAGE_REGISTRY:?镜像仓库前缀}/ai-agent:${FLEET_IMAGE_TAG:?镜像标签}}"
     env_file:
@@ -174,7 +174,7 @@ services:
       ai-memory:
         condition: service_healthy
 
-  ai:
+  ai: &ai
     <<: *service
     image: "${FLEET_AI_IMAGE:-${FLEET_IMAGE_REGISTRY:?镜像仓库前缀}/ai:${FLEET_IMAGE_TAG:?镜像标签}}"
     env_file:
@@ -218,3 +218,54 @@ services:
         condition: service_healthy
       ai:
         condition: service_healthy
+
+  # 灰度实例：同一个服务再起一份，只差镜像与 APP_ENV，缺省不起。网关按规则选路，自己没有灰度实例。
+  # 先在 .env 里给它的镜像，再点名起；起来以后要在 Nacos 的 canary.yaml 里登记才有请求过去。顺序见 README.md“灰度”。
+  # 镜像没给时不退回正常实例那一版，而是写成一个拉不到的名字：起灰度就是为了跑另一版，忘了给要当场报错。
+  user-canary:
+    <<: *user
+    profiles: ["canary"]
+    image: "${FLEET_USER_CANARY_IMAGE:-image.invalid/fleet_user_canary_image-is-not-set}"
+    environment: *canary-environment
+
+  message-canary:
+    <<: *message
+    profiles: ["canary"]
+    image: "${FLEET_MESSAGE_CANARY_IMAGE:-image.invalid/fleet_message_canary_image-is-not-set}"
+    environment: *canary-environment
+
+  report-canary:
+    <<: *report
+    profiles: ["canary"]
+    image: "${FLEET_REPORT_CANARY_IMAGE:-image.invalid/fleet_report_canary_image-is-not-set}"
+    environment: *canary-environment
+
+  mcp-canary:
+    <<: *mcp
+    profiles: ["canary"]
+    image: "${FLEET_MCP_CANARY_IMAGE:-image.invalid/fleet_mcp_canary_image-is-not-set}"
+    environment: *canary-environment
+
+  ai-memory-canary:
+    <<: *ai-memory
+    profiles: ["canary"]
+    image: "${FLEET_AI_MEMORY_CANARY_IMAGE:-image.invalid/fleet_ai_memory_canary_image-is-not-set}"
+    environment: *canary-environment
+
+  rag-canary:
+    <<: *rag
+    profiles: ["canary"]
+    image: "${FLEET_RAG_CANARY_IMAGE:-image.invalid/fleet_rag_canary_image-is-not-set}"
+    environment: *canary-environment
+
+  ai-agent-canary:
+    <<: *ai-agent
+    profiles: ["canary"]
+    image: "${FLEET_AI_AGENT_CANARY_IMAGE:-image.invalid/fleet_ai_agent_canary_image-is-not-set}"
+    environment: *canary-environment
+
+  ai-canary:
+    <<: *ai
+    profiles: ["canary"]
+    image: "${FLEET_AI_CANARY_IMAGE:-image.invalid/fleet_ai_canary_image-is-not-set}"
+    environment: *canary-environment

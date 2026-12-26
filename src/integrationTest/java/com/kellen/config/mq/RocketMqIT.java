@@ -5,6 +5,9 @@ import com.kellen.security.UserContextHolder;
 import com.kellen.test.containers.SharedRocketMq;
 import com.kellen.test.containers.SharedRocketMq.RocketMqConnection;
 import com.kellen.test.containers.TestSecrets;
+import com.kellen.traffic.CanaryAutoConfiguration;
+import com.kellen.traffic.CanaryContext;
+import com.kellen.traffic.CanaryTestPolicies;
 import com.kellen.utils.context.TenantContextHolder;
 import com.kellen.utils.mq.MqSendException;
 import com.kellen.utils.mq.MqSendOptions;
@@ -58,7 +61,7 @@ import static org.awaitility.Awaitility.await;
 
 /**
  * 连 CI 里起的 RocketMQ 5.5 容器（{@link SharedRocketMq}，ACL 2.0 开）验证 utils 消息模块：上下文随消息传递、
- * 泳道过滤、延时、顺序、错误口令被拒。本机没有 Docker 时整类跳过。
+ * 灰度与正常分开收、延时、顺序、错误口令被拒。本机没有 Docker 时整类跳过。
  *
  * <p>两个主题名每次运行随机生成，用例开始前先建好；生产者与消费者都用容器的超级用户账号。消费组名带本次运行的时间戳，
  * 消息内容带本次运行的标记；同一 JVM 里后起的消费组可能读到前面用例留下的消息，断言只看本用例发出的。</p>
@@ -71,6 +74,9 @@ class RocketMqIT {
 
     /** 顺序测试主题，每次运行随机生成。 */
     static final String ORDERLY_TOPIC = TestSecrets.name("utils-it-orderly-");
+
+    /** 收发双方的服务名；灰度规则按它判断有没有灰度实例。 */
+    private static final String SERVICE = "utils-it";
 
     /** broker 收下延时消息后先存进这个系统主题，到点再转投原主题（RocketMQ 5.5 的 {@code TimerMessageStore.TIMER_TOPIC}）。 */
     private static final String TIMER_TOPIC = "rmq_sys_wheel_timer";
@@ -86,7 +92,8 @@ class RocketMqIT {
 
     /** 真实的 rocketmq-spring 与 utils 自动配置，生产者与消费者都用容器的账号；监听器的主题经属性给出。 */
     private final ApplicationContextRunner runner = new ApplicationContextRunner()
-            .withConfiguration(AutoConfigurations.of(RocketMQAutoConfiguration.class, MqAutoConfiguration.class))
+            .withConfiguration(AutoConfigurations.of(CanaryAutoConfiguration.class, RocketMQAutoConfiguration.class,
+                    MqAutoConfiguration.class))
             .withPropertyValues(
                     "rocketmq.name-server=" + mq.nameServer(),
                     "rocketmq.producer.access-key=" + mq.accessKey(),
@@ -122,6 +129,7 @@ class RocketMqIT {
     void clearContext() {
         TenantContextHolder.clear();
         UserContextHolder.clear();
+        CanaryContext.clear();
     }
 
     @Test
@@ -146,34 +154,56 @@ class RocketMqIT {
                 });
     }
 
+    /** 消费方有灰度实例：灰度消息（灰度实例发的、正常实例在灰度请求里发的）只由它收，普通消息只由正常实例收。 */
     @Test
-    void canaryMessageSkipsStableConsumer() {
+    void canaryMessagesGoToTheCanaryConsumerOnly() {
         runner.withPropertyValues(producerGroup("stable"), consumerGroup("lane"))
+                .withPropertyValues(canaryRules(SERVICE))
                 .withBean(TopicListener.class)
                 .run(stable -> runner.withPropertyValues(producerGroup("canary"), consumerGroup("lane"),
-                                "spring.cloud.nacos.discovery.metadata[traffic.lane]=canary",
-                                "spring.cloud.nacos.discovery.metadata[canary.tag]=kellen-local")
+                                "spring.cloud.nacos.discovery.metadata[traffic.lane]=canary")
+                        .withPropertyValues(canaryRules(SERVICE))
                         .withBean(TopicListener.class)
                         .run(canary -> {
                             assertThat(canary.getBean(DefaultRocketMQListenerContainer.class).getConsumerGroup())
-                                    .isEqualTo(groupName("lane") + "-canary-kellen-local");
+                                    .isEqualTo(groupName("lane") + "-canary-gray");
                             awaitReady(stable, TOPIC);
                             awaitReady(canary, TOPIC);
                             TopicListener stableListener = stable.getBean(TopicListener.class);
                             TopicListener canaryListener = canary.getBean(TopicListener.class);
                             String canaryId = RUN + "-lane-canary";
+                            String requestId = RUN + "-lane-canary-request";
                             String stableId = RUN + "-lane-stable";
 
                             canary.getBean(MqTemplate.class).send(TOPIC, canaryId);
+                            sendInCanaryRequest(stable, requestId);
                             stable.getBean(MqTemplate.class).send(TOPIC, stableId);
 
-                            awaitReceived(canary, canaryId, Duration.ofSeconds(30));
-                            awaitReceived(stable, stableId, Duration.ofSeconds(30));
+                            assertThat(awaitReceived(canary, canaryId, Duration.ofSeconds(30)).canaryTag()).isEqualTo("gray");
+                            assertThat(awaitReceived(canary, requestId, Duration.ofSeconds(30)).canaryTag()).isEqualTo("gray");
+                            assertThat(awaitReceived(stable, stableId, Duration.ofSeconds(30)).canaryTag()).isNull();
                             // 条件一旦变假就不会再变真（收到的消息不会被移除），所以 atMost 只给轮询留余量，不放宽判定。
                             await().during(Duration.ofSeconds(10)).atMost(Duration.ofSeconds(20))
                                     .until(() -> !stableListener.received.containsKey(canaryId)
+                                            && !stableListener.received.containsKey(requestId)
                                             && !canaryListener.received.containsKey(stableId));
                         }));
+    }
+
+    /** 消费方没有灰度实例：灰度消息由正常实例收，处理期间仍是灰度请求。 */
+    @Test
+    void withoutACanaryInstanceTheStableConsumerHandlesCanaryMessages() {
+        runner.withPropertyValues(producerGroup("pass"), consumerGroup("pass"))
+                .withPropertyValues(canaryRules("user"))
+                .withBean(TopicListener.class)
+                .run(context -> {
+                    awaitReady(context, TOPIC);
+                    String id = RUN + "-pass";
+
+                    sendInCanaryRequest(context, id);
+
+                    assertThat(awaitReceived(context, id, Duration.ofSeconds(30)).canaryTag()).isEqualTo("gray");
+                });
     }
 
     @Test
@@ -222,7 +252,26 @@ class RocketMqIT {
                         .isInstanceOf(MqSendException.class));
     }
 
-    /** 本次运行某个用例的消费组名（未加泳道后缀）。 */
+    /** 一组开着的灰度规则，写明哪个服务有灰度实例；本用例的收发双方都叫 {@link #SERVICE}。 */
+    private static String[] canaryRules(String canaryService) {
+        return new String[]{"spring.application.name=" + SERVICE,
+                "traffic.governance.canary.enabled=true",
+                "traffic.governance.canary.tag=" + CanaryTestPolicies.TAG,
+                "traffic.governance.canary.signing-key=" + CanaryTestPolicies.KEY,
+                "traffic.governance.canary.services=" + canaryService};
+    }
+
+    /** 在一个灰度请求里发一条消息。 */
+    private static void sendInCanaryRequest(ApplicationContext context, String id) {
+        CanaryContext.set(CanaryTestPolicies.MARKED);
+        try {
+            context.getBean(MqTemplate.class).send(TOPIC, id);
+        } finally {
+            CanaryContext.clear();
+        }
+    }
+
+    /** 本次运行某个用例的消费组名（未加灰度后缀）。 */
     private static String groupName(String name) {
         return "utils-it-" + RUN + "-" + name;
     }
@@ -329,8 +378,8 @@ class RocketMqIT {
         }
     }
 
-    /** 收到一条消息时的时刻（System.nanoTime）与消费线程上的租户、用户。 */
-    record Received(long at, String tenantId, String userId) {
+    /** 收到一条消息时的时刻（System.nanoTime）与消费线程上的租户、用户、灰度标签。 */
+    record Received(long at, String tenantId, String userId, String canaryTag) {
     }
 
     /** 记下收到的消息内容（按到达顺序）与消费时线程上的上下文。 */
@@ -342,7 +391,9 @@ class RocketMqIT {
 
         @Override
         public void onMessage(String message) {
-            received.putIfAbsent(message, new Received(System.nanoTime(), TenantContextHolder.getTenantId(), UserContextHolder.getUserId()));
+            CanaryContext.Snapshot canary = CanaryContext.get();
+            received.putIfAbsent(message, new Received(System.nanoTime(), TenantContextHolder.getTenantId(),
+                    UserContextHolder.getUserId(), canary == null ? null : canary.tag()));
             order.add(message);
         }
     }

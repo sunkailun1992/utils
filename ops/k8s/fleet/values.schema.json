@@ -15,11 +15,6 @@
       "type": "string",
       "pattern": "^$|^[a-z]([a-z0-9-]{0,30}[a-z0-9])?$"
     },
-    "profile": {
-      "description": "服务的 APP_ENV。不接受 dev。",
-      "type": "string",
-      "enum": ["", "test", "prod"]
-    },
     "nacos": {
       "type": "object",
       "additionalProperties": false,
@@ -196,6 +191,16 @@
         "limits": { "$ref": "#/definitions/quantities" }
       }
     },
+    "digest": {
+      "description": "镜像索引的摘要。",
+      "type": "string",
+      "pattern": "^$|^sha256:[0-9a-f]{64}$"
+    },
+    "tag": {
+      "description": "像数字的标签要加引号，否则 YAML 把它当数字。",
+      "type": "string",
+      "pattern": "^$|^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$"
+    },
     "serviceImage": {
       "type": "object",
       "additionalProperties": false,
@@ -205,16 +210,25 @@
           "type": "string",
           "pattern": "^[a-z0-9]+([._-]+[a-z0-9]+)*(/[a-z0-9]+([._-]+[a-z0-9]+)*)*$"
         },
-        "digest": {
-          "description": "镜像索引的摘要。",
-          "type": "string",
-          "pattern": "^$|^sha256:[0-9a-f]{64}$"
+        "digest": { "$ref": "#/definitions/digest" },
+        "tag": { "$ref": "#/definitions/tag" }
+      }
+    },
+    "canary": {
+      "description": "灰度实例。写了就另起一份 <服务>-canary；镜像名、资源、端口与私有值都用正常实例的。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["image"],
+      "properties": {
+        "image": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "digest": { "$ref": "#/definitions/digest" },
+            "tag": { "$ref": "#/definitions/tag" }
+          }
         },
-        "tag": {
-          "description": "像数字的标签要加引号，否则 YAML 把它当数字。",
-          "type": "string",
-          "pattern": "^$|^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$"
-        }
+        "replicas": { "$ref": "#/definitions/replicas" }
       }
     },
     "ports": {
@@ -238,11 +252,12 @@
         "resources": { "$ref": "#/definitions/resources" },
         "replicas": { "$ref": "#/definitions/replicas" },
         "javaToolOptions": { "type": "string" },
-        "tmpSizeLimit": { "$ref": "#/definitions/memorySize" }
+        "tmpSizeLimit": { "$ref": "#/definitions/memorySize" },
+        "canary": { "$ref": "#/definitions/canary" }
       }
     },
     "gateway": {
-      "description": "比其余八个多一个 service（Kubernetes 的 Service）。",
+      "description": "比其余八个多一个 service（Kubernetes 的 Service），没有 canary：它按规则给别的服务选路，自己没有灰度实例。",
       "type": "object",
       "additionalProperties": false,
       "required": ["image", "ports", "service"],

@@ -19,11 +19,9 @@
 
    ```bash
    python3 ops/scripts/provision_env.py service-env --env "<环境名>" --env-file "<环境参数文件>" \
-     --format compose --profile test --bootstrap approle \
+     --format compose --bootstrap approle \
      --trust-bundle "<中间件数据根>/public/trust-bundle.pem" --out /srv/fleet/service-env
    ```
-
-   `--profile` 就是服务的 `APP_ENV`，只能是 `test` 或 `prod`。
 
 2. 登记服务身份。容器里的用户是 10001，写成别的属主服务读不到，所以要用 root 跑：
 
@@ -103,9 +101,36 @@ FLEET_AI_AGENT_IMAGE=ghcr.io/<属主>/ai-agent@sha256:<摘要>
 | 升级一个服务 | 改 `.env` 里它的镜像，再 `docker compose up --detach --wait --wait-timeout 600 <服务>` |
 | 回滚 | 把镜像改回原来的摘要，同上。表结构由服务启动时的 Flyway 迁移，不会跟着退回去 |
 | 某个服务起不来，先让网关能用 | `docker compose up --detach --no-deps gateway` |
-| 停掉 | `docker compose down`。身份目录与参数文件都在宿主机上，不受影响 |
+| 停掉 | `docker compose down`，有灰度实例在跑时用 `docker compose --profile canary down`。身份目录与参数文件都在宿主机上，不受影响 |
 
-每个服务只有一个副本，升级时它会中断到新容器就绪为止。ai 要用 ai-agent 的新接口时，先升 ai-agent，再升 ai。
+每个服务只有一个正常实例，升级时它会中断到新容器就绪为止。ai 要用 ai-agent 的新接口时，先升 ai-agent，再升 ai。
+
+### 灰度：先让一部分人用新版本
+
+同一个服务再起一个灰度实例，网关按 Nacos 里的 `canary.yaml` 决定谁走它，其余人照旧用正常实例。网关以外的 8 个服务都能这样起；谁走灰度、灰度请求在服务之间怎么走，见 [灰度规范](../../../docs/ai-coding/CANARY_SPEC.md)。以 message 为例：
+
+1. 在 `.env` 里写新版本的镜像，起灰度实例。`--no-deps` 是为了不动正在跑的正常实例：
+
+   ```dotenv
+   FLEET_MESSAGE_CANARY_IMAGE=ghcr.io/<属主>/message@sha256:<新版本的摘要>
+   ```
+
+   ```bash
+   docker compose --profile canary up --detach --no-deps --wait --wait-timeout 600 message-canary
+   ```
+
+   这时还没有请求过去。镜像忘了写，这一步会报拉不到 `fleet_message_canary_image-is-not-set`。
+
+2. 登记：在环境参数文件里先把服务名写进 `GITHUB_CANARY_SERVICES`，渲染、发布 Nacos 配置（步骤见 [`ops/README.md`](../../README.md)）；再写走灰度的登录名 `GITHUB_CANARY_USERS` 或百分比 `GITHUB_CANARY_PERCENT`，再发布一次。发布后立刻生效，不用重启。
+3. 有问题：清空名单、百分比改回 0 并发布，新的请求马上全部回到正常实例。
+4. 没问题就转正：把 `FLEET_MESSAGE_IMAGE` 改成同一个摘要，按上表升级 message。
+5. 收回灰度实例：先清空名单和百分比并发布；有灰度消费组的服务（现在只有 message）等它没有积压；再从 `GITHUB_CANARY_SERVICES` 去掉并发布；最后停掉容器：
+
+   ```bash
+   docker compose --profile canary rm --stop --force message-canary
+   ```
+
+第 5 步的顺序不能换：先停实例、后改配置的话，被分到灰度的人会一直收到 503。
 
 ### 换私有值之后要重启谁
 
@@ -126,8 +151,9 @@ FLEET_AI_AGENT_IMAGE=ghcr.io/<属主>/ai-agent@sha256:<摘要>
 | `FLEET_IDENTITY_ROOT` | 必填 | 第 2 步的身份根目录，绝对路径，挂到容器的 `/identity` |
 | `FLEET_EXTRA_CA_FILE` | 必填 | JVM 要额外信任的 CA 证书，PEM，可以有几张，每张都要有 CN；绝对路径 |
 | `FLEET_<服务>_IMAGE` | 无 | 某个服务的完整镜像引用，见上文 |
+| `FLEET_<服务>_CANARY_IMAGE` | 无 | 某个服务灰度实例的完整镜像引用，见“灰度”；不会退回正常实例的那一版 |
 | `FLEET_GATEWAY_PUBLISH` | `7100` | 网关在宿主机上的发布口，可以写成“绑定地址:端口” |
-| `FLEET_SERVICE_MEMORY` | `1g` | 每个容器的内存上限，堆占一半。上限不是预留，9 个都按它算 |
+| `FLEET_SERVICE_MEMORY` | `1g` | 每个容器的内存上限，堆占一半。上限不是预留，9 个服务和灰度实例都按它算 |
 | `FLEET_TMP_SIZE` | `256m` | `/tmp` 内存盘的大小，用掉的部分算在内存上限里 |
 | `FLEET_RAG_MEMORY`、`FLEET_RAG_TMP_SIZE` | `1g`、`256m` | rag 单独的两项。它收上传文件，临时副本写在 `/tmp`，单个文件最大 1 GiB，要收大文件时两个一起调大 |
 | `FLEET_EXTRA_HOST` | 无 | 把一个域名指到指定地址，写成“域名:地址”。容器里解析不了 Keycloak 等组件的域名，或要让它指到内网入口时用 |
@@ -146,7 +172,7 @@ services:
 
 ## 起不来时先看这几处
 
-- 日志里反复出现 `APP_ENV 必须是 test 或 prod` 或某个变量“没有给”：环境变量文件不是第 1 步生成的，或者拷漏了。
+- 日志里反复出现某个变量“没有给”：环境变量文件不是第 1 步生成的，或者拷漏了。
 - `不存在（本服务还没登记？）`、`的权限是 …，应为 …`：身份目录没登记到这个服务，或者拷贝时丢了属主与权限。
 - 健康检查一直是 403：匿名探针开关没开，见“开始之前”。
 - 中间件在同一台机器上却连不上：宿主机的防火墙拦了从 Docker 网桥过来的连接，放行中间件的端口。
@@ -156,6 +182,7 @@ services:
 
 - 9 个服务要在同一台机器上。服务之间按登记的容器地址直连，这个地址出了本机就不通。要拆到几台机器，得让每个服务登记宿主机的地址（`DUBBO_IP_TO_REGISTRY` 与 `SPRING_CLOUD_NACOS_DISCOVERY_IP`）并发布端口，这种部署没有验证过。
 - 9 个容器用同一个用户、挂同一个身份目录，其中一个被攻破就能读到其余 8 个的凭据。集群里没有这个问题，每个 Pod 只拿得到自己的身份。
+- 同一个服务的正常实例与灰度实例共用一份身份。两边恰好同时续期时，磁盘上可能留下不成对的证书与私钥：正在跑的进程用的是内存里那份，不受影响；下次启动会发现对不上，用凭据重新取一份。
 - 经反向代理从外网登录这条路没有在 CI 里走过，CI 只在本机冒烟。
 - 宿主机重启后，容器各自拉起，不按依赖顺序；服务会自己重连，全部就绪比第一次启动慢一些。
 - 进程起不来或参数没给齐时，Docker 会一直重试，间隔逐渐拉长。

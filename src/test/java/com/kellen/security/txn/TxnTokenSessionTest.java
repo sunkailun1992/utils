@@ -4,15 +4,13 @@ import com.kellen.security.identity.SpiffeId;
 import com.kellen.security.oauth2.SecurityContextResult;
 import com.kellen.security.txn.test.TestTxnTokens;
 import com.kellen.traffic.CanaryContext;
-import com.kellen.traffic.CanaryGrant;
+import com.kellen.traffic.CanaryTestPolicies;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
-import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Base64;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -34,8 +32,6 @@ import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
  * 申请一次；申请失败也记住，本请求内不再重试；申请按会话创建时记下的灰度快照选 user；打印只带 {@code txn}。
  */
 class TxnTokenSessionTest {
-
-    private static final String CANARY_KEY = randomKey();
 
     private final TestTxnTokens tokens = new TestTxnTokens();
 
@@ -143,10 +139,10 @@ class TxnTokenSessionTest {
         assertThatThrownBy(session::token).isInstanceOf(TxnTokenUnavailableException.class);
     }
 
-    /** Review Focus 2：创建时绑着 user 的灰度授权；在没有灰度上下文的线程上首次使用，客户端看到的是创建时那份快照。 */
+    /** Review Focus 2：创建时绑着灰度标记；在没有灰度上下文的线程上首次使用，客户端看到的是创建时那份快照。 */
     @Test
     void acquisitionRunsUnderTheCanaryCapturedAtCreation() throws Exception {
-        CanaryContext.Snapshot snapshot = canary("kellen-local");
+        CanaryContext.Snapshot snapshot = CanaryTestPolicies.MARKED;
         TxnTokenSession session = CanaryContext.callWith(snapshot,
                 () -> TxnTokenSession.acquiring(request(CanaryContext.get()), client));
 
@@ -158,12 +154,12 @@ class TxnTokenSessionTest {
         assertThat(client.requests.getFirst().canary()).isSameAs(snapshot);
     }
 
-    /** 原请求没有灰度授权：在恰好绑着别的请求灰度授权的线程上首次使用，也按稳定实例申请，不串到别的请求的灰度。 */
+    /** 原请求没有灰度标记：在恰好绑着别的请求灰度标记的线程上首次使用，也按正常实例申请，不串到别的请求的灰度。 */
     @Test
     void aRequestWithoutCanaryStaysStableOnACanaryThread() {
         TxnTokenSession session = TxnTokenSession.acquiring(request(null), client);
 
-        CanaryContext.callWith(canary("other"), session::token);
+        CanaryContext.callWith(CanaryTestPolicies.MARKED, session::token);
 
         assertThat(client.canaries).containsExactly((CanaryContext.Snapshot) null);
         assertThat(CanaryContext.get()).isNull();
@@ -197,7 +193,7 @@ class TxnTokenSessionTest {
     void toStringCarriesOnlyTheTxn() {
         String subject = "eyJhbGciOiJSUzI1NiJ9.c3ViamVjdC1wYXlsb2Fk.c3ViamVjdC1zaWduYXR1cmU";
         TxnTokenSession session = TxnTokenSession.acquiring(new TxnTokenRequest(subject, "t1", "2001:db8::7", "https",
-                canary("kellen-local")), client);
+                CanaryTestPolicies.MARKED), client);
 
         String token = session.token();
         String text = session.toString();
@@ -223,29 +219,17 @@ class TxnTokenSessionTest {
         assertThat(session.toString()).isEqualTo("TxnTokenSession[txn=-]");
     }
 
-    /** 申请参数打印时不带访问令牌、灰度授权里的令牌与来源地址。 */
+    /** 申请参数打印时不带访问令牌与来源地址。 */
     @Test
-    void requestToStringHidesTheTokensAndTheAddress() {
-        CanaryContext.Snapshot snapshot = canary("kellen-local");
-        TxnTokenRequest request = new TxnTokenRequest("subject-access-token", "t1", "2001:db8::7", "https", snapshot);
+    void requestToStringHidesTheTokenAndTheAddress() {
+        TxnTokenRequest request = new TxnTokenRequest("subject-access-token", "t1", "2001:db8::7", "https", CanaryTestPolicies.MARKED);
 
-        assertThat(request.toString()).doesNotContain("subject-access-token").doesNotContain(snapshot.token())
-                .doesNotContain("2001:db8::7").contains("t1").contains("kellen-local");
+        assertThat(request.toString()).doesNotContain("subject-access-token").doesNotContain("2001:db8::7")
+                .contains("t1").contains(CanaryTestPolicies.TAG);
     }
 
     private static TxnTokenRequest request(CanaryContext.Snapshot canary) {
         return new TxnTokenRequest("subject-access-token", "t1", "2001:db8::7", "https", canary);
-    }
-
-    private static CanaryContext.Snapshot canary(String tag) {
-        String token = CanaryGrant.issue("user", tag, Instant.now().plusSeconds(30), CANARY_KEY);
-        return new CanaryContext.Snapshot(CanaryGrant.verify(token, CANARY_KEY, Instant.now()), token);
-    }
-
-    private static String randomKey() {
-        byte[] bytes = new byte[32];
-        new SecureRandom().nextBytes(bytes);
-        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
     }
 
     /** 令牌服务替身：记下每次申请的参数与当时线程上的灰度快照，按需变慢或失败。 */

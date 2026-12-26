@@ -38,6 +38,8 @@ class ProvisionError(ValueError):
 SERVICES = ("gateway", "user", "message", "report", "ai", "ai-agent", "ai-memory", "rag", "mcp")
 # gateway 不连业务库；ai-agent 的库只放 Seata AT 的 undo_log。
 DATABASE_SERVICES = tuple(service for service in SERVICES if service != "gateway")
+# 灰度标签，与 ops/nacos/DEFAULT_GROUP/canary.yaml 的 tag 相同（由 test_fleet_provision.py 核对）。
+CANARY_TAG = "gray"
 
 # 同时要当 Nacos 命名空间 ID、SPIFFE 信任域、Keycloak 域名、DNS 标签与 k8s 命名空间，取这几样的交集。
 _NAME = re.compile(r"[a-z](?:[a-z0-9-]{0,30}[a-z0-9])?")
@@ -60,6 +62,7 @@ def derived_names(name):
     """该环境里各类资源的名字；几个环境共用一套中间件时靠这些名字分开。"""
     names = environment_names(name)
     underscore, upper = names["FLEET_ENV_UNDERSCORE"], names["FLEET_ENV_UPPER"]
+    consumer_group = name + "-message-user-account-created"
     return collections.OrderedDict((
         ("environment", name),
         ("nacosNamespace", name),
@@ -71,7 +74,8 @@ def derived_names(name):
         ("dubboGroup", upper + "_DUBBO"),
         ("rocketmqTopics", [name + "-user-account-created"]),
         ("rocketmqProducerGroups", [name + "-user-producer"]),
-        ("rocketmqConsumerGroups", [name + "-message-user-account-created"]),
+        # 正常实例一个，灰度实例一个（组名后缀由 utils 的 MqLaneSelector 加）。
+        ("rocketmqConsumerGroups", [consumer_group, consumer_group + "-canary-" + CANARY_TAG]),
         ("rocketmqUsers", [name + "-user", name + "-message"]),
         ("seataTxGroup", underscore + "_tx_group"),
         ("qdrantCollection", underscore + "_rag"),
@@ -131,7 +135,7 @@ OWN = (
     ("GITHUB_KEYCLOAK_OPENBAO_CLIENT_SECRET", "random:password",
      "客户端 github-openbao 的密钥；只给 Keycloak 与 OpenBao 的 Terraform，不进服务"),
     ("GITHUB_PERSONAL_CANARY_SIGNING_KEY", "random:base64url",
-     "本地灰度签名密钥，32 字节的 base64url；只有 dev profile 用，但渲染 DEFAULT_GROUP 必须有"),
+     "灰度路由凭据的签名密钥，32 字节的 base64url；9 个服务共用，渲染 DEFAULT_GROUP 必须有"),
 )
 
 # (键, 首次写入的值, 空着要不要提醒, 说明)
@@ -163,6 +167,9 @@ EXTERNAL = (
     ("GITHUB_SWAGGER_ENABLED", "false", False, "接口文档开关"),
     ("GITHUB_FLEET_HTTP_ANONYMOUS_PROBES", "false", False,
      "存活、就绪探针不带客户端证书也放行；9 个服务跑在容器里（Compose 或 Kubernetes）的环境要设 true"),
+    ("GITHUB_CANARY_SERVICES", "", False, "有灰度实例的服务名，逗号分隔；空值等于没有灰度"),
+    ("GITHUB_CANARY_USERS", "", False, "走灰度的登录名，逗号分隔；空值表示没有指定的人"),
+    ("GITHUB_CANARY_PERCENT", "0", False, "名单以外的登录用户走灰度的百分比，0–100 的整数"),
 )
 
 DERIVED_KEYS = tuple(row[0] for row in DERIVED)
@@ -478,15 +485,13 @@ def rocketmq_state(name, values):
     """该环境的 RocketMQ 期望状态，一行一条，字段用空格分开：topic、group、user（带口令）、acl。
 
     只有一条消息链路：user 发“账号已创建”，message 订阅（模板 user-spring.yaml、message-spring.yaml）。
-    消费组按前缀授权：非稳定泳道的实例会在组名后面加后缀，同一个前缀覆盖得到。
+    消费组有两个，正常实例与灰度实例各用一个；授权按前缀给，两个都覆盖得到。
     """
     names = derived_names(name)
-    topic, group = names["rocketmqTopics"][0], names["rocketmqConsumerGroups"][0]
+    topic = names["rocketmqTopics"][0]
     producer = required(values, "GITHUB_ROCKETMQ_USER_ACCESS_KEY")
     consumer = required(values, "GITHUB_ROCKETMQ_MESSAGE_ACCESS_KEY")
-    state = [
-        ("topic", topic),
-        ("group", group),
+    state = [("topic", topic)] + [("group", group) for group in names["rocketmqConsumerGroups"]] + [
         ("user", producer, required(values, "GITHUB_ROCKETMQ_USER_SECRET_KEY")),
         ("user", consumer, required(values, "GITHUB_ROCKETMQ_MESSAGE_SECRET_KEY")),
         ("acl", producer, "Topic:" + topic, "Pub"),
@@ -709,8 +714,7 @@ def provision_nacos(name, values, dry_run=False, say=print, opener=None):
 
 # ---------------------------------------------------------------- 服务进程的环境变量
 
-# profile 只有这两种能用在服务器与集群上；dev 会多导入本地灰度，是开发机形态。
-DEPLOY_PROFILES = ("test", "prod")
+# 这里不写 APP_ENV：正常实例与灰度实例读同一份环境变量，是哪一种由 compose.yaml 与 chart 按实例写。
 IDENTITY_DIRECTORY = "/identity"
 
 
@@ -761,15 +765,12 @@ def excluded_autoconfigurations(values):
     return "" if all(values.get(key) for key in MYBATIS_MATE_KEYS) else MYBATIS_MATE_AUTOCONFIGURATION
 
 
-def compose_service_files(name, values, profile, bundle, extra_ca=None):
+def compose_service_files(name, values, bundle, extra_ca=None):
     """服务器上的 Compose 用：common.env 加 9 个 <服务>.env，返回 {文件名: 正文}。管理员账号不在里面。
 
     OpenBao 的地址不写进来：服务从 Nacos 的地址表取，换地址时只改一处。"""
-    if profile not in DEPLOY_PROFILES:
-        raise ProvisionError("profile 只许 test 或 prod")
     address, namespace, username, password = _nacos_bootstrap(name, values)
     common = [
-        ("APP_ENV", profile),
         ("GITHUB_NACOS_SERVER_ADDR", address),
         ("GITHUB_NACOS_NAMESPACE", namespace),
         ("GITHUB_NACOS_GROUP", "DEFAULT_GROUP"),
@@ -796,10 +797,8 @@ def compose_service_files(name, values, profile, bundle, extra_ca=None):
     return files
 
 
-def k8s_service_files(name, values, profile, bundle, extra_ca=None):
+def k8s_service_files(name, values, bundle, extra_ca=None):
     """集群用：secrets.yaml（交给 kubectl apply）与 values.yaml（交给 helm -f）。values.yaml 里没有私有值。"""
-    if profile not in DEPLOY_PROFILES:
-        raise ProvisionError("profile 只许 test 或 prod")
     address, namespace, username, password = _nacos_bootstrap(name, values)
     fingerprint = bundle_fingerprint(bundle)
     if extra_ca is not None:
@@ -815,7 +814,6 @@ def k8s_service_files(name, values, profile, bundle, extra_ca=None):
     chart = [
         "# provision_env.py service-env 生成：来自环境的那些 values，没有私有值；镜像与资源另给一份。",
         "environment: " + _yaml_text(name),
-        "profile: " + _yaml_text(profile),
         "nacos:",
         "  serverAddr: " + _yaml_text(address),
         "  namespace: " + _yaml_text(namespace),

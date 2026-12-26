@@ -1,4 +1,4 @@
-"""ops/compose/services/compose.yaml 的检查：9 个服务齐全、必填项没有缺省、没有写死的地址与环境名、健康检查与容器限制。
+"""ops/compose/services/compose.yaml 的检查：9 个服务与 8 份灰度实例齐全、必填项没有缺省、没有写死的地址与环境名、健康检查与容器限制。
 
 大部分只读文件；入口守卫取出来用本机的 sh 真跑；装了 Docker Compose 的机器（CI 的执行器有）再用 docker compose config 核对插值。
 不起任何容器。
@@ -27,10 +27,20 @@ HEALTH_PORTS = {
 REQUIRED_SETTINGS = ('FLEET_IMAGE_REGISTRY', 'FLEET_IMAGE_TAG', 'FLEET_SERVICE_ENV_DIR',
                      'FLEET_IDENTITY_ROOT', 'FLEET_EXTRA_CA_FILE')
 START_COMMAND = 'exec java -jar application.jar'
+# 灰度实例：网关按规则选路，自己没有；其余 8 个各有一份，缺省不起。
+CANARIES = {name + '-canary' for name in HEALTH_PORTS if name != 'gateway'}
 
 
 def compose_services():
     return yaml_json(COMPOSE.read_text(encoding='utf-8'))['services']
+
+
+def service_of(name):
+    return name.removesuffix('-canary')
+
+
+def variable_of(name):
+    return 'FLEET_' + name.upper().replace('-', '_') + '_IMAGE'
 
 
 def compose_available():
@@ -46,8 +56,23 @@ class ServicesComposeTests(unittest.TestCase):
         cls.code = '\n'.join(line for line in lines if not line.lstrip().startswith('#'))
         cls.services = compose_services()
 
-    def test_all_nine_services_are_present(self):
-        self.assertEqual(set(self.services), set(HEALTH_PORTS))
+    def test_all_nine_services_and_their_canaries_are_present(self):
+        self.assertEqual(set(self.services), set(HEALTH_PORTS) | CANARIES)
+
+    def test_a_canary_is_the_same_service_in_canary_form_and_only_starts_when_asked_for(self):
+        for name, service in self.services.items():
+            canary = name in CANARIES
+            # 归到一个 profile 下，docker compose up 不会顺带把它起起来。
+            self.assertEqual(service.get('profiles'), ['canary'] if canary else None, name)
+            self.assertEqual(service['environment']['APP_ENV'], 'prod,canary' if canary else 'prod', name)
+        for name in sorted(CANARIES):
+            stable, canary = (dict(self.services[key], environment=dict(self.services[key]['environment']))
+                              for key in (service_of(name), name))
+            for service in (stable, canary):
+                service.pop('image')
+                service['environment'].pop('APP_ENV')
+            canary.pop('profiles')
+            self.assertEqual(canary, stable, name)
 
     def test_required_settings_fail_when_missing(self):
         for name in REQUIRED_SETTINGS:
@@ -69,28 +94,33 @@ class ServicesComposeTests(unittest.TestCase):
         self.assertNotRegex(self.code, r'github-[a-z]')
         self.assertEqual(set(re.findall(r'https?://([^:/"]+)', self.code)), {'localhost'})
         for name, service in self.services.items():
-            # 环境、Nacos 引导与各服务的私有值只从 env_file 来，写在这里会盖掉它。
-            given = [key for key in service['environment'] if key == 'APP_ENV' or key.startswith(('GITHUB_', 'AI_'))]
+            # Nacos 引导与各服务的私有值只从 env_file 来，写在这里会盖掉它。
+            given = [key for key in service['environment'] if key.startswith(('GITHUB_', 'AI_'))]
             self.assertEqual(given, [], name)
 
     def test_images_share_a_prefix_and_can_be_pinned_one_by_one(self):
-        for name, service in self.services.items():
-            variable = 'FLEET_' + name.upper().replace('-', '_') + '_IMAGE'
-            expected = (r'\$\{' + variable + r':-\$\{FLEET_IMAGE_REGISTRY:\?[^{}]+\}/'
+        for name in HEALTH_PORTS:
+            expected = (r'\$\{' + variable_of(name) + r':-\$\{FLEET_IMAGE_REGISTRY:\?[^{}]+\}/'
                         + re.escape(name) + r':\$\{FLEET_IMAGE_TAG:\?[^{}]+\}\}')
-            self.assertRegex(service['image'], '^' + expected + '$')
+            self.assertRegex(self.services[name]['image'], '^' + expected + '$')
+
+    def test_a_canary_without_an_image_cannot_start_as_the_normal_version(self):
+        # 用 :? 不行：Compose 对没启用的服务也做插值，不用灰度的人会被它拦住。缺省写成一个拉不到的名字，报错里看得出要给哪个变量。
+        for name in CANARIES:
+            self.assertEqual(self.services[name]['image'],
+                             '${' + variable_of(name) + ':-image.invalid/' + variable_of(name).lower() + '-is-not-set}')
 
     def test_each_service_reads_the_common_file_and_only_its_own(self):
         for name, service in self.services.items():
             files = [re.sub(r'^\$\{FLEET_SERVICE_ENV_DIR:\?[^{}]+\}/', '', path) for path in service['env_file']]
-            self.assertEqual(files, ['common.env', name + '.env'])
+            self.assertEqual(files, ['common.env', service_of(name) + '.env'])
 
     def test_health_checks_use_https_on_the_readiness_path(self):
         for name, service in self.services.items():
             check = service['healthcheck']
             self.assertEqual(check['test'][:2], ['CMD', 'curl'], name)
             self.assertEqual(check['test'][-1],
-                             'https://localhost:%d/actuator/health/readiness' % HEALTH_PORTS[name])
+                             'https://localhost:%d/actuator/health/readiness' % HEALTH_PORTS[service_of(name)])
             # 没有 -f，403 和 503 也会被当成健康。
             self.assertRegex(check['test'][2], r'^-[a-zA-Z]*f', name)
             self.assertTrue(check['start_period'], name)
@@ -153,7 +183,7 @@ class ServicesComposeTests(unittest.TestCase):
             self.assertEqual(service['environment']['DUBBO_PROTOCOL_PORT'], '20880', name)
 
     def test_start_order_begins_with_user_and_ends_with_the_gateway(self):
-        needs = {name: service.get('depends_on', {}) for name, service in self.services.items()}
+        needs = {name: self.services[name].get('depends_on', {}) for name in HEALTH_PORTS}
         for name, dependencies in needs.items():
             for dependency in dependencies.values():
                 self.assertEqual(dependency['condition'], 'service_healthy', name)
@@ -171,7 +201,7 @@ class StartGuardTests(unittest.TestCase):
     """容器入口的守卫：把 Compose 的转义还原，启动命令换成 echo，用 sh 真跑。"""
 
     COMPLETE = {
-        'APP_ENV': 'test', 'GITHUB_NACOS_SERVER_ADDR': 'nacos.invalid:8848', 'GITHUB_NACOS_NAMESPACE': 'example',
+        'GITHUB_NACOS_SERVER_ADDR': 'nacos.invalid:8848', 'GITHUB_NACOS_NAMESPACE': 'example',
         'GITHUB_NACOS_USERNAME': 'example-app', 'GITHUB_NACOS_PASSWORD': 'not-a-real-password',
         'FLEET_SECURITY_IDENTITY_BUNDLE_SHA256': 'ab' * 32,
     }
@@ -179,7 +209,7 @@ class StartGuardTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         commands = {tuple(service['command']) for service in compose_services().values()}
-        assert len(commands) == 1, '9 个服务应当用同一段入口'
+        assert len(commands) == 1, '各服务应当用同一段入口'
         cls.command = commands.pop()
 
     def run_guard(self, **changes):
@@ -192,21 +222,12 @@ class StartGuardTests(unittest.TestCase):
         return subprocess.run([shell, option, script.replace(START_COMMAND, 'echo started')], env=environment,
                               capture_output=True, encoding='utf-8', errors='replace')
 
-    def test_test_and_prod_start(self):
-        for profile in ('test', 'prod'):
-            result = self.run_guard(APP_ENV=profile)
-            self.assertEqual((result.returncode, result.stdout), (0, 'started\n'), result.stderr)
-
-    def test_missing_empty_or_dev_profile_never_starts(self):
-        for profile in (None, '', 'dev', 'local'):
-            result = self.run_guard(APP_ENV=profile)
-            self.assertEqual((result.returncode, result.stdout), (64, ''), profile)
-            self.assertIn('APP_ENV', result.stderr)
+    def test_a_complete_environment_starts(self):
+        result = self.run_guard()
+        self.assertEqual((result.returncode, result.stdout), (0, 'started\n'), result.stderr)
 
     def test_missing_or_empty_bootstrap_value_is_named_and_never_printed(self):
         for name in self.COMPLETE:
-            if name == 'APP_ENV':
-                continue
             for value in (None, ''):
                 result = self.run_guard(**{name: value})
                 self.assertNotEqual(result.returncode, 0, name)
@@ -222,9 +243,10 @@ class ComposeInterpolationTests(unittest.TestCase):
         'FLEET_IDENTITY_ROOT': '/srv/fleet/identity', 'FLEET_EXTRA_CA_FILE': '/srv/fleet/ca.pem',
     }
 
-    def config(self, **changes):
+    def config(self, *options, **changes):
         with tempfile.TemporaryDirectory() as directory:
             # service-env 的值要用单引号写：Compose 会对不加引号和双引号的值再做一次 $ 替换，还把 # 当注释。
+            # 以前生成的文件里还有 APP_ENV，编排里写明的要压过它。
             Path(directory, 'common.env').write_text(
                 "APP_ENV='test'\nGITHUB_NACOS_PASSWORD='a$b #c'\n", encoding='utf-8')
             for name in HEALTH_PORTS:
@@ -234,7 +256,7 @@ class ComposeInterpolationTests(unittest.TestCase):
             environment.update(PATH=os.environ['PATH'], HOME=os.environ.get('HOME', directory))
             # --env-file 指到空文件，免得读到开发者放在编排旁边的 .env。
             return subprocess.run(
-                ['docker', 'compose', '--env-file', os.devnull, '--file', str(COMPOSE), 'config', '--format', 'json'],
+                ['docker', 'compose', '--env-file', os.devnull, '--file', str(COMPOSE), *options, 'config', '--format', 'json'],
                 env=environment, capture_output=True, encoding='utf-8')
 
     def test_complete_settings_resolve(self):
@@ -244,10 +266,23 @@ class ComposeInterpolationTests(unittest.TestCase):
         self.assertEqual(set(services), set(HEALTH_PORTS))
         for name, service in services.items():
             self.assertEqual(service['image'], 'registry.example/fleet/%s:check' % name)
-            self.assertEqual(service['environment']['APP_ENV'], 'test')
+            self.assertEqual(service['environment']['APP_ENV'], 'prod')
             self.assertEqual(service['environment']['OWN_FILE'], name)
             # config 的输出还能再喂给 Compose，所以值里的 $ 写成 $$。
             self.assertEqual(service['environment']['GITHUB_NACOS_PASSWORD'].replace('$$', '$'), 'a$b #c')
+
+    def test_canaries_resolve_when_their_profile_is_on(self):
+        image = 'registry.example/fleet/message@sha256:' + 'c' * 64
+        result = self.config('--profile', 'canary', FLEET_MESSAGE_CANARY_IMAGE=image)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        services = json.loads(result.stdout)['services']
+        self.assertEqual(set(services), set(HEALTH_PORTS) | CANARIES)
+        self.assertEqual(services['message-canary']['image'], image)
+        self.assertEqual(services['message']['image'], 'registry.example/fleet/message:check')
+        self.assertEqual(services['user-canary']['image'], 'image.invalid/fleet_user_canary_image-is-not-set')
+        for name in CANARIES:
+            self.assertEqual(services[name]['environment']['APP_ENV'], 'prod,canary')
+            self.assertEqual(services[name]['environment']['OWN_FILE'], service_of(name))
 
     def test_each_required_setting_is_named_when_missing(self):
         for name in REQUIRED_SETTINGS:

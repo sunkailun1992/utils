@@ -24,7 +24,7 @@ import sys
 import time
 
 from nacos_groups import GROUPS
-from provision_env import DEPLOY_PROFILES, ProvisionError, derived_names, outside_git, write_private
+from provision_env import ProvisionError, derived_names, outside_git, write_private
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 MIDDLEWARE = REPOSITORY / "ops" / "compose" / "middleware"
@@ -142,8 +142,7 @@ class FreshEnvironment:
     def service_env(self):
         public = self.data / "public"
         command = [sys.executable, str(REPOSITORY / "ops/scripts/provision_env.py"), "service-env", "--env", self.args.env,
-                   "--env-file", str(self.env_file), "--profile", self.args.profile,
-                   "--trust-bundle", str(public / "trust-bundle.pem"), "--extra-ca", str(public / "bootstrap-ca.pem")]
+                   "--env-file", str(self.env_file), "--trust-bundle", str(public / "trust-bundle.pem"), "--extra-ca", str(public / "bootstrap-ca.pem")]
         return [command + ["--format", kind, "--out", str(self.work / "service-env" / kind)] for kind in ("compose", "k8s")]
 
 
@@ -199,7 +198,6 @@ def build_parser():
     parser.add_argument("--advertise-host", required=True, metavar="主机",
                         help="服务与别的机器访问这台机器用的主机名或 IPv4 地址；容器里也要连得上")
     parser.add_argument("--work-dir", required=True, type=Path, metavar="目录", help="工作目录，在 Git 仓库外")
-    parser.add_argument("--profile", choices=DEPLOY_PROFILES, default="test", help="服务的 Spring profile，缺省 test")
     parser.add_argument("--set", action="append", default=[], metavar="键=值",
                         help="写进环境参数文件，可重复；真实密钥直接改文件，别放命令行")
     cluster = parser.add_argument_group("Kubernetes 认证（原样交给 ops/openbao/apply_env.py；开过之后每次都要带，不带等于关掉）")

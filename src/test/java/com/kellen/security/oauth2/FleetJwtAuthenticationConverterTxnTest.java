@@ -21,7 +21,7 @@ import com.kellen.security.txn.TxnTokens;
 import com.kellen.security.txn.UserContextModes;
 import com.kellen.security.txn.test.TestTxnTokens;
 import com.kellen.traffic.CanaryContext;
-import com.kellen.traffic.CanaryGrant;
+import com.kellen.traffic.CanaryTestPolicies;
 import com.nimbusds.jose.KeySourceException;
 import com.nimbusds.jose.jwk.source.JWKSource;
 import com.nimbusds.jose.proc.SecurityContext;
@@ -161,8 +161,7 @@ class FleetJwtAuthenticationConverterTxnTest {
     void strictLoadsTheSignedContextAndCarriesTheSession() {
         request.addHeader(FleetJwtAuthenticationConverter.TENANT_HEADER, "t1");
         request.setRemoteAddr("192.0.2.10");
-        CanaryContext.Snapshot canary = new CanaryContext.Snapshot(new CanaryGrant("probe", "gray", NOW.plusSeconds(30)), "synthetic-grant");
-        CanaryContext.set(canary);
+        CanaryContext.set(CanaryTestPolicies.MARKED);
 
         FleetAuthenticationToken token = fleet(converter("strict").convert(jwt()));
 
@@ -177,7 +176,7 @@ class FleetJwtAuthenticationConverterTxnTest {
             assertThat(sent.requestedTenantId()).isEqualTo("t1");
             assertThat(sent.clientIp()).isEqualTo("192.0.2.10");
             assertThat(sent.transport()).isEqualTo("http");
-            assertThat(sent.canary()).isSameAs(canary);
+            assertThat(sent.canary()).isSameAs(CanaryTestPolicies.MARKED);
         });
         assertThat(session.token()).isEqualTo(client.issued().getFirst());
         assertThat(total()).isZero();

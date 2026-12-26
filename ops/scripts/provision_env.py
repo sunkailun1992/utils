@@ -17,7 +17,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "compose" / "middleware"))
-from fleet_provision import (DEPLOY_PROFILES, RUNTIME_KEYS, ProvisionError, build_environment, compose_service_files,
+from fleet_provision import (RUNTIME_KEYS, ProvisionError, build_environment, compose_service_files,
                              derived_names, environment_text, excluded_autoconfigurations, k8s_service_files,
                              manual_values, masker,
                              parse_environment, parse_settings, postgres_sql, provision_nacos, read_environment,
@@ -102,7 +102,7 @@ def command_service_env(args):
     bundle = args.trust_bundle.read_text(encoding="utf-8")
     extra_ca = args.extra_ca.read_text(encoding="utf-8") if args.extra_ca else None
     build = compose_service_files if args.format == "compose" else k8s_service_files
-    files = build(args.env, values, args.profile, bundle, extra_ca)
+    files = build(args.env, values, bundle, extra_ca)
     out.mkdir(parents=True, exist_ok=True, mode=0o700)
     changed = [name for name, text in files.items() if write_private(out / name, text)]
     print(f"{out}：{'写了 ' + '、'.join(changed) if changed else '没有变化'}")
@@ -131,7 +131,7 @@ def build_parser():
 
     init = commands.add_parser("init-env-file", parents=[environment], help="生成或补全环境参数文件；已有的私有值不动",
                                description="生成或补全环境参数文件。文件里已有的私有值一律沿用，没有的才随机生成。"
-                                           "应用账号的口令已经定好时（测试环境写在各服务的 application-test.yml 里，随仓库公开），"
+                                           "应用账号的口令已经定好时（例如要与服务引导配置里的缺省值一致），"
                                            "第一次就用 --set GITHUB_NACOS_PASSWORD=<那个口令> 给出来。")
     init.add_argument("--out", required=True, type=Path, metavar="文件", help="写到哪里，要在 Git 仓库外")
     init.add_argument("--share-infra-from", type=Path, metavar="文件",
@@ -149,8 +149,6 @@ def build_parser():
     service = commands.add_parser("service-env", parents=[filled], help="按服务裁出进程的环境变量")
     service.add_argument("--format", required=True, choices=sorted(BOOTSTRAP), help="compose 或 k8s")
     service.add_argument("--out", required=True, type=Path, metavar="目录", help="写到哪里，要在 Git 仓库外")
-    service.add_argument("--profile", required=True, choices=DEPLOY_PROFILES,
-                         help="Spring profile；dev 是开发机形态，不在这里用")
     service.add_argument("--trust-bundle", required=True, type=Path, metavar="文件",
                          help="服务身份的信任包，只有一张根证书（数据根目录的 public/trust-bundle.pem）")
     service.add_argument("--extra-ca", type=Path, metavar="文件",

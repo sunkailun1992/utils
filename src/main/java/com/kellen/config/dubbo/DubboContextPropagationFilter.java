@@ -2,10 +2,12 @@ package com.kellen.config.dubbo;
 
 import com.kellen.observability.fleet.TrafficRouteObservation;
 import com.kellen.security.config.TenantProperties;
-import com.kellen.traffic.TrafficGovernanceContext;
+import com.kellen.security.rpc.RpcAccessPolicy;
 import com.kellen.traffic.CanaryContext;
 import com.kellen.traffic.CanaryGrant;
-import com.kellen.traffic.TrafficGovernanceProperties;
+import com.kellen.traffic.CanaryPolicy;
+import com.kellen.traffic.CanaryRules;
+import com.kellen.traffic.TrafficGovernanceContext;
 import com.kellen.traffic.TrafficGovernanceHeaders;
 import com.kellen.utils.context.DynamicSourceTtl;
 import com.kellen.utils.context.TenantContextHolder;
@@ -22,14 +24,13 @@ import org.apache.dubbo.rpc.RpcContext;
 import org.apache.dubbo.rpc.RpcContextAttachment;
 import org.apache.dubbo.rpc.RpcException;
 
-import java.time.Instant;
 import java.util.List;
-import java.util.Set;
+import java.util.Objects;
 
 /**
  * Dubbo RPC 上下文透传过滤器。
  *
- * <p>负责在 Dubbo 调用链路中透传动态数据源、租户、Seata XID 和流量治理上下文，
+ * <p>负责在 Dubbo 调用链路中透传动态数据源、租户、Seata XID 和流量治理上下文，在提供方核对灰度凭据，
  * 并在 Provider 线程上临时绑定上下文后清理，避免线程复用串库、串租户、串事务或串泳道。</p>
  *
  * @author 孙凯伦
@@ -55,14 +56,17 @@ public class DubboContextPropagationFilter implements Filter {
     private TenantProperties tenantProperties = new TenantProperties();
 
     /**
-     * 流量治理配置属性。注入方式同上；未注入时为默认值：灰度关闭、没有签名密钥、灰度实例不要求授权。
+     * 灰度规则。未完成 Spring 注入时按没有灰度处理：带来的凭据一律不认。
      */
-    private TrafficGovernanceProperties trafficGovernanceProperties = new TrafficGovernanceProperties();
+    private volatile CanaryPolicy canaryPolicy = new CanaryPolicy(CanaryRules.off(""));
 
-    public void setTrafficGovernanceProperties(TrafficGovernanceProperties properties) {
-        if (properties != null) {
-            this.trafficGovernanceProperties = properties;
-        }
+    /**
+     * Dubbo 按名字从 Spring 注入（bean {@code canaryPolicy}）。
+     *
+     * @param canaryPolicy 灰度规则
+     */
+    public void setCanaryPolicy(CanaryPolicy canaryPolicy) {
+        this.canaryPolicy = Objects.requireNonNull(canaryPolicy, "canaryPolicy");
     }
 
     /**
@@ -168,26 +172,7 @@ public class DubboContextPropagationFilter implements Filter {
             } else if (StringUtils.isNotBlank(xid) && !StringUtils.equals(xid, currentXid)) {
                 log.warn("Dubbo provider received different Seata XID, incoming={}, current={}", xid, currentXid);
             }
-            String token = invocation.getAttachment(CanaryGrant.ATTACHMENT);
-            var config = trafficGovernanceProperties.getCanary();
-            var sources = config.getRpcSources().getOrDefault(invoker.getInterface().getName(), Set.of());
-            if (token == null && config.isRequireGrant()) {
-                TrafficRouteObservation.record("dubbo_provider", "canary", "rejected");
-                throw new RpcException(RpcException.FORBIDDEN_EXCEPTION, "Canary provider requires a grant");
-            }
-            if (token != null) {
-                var grant = config.isEnabled()
-                        ? CanaryGrant.verify(token, config.getSigningKey(), Instant.now()) : null;
-                if (grant == null || !grant.tag().equals(invoker.getUrl().getParameter(CommonConstants.TAG_KEY))
-                        || !sources.contains(grant.service())) {
-                    TrafficRouteObservation.record("dubbo_provider", "canary", "rejected");
-                    throw new RpcException(RpcException.FORBIDDEN_EXCEPTION, "Invalid canary grant for provider");
-                }
-                CanaryContext.set(new CanaryContext.Snapshot(grant, token));
-                TrafficRouteObservation.record("dubbo_provider", "canary", "selected");
-            } else if (config.isEnabled() && !sources.isEmpty()) {
-                TrafficRouteObservation.record("dubbo_provider", "stable", "selected");
-            }
+            bindCanaryContext(invoker, invocation);
             trafficBound = bindTrafficGovernanceContext(invocation);
             log.debug("Dubbo provider context bound: method={}, dataSource={}, xidBound={}, tenantBound={}, trafficBound={}",
                     invocation.getMethodName(), dataSource, xidBound, tenantBound, trafficBound);
@@ -207,6 +192,33 @@ public class DubboContextPropagationFilter implements Filter {
                 DynamicSourceTtl.clear();
             }
         }
+    }
+
+    /**
+     * 核对调用方带来的灰度凭据，有效就把标记写进上下文，留给下一跳。灰度实例只收带有效凭据的调用；正常实例两种都收；
+     * 带了无效凭据的一律拒绝，不当普通请求放过去。Dubbo 框架自带的接口（元数据等）没有灰度之分，不核对。
+     *
+     * @param invoker    Dubbo 调用器
+     * @param invocation Dubbo 调用信息
+     */
+    private void bindCanaryContext(Invoker<?> invoker, Invocation invocation) {
+        if (RpcAccessPolicy.isFrameworkInterface(invoker.getUrl().getServiceInterface())) {
+            return;
+        }
+        boolean canaryInstance = canaryPolicy.rules().instance();
+        String lane = canaryInstance ? CanaryRules.CANARY_LANE : CanaryRules.STABLE_LANE;
+        String token = invocation.getAttachment(CanaryGrant.ATTACHMENT);
+        if (token == null && !canaryInstance) {
+            return;
+        }
+        CanaryContext.Snapshot canary = token == null ? null : canaryPolicy.verify(token);
+        if (canary == null) {
+            TrafficRouteObservation.record("dubbo_provider", lane, "rejected");
+            throw new RpcException(RpcException.FORBIDDEN_EXCEPTION,
+                    token == null ? "Canary provider requires a grant" : "Invalid canary grant for provider");
+        }
+        CanaryContext.set(canary);
+        TrafficRouteObservation.record("dubbo_provider", lane, "selected");
     }
 
     /**

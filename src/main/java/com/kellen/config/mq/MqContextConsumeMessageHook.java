@@ -2,6 +2,8 @@ package com.kellen.config.mq;
 
 import com.kellen.security.SecurityUser;
 import com.kellen.security.UserContextHolder;
+import com.kellen.traffic.CanaryContext;
+import com.kellen.traffic.CanaryPolicy;
 import com.kellen.utils.context.DynamicSourceTtl;
 import com.kellen.utils.context.TenantContextHolder;
 import com.kellen.utils.mq.MqHeaders;
@@ -15,20 +17,27 @@ import java.util.Deque;
 import java.util.List;
 
 /**
- * 消费钩子：处理前按消息属性设置租户、操作人与数据源标记，处理后恢复处理前的值（处理失败也恢复）。
+ * 消费钩子：处理前按消息属性设置租户、操作人、数据源标记与灰度标记，处理后恢复处理前的值（处理失败也恢复）。
  *
  * <p>属性缺的那项在处理期间是空的，不沿用线程上原有的值。还原的操作人只有用户ID、租户与部门，
- * 只用于审计列，不带权限与数据范围。只支持单条消费（与芋道的租户钩子一致）。</p>
+ * 只用于审计列，不带权限与数据范围。灰度消息处理期间就是灰度请求，往下调用接着走灰度实例。
+ * 只支持单条消费（与芋道的租户钩子一致）。</p>
  */
 public class MqContextConsumeMessageHook implements ConsumeMessageHook {
 
     /** 每个消费线程上处理前的上下文；前后两个回调在同一线程上成对执行。 */
     private static final ThreadLocal<Deque<Previous>> PREVIOUS = ThreadLocal.withInitial(ArrayDeque::new);
 
+    /** 认出消息上的灰度标记。 */
+    private final MqLaneSelector lanes;
+
     /**
-     * 创建消费钩子；没有状态，每个监听容器各挂一个。
+     * 创建消费钩子；每个监听容器各挂一个。
+     *
+     * @param canaryPolicy 灰度规则
      */
-    public MqContextConsumeMessageHook() {
+    public MqContextConsumeMessageHook(CanaryPolicy canaryPolicy) {
+        this.lanes = new MqLaneSelector(canaryPolicy);
     }
 
     @Override
@@ -62,6 +71,7 @@ public class MqContextConsumeMessageHook implements ConsumeMessageHook {
         if (StringUtils.isNotBlank(dataSource)) {
             DynamicSourceTtl.push(dataSource);
         }
+        CanaryContext.set(lanes.incoming(message));
     }
 
     @Override
@@ -83,12 +93,14 @@ public class MqContextConsumeMessageHook implements ConsumeMessageHook {
      * @param tenantIgnore 是否忽略租户
      * @param user         登录用户
      * @param dataSource   数据源标记
+     * @param canary       灰度标记
      */
-    private record Previous(String tenantId, boolean tenantIgnore, SecurityUser user, String dataSource) {
+    private record Previous(String tenantId, boolean tenantIgnore, SecurityUser user, String dataSource,
+                            CanaryContext.Snapshot canary) {
 
         private static Previous capture() {
             return new Previous(TenantContextHolder.getTenantId(), TenantContextHolder.isIgnore(),
-                    UserContextHolder.get(), DynamicSourceTtl.peek());
+                    UserContextHolder.get(), DynamicSourceTtl.peek(), CanaryContext.get());
         }
 
         private void restore() {
@@ -108,6 +120,7 @@ public class MqContextConsumeMessageHook implements ConsumeMessageHook {
             if (dataSource != null) {
                 DynamicSourceTtl.push(dataSource);
             }
+            CanaryContext.set(canary);
         }
     }
 }

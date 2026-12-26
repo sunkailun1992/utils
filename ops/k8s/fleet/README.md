@@ -1,6 +1,6 @@
 # 服务的 Kubernetes 部署清单（Helm chart）
 
-装 9 个 Java 服务：gateway、user、message、report、mcp、ai、ai-agent、ai-memory、rag。每个服务一个 Deployment 和一个同名的 ServiceAccount，只有 gateway 有 Service。Nacos、PostgreSQL、Keycloak、OpenBao 这些中间件不在里面：它们在集群外（[`ops/compose/middleware`](../../compose/middleware/README.md)），服务按 Nacos 里登记的地址去连。没有集群的服务器用 [`ops/compose/services`](../../compose/services/README.md)。
+装 9 个 Java 服务：gateway、user、message、report、mcp、ai、ai-agent、ai-memory、rag。每个服务一个 Deployment 和一个同名的 ServiceAccount，要灰度时再多一个 `<服务>-canary` 的 Deployment；只有 gateway 有 Service。Nacos、PostgreSQL、Keycloak、OpenBao 这些中间件不在里面：它们在集群外（[`ops/compose/middleware`](../../compose/middleware/README.md)），服务按 Nacos 里登记的地址去连。没有集群的服务器用 [`ops/compose/services`](../../compose/services/README.md)。
 
 要求 Kubernetes 1.34 以上。CI 用 Helm 4 检查；模板没用 Helm 4 独有的写法，但 Helm 3 没有测过。
 
@@ -96,7 +96,7 @@ chart 只引用名字，不创建，也不接受口令当参数。
 ```bash
 # 在 utils 仓库根目录执行，<目录> 要在仓库外。两份证书取自中间件主机的 ${MW_DATA_ROOT}/public/。
 python3 ops/scripts/provision_env.py service-env --env <环境> --env-file <环境参数文件> \
-  --format k8s --profile test --out <目录> \
+  --format k8s --out <目录> \
   --trust-bundle trust-bundle.pem --extra-ca bootstrap-ca.pem
 kubectl -n <命名空间> apply --server-side -f <目录>/secrets.yaml
 ```
@@ -132,7 +132,6 @@ helm upgrade --install fleet ops/k8s/fleet -n <命名空间> \
 | 键 | 填什么 |
 |---|---|
 | `environment` | 环境名 |
-| `profile` | `test` 或 `prod`。`dev` 会被拒绝：那是开发机形态，网关只监听 127.0.0.1，其余服务注册成灰度名字、互相找不到；进程照样起得来，看不出错，所以渲染时就拦下 |
 | `nacos.serverAddr` | Nacos 的 `主机:端口` |
 | `identity.trustBundle` | 服务身份的根证书，恰好一张。可以直接给文件：`--set-file identity.trustBundle=trust-bundle.pem` |
 | `identity.trustBundleSha256` | 根证书 DER 的摘要，不是 PEM 文件的：`openssl x509 -in trust-bundle.pem -outform DER \| sha256sum` |
@@ -156,6 +155,30 @@ helm upgrade --install fleet ops/k8s/fleet -n <命名空间> \
 | Nacos 里的配置 | 与 chart 无关，照 `ops/README.md` 发布 |
 
 退回上一版用 `helm rollback fleet -n <命名空间>`。表结构由服务启动时的 Flyway 迁移，不会跟着退回去。
+
+## 灰度
+
+让一部分人先用某个服务的新版本：给它再起一份灰度实例，网关按 Nacos 里的 `canary.yaml` 决定谁走它，其余人照旧用正常实例。网关以外的 8 个服务都能这样起；谁走灰度、灰度请求在服务之间怎么走，见 [灰度规范](../../../docs/ai-coding/CANARY_SPEC.md)。以 message 为例：
+
+1. 在 `images.yaml` 里加上灰度实例的镜像，再跑一次 `helm upgrade`：
+
+   ```yaml
+   services:
+     message:
+       image: {digest: "sha256:<正在用的摘要>", tag: "<正在用的版本号>"}
+       canary:
+         image: {digest: "sha256:<新版本的摘要>", tag: "<新版本号>"}
+         replicas: 1
+   ```
+
+   多出来的 Deployment 叫 `message-canary`，与正常实例用同一个 ServiceAccount，只差镜像、副本数与 `APP_ENV`。镜像必须写，不会退回正常实例的那一版；副本数不跟着正常实例走，不写就是 1。这时还没有请求过去。
+
+2. 登记：在环境参数文件里先把服务名写进 `GITHUB_CANARY_SERVICES`，渲染、发布 Nacos 配置；再写走灰度的登录名 `GITHUB_CANARY_USERS` 或百分比 `GITHUB_CANARY_PERCENT`，再发布一次。发布后立刻生效，不用重启。
+3. 有问题：清空名单、百分比改回 0 并发布，新的请求马上全部回到正常实例。
+4. 没问题就转正：把 `services.message.image` 改成新版本，再跑一次 `helm upgrade`。
+5. 收回灰度实例：先清空名单和百分比并发布；有灰度消费组的服务（现在只有 message）等它没有积压；再从 `GITHUB_CANARY_SERVICES` 去掉并发布；最后删掉 `canary` 那几行，再跑一次 `helm upgrade`。
+
+第 5 步的顺序不能换：先停实例、后改配置的话，被分到灰度的人会一直收到 503。
 
 ## 入口
 

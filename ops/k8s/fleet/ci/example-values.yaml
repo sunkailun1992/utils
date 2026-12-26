@@ -1,7 +1,6 @@
 # 检查用的占位参数，不能拿来安装：地址是保留域名，摘要全是 0，信任包不是真证书（Base64 解出来是 abc，指纹按它算）。
 # 只给必填项，可选项都留缺省；CI 的 helm lint、kubeconform 与 ops/tests/test_chart.py 共用这一份。
 environment: example
-profile: test
 
 nacos:
   serverAddr: nacos.example.com:8848

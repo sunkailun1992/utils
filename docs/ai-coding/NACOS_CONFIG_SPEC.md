@@ -6,14 +6,14 @@
 
 个人服务为 `gateway`、`user`、`message`、`report`、`ai`、`ai-agent`、`ai-memory`、`rag`、`mcp`；`utils` 提供公共配置绑定与唯一模板目录，本身不作为 Nacos 服务启动。
 
-`dev`、`test`、`prod` 三个 profile 各连各的环境（`github-dev`、`github-test`、`github-prod`，命名空间就是环境名）：Nacos 的地址、命名空间、账号、口令写在对应的 `application-<profile>.yml` 里当缺省值，分组缺省 `DEFAULT_GROUP`；同名变量（`GITHUB_NACOS_SERVER_ADDR`、`GITHUB_NACOS_NAMESPACE`、`GITHUB_NACOS_USERNAME`、`GITHUB_NACOS_PASSWORD`）可以覆盖，服务器或容器用进程环境、Kubernetes 用 values 与 Secret，见 [环境配置入口规范](ENVIRONMENT_CONFIG_SPEC.md)。Git 分支不切换环境，也不回落美联 dev。具体地址、控制台和 SDK 端口的区别见 [个人环境说明](../../ops/README.md)。Yudao 与美联实际配置不在个人目录维护范围。
+每个服务只有一份环境配置 `application-prod.yml`（2.7.0 起）：Nacos 的地址、命名空间、账号、口令写在里面当缺省值（命名空间就是环境名，现在是 `github-dev`），分组缺省 `DEFAULT_GROUP`；同名变量（`GITHUB_NACOS_SERVER_ADDR`、`GITHUB_NACOS_NAMESPACE`、`GITHUB_NACOS_USERNAME`、`GITHUB_NACOS_PASSWORD`）可以覆盖，服务器或容器用进程环境、Kubernetes 用 values 与 Secret，见 [环境配置入口规范](ENVIRONMENT_CONFIG_SPEC.md)。Git 分支不切换环境，也不回落美联 dev。具体地址、控制台和 SDK 端口的区别见 [个人环境说明](../../ops/README.md)。Yudao 与美联实际配置不在个人目录维护范围。
 
-当前 21 个活跃 dataId 的职责和消费者清单见 [配置分类索引](../../ops/nacos/README.md)。它来自九个服务的实际 `application-dev.yml` import，不能继续沿用早期五服务清单或公司 `aliyun.yaml` 配置清单。远端生效值仍以目标 Nacos 的当前读回为准，仓库只保存默认值和占位符。
+当前 21 个活跃 dataId 的职责和消费者清单见 [配置分类索引](../../ops/nacos/README.md)。它来自九个服务的实际 `application-prod.yml` import，不能继续沿用早期五服务清单或公司 `aliyun.yaml` 配置清单。远端生效值仍以目标 Nacos 的当前读回为准，仓库只保存默认值和占位符。
 
 ## 1. 引导与导入机制
 
 - 使用 Spring Cloud Alibaba `spring.config.import`，不混用 `bootstrap.yml` 与 `shared-configs/extension-configs`。
-- `application.yml` 维护服务名、端口、profile 入口和默认 group；`application-dev.yml`、`application-test.yml`、`application-prod.yml` 维护 Nacos 接入与 import。地址必须与对应 import 位于同一 profile 文件，不能依赖尚未加载的远端配置提供连接信息。
+- `application.yml` 维护服务名、端口、缺省 profile 和默认 group；`application-prod.yml` 第一段维护 Nacos 接入与 import，第二段（`on-profile: canary`，网关没有）只写灰度实例的差别，不写 import。地址必须与对应 import 位于同一 profile 文件，不能依赖尚未加载的远端配置提供连接信息。
 - 当前 import 同时存在 `optional:nacos:` 与必需的 `nacos:` 项。是否 optional、`refreshEnabled`、group 和顺序均属于运行契约，注释整理不得改变。
 - 默认 group 由 `custom.nacos-group` 与 `spring.cloud.nacos.config.group` 控制，跨 group 特例才在 import URL 显式声明。
 - 共享值通过 Spring `${custom.*}` 引用；`GITHUB_*` 是私有渲染/本地引导输入。不要把两类占位符相互替换，不将真实凭据复制进模板。
@@ -23,10 +23,10 @@
 
 | 分类 | dataId / 入口 | 维护边界 |
 |---|---|---|
-| 本地引导 | `application*.yml`，私有 `config/application-dev.yml` | 连接 Nacos 前需要的服务与环境入口。私有文件已忽略且未跟踪，兼容旧 `.properties` |
+| 引导 | `application.yml`、`application-prod.yml` | 连接 Nacos 前需要的服务与环境入口；要换地址或账号时用进程环境变量，不另建本机配置文件 |
 | 共享变量 | `reuse-configuration.yaml` | 共享地址表：全部中间件、认证、模型与对外入口的地址和端口，另有 Dubbo 分组；别处用 `${custom.*}` 引用 |
 | 共享基础设施 | `redis.yaml`、`dubbo.yaml`、`mybatis-plus.yaml`、`seata.yaml` | 中间件连接、隔离边界及模块开关 |
-| 安全与可观测性 | `security-auth.yaml`、`actuator.yaml`、`logging.yml`、`traffic-governance.yaml`、`local-canary.yaml`、`swagger.yaml` | 数据权限/租户、管理端点、日志、流量治理和本地灰度授权 |
+| 安全与可观测性 | `security-auth.yaml`、`actuator.yaml`、`logging.yml`、`traffic-governance.yaml`、`canary.yaml`、`swagger.yaml` | 数据权限/租户、管理端点、日志、流量治理和灰度规则 |
 | 服务配置 | `{service}-spring.yaml` | 同一服务的数据源地址与账号（`spring.datasource.dynamic.datasource.master/gray` 的 `url`、`username`、`password`、`driver-class-name`；连接池与 Seata 参数在服务 `application.yml`）、模型选择、路由及服务专属参数；Google 凭据、模型与可选原生代理入口由 `ai-agent-spring.yaml` 显式维护 |
 
 分类是维护索引，不是新的目录或 group。当前保留 21 个活跃 dataId：20 个在 `DEFAULT_GROUP`，`fleet-security-policy.yaml` 在 `FLEET_SECURITY`。`FLEET_SECURITY` 是唯一的跨分组特例（服务间调用的安全策略，服务账号只读，受它约束的服务改不了它），其余配置一律 `DEFAULT_GROUP`，渲染、发布和校验脚本拒绝第三个分组；经单独授权并验证后，5 个服务专属文件合并到相邻的 `{service}-spring.yaml`，3 个空服务文件移除。没有导入或读取方的 dataId 与键按用户要求删除，清单与原因见分类索引的「退役项」和 `retired-dataids.json`。不得在纯注释任务中擅自再次调整结构。
@@ -34,8 +34,8 @@
 ## 3. 配置归属与隔离
 
 - 相同配置职责和完整键的归属必须明确，不能靠未说明的重复键覆盖完成迁移；绑定类、消费者、引用关系与必要覆盖顺序一并记录。
-- `reuse-configuration.yaml` 只承载共享变量；Nacos 登录配置来自本地引导，数据库与模型凭据通过私有环境渲染到对应 dataId，不能为省事集中到公开文档。
-- 本机私有 `config/application-dev.yml` 首选用于 Nacos 引导。Spring 同目录读到旧 `.properties` 时，对同名属性优先使用 properties。备份旧文件时移出配置搜索路径。服务器托管 Jar 继续使用服务器私有 env。
+- `reuse-configuration.yaml` 只承载共享变量；Nacos 登录配置来自引导配置或进程环境变量，数据库与模型凭据通过私有环境渲染到对应 dataId，不能为省事集中到公开文档。
+- 要覆盖引导配置里的缺省值，本机、服务器、容器都用进程环境变量，不再建私有的 `config/application-*.yml`：Spring 把它排在仓库配置前面，留在那里容易忘。
 - `storage.yaml` 已退役删除；存储连接和策略在 AI 控制台数据库管理，根密钥仅由服务 OS 环境提供。个人服务不导入公司的 OSS/SMS/钉钉/医疗业务配置。`security-jwt.yaml`（共享签名密钥）第5阶段起退役：各服务改为 Keycloak 资源服务器，签发方与受众在 `{service}-spring.yaml` 的 `spring.security.oauth2.resourceserver.*`；`security-auth.yaml` 维护数据权限与租户规则。
 - 命名空间隔离之外，继续保持现有数据库、Redis 库号、Dubbo group、RAG 的 Qdrant collection 和对象存储前缀边界。注释不得暗改这些实际值。其中 Redis 库号从环境名派生不出来，由私有输入 `GITHUB_REDIS_DATABASE` 给，每个环境必填：模板里没有缺省，漏给时渲染失败；几个环境共用一个 Redis 实例时各用不同的号。
 - RocketMQ 不建共享的 `rocketmq.yaml`：每个服务的账号不同，`rocketmq.name-server`、`rocketmq.producer.*` 或 `rocketmq.consumer.*` 与 `fleet.mq.topic.*`、`fleet.mq.group.*` 放各自的 `{service}-spring.yaml`，口令由私有 `GITHUB_ROCKETMQ_*` 渲染。键的写法见 [消息队列规范](MQ_SPEC.md)。
@@ -47,9 +47,9 @@
 
 ## 4. import 顺序与消费者
 
-各服务当前 import 清单及顺序以其三个 profile 文件为准。分类索引只说明谁导入，不要求按表格顺序重排。重复键覆盖、optional 与动态刷新语义均须单独评估，不能只用 YAML 可解析证明重排安全。
+各服务当前 import 清单及顺序以其 `application-prod.yml` 为准。分类索引只说明谁导入，不要求按表格顺序重排。重复键覆盖、optional 与动态刷新语义均须单独评估，不能只用 YAML 可解析证明重排安全。
 
-在同级 `utils` 中运行 `python3 ops/scripts/verify_configuration.py`，检查九个服务的 27 个 profile、21 个活跃 dataId、环境隔离和网关路径契约；活跃模板、catalog 和实际消费者必须严格相等，已退役的历史共享模型及存储项不能重新激活。新增或删除 import 时同步更新分类索引和受影响消费者。
+在同级 `utils` 中运行 `python3 ops/scripts/verify_configuration.py`，检查九个服务的引导配置（各一份 `application-prod.yml`，公共段与灰度段都查）、21 个活跃 dataId、环境隔离和网关路径契约；活跃模板、catalog 和实际消费者必须严格相等，已退役的历史共享模型及存储项不能重新激活。新增或删除 import 时同步更新分类索引和受影响消费者。
 
 ## 5. 修改与发布
 

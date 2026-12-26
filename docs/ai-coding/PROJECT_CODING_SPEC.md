@@ -64,8 +64,8 @@
 ## 消息队列
 
 - 消息收发统一用 utils 的消息模块（RocketMQ）：发送用 `MqTemplate`，消费用 `@RocketMQMessageListener` 加 `RocketMQListener<T>`；不直接用 RocketMQ 原生客户端。
-- 主题、消费组写在服务的 Nacos 配置里，代码用 `${fleet.mq.topic.*}`、`${fleet.mq.group.*}` 引用；命名、账号授权与泳道规则见 [消息队列规范](MQ_SPEC.md)。
-- 只支持单条消费；消费必须幂等（按事件 ID 去重）；消费逻辑不调需要灰度授权的 RPC；消息里不放凭据与完整个人信息。
+- 主题、消费组写在服务的 Nacos 配置里，代码用 `${fleet.mq.topic.*}`、`${fleet.mq.group.*}` 引用；命名、账号授权与灰度消息见 [消息队列规范](MQ_SPEC.md)。
+- 只支持单条消费；消费必须幂等（按事件 ID 去重）；消息里不放凭据与完整个人信息。
 
 ## MyBatis-Plus
 

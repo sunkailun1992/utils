@@ -2,18 +2,18 @@ package com.kellen.config.web;
 
 import com.kellen.traffic.CanaryContext;
 import com.kellen.traffic.CanaryGrant;
+import com.kellen.traffic.CanaryPolicy;
 import com.kellen.traffic.TrafficGovernanceContext;
 import com.kellen.traffic.TrafficGovernanceProperties;
 import jakarta.servlet.http.HttpServletRequest;
 import org.apache.commons.lang3.StringUtils;
 
-import java.time.Instant;
 import java.util.Collections;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
 /**
- * HTTP 请求的灰度授权核验与流量治理上下文。
+ * HTTP 请求的灰度凭据核对与流量治理上下文。
  *
  * <p>{@link ReqInterceptor}（认证之后，负责拒绝）与 {@link CanaryGrantBindingFilter}（认证之前，只写入）共用这一套规则，
  * 避免两份实现各自演变。</p>
@@ -22,37 +22,44 @@ import java.util.regex.PatternSyntaxException;
  */
 final class CanaryRequestContext {
 
+    /** 请求属性：入口核对的结果。异步派发还是同一个请求，那时凭据多半已经过期，不再核对一次。 */
+    private static final String CHECK_ATTRIBUTE = CanaryRequestContext.class.getName() + ".CHECK";
+
     private CanaryRequestContext() {
     }
 
     /**
-     * 灰度授权的核验结果。
+     * 灰度凭据的核对结果。
      *
-     * @param accepted 请求能否继续：没带授权时取决于服务是否要求授权；带了授权时只有有效才能继续
-     * @param snapshot 有效授权的上下文快照；没带或无效时为 null
+     * @param accepted 请求能否继续：没带凭据时正常实例收、灰度实例不收；带了凭据时只有有效才能继续
+     * @param snapshot 有效凭据的灰度上下文；没带或无效时为 null
      */
     record Check(boolean accepted, CanaryContext.Snapshot snapshot) {
     }
 
     /**
-     * 核验请求带的灰度授权：灰度已开启、恰好一个授权头、签名与有效期通过、服务名与 HTTP 标签都对得上。
+     * 核对请求带的灰度凭据：恰好一个凭据头，签名、有效期、服务名与标签都对得上。每个请求只核对一次，之后取第一次的结果。
      *
      * @param request 当前 HTTP 请求
-     * @param config  灰度配置
-     * @return 核验结果
+     * @param policy  灰度规则
+     * @return 核对结果
      */
-    static Check check(HttpServletRequest request, TrafficGovernanceProperties.Canary config) {
+    static Check check(HttpServletRequest request, CanaryPolicy policy) {
+        if (request.getAttribute(CHECK_ATTRIBUTE) instanceof Check known) {
+            return known;
+        }
+        Check check = verify(request, policy);
+        request.setAttribute(CHECK_ATTRIBUTE, check);
+        return check;
+    }
+
+    private static Check verify(HttpServletRequest request, CanaryPolicy policy) {
         var tokens = Collections.list(request.getHeaders(CanaryGrant.HEADER));
         if (tokens.isEmpty()) {
-            return new Check(!config.isRequireGrant(), null);
+            return new Check(!policy.rules().instance(), null);
         }
-        var grant = config.isEnabled() && tokens.size() == 1
-                ? CanaryGrant.verify(tokens.get(0), config.getSigningKey(), Instant.now()) : null;
-        if (grant == null || !grant.service().equals(config.getService())
-                || !grant.tag().equals(config.getHttpTag())) {
-            return new Check(false, null);
-        }
-        return new Check(true, new CanaryContext.Snapshot(grant, tokens.get(0)));
+        CanaryContext.Snapshot canary = tokens.size() == 1 ? policy.verify(tokens.get(0)) : null;
+        return new Check(canary != null, canary);
     }
 
     /**
@@ -71,7 +78,7 @@ final class CanaryRequestContext {
         String releaseVersion = sanitize(firstNotBlank(request.getHeader(config.getReleaseVersionHeader()), config.getDefaultReleaseVersion()), config);
         String lane = sanitize(firstNotBlank(request.getHeader(config.getLaneHeader()), config.getDefaultLane()), config);
         var canary = CanaryContext.get();
-        String canaryTag = canary == null ? null : canary.grant().tag();
+        String canaryTag = canary == null ? null : canary.tag();
         Integer canaryWeight = null;
         if (config.isAllowClientWeightHeader()) {
             canaryWeight = parseWeight(request.getHeader(config.getCanaryWeightHeader()));
