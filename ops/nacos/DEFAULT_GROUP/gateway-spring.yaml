@@ -260,7 +260,7 @@ spring:
             - github-api
             # MCP 资源受众。
             - github-mcp
-            # ai-agent 受众：ai 经令牌交换取得，AgentCard 登记的调用地址是网关，ai 调 ai-agent 经这里转发。
+            # ai-agent 受众：按 AgentCard 登记的地址经网关调 ai-agent 时带它；ai 自己直连 ai-agent，不经这里。
             - github-ai-agent
   # Spring Session：网关会话。
   session:

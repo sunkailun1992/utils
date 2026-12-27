@@ -63,11 +63,11 @@ def add_environment_argument(parser, writes=()):
     """给命令行加 --env。writes 列出会改远端的开关名（如 "publish"），用于帮助文字。"""
     note = "；带 --" + "、--".join(writes) + " 时必须显式给" if writes else ""
     parser.add_argument("--env", dest="environment", metavar="环境名",
-                        help=f"环境名，例如 github-test；不给时按 {DEFAULT_ENVIRONMENT}{note}")
+                        help=f"环境名；不给时按 {DEFAULT_ENVIRONMENT}{note}")
 
 
 def resolve_environment(args, parser, writing=False):
-    """取出环境名；写操作没显式给就报错，免得想发测试却发到开发。"""
+    """取出环境名；写操作没显式给就报错，免得改错环境。"""
     if args.environment is None:
         if writing:
             parser.error("这个命令会改远端，必须用 --env 写明环境名")

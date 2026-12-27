@@ -5,6 +5,7 @@ import com.kellen.traffic.CanaryPolicy;
 import com.kellen.traffic.CanaryRules;
 import com.kellen.utils.mq.MqHeaders;
 import org.apache.rocketmq.common.message.Message;
+import org.apache.rocketmq.common.message.MessageExt;
 import org.apache.rocketmq.spring.annotation.SelectorType;
 
 import java.util.Arrays;
@@ -19,8 +20,9 @@ import java.util.stream.Collectors;
  *     <li>正常实例：消费组名与订阅都不变，收到归灰度实例的消息就跳过。有灰度实例的服务清单能随时换，所以收到时才判断，不写进订阅。</li>
  * </ul>
  *
- * <p>清单刚换的那一小会儿，同一条消息可能两边都收到，但不会两边都不收；消费方本来就要幂等。灰度实例的订阅是 SQL92，
- * broker 须开 {@code enablePropertyFilter}。</p>
+ * <p>正常实例处理失败、等着重投的消息一直归它自己：清单换了也不跳过，否则就没有人再处理。清单刚换的那一小会儿，同一条消息
+ * 可能两边都收到（消费方本来就要幂等）；照灰度规范写的先后开关，就不会两边都不收。灰度实例的订阅是 SQL92，broker 须开
+ * {@code enablePropertyFilter}。</p>
  */
 public final class MqLaneSelector {
 
@@ -61,11 +63,11 @@ public final class MqLaneSelector {
      * 正常实例收到的这条消息，是不是该留给本服务的灰度实例。
      *
      * @param message 收到的消息
-     * @return 本服务有灰度实例，而且这是灰度消息
+     * @return 本服务有灰度实例，这是灰度消息，而且不是本实例处理失败后重投回来的
      */
-    boolean leftToCanary(Message message) {
+    boolean leftToCanary(MessageExt message) {
         CanaryRules rules = canaryPolicy.rules();
-        return rules.hasCanary(rules.service()) && marked(rules, message);
+        return message.getReconsumeTimes() == 0 && rules.hasCanary(rules.service()) && marked(rules, message);
     }
 
     /**

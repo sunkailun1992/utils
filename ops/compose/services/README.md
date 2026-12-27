@@ -89,7 +89,7 @@ FLEET_AI_AGENT_IMAGE=ghcr.io/<属主>/ai-agent@sha256:<摘要>
 3. `.env` 里用 `FLEET_GATEWAY_PUBLISH` 只绑到代理够得着的地址，例如 `127.0.0.1:7100`。Docker 发布的端口不受 ufw 规则管，绑到全部网卡就等于绕过代理对外开放。
 4. 环境参数文件里的 `GITHUB_GATEWAY_PUBLIC_URL` 与 `GITHUB_ADMIN_WEB_ORIGINS` 写成对外的 https 地址，重跑 `ops/keycloak/apply_env.py` 登记登录回调，再渲染、发布 Nacos 配置，最后 `docker compose restart`。用 `fresh_environment.py` 置备的环境，重跑同一条命令就包含了前三件事。
 
-`GITHUB_GATEWAY_PUBLIC_URL` 服务自己也要用（ai 调 ai-agent 走的就是它），所以从容器里也要连得上、证书要被信任：域名解析不到内网入口时用 `FLEET_EXTRA_HOST=<域名>:<地址>`，代理在本机时地址写 `host-gateway`；证书由私有 CA 签发时，把那张 CA 也加进 `FLEET_EXTRA_CA_FILE`。
+`GITHUB_GATEWAY_PUBLIC_URL` 从容器里也要连得上、证书要被信任：对话里带附件时，ai 按附件上的网关对外地址去取文件。域名解析不到内网入口时用 `FLEET_EXTRA_HOST=<域名>:<地址>`，代理在本机时地址写 `host-gateway`；证书由私有 CA 签发时，把那张 CA 也加进 `FLEET_EXTRA_CA_FILE`。
 
 ## 日常操作
 
@@ -109,7 +109,8 @@ FLEET_AI_AGENT_IMAGE=ghcr.io/<属主>/ai-agent@sha256:<摘要>
 
 同一个服务再起一个灰度实例，网关按 Nacos 里的 `canary.yaml` 决定谁走它，其余人照旧用正常实例。网关以外的 8 个服务都能这样起；谁走灰度、灰度请求在服务之间怎么走，见 [灰度规范](../../../docs/ai-coding/CANARY_SPEC.md)。以 message 为例：
 
-1. 在 `.env` 里写新版本的镜像，起灰度实例。`--no-deps` 是为了不动正在跑的正常实例：
+1. message 收消息，起之前先把它的灰度消费组的起点设到最新，命令见 [中间件说明](../middleware/README.md)「灰度消费组」。其余 7 个服务现在都不收消息，没有这一步，第 3、6 步里说到消费组的地方也跳过。
+2. 在 `.env` 里写新版本的镜像，起灰度实例。`--no-deps` 是为了不动正在跑的正常实例：
 
    ```dotenv
    FLEET_MESSAGE_CANARY_IMAGE=ghcr.io/<属主>/message@sha256:<新版本的摘要>
@@ -121,16 +122,16 @@ FLEET_AI_AGENT_IMAGE=ghcr.io/<属主>/ai-agent@sha256:<摘要>
 
    这时还没有请求过去。镜像忘了写，这一步会报拉不到 `fleet_message_canary_image-is-not-set`。
 
-2. 登记：在环境参数文件里先把服务名写进 `GITHUB_CANARY_SERVICES`，渲染、发布 Nacos 配置（步骤见 [`ops/README.md`](../../README.md)）；再写走灰度的登录名 `GITHUB_CANARY_USERS` 或百分比 `GITHUB_CANARY_PERCENT`，再发布一次。发布后立刻生效，不用重启。
-3. 有问题：清空名单、百分比改回 0 并发布，新的请求马上全部回到正常实例。
-4. 没问题就转正：把 `FLEET_MESSAGE_IMAGE` 改成同一个摘要，按上表升级 message。
-5. 收回灰度实例：先清空名单和百分比并发布；有灰度消费组的服务（现在只有 message）等它没有积压；再从 `GITHUB_CANARY_SERVICES` 去掉并发布；最后停掉容器：
+3. 登记：确认 message 的正常消费组没有积压；在环境参数文件里先把服务名写进 `GITHUB_CANARY_SERVICES`，渲染、发布 Nacos 配置（步骤见 [`ops/README.md`](../../README.md)）；再写走灰度的登录名 `GITHUB_CANARY_USERS` 或百分比 `GITHUB_CANARY_PERCENT`，再发布一次。发布后立刻生效，不用重启。
+4. 有问题：清空名单、百分比改回 0 并发布，新的请求马上全部回到正常实例。
+5. 没问题就转正：把 `FLEET_MESSAGE_IMAGE` 改成同一个摘要，按上表升级 message。
+6. 收回灰度实例：清空名单和百分比并发布；从 `GITHUB_CANARY_SERVICES` 去掉并发布；等灰度消费组没有积压，过 2 分钟再看一次仍没有；最后停掉容器：
 
    ```bash
    docker compose --profile canary rm --stop --force message-canary
    ```
 
-第 5 步的顺序不能换：先停实例、后改配置的话，被分到灰度的人会一直收到 503。
+第 6 步的顺序不能换：先停实例、后改配置的话，被分到灰度的人会一直收到 503；灰度消费组没处理完就停，剩下的灰度消息没有实例会处理。
 
 ### 换私有值之后要重启谁
 
@@ -140,6 +141,13 @@ FLEET_AI_AGENT_IMAGE=ghcr.io/<属主>/ai-agent@sha256:<摘要>
 | Nacos 配置里的值：数据库、Redis、RocketMQ 的口令与各组件地址 | 重新渲染并发布，再 `docker compose restart`。连接在启动时建立，用到它的服务都要重启 |
 | 服务身份的凭据 | 重跑第 2 步，不用重启。服务平时拿手里的证书续期，只有证书没了或过期才用到凭据 |
 | 额外信任的 CA | 换掉那个文件，再 `docker compose restart`。入口脚本每次启动都重新并入 |
+
+`docker compose up` 与 `docker compose restart` 都管不到灰度实例，有灰度实例在跑时要另外点名：
+
+```bash
+docker compose --profile canary up --detach --no-deps --wait --wait-timeout 600 <服务>-canary
+docker compose --profile canary restart <服务>-canary
+```
 
 ## 参数
 
@@ -159,7 +167,7 @@ FLEET_AI_AGENT_IMAGE=ghcr.io/<属主>/ai-agent@sha256:<摘要>
 | `FLEET_EXTRA_HOST` | 无 | 把一个域名指到指定地址，写成“域名:地址”。容器里解析不了 Keycloak 等组件的域名，或要让它指到内网入口时用 |
 | `FLEET_TZ` | `Asia/Singapore` | 时区 |
 
-别的改动写进旁边的 `compose.override.yaml`，Compose 会自动叠加上去：多指几个域名、换 JVM 参数、给某个服务打开 OTel agent（变量见 [服务镜像](../../image/README.md)）。
+别的改动写进旁边的 `compose.override.yaml`，Compose 会自动叠加上去：多指几个域名、换 JVM 参数、给某个服务打开 OTel agent（变量见 [服务镜像](../../image/README.md)）。叠加按服务名对应，灰度实例是另一个服务 `<服务>-canary`，要它也用上就照样再写一份。
 
 ai 的存储控制台（`AI_STORAGE_KEK_B64`、`AI_STORAGE_KEK_ID`、`AI_STORAGE_ALLOWED_ORIGINS`）与模型控制面（`AI_MODELCONTROLPLANE_APIBASEURL`、`AI_MODELCONTROLPLANE_APIKEY`、`AI_MODELCONTROLPLANE_CONSOLEBASEURL`）的变量不在第 1 步的产物里，用不到就不用管。要用时写进另一份 0600 的文件，值用单引号括起来，再在 `compose.override.yaml` 里加上它；叠加文件里的 `env_file` 是追加，原来那两份照样读：
 

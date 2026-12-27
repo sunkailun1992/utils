@@ -21,7 +21,7 @@
 
 灰度怎么选人、怎么开关、写代码要守什么，见 [灰度规范](CANARY_SPEC.md)。不要再加别的 profile 文件：换服务器、换中间件改的是下面这些变量，不是文件。`verify_configuration.py` 见到 `application-prod.yml` 以外的 profile 文件就报错。
 
-本机与服务器有两处不同，都由 kellen-workspace 的启动器用环境变量给，不写进仓库的 yaml：本机网关只监听 `127.0.0.1`；本机开放 Swagger 与 OpenAPI 文档入口（`gateway.exposure.api-docs-enabled`，没配时回 404）。
+本机的网关有三处与服务器不同，都由 kellen-workspace 的启动器用环境变量给，不写进仓库的 yaml：只监听 `127.0.0.1`；不登记到 Nacos；开放 Swagger 与 OpenAPI 文档入口（`gateway.exposure.api-docs-enabled`，没配时回 404）。不经那几个启动器起的网关没有这三处差别，会监听全部网卡。
 
 ## 连哪个环境
 

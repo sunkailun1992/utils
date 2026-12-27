@@ -105,7 +105,7 @@ python3 bootstrap.py provision --env "<环境名>"
 | `GITHUB_KEYCLOAK_PROMETHEUS_CLIENT_SECRET`、`GITHUB_KEYCLOAK_OPENBAO_CLIENT_SECRET` | 随机 | 只给 Terraform，不进服务 |
 | `GITHUB_PERSONAL_CANARY_SIGNING_KEY` | 随机，32 字节 | 灰度凭据的签名密钥，网关和各服务共用一把（进 `canary.yaml`）；没在用灰度也要有，渲染 `DEFAULT_GROUP` 时必须给 |
 
-各服务的引导配置（`application-<profile>.yml`）给 Nacos 的地址、命名空间、账号、口令带缺省值，开发机上不给变量直接启动用的就是它们，哪个 profile 指哪个环境见 [环境配置入口规范](../../../docs/ai-coding/ENVIRONMENT_CONFIG_SPEC.md)。建的正是其中一个环境、那里又写着口令时，`GITHUB_NACOS_PASSWORD` 不能用随机生成的：`env-file` 之后、`provision` 之前改成引导配置里的口令；已经建好的，改完再跑一次 `provision`。用 Compose 或 chart 部署的服务不看缺省值，这四项由 `service-env` 的产物显式给。
+各服务的引导配置（`application-prod.yml`）给 Nacos 的地址、命名空间、账号、口令带缺省值，开发机上不给变量直接启动用的就是它们，指的是哪个环境见 [环境配置入口规范](../../../docs/ai-coding/ENVIRONMENT_CONFIG_SPEC.md)。建的正是那个环境时，`GITHUB_NACOS_PASSWORD` 不能用随机生成的：`env-file` 之后、`provision` 之前改成引导配置里的口令；已经建好的，改完再跑一次 `provision`。用 Compose 或 chart 部署的服务不看缺省值，这四项由 `service-env` 的产物显式给。
 
 **外部输入**：首次写空值或缺省值，之后保留，直接在文件里改。`env-file` 每次都会列出还空着、要你填的。
 
@@ -125,6 +125,7 @@ python3 bootstrap.py provision --env "<环境名>"
 | `GITHUB_ACTUATOR_TOKEN` | 空，关掉令牌入口 | 管理端点的运维令牌 |
 | `GITHUB_SWAGGER_ENABLED` | `false` | 接口文档开关 |
 | `GITHUB_FLEET_HTTP_ANONYMOUS_PROBES` | `false` | 存活、就绪探针不带客户端证书也放行。服务跑在容器里（Compose 或 Kubernetes）的环境要设 `true`，再发布 `FLEET_SECURITY` 分组；`fresh_environment.py` 第一次生成时已设好 |
+| `GITHUB_CANARY_SERVICES`、`GITHUB_CANARY_USERS`、`GITHUB_CANARY_PERCENT` | 空、空、`0`，没有灰度 | 有灰度实例的服务、走灰度的登录名、其余登录用户走灰度的百分比；改完发布 `DEFAULT_GROUP`，见 [Nacos 配置目录](../../nacos/README.md)「灰度的名单与比例改哪里」 |
 
 真实密钥直接写进文件，不用 `--set`：命令行参数会留在 shell 历史和进程列表里。
 
@@ -170,8 +171,6 @@ RocketMQ 那条管道有三个前提：
 
 两种做法建出的消费组不一样：`apply.sh` 带 `-m true -d true`（从最小位点消费、广播消费两个开关，与 broker 自动建的组相同），管道那条不带。写账号的那几秒，两种做法都会让口令出现在进程列表的 `java` 参数上。
 
-NAS 上测试环境的主题与账号是用 `apply.sh` 建的，见 [ops/README.md](../../README.md) 的“消息队列”。
-
 ## 离线镜像
 
 服务器不能上网时，在能上网、装了 Docker 的机器上存成包：
@@ -215,7 +214,7 @@ python3 bootstrap.py images load --from "<目录>"
    ```
 
    `--previous` 是上次发布成功的渲染结果：远端与它不同，说明有人改过，就不会覆盖。第一次发布不用给。
-5. 重新裁出服务的环境变量，再重启 9 个服务。用 Compose 跑服务时是 `docker compose up --detach --wait --force-recreate`：
+5. 重新裁出服务的环境变量，再重启 9 个服务。用 Compose 跑服务时是 `docker compose up --detach --wait --force-recreate`，灰度实例不在里面，在跑的要另外点名重建（见 [服务的编排](../services/README.md)）：
 
    ```bash
    python3 ops/scripts/provision_env.py service-env --env "<环境名>" --env-file "<参数文件>" \
@@ -231,7 +230,7 @@ python3 bootstrap.py images load --from "<目录>"
 
 ## 换私有值
 
-环境参数文件里的随机值：清空它，跑 `env-file` 重新生成，再做表里的步骤。用 `fresh_environment.py` 搭的环境，清空之后重跑原来那条命令，剩下的只有重启服务。
+环境参数文件里的随机值：清空它，跑 `env-file` 重新生成，再做表里的步骤。用 `fresh_environment.py` 搭的环境，清空之后重跑原来那条命令，剩下的只有重启服务。要重启的服务有灰度实例在跑时，灰度实例也要重启，它用的是同一份值。
 
 | 换什么 | 生成之后还要做 | 重启哪些服务 |
 |---|---|---|
@@ -241,6 +240,7 @@ python3 bootstrap.py images load --from "<目录>"
 | `GITHUB_KEYCLOAK_{GATEWAY,AI,RAG,USER_ADMIN}_CLIENT_SECRET` | Keycloak 的 `apply_env.py`、`service-env` | 依次是 gateway、ai、rag、user |
 | `GITHUB_KEYCLOAK_OPENBAO_CLIENT_SECRET` | Keycloak 与 OpenBao 的 `apply_env.py` | 不用 |
 | `GITHUB_KEYCLOAK_PROMETHEUS_CLIENT_SECRET` | Keycloak 的 `apply_env.py`，再同步给 Prometheus | 不用 |
+| `GITHUB_PERSONAL_CANARY_SIGNING_KEY` | 渲染并发布 `DEFAULT_GROUP`，立刻换上；那一刻还在路上的灰度请求会被拒一次 | 不用 |
 | 模型密钥 | 直接改文件，再 `service-env` | ai-agent；`GITHUB_RAG_QWEN_API_KEY` 是 rag |
 | 其余外部输入 | 直接改文件，再渲染并发布它所在的分组 | 用到它的服务 |
 

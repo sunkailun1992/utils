@@ -245,6 +245,36 @@ Redis 与 Nacos 管理员的口令也写在各环境的参数文件里，改完�
 
 Keycloak 引导客户端的密钥（`MW_KEYCLOAK_BOOTSTRAP_CLIENT_SECRET`）也只在空库里建一次，要先在 Keycloak 里换、再改 `.env`，步骤见 [TLS 与身份](README.identity.md) 的“换私有值”。
 
+### 灰度消费组
+
+收消息的服务起、停灰度实例时要看积压、设起点，先后顺序见 [灰度规范](../../../docs/ai-coding/CANARY_SPEC.md)「消息」，这里只给命令。现在收消息的只有 message：正常消费组是 `<环境名>-message-user-account-created`，灰度消费组后面多一个 `-canary-gray`，主题是 `<环境名>-user-account-created`；`python3 ops/scripts/provision_env.py names --env <环境名>` 会列出全名。
+
+看积压。末行 `Consume Diff Total: 0` 才是处理完了；不要加 `-t <主题>`，加了就看不到重投用的 `%RETRY%` 主题：
+
+```bash
+docker compose exec rocketmq-broker bash -c '
+  . /fleet-init/rocketmq/lib.sh
+  mqadmin consumerProgress -g "<消费组>"'
+```
+
+把灰度消费组的起点设到最新。只在 message 不在 `GITHUB_CANARY_SERVICES` 里、灰度实例也没在跑的时候做，否则会跳过还没处理的消息。每个队列列出一行位点才算设上：
+
+```bash
+docker compose exec rocketmq-broker bash -c '
+  . /fleet-init/rocketmq/lib.sh
+  mqadmin resetOffsetByTime -g "<灰度消费组>" -t "<主题>" -s now'
+```
+
+看有没有死信。报 `No topic route info` 就是从来没有过；有这个主题时，各队列的 Max Offset 比停之前大了，就是又多了死信：
+
+```bash
+docker compose exec rocketmq-broker bash -c '
+  . /fleet-init/rocketmq/lib.sh
+  mqadmin topicStatus -t "%DLQ%<灰度消费组>"'
+```
+
+灰度消费组由 `provision` 和别的消费组一起建。utils 2.7.0 之前置备的环境没有它，重跑一次 `python3 bootstrap.py provision --env <环境名>` 就会补上。
+
 ### 停用与重来
 
 `python3 bootstrap.py down` 只停容器，不删数据。要从头再来，`down` 之后删掉 `MW_DATA_ROOT` 指的目录再 `up`；删掉的数据找不回来，删之前核对路径。

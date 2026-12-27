@@ -1,11 +1,12 @@
 package com.kellen.observability;
 
 import com.alibaba.ttl.TtlRunnable;
+import com.kellen.traffic.CanaryContext;
 import io.opentelemetry.context.Context;
 import org.springframework.core.task.TaskDecorator;
 
 /**
- * 为公共异步线程池传递提交线程的上下文：OTel 链路，以及租户、用户、数据源等基于
+ * 为公共异步线程池传递提交线程的上下文：OTel 链路、灰度标记，以及租户、用户、数据源等基于
  * TransmittableThreadLocal 的上下文；任务结束后恢复工作线程原有的值，不复制 MDC。
  *
  * <p>只靠 TransmittableThreadLocal 本身，线程池复用线程时会沿用创建该线程那次请求的值，
@@ -20,6 +21,11 @@ public final class TraceContextTaskDecorator implements TaskDecorator {
      */
     @Override
     public Runnable decorate(Runnable runnable) {
-        return TtlRunnable.get(Context.current().wrap(runnable));
+        CanaryContext.Snapshot canary = CanaryContext.get();
+        Runnable marked = () -> CanaryContext.callWith(canary, () -> {
+            runnable.run();
+            return null;
+        });
+        return TtlRunnable.get(Context.current().wrap(marked));
     }
 }

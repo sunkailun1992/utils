@@ -7,6 +7,7 @@ import com.kellen.test.containers.SharedRocketMq.RocketMqConnection;
 import com.kellen.test.containers.TestSecrets;
 import com.kellen.traffic.CanaryAutoConfiguration;
 import com.kellen.traffic.CanaryContext;
+import com.kellen.traffic.CanaryPolicy;
 import com.kellen.traffic.CanaryTestPolicies;
 import com.kellen.utils.context.TenantContextHolder;
 import com.kellen.utils.mq.MqSendException;
@@ -53,6 +54,7 @@ import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -83,6 +85,12 @@ class RocketMqIT {
 
     /** 等 broker 认到消费者当前订阅版本的上限：两次定时心跳（客户端缺省 30 秒一次）再留 5 秒。 */
     private static final Duration SUBSCRIPTION_CATCH_UP = Duration.ofSeconds(65);
+
+    /**
+     * 等一条处理失败的消息重投回来的上限：第一次重投隔 10 秒；新消费组的重试主题刚建，客户端要等下一次取路由（30 秒一次）、
+     * 再分一次队列（20 秒一次）才开始拉它。合计 60 秒，再留 30 秒。
+     */
+    private static final Duration REDELIVERY = Duration.ofSeconds(90);
 
     /** 本次运行的标记（新加坡时间，到毫秒）。 */
     private static final String RUN = DateTimeFormatter.ofPattern("yyyyMMddHHmmssSSS")
@@ -203,6 +211,26 @@ class RocketMqIT {
                     sendInCanaryRequest(context, id);
 
                     assertThat(awaitReceived(context, id, Duration.ofSeconds(30)).canaryTag()).isEqualTo("gray");
+                });
+    }
+
+    /**
+     * 正常实例处理失败的灰度消息，等重投时本服务登记了灰度实例：重投来的还由正常实例处理完。这时灰度实例的消费组只从登记前后收起，
+     * 收不到更早的这一条，跳过就丢了。
+     */
+    @Test
+    void aMessageTheStableConsumerFailedOnComesBackToIt() {
+        runner.withPropertyValues(producerGroup("retry"), consumerGroup("retry"))
+                .withPropertyValues(canaryRules("user"))
+                .withBean(FailsOnceListener.class)
+                .run(context -> {
+                    awaitReady(context, TOPIC);
+                    String id = RUN + FailsOnceListener.MARK;
+
+                    sendInCanaryRequest(context, id);
+
+                    assertThat(awaitReceived(context, id, REDELIVERY).canaryTag()).isEqualTo("gray");
+                    assertThat(context.getBean(CanaryPolicy.class).rules().hasCanary(SERVICE)).as("重投时已经登记了灰度实例").isTrue();
                 });
     }
 
@@ -401,6 +429,30 @@ class RocketMqIT {
     /** 普通主题的监听器；消费组由各用例的 {@code fleet.mq.test.group} 给出。 */
     @RocketMQMessageListener(topic = "${fleet.mq.test.topic}", consumerGroup = "${fleet.mq.test.group}")
     static class TopicListener extends RecordingListener {
+    }
+
+    /** 本用例那条消息第一次来时失败，失败前给本服务登记上灰度实例；重投来的照常记下。 */
+    @RocketMQMessageListener(topic = "${fleet.mq.test.topic}", consumerGroup = "${fleet.mq.test.group}")
+    static class FailsOnceListener extends TopicListener {
+
+        static final String MARK = "-retry";
+
+        private final CanaryPolicy policy;
+
+        private final AtomicBoolean failed = new AtomicBoolean();
+
+        FailsOnceListener(CanaryPolicy policy) {
+            this.policy = policy;
+        }
+
+        @Override
+        public void onMessage(String message) {
+            if (message.equals(RUN + MARK) && failed.compareAndSet(false, true)) {
+                policy.apply(CanaryTestPolicies.rules(SERVICE, false, Set.of(SERVICE)));
+                throw new IllegalStateException("第一次处理失败");
+            }
+            super.onMessage(message);
+        }
     }
 
     /** 顺序主题的顺序消费监听器。 */

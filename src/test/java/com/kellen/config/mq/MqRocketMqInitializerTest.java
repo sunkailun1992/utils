@@ -98,7 +98,7 @@ class MqRocketMqInitializerTest {
         assertThat(((Probe) converted).getEventId()).isEqualTo("e");
     }
 
-    /** 归灰度实例的消息确认后跳过，不交给业务监听器；本服务没有灰度实例了，同样的消息就自己处理。 */
+    /** 归灰度实例的消息确认后跳过，不交给业务监听器；自己处理失败过的、本服务没有灰度实例时的，都自己处理。 */
     private static void assertCanaryMessagesAreLeft(RecordingListener listener) throws Exception {
         CanaryPolicy policy = CanaryTestPolicies.stable("message", "message");
         DefaultRocketMQListenerContainer container = initialized(policy, listener);
@@ -107,9 +107,14 @@ class MqRocketMqInitializerTest {
         assertThat(consume(container, message("marked", "canary", "gray"))).as("跳过也要确认，否则会一直重投").isTrue();
         assertThat(listener.received).containsExactly("plain");
 
+        MessageExt retried = message("retried", "canary", "gray");
+        retried.setReconsumeTimes(1);
+        assertThat(consume(container, retried)).isTrue();
+        assertThat(listener.received).containsExactly("plain", "retried");
+
         policy.apply(CanaryTestPolicies.rules("message", false, Set.of()));
         assertThat(consume(container, message("marked again", "canary", "gray"))).isTrue();
-        assertThat(listener.received).containsExactly("plain", "marked again");
+        assertThat(listener.received).containsExactly("plain", "retried", "marked again");
     }
 
     /** 按 Spring 的顺序走一遍：初始化前、初始化、初始化后。 */

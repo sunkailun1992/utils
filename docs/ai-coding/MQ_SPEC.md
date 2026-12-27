@@ -99,10 +99,10 @@ public class UserAccountCreatedConsumer implements RocketMQListener<UserAccountC
 
 谁走灰度、怎么开关见 [灰度规范](CANARY_SPEC.md)，这里只写消息这一段：
 
-- 正常实例：消费组名与订阅都不变，收全部消息。遇到归本服务灰度实例处理的（带当前标签，且灰度规则的 `services` 里有本服务），确认后跳过，不执行 `onMessage`。
-- 灰度实例：消费组名自动加 `-canary-<标签>`，订阅改成 SQL92，只收本标签的灰度消息；监听器原有的 tag 过滤并进同一条 SQL。broker 须开 `enablePropertyFilter=true`（NAS 已开）。
+- 正常实例：消费组名与订阅都不变，收全部消息。遇到归本服务灰度实例处理的（带当前标签，且灰度规则的 `services` 里有本服务），确认后跳过，不执行 `onMessage`。它自己处理失败、等着重投的例外，一直由它处理到底。
+- 灰度实例：消费组名自动加 `-canary-<标签>`，订阅改成 SQL92，只收本标签的灰度消息，收到的都处理；监听器原有的 tag 过滤并进同一条 SQL。broker 须开 `enablePropertyFilter=true`（NAS 已开）。
 - 消费方没有灰度实例时，灰度消息由正常实例处理，不会没人收。
-- 灰度消费组第一次启用前、停了一段时间再启用前，把它的位点重置到最新，免得把正常实例处理过的再收一遍。
+- 收消息的服务起、停灰度实例时要按顺序看两个消费组的位点与积压，做错会有灰度消息两边都不处理，步骤见灰度规范「消息」。
 
 ## 命名与账号
 

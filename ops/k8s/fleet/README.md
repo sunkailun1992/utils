@@ -34,7 +34,7 @@ kubectl label namespace <命名空间> pod-security.kubernetes.io/enforce=restri
 |---|---|
 | `GITHUB_FLEET_HTTP_ANONYMOUS_PROBES` | 必须是 `true`。kubelet 的探针带不了客户端证书，没打开时探针一直 403，Pod 永远不会就绪。改完重新发布 `FLEET_SECURITY` 分组，不用重启服务 |
 | `GITHUB_*_HOST`、`GITHUB_KEYCLOAK_ISSUER_URI`、`GITHUB_OPENBAO_URI` 等地址 | 要从 Pod 里连得上，不能是 `localhost`，也不能是只在中间件主机上才解析得了的名字 |
-| `GITHUB_GATEWAY_PUBLIC_URL` | 网关对外的地址，见“入口”。同样要从 Pod 里连得上：ai 调 ai-agent 走的就是它。`fresh_environment.py` 第一次生成时按中间件主机的 7100 填，装进集群时要用 `--set` 换掉 |
+| `GITHUB_GATEWAY_PUBLIC_URL` | 网关对外的地址，见“入口”。同样要从 Pod 里连得上：对话里带附件时，ai 按附件上的网关对外地址去取文件。`fresh_environment.py` 第一次生成时按中间件主机的 7100 填，装进集群时要用 `--set` 换掉 |
 | `GITHUB_ADMIN_WEB_ORIGINS` | 管理台的浏览器来源 |
 
 Nacos 除了主端口，还要放通“主端口加 1000”的 gRPC 口。
@@ -160,7 +160,8 @@ helm upgrade --install fleet ops/k8s/fleet -n <命名空间> \
 
 让一部分人先用某个服务的新版本：给它再起一份灰度实例，网关按 Nacos 里的 `canary.yaml` 决定谁走它，其余人照旧用正常实例。网关以外的 8 个服务都能这样起；谁走灰度、灰度请求在服务之间怎么走，见 [灰度规范](../../../docs/ai-coding/CANARY_SPEC.md)。以 message 为例：
 
-1. 在 `images.yaml` 里加上灰度实例的镜像，再跑一次 `helm upgrade`：
+1. message 收消息，起之前先把它的灰度消费组的起点设到最新，命令见 [中间件说明](../../compose/middleware/README.md)「灰度消费组」。其余 7 个服务现在都不收消息，没有这一步，第 3、6 步里说到消费组的地方也跳过。
+2. 在 `images.yaml` 里加上灰度实例的镜像，再跑一次 `helm upgrade`：
 
    ```yaml
    services:
@@ -173,12 +174,12 @@ helm upgrade --install fleet ops/k8s/fleet -n <命名空间> \
 
    多出来的 Deployment 叫 `message-canary`，与正常实例用同一个 ServiceAccount，只差镜像、副本数与 `APP_ENV`。镜像必须写，不会退回正常实例的那一版；副本数不跟着正常实例走，不写就是 1。这时还没有请求过去。
 
-2. 登记：在环境参数文件里先把服务名写进 `GITHUB_CANARY_SERVICES`，渲染、发布 Nacos 配置；再写走灰度的登录名 `GITHUB_CANARY_USERS` 或百分比 `GITHUB_CANARY_PERCENT`，再发布一次。发布后立刻生效，不用重启。
-3. 有问题：清空名单、百分比改回 0 并发布，新的请求马上全部回到正常实例。
-4. 没问题就转正：把 `services.message.image` 改成新版本，再跑一次 `helm upgrade`。
-5. 收回灰度实例：先清空名单和百分比并发布；有灰度消费组的服务（现在只有 message）等它没有积压；再从 `GITHUB_CANARY_SERVICES` 去掉并发布；最后删掉 `canary` 那几行，再跑一次 `helm upgrade`。
+3. 登记：确认 message 的正常消费组没有积压；在环境参数文件里先把服务名写进 `GITHUB_CANARY_SERVICES`，渲染、发布 Nacos 配置；再写走灰度的登录名 `GITHUB_CANARY_USERS` 或百分比 `GITHUB_CANARY_PERCENT`，再发布一次。发布后立刻生效，不用重启。
+4. 有问题：清空名单、百分比改回 0 并发布，新的请求马上全部回到正常实例。
+5. 没问题就转正：把 `services.message.image` 改成新版本，再跑一次 `helm upgrade`。
+6. 收回灰度实例：清空名单和百分比并发布；从 `GITHUB_CANARY_SERVICES` 去掉并发布；等灰度消费组没有积压，过 2 分钟再看一次仍没有；最后删掉 `canary` 那几行，再跑一次 `helm upgrade`。
 
-第 5 步的顺序不能换：先停实例、后改配置的话，被分到灰度的人会一直收到 503。
+第 6 步的顺序不能换：先停实例、后改配置的话，被分到灰度的人会一直收到 503；灰度消费组没处理完就停，剩下的灰度消息没有实例会处理。
 
 ## 入口
 

@@ -1,5 +1,7 @@
 package com.kellen.observability;
 
+import com.kellen.traffic.CanaryContext;
+import com.kellen.traffic.CanaryTestPolicies;
 import com.kellen.utils.context.TenantContextHolder;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.SpanContext;
@@ -16,7 +18,7 @@ import java.util.concurrent.TimeUnit;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * 验证异步任务拿到的是提交时的上下文：租户等 TransmittableThreadLocal 不沿用创建线程那次请求的值，OTel 链路照常传递。
+ * 验证异步任务拿到的是提交时的上下文：租户等 TransmittableThreadLocal 不沿用创建线程那次请求的值，灰度标记与 OTel 链路照常传递。
  */
 class TraceContextTaskDecoratorTest {
 
@@ -38,6 +40,7 @@ class TraceContextTaskDecoratorTest {
     @AfterEach
     void tearDown() {
         TenantContextHolder.clear();
+        CanaryContext.clear();
         executor.shutdown();
     }
 
@@ -50,6 +53,18 @@ class TraceContextTaskDecoratorTest {
         String seen = executor.submit(TenantContextHolder::getTenantId).get(5, TimeUnit.SECONDS);
 
         assertThat(seen).isEqualTo("t2");
+    }
+
+    /** 灰度请求交给线程池的活仍算这个灰度请求的；做完不留给同一个线程上的下一个任务。 */
+    @Test
+    void taskSeesSubmittersCanaryContext() throws Exception {
+        CanaryContext.set(CanaryTestPolicies.MARKED);
+        CanaryContext.Snapshot seen = executor.submit(CanaryContext::get).get(5, TimeUnit.SECONDS);
+        CanaryContext.clear();
+        CanaryContext.Snapshot next = executor.submit(CanaryContext::get).get(5, TimeUnit.SECONDS);
+
+        assertThat(seen).isEqualTo(CanaryTestPolicies.MARKED);
+        assertThat(next).isNull();
     }
 
     @Test

@@ -135,6 +135,17 @@ class CanaryPolicyTest {
         assertThat(route.token()).isNull();
     }
 
+    /** 总开关关着时标签可以留空，这时签不出凭据：在路上的灰度请求改去正常实例，不报错。 */
+    @Test
+    void withoutATagRequestsAlreadyMarkedGoToTheNormalInstance() {
+        CanaryPolicy policy = policy(new CanaryRules(false, false, "message", "", KEY, Set.of("user"), Set.of(), 0));
+
+        CanaryRoute route = policy.route("user", new CanaryContext.Snapshot("gray"));
+
+        assertThat(route.canary()).isFalse();
+        assertThat(route.token()).isNull();
+    }
+
     /** 关掉总开关只是不再有新的灰度请求，正在路上的照样走完。 */
     @Test
     void requestsAlreadyMarkedFinishAfterTheSwitchIsTurnedOff() {

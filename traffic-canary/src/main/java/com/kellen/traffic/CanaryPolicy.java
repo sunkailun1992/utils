@@ -96,7 +96,7 @@ public final class CanaryPolicy {
      */
     public CanaryRoute route(String service, CanaryContext.Snapshot canary) {
         CanaryRules current = rules;
-        if (canary == null || current.signingKey().isEmpty()) {
+        if (canary == null || current.signingKey().isEmpty() || current.tag().isEmpty()) {
             return CanaryRoute.normal(service);
         }
         String token = CanaryGrant.issue(service, current.tag(), clock.instant().plus(GRANT_LIFETIME), current.signingKey());

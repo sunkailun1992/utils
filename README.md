@@ -6,7 +6,7 @@
 
 ## 当前定位
 
-- 发布坐标：`com:utils:2.6.1`（服务身份核心另发 `com:fleet-identity:1.3.1`，服务间熔断与并发上限另发 `com:fleet-resilience:1.0.0`，utils 都以 api 引入；容器集成测试支撑另发 `com:fleet-test-support:1.1.0`，只进测试类路径）
+- 发布坐标：`com:utils:2.7.0`（服务身份核心另发 `com:fleet-identity:1.3.1`，服务间熔断与并发上限另发 `com:fleet-resilience:1.0.0`，utils 都以 api 引入；容器集成测试支撑另发 `com:fleet-test-support:1.1.0`，只进测试类路径）
 - Java 版本：`21`
 - Gradle：`9.9.1`（wrapper 校验官方分发 SHA-256）
 - Spring Boot：`4.1.3`
@@ -363,11 +363,11 @@ ai 随这次改动删 MinIO 类型、S3 兼容改用 AWS SDK v2（ai 2.1.5）；
 `2.7.0`（`traffic-canary` 0.2.0）把 dev、test、prod 三份引导配置并成一份，灰度从“本机固定一条线”改成按名单和比例选人（维护者 2026-12-26 定）。
 - 一份配置：各服务只留 `application.yml` 与 `application-prod.yml`，缺省就是 `prod`，连的还是 `github-dev` 那一套环境。`application-prod.yml` 第二段（`on-profile: canary`）只写灰度实例的差别，`APP_ENV=prod,canary` 起的就是灰度实例；网关没有灰度实例。多出别的 profile 文件时 `verify_configuration.py` 报错。
 - 灰度规则：Nacos 新增 `canary.yaml`（标签、签名密钥、有灰度实例的服务、登录名名单、比例），9 个服务都导入，发布后立刻生效、不用重启。它接替 `local-canary.yaml` 和 `traffic.governance.canary` 下的 `http-tag`、`service`、`require-grant`、`rpc-sources`、`routes`。谁走灰度、下一跳去哪、凭据认不认，都由子制品里的 `CanaryPolicy` 判断，网关、内部 HTTP、Dubbo 与消息共用这一份。
-- 灰度请求：目标服务有灰度实例就去灰度实例，没起来就报错、不悄悄换成正常实例；没有灰度实例就走正常实例，标记照样往下传。凭据每一跳现签、45 秒有效，只在入口核对一次，长请求不会因为凭据过期在半路被拒。
-- 消息：灰度标记随消息走、消费时还原。正常实例的消费组与订阅不变，遇到归灰度实例的消息就跳过；消费方没有灰度实例时由正常实例处理（原来灰度实例发出的消息只有同一条线的消费者收，没有就没人处理）。
+- 灰度请求：目标服务有灰度实例就去灰度实例，没起来就报错、不悄悄换成正常实例；没有灰度实例就走正常实例，标记照样往下传。凭据每一跳现签、45 秒有效，只在入口核对一次，长请求不会因为凭据过期在半路被拒。utils 的异步线程池把标记带到子线程。
+- 消息：灰度标记随消息走、消费时还原。正常实例的消费组与订阅不变，遇到归灰度实例的消息就跳过，它自己处理失败、等着重投的除外；消费方没有灰度实例时由正常实例处理（原来灰度实例发出的消息只有同一条线的消费者收，没有就没人处理）。
 - 部署：Compose 清单里除网关外每个服务多一个 `<服务>-canary`，缺省不起；chart 的服务可以加 `canary`，多出一个 Deployment；`start_service.py` 加 `--canary`。`provision_env.py`、`fresh_environment.py` 去掉 `--profile`，`APP_ENV` 不再是部署参数。
 - `fleet-observability` 0.1.6、`fleet-resilience` 1.0.0、`fleet-identity` 1.3.1、`fleet-test-support` 1.1.0 没变，不重发。
 
 公共 API 不兼容的地方：`CanaryContext.Snapshot` 只剩标签；`CanaryTargetResolver`、`CanaryTarget`、`InstanceCanaryLane`、`MqInstanceLane` 与 `TrafficGovernanceProperties.Canary` 已删，改问 `CanaryPolicy`；`FleetInternalHttp`、`MqTemplate`、收发钩子、`CanaryGrantBindingFilter`、`ReqInterceptor`、`ReqConfig` 的构造参数换成或多了 `CanaryPolicy`。用自动配置的 bean 不受影响；测试里自己拼最小应用、只扫描 `com.kellen.config.web` 的，要导入 `CanaryAutoConfiguration`。两个 Dubbo 灰度过滤器从子制品搬进 utils，网关不再带 Dubbo 相关类。
 
-升级步骤：9 个服务一起升、一起重启，新旧混着跑时灰度请求会被拒。先发子制品再发 utils（`./gradlew :traffic-canary:publish :publish`）；Nacos 发布 `canary.yaml` 与 `traffic-governance.yaml`，还在跑的 2.6.1 不受影响；以前只跑过本机灰度线的环境，正常消费组是第一次启用，先把它的起点设到最新；再合代码、统一重启。`local-canary.yaml` 等全部服务升级以后再从远端删除。回滚：代码退回 2.6.1 并统一重启，Nacos 这两份恢复发布前的快照。
+升级步骤：9 个服务一起升、一起重启，新旧混着跑时灰度请求会被拒。先发子制品再发 utils（`./gradlew :traffic-canary:publish :publish`）；渲染 Nacos 配置之前，先删掉渲染目录里旧的 `local-canary.yaml` 或换一个空目录，否则脚本报错；发布 `canary.yaml` 与 `traffic-governance.yaml`，还在跑的 2.6.1 不受影响；以前只跑过本机灰度线的环境，正常消费组是第一次启用，先把它的起点设到最新；再合代码、统一重启。`local-canary.yaml` 等全部服务升级以后再从远端删除。回滚：代码退回 2.6.1 并统一重启，Nacos 这两份恢复发布前的快照；远端的 `local-canary.yaml` 已经删掉的，要先从快照发布回去，2.6.1 没有它起不来。

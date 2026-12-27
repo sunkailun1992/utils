@@ -4,7 +4,7 @@ import com.kellen.traffic.CanaryContext;
 import com.kellen.traffic.CanaryPolicy;
 import com.kellen.traffic.CanaryTestPolicies;
 import com.kellen.utils.mq.MqHeaders;
-import org.apache.rocketmq.common.message.Message;
+import org.apache.rocketmq.common.message.MessageExt;
 import org.apache.rocketmq.spring.annotation.SelectorType;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -92,8 +92,19 @@ class MqLaneSelectorTest {
         assertThat(lanes.leftToCanary(message("canary", "gray"))).isTrue();
     }
 
-    private static Message message(String lane, String tag) {
-        Message message = new Message("github-dev-utils-test-topic", "body".getBytes(StandardCharsets.UTF_8));
+    /** 正常实例处理失败、等着重投的消息一直归它：灰度实例的消费组不会再收到，留给灰度实例就丢了。 */
+    @Test
+    void aMessageTheStableInstanceFailedOnStaysWithIt() {
+        MessageExt retried = message("canary", "gray");
+        retried.setReconsumeTimes(1);
+
+        assertThat(stable.leftToCanary(retried)).isFalse();
+    }
+
+    private static MessageExt message(String lane, String tag) {
+        MessageExt message = new MessageExt();
+        message.setTopic("github-dev-utils-test-topic");
+        message.setBody("body".getBytes(StandardCharsets.UTF_8));
         if (lane != null) {
             message.putUserProperty(MqHeaders.LANE, lane);
         }

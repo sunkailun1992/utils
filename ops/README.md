@@ -44,13 +44,10 @@ user 的 `V1__baseline.sql` 种子段只建立通用租户、管理员角色及�
 个人服务的消息队列是 NAS 上的 RocketMQ 5.5，用法与规则见 [消息队列规范](../docs/ai-coding/MQ_SPEC.md)。RabbitMQ 已于 2026-11-20 退役（数据与定义备份在 NAS 编排目录的 `backups/` 下）。
 
 - 容器：`orb-rocketmq-namesrv`（9876）、`orb-rocketmq-broker`（10911，单 broker、异步刷盘、文件保留 48 小时）、`orb-rocketmq-dashboard`（宿主 18082，须登录）；`orb-rocketmq-prepare` 与 `orb-rocketmq-init` 是一次性任务，分别准备数据卷与写入主题、账号和授权，可重复执行。镜像按摘要固定。
-- broker 开 ACL 2.0 认证与授权、关自动建主题、开属性过滤（SQL92 订阅要用）。开发环境的主题与账号在初始化任务里，要加就写进去后重跑它；测试环境的另有做法，见下面“测试环境”一条。都不在 dashboard 上手工建。
-- 账号：`github-dev-user`（发送）、`github-dev-message`（消费），另有只给 dashboard、初始化任务与下面说的 `apply.sh` 用的管理账号。授权规则见消息队列规范的「命名与账号」。utils 的 RocketMQ 测试自 2.4.0 起在 CI 起容器，原来给真库测试用的账号 `github-dev-utils-test` 与两个 `github-dev-utils-live-test*` 主题已于 2026-12-15 删除，初始化任务也不再建它们。
-- 测试环境 `github-test`（2026-12-26 建）共用这一套 broker，靠名字与账号分开：主题 `github-test-user-account-created`、消费组 `github-test-message-user-account-created`、账号 `github-test-user`（发送）与 `github-test-message`（消费），口令与开发环境的不同。
-  - 它们由 [`apply.sh`](compose/middleware/init/rocketmq/apply.sh) 按 test.env 的期望状态在 broker 容器里建（它自己按 128 MB 堆起 Java，不走镜像里固定 1 GB 堆的 `mqadmin` 脚本，所以能在 broker 容器里执行），做法见 [命令行工具与参数文件](compose/middleware/README.tooling.md) 的“再加一个环境”，可以重复执行。初始化任务不知道它们：broker 的数据目录从零重建后要再执行一遍。
-  - 与开发环境的两处不同：主题是 8 个队列（开发环境那个是初始化任务建的，4 个）；开发环境两个账号各多一条系统轨迹主题的发送授权，服务没有开消息轨迹，测试环境没有给。
-  - 建好当天用四个业务账号实测：各自环境里发送、订阅的权限分开；访问对方环境的主题，broker 都按“没有匹配的授权”拒绝（`CODE: 16`）。
-- 私有变量：dev.env 与 test.env 里的 `GITHUB_ROCKETMQ_HOST`、`GITHUB_ROCKETMQ_PORT`、`GITHUB_ROCKETMQ_USER_ACCESS_KEY`、`GITHUB_ROCKETMQ_USER_SECRET_KEY`、`GITHUB_ROCKETMQ_MESSAGE_ACCESS_KEY`、`GITHUB_ROCKETMQ_MESSAGE_SECRET_KEY`（主机与端口两边相同，账号与口令各是各的）。管理账号与 dashboard 口令只在 NAS 编排与本机私有文件里，不进 Git 与 Wiki。
+- broker 开 ACL 2.0 认证与授权、关自动建主题、开属性过滤（SQL92 订阅要用）。主题与账号在初始化任务里，要加就写进去后重跑它，不在 dashboard 上手工建。
+- 账号：`github-dev-user`（发送）、`github-dev-message`（消费），另有只给 dashboard、初始化任务与运维工具用的管理账号。授权规则见消息队列规范的「命名与账号」。utils 的 RocketMQ 测试自 2.4.0 起在 CI 起容器，原来给真库测试用的账号 `github-dev-utils-test` 与两个 `github-dev-utils-live-test*` 主题已于 2026-12-15 删除，初始化任务也不再建它们。
+- 再放一个环境可以共用这一套 broker，靠名字与账号分开。它的主题、消费组、账号与授权用 [`apply.sh`](compose/middleware/init/rocketmq/apply.sh) 在 broker 容器里建，做法见 [命令行工具与参数文件](compose/middleware/README.tooling.md) 的“再加一个环境”。初始化任务不知道它们：broker 的数据目录从零重建后要再执行一遍。
+- 私有变量：dev.env 里的 `GITHUB_ROCKETMQ_HOST`、`GITHUB_ROCKETMQ_PORT`、`GITHUB_ROCKETMQ_USER_ACCESS_KEY`、`GITHUB_ROCKETMQ_USER_SECRET_KEY`、`GITHUB_ROCKETMQ_MESSAGE_ACCESS_KEY`、`GITHUB_ROCKETMQ_MESSAGE_SECRET_KEY`。管理账号与 dashboard 口令只在 NAS 编排与本机私有文件里，不进 Git 与 Wiki。
 - 内存：2026-11-20 上线后 NAS 可用内存约 5.1GB、交换区已用约 4.0GB（新基线；涨的是闲置服务被挤出的冷页，RocketMQ 自身几乎不用交换）。以后按“可用内存不低于 3.5GB、`vmstat` 持续采样没有换出（so 为 0）”判断，不以交换区已用量本身为准。
 - 只读查询（集群、主题、消费进度与堆积、在线消费者、账号授权、按 key 查消息）与定向重投（`resend`，与 dashboard 的“重新投递”同一接口，消费方按事件 ID 去重）用本机私有工具目录里的 `nas_mq.py`：在 compose 网络上起临时容器执行 `mqadmin`，不在 broker 容器里执行（`mqadmin` 的堆固定 1GB）。
 
@@ -114,13 +111,13 @@ Nacos 自己换地址时，改的是 9 个服务 `application-prod.yml` 里 `cus
 
 本机 IDEA、`bootRun` 和直接执行 `java -jar` 的工作目录统一为对应服务仓库根，不用给 profile，缺省就是 `prod`。连 Nacos 的四项在各服务的 `application-prod.yml` 里带缺省值（连 `github-dev`），拉下代码就能启动。要换时给进程环境变量 `GITHUB_NACOS_SERVER_ADDR`、`GITHUB_NACOS_NAMESPACE`（环境名）、`GITHUB_NACOS_GROUP`（`DEFAULT_GROUP`）、`GITHUB_NACOS_USERNAME`、`GITHUB_NACOS_PASSWORD`。变量设成空串不算没提供：不报错、也不用缺省值，Nacos 客户端把空地址回落到 127.0.0.1:8848、把空命名空间当成 public，所以环境里不要留空的变量。
 
-本机从 IDEA 带观测启动时，网关只听 `127.0.0.1`、开放接口文档这两处本机差别由 kellen-workspace 的启动器用环境变量给。服务器、容器与 Kubernetes 上五个变量由进程环境给，不用给 `APP_ENV`。一台服务器上怎么用 Compose 跑 9 个服务见 [`compose/services`](compose/services/README.md)，服务镜像怎么构建、发布与核对见 [`image`](image/README.md)。
+经 kellen-workspace 的启动器（IDEA、命令行、Gradle）带观测启动时，网关的三处本机差别由它用环境变量给：只听 `127.0.0.1`、不登记到 Nacos、开放接口文档。直接 `java -jar` 或用下面的 `start_service.py` 起的网关没有这三处差别，会监听全部网卡。服务器、容器与 Kubernetes 上五个变量由进程环境给，不用给 `APP_ENV`。一台服务器上怎么用 Compose 跑 9 个服务见 [`compose/services`](compose/services/README.md)，服务镜像怎么构建、发布与核对见 [`image`](image/README.md)。
 
 本机 Nacos 控制台端口是 `18080`，应用端 `server-addr` 使用 `8848`，gRPC 使用 `9848`。命名空间的真实 ID 是 `github-dev`，配置里写的都是它；显示名只在控制台上看，两个可以不一样。控制台 URL 与 SDK 地址分别配置，不能把控制台地址直接填进应用。
 
 灰度规则在 `canary.yaml`，9 个服务都导入。凭据的签名密钥放在私有 `dev.env` 的 `GITHUB_PERSONAL_CANARY_SIGNING_KEY`（32 字节随机数的 base64url，43 个字符），由 `render_nacos.py` 渲染进去，网关与各服务因此读到同一把；缺少时渲染失败，不会发布空密钥。应用账号的口令写在公开的引导配置里，能访问这台 Nacos 的人就能读到这把密钥；它只决定请求去哪种实例，不代替登录与权限。轮换时更新 `dev.env`，重新渲染并 CAS 发布这一份，网关与各服务立刻换上新的，换的那一刻还在路上的灰度请求会被拒一次。名单与比例改哪里见 [Nacos 配置目录](nacos/README.md)。
 
-当前已发布的个人公共制品为 `com:utils:1.6.7` 和 `com:rpc-api:1.0.9`（第1阶段底座升级后的修复版，Java 21），各消费者按自己的依赖锁定精确版本，不会自动升级。与美联共用阿里云 Maven 仓库地址，但美联制品使用 `com.kellen` group，两边独立发布和递增版本。Maven 凭据从私有环境或用户 Gradle 配置注入，不放进本目录；发布前核对目标版本未占用，发布后核对远程 POM、JAR 和本地构建的 SHA-256。历史验收 JSON 中的 `1.4.9` 是当时运行快照，不能作为新构建的坐标。
+个人公共制品是 `com:utils`（连同它的几个子制品）和 `com:rpc-api`，当前版本看各自仓库的 `build.gradle`；各消费者按自己的依赖锁定精确版本，不会自动升级。与美联共用阿里云 Maven 仓库地址，但美联制品使用 `com.kellen` group，两边独立发布和递增版本。Maven 凭据从私有环境或用户 Gradle 配置注入，不放进本目录；发布前核对目标版本未占用，发布后核对远程 POM、JAR 和本地构建的 SHA-256。历史验收 JSON 中的 `1.4.9` 是当时运行快照，不能作为新构建的坐标。
 
 先构建目标服务，再从 `utils` 启动：
 
@@ -129,7 +126,7 @@ python3 ops/scripts/start_service.py user --dry-run
 python3 ops/scripts/start_service.py user
 ```
 
-启动器只解析私有输入文件中的 `GITHUB_*`，不执行 shell 内容；环境用 `--env` 选（不给按 `github-dev`），并把 `GITHUB_NACOS_NAMESPACE` 与 `APP_ENV` 交给服务进程：缺省起正常实例，加 `--canary` 起灰度实例（网关没有）。同一台机器上正常实例已经在跑时，灰度实例要换一个端口，用环境变量 `SERVER_PORT` 给。其它服务名为 `gateway`、`message`、`report`、`ai`、`ai-agent`、`ai-memory`、`rag`、`mcp`。网关端口 `7100`；管理端前端沿用 `http://localhost:7100`。允许浏览器 Origin 明确列在 `gateway.cors.allowed-origins`，默认仅本机 `8000` 开发前端；需要其它地址时显式更新，不放开 `*`。
+启动器只解析私有输入文件中的 `GITHUB_*`，不执行 shell 内容；环境用 `--env` 选（不给按 `github-dev`），并把 `GITHUB_NACOS_NAMESPACE` 与 `APP_ENV` 交给服务进程：缺省起正常实例，加 `--canary` 起灰度实例（网关没有）。同一台机器上正常实例已经在跑时，灰度实例要换一个端口，用环境变量 `SERVER_PORT` 给。它不给服务身份的两个变量（`FLEET_SECURITY_IDENTITY_DIRECTORY`、`FLEET_SECURITY_IDENTITY_BUNDLE_SHA256`）：安全模式不是 off 的环境要自己先放进进程环境，否则服务启动失败；开发机上改用 kellen-workspace 的启动器，它会带上。其它服务名为 `gateway`、`message`、`report`、`ai`、`ai-agent`、`ai-memory`、`rag`、`mcp`。网关端口 `7100`；管理端前端沿用 `http://localhost:7100`。允许浏览器 Origin 明确列在 `gateway.cors.allowed-origins`，默认仅本机 `8000` 开发前端；需要其它地址时显式更新，不放开 `*`。
 
 ## 2026-11-04 首次迁移历史快照
 
