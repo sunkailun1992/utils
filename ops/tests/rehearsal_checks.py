@@ -439,8 +439,10 @@ def write_collected(output, name, text):
     return name
 
 
-def collect_containers(output, redactor, docker, project, tail):
-    """一个 Compose 项目的容器状态与各容器日志的末尾，遮过再写；一个容器取不到日志不影响别的。返回写了哪些文件。"""
+def collect_containers(output, redactor, docker, project, tail, file_logs=FILE_LOGS):
+    """一个 Compose 项目的容器状态与各容器日志的末尾，遮过再写；一个容器取不到日志不影响别的。返回写了哪些文件。
+
+    file_logs 是另有一份日志只写在容器文件里的服务：服务名对应容器里的路径。"""
     try:
         states = container_states(docker, project)
     except CheckFailed as error:
@@ -449,8 +451,8 @@ def collect_containers(output, redactor, docker, project, tail):
                                redactor.clean(json.dumps(states, ensure_ascii=False, indent=2)) + "\n")]
     for state in states:
         sources = {state["service"]: ("logs", "--timestamps", "--tail", str(tail), state["id"])}
-        if state["service"] in FILE_LOGS and state["status"] == "running":
-            path = FILE_LOGS[state["service"]]
+        if state["service"] in file_logs and state["status"] == "running":
+            path = file_logs[state["service"]]
             sources[f"{state['service']}-{Path(path).stem}"] = ("exec", state["id"], "tail", "-n", str(tail), path)
         for name, command in sources.items():
             try:

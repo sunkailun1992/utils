@@ -109,7 +109,7 @@ FLEET_AI_AGENT_IMAGE=ghcr.io/<属主>/ai-agent@sha256:<摘要>
 
 同一个服务再起一个灰度实例，网关按 Nacos 里的 `canary.yaml` 决定谁走它，其余人照旧用正常实例。网关以外的 8 个服务都能这样起；谁走灰度、灰度请求在服务之间怎么走，见 [灰度规范](../../../docs/ai-coding/CANARY_SPEC.md)。以 message 为例：
 
-1. message 收消息，起之前先把它的灰度消费组的起点设到最新，命令见 [中间件说明](../middleware/README.md)「灰度消费组」。其余 7 个服务现在都不收消息，没有这一步，第 3、6 步里说到消费组的地方也跳过。
+1. message 收消息，起之前先把它的灰度消费组的起点设到最新，再记下死信现在有多少条，命令见 [中间件说明](../middleware/README.md)「灰度消费组」。其余 7 个服务现在都不收消息，没有这一步，第 3、6 步里说到消费组和死信的地方也跳过。
 2. 在 `.env` 里写新版本的镜像，起灰度实例。`--no-deps` 是为了不动正在跑的正常实例：
 
    ```dotenv
@@ -125,7 +125,7 @@ FLEET_AI_AGENT_IMAGE=ghcr.io/<属主>/ai-agent@sha256:<摘要>
 3. 登记：确认 message 的正常消费组没有积压；在环境参数文件里先把服务名写进 `GITHUB_CANARY_SERVICES`，渲染、发布 Nacos 配置（步骤见 [`ops/README.md`](../../README.md)）；再写走灰度的登录名 `GITHUB_CANARY_USERS` 或百分比 `GITHUB_CANARY_PERCENT`，再发布一次。发布后立刻生效，不用重启。
 4. 有问题：清空名单、百分比改回 0 并发布，新的请求马上全部回到正常实例。
 5. 没问题就转正：把 `FLEET_MESSAGE_IMAGE` 改成同一个摘要，按上表升级 message。
-6. 收回灰度实例：清空名单和百分比并发布；从 `GITHUB_CANARY_SERVICES` 去掉并发布；等灰度消费组没有积压，过 2 分钟再看一次仍没有；最后停掉容器：
+6. 收回灰度实例：清空名单和百分比并发布；从 `GITHUB_CANARY_SERVICES` 去掉并发布；等灰度消费组没有积压，过 2 分钟再看一次仍没有；死信比第 1 步记的多，就是有消息没处理成，查明原因、人工补上；最后停掉容器：
 
    ```bash
    docker compose --profile canary rm --stop --force message-canary

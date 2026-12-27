@@ -59,6 +59,15 @@ class NacosCommentTest(unittest.TestCase):
                 problems.append(f"{path.name}:{number}: {content}")
         self.assertEqual([], problems, "\n" + "\n".join(problems))
 
+    def test_the_canary_rules_tell_the_order_that_loses_no_message(self):
+        """开关灰度的人看的就是这份文件。先等消费组处理完、后从 services 去掉，中间到的灰度消息就没有实例处理。"""
+        lines = (ROOT / "canary.yaml").read_text(encoding="utf-8").splitlines()
+        closing, changing = (next(line for line in lines if line.startswith(title)) for title in ("# 关灰度：", "# 换标签："))
+        steps = [closing.find(step) for step in ("清空名单和比例", "从 services 去掉", "灰度消费组", "停灰度实例")]
+        self.assertNotIn(-1, steps)
+        self.assertEqual(steps, sorted(steps))
+        self.assertIn("关灰度", changing)
+
 
 if __name__ == "__main__":
     unittest.main()

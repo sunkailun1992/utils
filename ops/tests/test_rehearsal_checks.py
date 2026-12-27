@@ -389,6 +389,16 @@ class CollectTests(WorkDirectoryTests):
             for value in (APP_PASSWORD, ADMIN_PASSWORD, "redis-password-123456"):
                 self.assertNotIn(value, text)
 
+    def test_the_caller_can_name_containers_that_also_log_to_a_file(self):
+        """kellen-workspace 的端到端给 message 另开了一份选路日志，只写在容器的文件里。"""
+        docker = FakeDocker([inspected("message"), inspected("user")], {"message-id:file": f"route {APP_PASSWORD}\n"})
+        output = self.layout.work / "diagnostics"
+        written = checks.collect_containers(output, checks.Redactor({"GITHUB_NACOS_PASSWORD": APP_PASSWORD}), docker,
+                                            "fleet-services", 100, file_logs={"message": "/tmp/routes.json"})
+        self.assertEqual(written, ["containers.json", "logs/message.log", "logs/message-routes.log", "logs/user.log"])
+        self.assertEqual((output / "logs/message-routes.log").read_text(encoding="utf-8"), "route <已遮:GITHUB_NACOS_PASSWORD>\n")
+        self.assertIn(("exec", "message-id", "tail", "-n", "100", "/tmp/routes.json"), docker.calls)
+
     def test_values_from_extra_files_are_redacted_as_well(self):
         read_tree = {self.layout.operator: {"root-token": "s.root-token-value"},
                      Path("seed.json"): {"seed.json": json.dumps({"password": "seeded-user-password"})}}.get

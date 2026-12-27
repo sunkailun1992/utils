@@ -265,7 +265,7 @@ docker compose exec rocketmq-broker bash -c '
   mqadmin resetOffsetByTime -g "<灰度消费组>" -t "<主题>" -s now'
 ```
 
-看有没有死信。报 `No topic route info` 就是从来没有过；有这个主题时，各队列的 Max Offset 比停之前大了，就是又多了死信：
+看死信有多少条：重投到头也没处理成的消息都在这里，正常实例已经跳过它们，不会再有人处理。报 `No topic route info` 就是一条都没有过；有这个主题时，各队列的 Max Offset 加起来就是累计条数。起灰度实例之前记一次，停之前再看，多出来的要查明原因、人工补上：
 
 ```bash
 docker compose exec rocketmq-broker bash -c '
@@ -273,7 +273,7 @@ docker compose exec rocketmq-broker bash -c '
   mqadmin topicStatus -t "%DLQ%<灰度消费组>"'
 ```
 
-灰度消费组由 `provision` 和别的消费组一起建。utils 2.7.0 之前置备的环境没有它，重跑一次 `python3 bootstrap.py provision --env <环境名>` 就会补上。
+灰度消费组由 `provision` 和别的消费组一起建。utils 2.7.0 之前置备的环境没有它，重跑一次 `python3 bootstrap.py provision --env <环境名>` 就会补上。换了灰度标签也要重跑：组名里的标签取自 `fleet_provision.py` 的 `CANARY_TAG`，与 `canary.yaml` 的 `tag` 一起改。
 
 ### 停用与重来
 
