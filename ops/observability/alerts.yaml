@@ -79,3 +79,31 @@ groups:
           severity: warning
         annotations:
           summary: "网关因Redis出错或超时拒绝了请求（限流或会话，见source），浏览器收到503"
+      - alert: OpenBaoServerCertificateExpiring
+        expr: tlscheck_time_left_seconds{server="openbao"} < 72 * 3600
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "OpenBao服务端口的证书剩不到72小时还没换（正常剩76小时以前会自动换）：到期后签不出事务令牌，9个服务也续不了证书"
+      - alert: MiddlewareCertificateExpiring
+        expr: tlscheck_time_left_seconds{server=~"openbao-ui|keycloak|rustfs"} < 30 * 86400
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "手工签的证书剩不到30天（哪一张见server），它不会自动换，要重新签"
+      - alert: MiddlewareCertificateUnmeasured
+        expr: absent(tlscheck_time_left_seconds{server="openbao"}) or absent(tlscheck_time_left_seconds{server="openbao-ui"}) or absent(tlscheck_time_left_seconds{server="keycloak"}) or absent(tlscheck_time_left_seconds{server="rustfs"})
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "读不到证书还剩多久（哪一张见server）：端口连不上，或采集器没在跑；这期间证书快到期也不会告警"
+      - alert: FleetServiceCertificateNotRenewed
+        expr: fleet_identity_certificate_remaining_seconds < 6 * 3600
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "服务自己的证书剩不到6小时还没换（正常剩8小时以前就开始换）：到期后服务之间互相调用会失败"

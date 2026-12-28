@@ -107,8 +107,14 @@ class RenderTest(unittest.TestCase):
 
     def test_collector_and_self_scrape_stay_plain(self):
         jobs = {job["job_name"]: job for job in self.mtls()}
-        for name in ("collector", "prometheus"):
+        for name in ("collector", "certificates", "prometheus"):
             self.assertNotIn("tls_config", jobs[name])
+
+    def test_certificate_readings_are_scraped_from_the_collector(self):
+        """证书剩余时间由 Collector 量好、在 8889 给出，与它自己的指标（8888）分开抓。"""
+        jobs = {job["job_name"]: job for job in MODULE.render(self.fixture())["scrape_configs"]}
+        self.assertEqual(jobs["certificates"], {
+            "job_name": "certificates", "static_configs": [{"targets": ["collector:8889"]}]})
 
     def test_http_mtls_must_be_a_boolean(self):
         for value in ("true", 1, None, "yes"):
@@ -119,7 +125,7 @@ class RenderTest(unittest.TestCase):
         fixture = self.fixture()
         fixture["services"]["gateway"] = "[::1]:17100"
         fixture["services"]["mcp"] = "mcp.internal:7700"
-        self.assertEqual(len(MODULE.render(fixture)["scrape_configs"]), 12)
+        self.assertEqual(len(MODULE.render(fixture)["scrape_configs"]), 13)
 
 
 if __name__ == "__main__":

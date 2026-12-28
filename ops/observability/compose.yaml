@@ -14,6 +14,11 @@ services:
     environment:
       GITHUB_ES_URL: ${GITHUB_ES_URL:?Set the existing private ES endpoint}
       GITHUB_ES_API_KEY: ${GITHUB_ES_API_KEY:-}
+      # 量证书的四个地址；缺省是同一个网络里的容器名，换服务器在 .env 里改。
+      CERT_OPENBAO_ADDR: ${CERT_OPENBAO_ADDR:-orb-openbao:8200}
+      CERT_OPENBAO_UI_ADDR: ${CERT_OPENBAO_UI_ADDR:-orb-openbao:8210}
+      CERT_KEYCLOAK_ADDR: ${CERT_KEYCLOAK_ADDR:-orb-keycloak:8443}
+      CERT_RUSTFS_ADDR: ${CERT_RUSTFS_ADDR:-orb-rustfs:9000}
     mem_limit: 384m
     cpus: 0.5
     read_only: true

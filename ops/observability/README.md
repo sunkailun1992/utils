@@ -144,7 +144,7 @@ python3 -m unittest discover -s ops/observability -p 'test_*.py' -v
 promtool test rules ops/observability/dashboard-promql-tests.json ops/observability/alerts-promql-tests.json
 ```
 
-该JSON文件也是合法YAML输入，覆盖正常、采集失败、缺失及stale目标、重复实例失败，以及无业务样本时保持空序列；还覆盖Collector仍在线但成功计数器已stale时不复用旧样本补零、真实错误仍可显示，以及服务间调用一行在有调用、闲着、没有样本时的取值。`alerts-promql-tests.json`按真实`alerts.yaml`回放熔断限流的三条告警：计数不变不响、增加就响、第一次被抓到就大于0也响。`fuzzy_compare: true`仅容许Prometheus官方定义的浮点最后一位差异，避免`rate`外推结果的ULP差异误报，不设置业务误差阈值。Python检查会核对夹具使用当前看板查询；原生回放仍需目标固定版本的`promtool`，没有执行时不能用Python检查代替。
+该JSON文件也是合法YAML输入，覆盖正常、采集失败、缺失及stale目标、重复实例失败，以及无业务样本时保持空序列；还覆盖Collector仍在线但成功计数器已stale时不复用旧样本补零、真实错误仍可显示，以及服务间调用一行在有调用、闲着、没有样本时的取值。`alerts-promql-tests.json`按真实`alerts.yaml`回放熔断限流的三条告警：计数不变不响、增加就响、第一次被抓到就大于0也响；还回放证书的四条：正常换证、手工证书还够用、服务重启十分钟、Mac刚睡醒只低一个采样点都不响，该换没换、已经过期、读不到才响。`fuzzy_compare: true`仅容许Prometheus官方定义的浮点最后一位差异，避免`rate`外推结果的ULP差异误报，不设置业务误差阈值。Python检查会核对夹具使用当前看板查询；原生回放仍需目标固定版本的`promtool`，没有执行时不能用Python检查代替。
 
 固定镜像的原生行为回放（需要已可用的 Docker，不由本仓安装）：
 
@@ -153,6 +153,35 @@ python3 ops/observability/verify_collector_native.py
 ```
 
 CI 还原生校验主机 Collector 配置。回放只覆盖实际配置的处理链，替换合成输入/本地 file exporter，容器 `--network none`，不会连接 ES、Jaeger、NAS 或业务服务；覆盖真实 filelog JSON parser、同一个原始 ResourceLogs 的两服务与无 trace 日志、正文/秘密清理和 RAG/MCP 实际结果属性。普通 Python 单测只验证 fixture/断言器，不代表该原生回放已执行；没有 Docker 时保留这一验收缺口。
+
+## 证书告警
+
+Collector 的 `tls_check` 每分钟连一次下面四个端口，读出证书还剩多久，经 8889 给 Prometheus 的 `certificates` 任务抓，指标是 `tlscheck_time_left_seconds`（秒，过期以后为负）。它只做 TLS 握手，不发请求、不校验证书。标签只有 `server`，签发者、CN 和地址都不进指标。
+
+| `server` | 端口 | 谁签、怎么换 | 地址变量与缺省值 |
+| --- | --- | --- | --- |
+| `openbao` | OpenBao 服务端口 | OpenBao 自己签 30 天，`orb-openbao-agent` 自动换 | `CERT_OPENBAO_ADDR`，`orb-openbao:8200` |
+| `openbao-ui` | OpenBao 网页 | mkcert 签约 2 年 3 个月，手工换 | `CERT_OPENBAO_UI_ADDR`，`orb-openbao:8210` |
+| `keycloak` | Keycloak 的 HTTPS | 同上 | `CERT_KEYCLOAK_ADDR`，`orb-keycloak:8443` |
+| `rustfs` | RustFS 的 HTTPS | 同上 | `CERT_RUSTFS_ADDR`，`orb-rustfs:9000` |
+
+9 个服务各自的 24 小时证书不用量端口，它们自己报 `fleet_identity_certificate_remaining_seconds`。
+
+| 告警 | 什么时候响 | 响了怎么办 |
+| --- | --- | --- |
+| `OpenBaoServerCertificateExpiring` | 18200 的证书剩不到 72 小时，持续 30 分钟 | 看 `orb-openbao-agent` 的日志；重启它会马上重新判断一次。还不行，照 [OpenBao 说明](../openbao/README.md)的“证书续签与恢复”手工换。要在过期以前处理：过期以后 Agent 自己也连不上 18200 |
+| `MiddlewareCertificateExpiring` | 三张手工证书里有剩不到 30 天的，持续 1 小时 | 按 `server` 找到那一张，用 mkcert 重新签，做法见 [ops 说明](../README.md) |
+| `MiddlewareCertificateUnmeasured` | 四个端口里有读不到的，持续 15 分钟 | 先看那个容器在不在跑、端口通不通；四张一起响，多半是 Collector 没在跑，或者有一个端口接了连接却不握手（`tls_check` 没有超时设置，一个卡住四张都没有读数），看 Collector 日志 |
+| `FleetServiceCertificateNotRenewed` | 9 个服务里有剩不到 6 小时的，持续 15 分钟 | 看那个服务的日志里换证失败的原因，再看 OpenBao 通不通；服务每分钟会自己重试 |
+
+阈值的来历：
+
+- **72 小时**：Agent 的证书模板在剩到寿命的九分之一（80 小时）时才判定该换，而它约每 3.6 小时重新登录一次、那时判断，所以正常会在剩 76 到 80 小时之间换掉。到 72 小时还没换，说明连着两次该换没换。改了证书寿命或 Agent 的登录间隔，这个数要重新算。
+- **6 小时**：服务在剩 8 到 9.2 小时之间开始换，失败每分钟重试一次。
+
+另外两张 24 小时的证书没有单独量：检索引擎前面的 Envoy、Prometheus 自己的客户端证书。它们的 Agent 要剩到 2.7 小时以内才换，最晚会拖到只剩一刻钟左右，定不出既不误报又来得及处理的阈值；过期以后由 `FleetTargetDown` 在约 2 分钟内响。
+
+没有接通知渠道时，这些告警要自己打开 Grafana 的 Alerting 页面看。NAS 整机断电或断网时，监控跟着一起停，不会响。
 
 ## 退役与回滚
 
@@ -181,7 +210,7 @@ Grafana的日志message字段为代码生成的`summary`，trace_id仍链接Jaeg
 
 入口采用官方 [Explore URL schema 1](https://grafana.com/docs/grafana/latest/visualizations/explore/get-started-with-explore/#generate-explore-urls-from-external-tools) 与实际 [ES 插件 12.9.5 Logs 查询合同](https://github.com/grafana/grafana-elasticsearch-datasource/blob/v12.9.5/src/dataquery.gen.ts)。它增加一个导航链接，保留现有面板、Jaeger 搜索入口和数据源配置；部署后仍需在浏览器点开并确认数据源、时间窗、默认查询及日志→链路跳转，源文件校验不代替 GUI 验收。
 
-可用现有固定0.164.0二进制在应用之外回放四段合成fixture（文件采集、同batch服务隔离、中心日志、业务/GenAI spans）：
+可用现有固定0.164.0二进制在应用之外回放合成fixture（文件采集、同batch服务隔离、中心日志、业务/GenAI spans、证书剩余时间等）：
 
 ```bash
 python3 verify_collector_native.py --collector-bin /path/to/verified/otelcol-contrib-0.164.0

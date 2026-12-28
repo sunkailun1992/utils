@@ -282,6 +282,387 @@
           "exp_alerts": []
         }
       ]
+    },
+    {
+      "name": "OpenBaoServerCertificateExpiring_normal_rotation",
+      "interval": "1m",
+      "input_series": [
+        {
+          "series": "tlscheck_time_left_seconds{server=\"openbao\",job=\"certificates\",instance=\"collector:8889\"}",
+          "values": "273600-60x20 2592000-60x40"
+        }
+      ],
+      "alert_rule_test": [
+        {
+          "eval_time": "20m",
+          "alertname": "OpenBaoServerCertificateExpiring",
+          "exp_alerts": []
+        },
+        {
+          "eval_time": "60m",
+          "alertname": "OpenBaoServerCertificateExpiring",
+          "exp_alerts": []
+        }
+      ]
+    },
+    {
+      "name": "OpenBaoServerCertificateExpiring_overdue",
+      "interval": "1m",
+      "input_series": [
+        {
+          "series": "tlscheck_time_left_seconds{server=\"openbao\",job=\"certificates\",instance=\"collector:8889\"}",
+          "values": "255600-60x60"
+        }
+      ],
+      "alert_rule_test": [
+        {
+          "eval_time": "29m",
+          "alertname": "OpenBaoServerCertificateExpiring",
+          "exp_alerts": []
+        },
+        {
+          "eval_time": "31m",
+          "alertname": "OpenBaoServerCertificateExpiring",
+          "exp_alerts": [
+            {
+              "exp_labels": {
+                "severity": "warning",
+                "server": "openbao",
+                "job": "certificates",
+                "instance": "collector:8889"
+              },
+              "exp_annotations": {
+                "summary": "OpenBao服务端口的证书剩不到72小时还没换（正常剩76小时以前会自动换）：到期后签不出事务令牌，9个服务也续不了证书"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "OpenBaoServerCertificateExpiring_expired",
+      "interval": "1m",
+      "input_series": [
+        {
+          "series": "tlscheck_time_left_seconds{server=\"openbao\",job=\"certificates\",instance=\"collector:8889\"}",
+          "values": "-3600-60x60"
+        }
+      ],
+      "alert_rule_test": [
+        {
+          "eval_time": "31m",
+          "alertname": "OpenBaoServerCertificateExpiring",
+          "exp_alerts": [
+            {
+              "exp_labels": {
+                "severity": "warning",
+                "server": "openbao",
+                "job": "certificates",
+                "instance": "collector:8889"
+              },
+              "exp_annotations": {
+                "summary": "OpenBao服务端口的证书剩不到72小时还没换（正常剩76小时以前会自动换）：到期后签不出事务令牌，9个服务也续不了证书"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "OpenBaoServerCertificateExpiring_reading_gone",
+      "interval": "1m",
+      "input_series": [
+        {
+          "series": "tlscheck_time_left_seconds{server=\"openbao\",job=\"certificates\",instance=\"collector:8889\"}",
+          "values": "255600-60x5 stale"
+        },
+        {
+          "series": "tlscheck_time_left_seconds{server=\"openbao-ui\",job=\"certificates\",instance=\"collector:8889\"}",
+          "values": "60000000x90"
+        },
+        {
+          "series": "tlscheck_time_left_seconds{server=\"keycloak\",job=\"certificates\",instance=\"collector:8889\"}",
+          "values": "60000000x90"
+        },
+        {
+          "series": "tlscheck_time_left_seconds{server=\"rustfs\",job=\"certificates\",instance=\"collector:8889\"}",
+          "values": "60000000x90"
+        }
+      ],
+      "alert_rule_test": [
+        {
+          "eval_time": "31m",
+          "alertname": "OpenBaoServerCertificateExpiring",
+          "exp_alerts": []
+        },
+        {
+          "eval_time": "20m",
+          "alertname": "MiddlewareCertificateUnmeasured",
+          "exp_alerts": []
+        },
+        {
+          "eval_time": "31m",
+          "alertname": "MiddlewareCertificateUnmeasured",
+          "exp_alerts": [
+            {
+              "exp_labels": {
+                "severity": "warning",
+                "server": "openbao"
+              },
+              "exp_annotations": {
+                "summary": "读不到证书还剩多久（哪一张见server）：端口连不上，或采集器没在跑；这期间证书快到期也不会告警"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "MiddlewareCertificateExpiring_enough_time",
+      "interval": "1m",
+      "input_series": [
+        {
+          "series": "tlscheck_time_left_seconds{server=\"openbao\",job=\"certificates\",instance=\"collector:8889\"}",
+          "values": "2505600-60x90"
+        },
+        {
+          "series": "tlscheck_time_left_seconds{server=\"openbao-ui\",job=\"certificates\",instance=\"collector:8889\"}",
+          "values": "60000000x90"
+        },
+        {
+          "series": "tlscheck_time_left_seconds{server=\"keycloak\",job=\"certificates\",instance=\"collector:8889\"}",
+          "values": "2678400-60x90"
+        },
+        {
+          "series": "tlscheck_time_left_seconds{server=\"rustfs\",job=\"certificates\",instance=\"collector:8889\"}",
+          "values": "60000000x90"
+        }
+      ],
+      "alert_rule_test": [
+        {
+          "eval_time": "61m",
+          "alertname": "MiddlewareCertificateExpiring",
+          "exp_alerts": []
+        },
+        {
+          "eval_time": "90m",
+          "alertname": "MiddlewareCertificateExpiring",
+          "exp_alerts": []
+        }
+      ]
+    },
+    {
+      "name": "MiddlewareCertificateExpiring_due",
+      "interval": "1m",
+      "input_series": [
+        {
+          "series": "tlscheck_time_left_seconds{server=\"openbao\",job=\"certificates\",instance=\"collector:8889\"}",
+          "values": "2505600-60x90"
+        },
+        {
+          "series": "tlscheck_time_left_seconds{server=\"openbao-ui\",job=\"certificates\",instance=\"collector:8889\"}",
+          "values": "60000000x90"
+        },
+        {
+          "series": "tlscheck_time_left_seconds{server=\"keycloak\",job=\"certificates\",instance=\"collector:8889\"}",
+          "values": "2505600-60x90"
+        },
+        {
+          "series": "tlscheck_time_left_seconds{server=\"rustfs\",job=\"certificates\",instance=\"collector:8889\"}",
+          "values": "60000000x90"
+        }
+      ],
+      "alert_rule_test": [
+        {
+          "eval_time": "59m",
+          "alertname": "MiddlewareCertificateExpiring",
+          "exp_alerts": []
+        },
+        {
+          "eval_time": "61m",
+          "alertname": "MiddlewareCertificateExpiring",
+          "exp_alerts": [
+            {
+              "exp_labels": {
+                "severity": "warning",
+                "server": "keycloak",
+                "job": "certificates",
+                "instance": "collector:8889"
+              },
+              "exp_annotations": {
+                "summary": "手工签的证书剩不到30天（哪一张见server），它不会自动换，要重新签"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "MiddlewareCertificateUnmeasured_restart",
+      "interval": "1m",
+      "input_series": [
+        {
+          "series": "tlscheck_time_left_seconds{server=\"openbao\",job=\"certificates\",instance=\"collector:8889\"}",
+          "values": "2000000x10 stale _x9 2000000x40"
+        },
+        {
+          "series": "tlscheck_time_left_seconds{server=\"openbao-ui\",job=\"certificates\",instance=\"collector:8889\"}",
+          "values": "60000000x90"
+        },
+        {
+          "series": "tlscheck_time_left_seconds{server=\"keycloak\",job=\"certificates\",instance=\"collector:8889\"}",
+          "values": "60000000x90"
+        },
+        {
+          "series": "tlscheck_time_left_seconds{server=\"rustfs\",job=\"certificates\",instance=\"collector:8889\"}",
+          "values": "60000000x90"
+        }
+      ],
+      "alert_rule_test": [
+        {
+          "eval_time": "20m",
+          "alertname": "MiddlewareCertificateUnmeasured",
+          "exp_alerts": []
+        },
+        {
+          "eval_time": "27m",
+          "alertname": "MiddlewareCertificateUnmeasured",
+          "exp_alerts": []
+        },
+        {
+          "eval_time": "50m",
+          "alertname": "MiddlewareCertificateUnmeasured",
+          "exp_alerts": []
+        }
+      ]
+    },
+    {
+      "name": "MiddlewareCertificateUnmeasured_collector_down",
+      "interval": "1m",
+      "input_series": [
+        {
+          "series": "tlscheck_time_left_seconds{server=\"openbao\",job=\"certificates\",instance=\"collector:8889\"}",
+          "values": "60000000x5 stale"
+        },
+        {
+          "series": "tlscheck_time_left_seconds{server=\"openbao-ui\",job=\"certificates\",instance=\"collector:8889\"}",
+          "values": "60000000x5 stale"
+        },
+        {
+          "series": "tlscheck_time_left_seconds{server=\"keycloak\",job=\"certificates\",instance=\"collector:8889\"}",
+          "values": "60000000x5 stale"
+        },
+        {
+          "series": "tlscheck_time_left_seconds{server=\"rustfs\",job=\"certificates\",instance=\"collector:8889\"}",
+          "values": "60000000x5 stale"
+        }
+      ],
+      "alert_rule_test": [
+        {
+          "eval_time": "20m",
+          "alertname": "MiddlewareCertificateUnmeasured",
+          "exp_alerts": []
+        },
+        {
+          "eval_time": "22m",
+          "alertname": "MiddlewareCertificateUnmeasured",
+          "exp_alerts": [
+            {
+              "exp_labels": {
+                "severity": "warning",
+                "server": "openbao"
+              },
+              "exp_annotations": {
+                "summary": "读不到证书还剩多久（哪一张见server）：端口连不上，或采集器没在跑；这期间证书快到期也不会告警"
+              }
+            },
+            {
+              "exp_labels": {
+                "severity": "warning",
+                "server": "openbao-ui"
+              },
+              "exp_annotations": {
+                "summary": "读不到证书还剩多久（哪一张见server）：端口连不上，或采集器没在跑；这期间证书快到期也不会告警"
+              }
+            },
+            {
+              "exp_labels": {
+                "severity": "warning",
+                "server": "keycloak"
+              },
+              "exp_annotations": {
+                "summary": "读不到证书还剩多久（哪一张见server）：端口连不上，或采集器没在跑；这期间证书快到期也不会告警"
+              }
+            },
+            {
+              "exp_labels": {
+                "severity": "warning",
+                "server": "rustfs"
+              },
+              "exp_annotations": {
+                "summary": "读不到证书还剩多久（哪一张见server）：端口连不上，或采集器没在跑；这期间证书快到期也不会告警"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "FleetServiceCertificateNotRenewed_wakeup",
+      "interval": "15s",
+      "input_series": [
+        {
+          "series": "fleet_identity_certificate_remaining_seconds{application=\"user\",environment=\"github-dev\",job=\"fleet-user\",instance=\"java-test:7500\"}",
+          "values": "28800-15x20 7200 86000-15x100"
+        }
+      ],
+      "alert_rule_test": [
+        {
+          "eval_time": "5m15s",
+          "alertname": "FleetServiceCertificateNotRenewed",
+          "exp_alerts": []
+        },
+        {
+          "eval_time": "21m",
+          "alertname": "FleetServiceCertificateNotRenewed",
+          "exp_alerts": []
+        }
+      ]
+    },
+    {
+      "name": "FleetServiceCertificateNotRenewed_overdue",
+      "interval": "15s",
+      "input_series": [
+        {
+          "series": "fleet_identity_certificate_remaining_seconds{application=\"user\",environment=\"github-dev\",job=\"fleet-user\",instance=\"java-test:7500\"}",
+          "values": "21000-15x100"
+        }
+      ],
+      "alert_rule_test": [
+        {
+          "eval_time": "14m",
+          "alertname": "FleetServiceCertificateNotRenewed",
+          "exp_alerts": []
+        },
+        {
+          "eval_time": "16m",
+          "alertname": "FleetServiceCertificateNotRenewed",
+          "exp_alerts": [
+            {
+              "exp_labels": {
+                "severity": "warning",
+                "application": "user",
+                "environment": "github-dev",
+                "job": "fleet-user",
+                "instance": "java-test:7500"
+              },
+              "exp_annotations": {
+                "summary": "服务自己的证书剩不到6小时还没换（正常剩8小时以前就开始换）：到期后服务之间互相调用会失败"
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }

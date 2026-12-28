@@ -1,4 +1,4 @@
-# 用途：只接收私网认证 OTLP，在持久化前清理内容；仅此编排消费。
+# 用途：只接收私网认证 OTLP，在持久化前清理内容；另外每分钟量一次几张证书还剩多久。仅此编排消费。
 extensions:
   bearertokenauth/inbound:
     filename: /run/secrets/otlp_token
@@ -9,6 +9,15 @@ receivers:
         endpoint: 0.0.0.0:4318
         auth:
           authenticator: bearertokenauth/inbound
+  # 量证书还剩多久：只做 TLS 握手，不发请求、不校验证书，过期以后读数变负；连不上就没有读数。
+  # 换地址只改环境变量，transform/certificates 按同一个变量认是哪张。
+  tls_check:
+    collection_interval: 60s
+    targets:
+      - endpoint: ${env:CERT_OPENBAO_ADDR:-orb-openbao:8200}
+      - endpoint: ${env:CERT_OPENBAO_UI_ADDR:-orb-openbao:8210}
+      - endpoint: ${env:CERT_KEYCLOAK_ADDR:-orb-keycloak:8443}
+      - endpoint: ${env:CERT_RUSTFS_ADDR:-orb-rustfs:9000}
 processors:
   memory_limiter:
     check_interval: 1s
@@ -198,6 +207,17 @@ processors:
           - delete_key(attributes, "traffic_route_mode") where attributes["traffic_route_mode"] != nil and (not IsString(attributes["traffic_route_mode"]) or (attributes["traffic_route_mode"] != "stable" and attributes["traffic_route_mode"] != "canary") or attributes["event"] != "traffic.route.decision")
           - delete_key(attributes, "traffic_route_decision") where attributes["traffic_route_decision"] != nil and (not IsString(attributes["traffic_route_decision"]) or (attributes["traffic_route_decision"] != "selected" and attributes["traffic_route_decision"] != "rejected" and attributes["traffic_route_decision"] != "unavailable" and attributes["traffic_route_decision"] != "failed") or attributes["event"] != "traffic.route.decision")
           - delete_key(attributes, "traffic_route_hop") where attributes["traffic_route_hop"] != nil and (not IsString(attributes["traffic_route_hop"]) or (attributes["traffic_route_hop"] != "gateway" and attributes["traffic_route_hop"] != "http_provider" and attributes["traffic_route_hop"] != "dubbo_consumer" and attributes["traffic_route_hop"] != "dubbo_provider") or attributes["event"] != "traffic.route.decision")
+  # 标签只留 server（是哪张证书）；签发者和 CN 里可能带主机名，不进指标。
+  transform/certificates:
+    error_mode: propagate
+    metric_statements:
+      - context: datapoint
+        statements:
+          - set(attributes["server"], "openbao") where resource.attributes["tlscheck.target"] == "${env:CERT_OPENBAO_ADDR:-orb-openbao:8200}"
+          - set(attributes["server"], "openbao-ui") where resource.attributes["tlscheck.target"] == "${env:CERT_OPENBAO_UI_ADDR:-orb-openbao:8210}"
+          - set(attributes["server"], "keycloak") where resource.attributes["tlscheck.target"] == "${env:CERT_KEYCLOAK_ADDR:-orb-keycloak:8443}"
+          - set(attributes["server"], "rustfs") where resource.attributes["tlscheck.target"] == "${env:CERT_RUSTFS_ADDR:-orb-rustfs:9000}"
+          - keep_keys(attributes, ["server"])
   batch:
     timeout: 1s
     send_batch_size: 128
@@ -232,6 +252,10 @@ exporters:
       initial_interval: 1s
       max_interval: 5s
       max_elapsed_time: 15s
+  # Prometheus 的 certificates 任务抓这里；连不上时最后一个读数最多再留 5 分钟，之后由 MiddlewareCertificateUnmeasured 接住。
+  prometheus/certificates:
+    endpoint: 0.0.0.0:8889
+    without_scope_info: true
 service:
   extensions: [bearertokenauth/inbound]
   pipelines:
@@ -243,6 +267,10 @@ service:
       receivers: [otlp]
       processors: [memory_limiter, transform/privacy, batch]
       exporters: [elasticsearch/runtime]
+    metrics:
+      receivers: [tls_check]
+      processors: [memory_limiter, transform/certificates]
+      exporters: [prometheus/certificates]
   telemetry:
     logs:
       level: warn

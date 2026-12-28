@@ -90,6 +90,8 @@ def render(inventory):
     jobs.append(engine)
     jobs.extend([
         {"job_name": "collector", "static_configs": [{"targets": ["collector:8888"]}]},
+        # Collector 量好的证书剩余时间，规则见 alerts.yaml 的证书四条
+        {"job_name": "certificates", "static_configs": [{"targets": ["collector:8889"]}]},
         {"job_name": "prometheus", "static_configs": [{"targets": ["localhost:9090"]}]},
     ])
     return {"global": {"scrape_interval": "15s", "evaluation_interval": "15s"},

@@ -1,5 +1,6 @@
-"""观测配置边界：旧链路不能复活，管理端点只增加受保护的指标；熔断限流的三条告警按次数判断。"""
+"""观测配置边界：旧链路不能复活，管理端点只增加受保护的指标；熔断限流的三条告警按次数判断，证书的四条按剩余时间判断。"""
 import json
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -74,6 +75,40 @@ class ObservabilityConfigurationTests(unittest.TestCase):
             self.assertFalse(first_seen[-1]['exp_alerts'])
         workflow = (ROOT.parents[0] / '.github/workflows/observability-config.yml').read_text()
         self.assertIn('alerts-promql-tests.json', workflow)
+
+    def certificate_alerts(self):
+        # Collector 给出几张证书（transform/certificates 里的 server），“读不到”就要查几张；少查一张，那张出问题就没人知道
+        statements = yaml_json((ROOT / 'observability/collector.yaml').read_text())[
+            'processors']['transform/certificates']['metric_statements'][0]['statements']
+        servers = [re.match(r'set\(attributes\["server"\], "([a-z-]+)"\) where ', line)[1] for line in statements[:-1]]
+        self.assertEqual(servers, ['openbao', 'openbao-ui', 'keycloak', 'rustfs'])
+        return {
+            'OpenBaoServerCertificateExpiring': ('tlscheck_time_left_seconds{server="openbao"} < 72 * 3600', '30m'),
+            'MiddlewareCertificateExpiring':
+                ('tlscheck_time_left_seconds{server=~"' + '|'.join(servers[1:]) + '"} < 30 * 86400', '1h'),
+            'MiddlewareCertificateUnmeasured':
+                (' or '.join(f'absent(tlscheck_time_left_seconds{{server="{server}"}})' for server in servers), '15m'),
+            'FleetServiceCertificateNotRenewed':
+                ('fleet_identity_certificate_remaining_seconds < 6 * 3600', '15m'),
+        }
+
+    def test_certificate_alerts_use_remaining_time_and_wait(self):
+        rules = {rule['alert']: rule for group in yaml_json((ROOT / 'observability/alerts.yaml').read_text())['groups']
+                 for rule in group['rules']}
+        for name, (expr, duration) in self.certificate_alerts().items():
+            with self.subTest(alert=name):
+                rule = rules[name]
+                self.assertEqual((rule['expr'], rule['for']), (expr, duration))
+                self.assertEqual(rule['labels'], {'severity': 'warning'})
+                self.assertTrue(rule['annotations']['summary'].strip())
+
+    def test_each_certificate_alert_has_a_firing_and_a_silent_native_case(self):
+        # promtool 按真实规则跑；一个用例里有一次该响就算“响”的用例，从头到尾都不该响才算“不响”的用例
+        fixture = json.loads((ROOT / 'observability/alerts-promql-tests.json').read_text())
+        for name in self.certificate_alerts():
+            checks = [[check for check in case['alert_rule_test'] if check['alertname'] == name] for case in fixture['tests']]
+            with self.subTest(alert=name):
+                self.assertEqual({any(check['exp_alerts'] for check in group) for group in checks if group}, {True, False})
 
     def test_retired_monitoring_has_no_template_or_active_catalog_entry(self):
         active = {row['dataId'] for row in json.loads((ROOT / 'nacos/catalog.json').read_text())['entries']}

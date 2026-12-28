@@ -1,6 +1,7 @@
 """验证公开模板只传递私有认证引用，不连接 ES 或读取任何真实凭据。"""
 from pathlib import Path
 import json
+import re
 import sys
 import unittest
 from urllib.parse import urlsplit
@@ -81,6 +82,50 @@ class PrometheusMtlsTest(unittest.TestCase):
         self.assertIn('destination = "/etc/prometheus/certs/agent-cache.pem"', text)
         for name in ('cert.pem', 'key.pem', 'ca.pem'):
             self.assertIn(f'writeToFile "/etc/prometheus/certs/{name}"', text)
+
+
+class CertificateMetricsTest(unittest.TestCase):
+    """量四张证书还剩多久：给 Prometheus 的标签只有 server，签发者、CN 与地址都不带。"""
+
+    TARGETS = {
+        'openbao': '${env:CERT_OPENBAO_ADDR:-orb-openbao:8200}',
+        'openbao-ui': '${env:CERT_OPENBAO_UI_ADDR:-orb-openbao:8210}',
+        'keycloak': '${env:CERT_KEYCLOAK_ADDR:-orb-keycloak:8443}',
+        'rustfs': '${env:CERT_RUSTFS_ADDR:-orb-rustfs:9000}',
+    }
+
+    def setUp(self):
+        self.config = yaml_json((ROOT / 'collector.yaml').read_text())
+
+    def test_receiver_measures_the_four_certificates_every_minute(self):
+        receiver = self.config['receivers']['tls_check']
+        self.assertEqual(receiver['collection_interval'], '60s')
+        self.assertEqual([target['endpoint'] for target in receiver['targets']], list(self.TARGETS.values()))
+
+    def test_addresses_can_be_changed_from_the_private_environment(self):
+        environment = yaml_json((ROOT / 'compose.yaml').read_text())['services']['collector']['environment']
+        example = (ROOT / '.env.example').read_text()
+        for endpoint in self.TARGETS.values():
+            variable, default = re.fullmatch(r'\$\{env:(\w+):-(.+)\}', endpoint).groups()
+            with self.subTest(variable=variable):
+                self.assertEqual(environment[variable], f'${{{variable}:-{default}}}')
+                self.assertIn(f'\n{variable}={default}\n', example)
+
+    def test_only_the_certificate_name_survives_as_a_label(self):
+        self.assertEqual(self.config['processors']['transform/certificates']['metric_statements'], [
+            {'context': 'datapoint', 'statements': [
+                *(f'set(attributes["server"], "{name}") where resource.attributes["tlscheck.target"] == "{endpoint}"'
+                  for name, endpoint in self.TARGETS.items()),
+                'keep_keys(attributes, ["server"])']}])
+
+    def test_readings_are_exposed_only_inside_the_compose_network(self):
+        self.assertEqual(self.config['exporters']['prometheus/certificates'],
+                         {'endpoint': '0.0.0.0:8889', 'without_scope_info': True})
+        self.assertEqual(self.config['service']['pipelines']['metrics'], {
+            'receivers': ['tls_check'], 'processors': ['memory_limiter', 'transform/certificates'],
+            'exporters': ['prometheus/certificates']})
+        ports = yaml_json((ROOT / 'compose.yaml').read_text())['services']['collector']['ports']
+        self.assertFalse([port for port in ports if '8889' in port])
 
 
 class JaegerCompatibilityTest(unittest.TestCase):

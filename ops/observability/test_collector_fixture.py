@@ -186,6 +186,26 @@ class NativeFixtureContractTest(unittest.TestCase):
         self.assertIn('"rag.result"', collector)
         self.assertNotIn('"rag.outcome"', collector)
 
+    def test_certificate_assertion_rejects_extra_labels_swapped_and_missing_readings(self):
+        def payload(readings, extra=None):
+            return {'resourceMetrics': [{'resource': {}, 'scopeMetrics': [{'metrics': [{
+                'name': 'tlscheck.time_left', 'unit': 's', 'gauge': {'dataPoints': [{
+                    'attributes': native.attributes({'server': name, **(extra or {})}), 'asInt': str(seconds)}]}}]}]}
+                for name, seconds in readings.items()]}
+        readings = {name: days * 86400 - 5 for name, (_, days) in native.CERTIFICATES.items()}
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'metrics.jsonl'
+            path.write_text(json.dumps(payload(readings)) + '\n')
+            native.assert_certificates(path)
+            for case, broken in (
+                    ('extra', payload(readings, {'tlscheck.x509.cn': 'fixture'})),
+                    ('secret', payload(readings, {'server': native.SECRET})),
+                    ('swapped', payload(dict(zip(readings, reversed(readings.values()))))),
+                    ('missing', payload({'openbao': readings['openbao']}))):
+                path.write_text(json.dumps(broken) + '\n')
+                with self.subTest(case=case), self.assertRaises(AssertionError):
+                    native.assert_certificates(path)
+
     def test_trace_assertion_rejects_missing_python_results_secrets_and_resource_crossing(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = native.prepare(temporary)

@@ -3,6 +3,7 @@ import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import socket
 import subprocess
 import tempfile
 import time
@@ -24,6 +25,9 @@ EXPECTED = {
     'route-selected': ('fixture-java', '1.2.3', True),
     'route-invalid': ('fixture-java', '1.2.3', True),
 }
+# 合成证书各用哪个地址变量、有效几天；天数各不相同，标签贴错就对不上。
+CERTIFICATES = {'openbao': ('CERT_OPENBAO_ADDR', 3), 'openbao-ui': ('CERT_OPENBAO_UI_ADDR', 40),
+                'keycloak': ('CERT_KEYCLOAK_ADDR', 50), 'rustfs': ('CERT_RUSTFS_ADDR', 60)}
 ROUTING_LOG_FIELDS = {'traffic_route_mode': 'canary', 'traffic_route_decision': 'selected',
                       'traffic_route_hop': 'gateway'}
 ROUTING_SPAN_FIELDS = {'traffic.route.mode': 'canary', 'traffic.route.decision': 'unavailable',
@@ -378,7 +382,51 @@ def run_log_boundaries(directory):
         lambda path: assert_boundaries(read_batches(path), expected))
 
 
-def native_case(directory, case, base, overlay, assertion, *, offsets=None, after_start=None):
+def assert_certificates(path):
+    batches = read_batches(path)
+    assert SECRET not in json.dumps(batches), 'certificate subject or issuer survived'
+    seen = {}
+    for batch in batches:
+        for resource in batch.get('resourceMetrics', []):
+            for scope in resource.get('scopeMetrics', []):
+                for metric in scope.get('metrics', []):
+                    assert (metric['name'], metric['unit']) == ('tlscheck.time_left', 's'), metric['name']
+                    for point in metric['gauge']['dataPoints']:
+                        fields = decoded(point.get('attributes', []))
+                        assert set(fields) == {'server'}, fields
+                        seen[fields['server']] = int(point['asInt'])
+    assert set(seen) == set(CERTIFICATES), seen
+    for name, (_, days) in CERTIFICATES.items():
+        assert days * 86400 - 600 < seen[name] <= days * 86400, (name, seen[name])
+
+
+def run_certificates(directory):
+    """四个只在回环上的 TLS 端口各用一张合成证书，按正式配置去量：标签只剩 server，剩余时间与各自的证书一致。"""
+    # 四个探测口同时占着再一起放开，保证端口互不相同。
+    probes = [socket.create_server(('127.0.0.1', 0)) for _ in CERTIFICATES]
+    addresses = [f'127.0.0.1:{probe.getsockname()[1]}' for probe in probes]
+    for probe in probes:
+        probe.close()
+    servers, variables = {}, {}
+    for (name, (variable, days)), address in zip(CERTIFICATES.items(), addresses):
+        certificate, key = directory / f'{name}.pem', directory / f'{name}.key'
+        subprocess.run(['openssl', 'req', '-x509', '-nodes', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+                        '-subj', '/CN=' + SECRET, '-days', str(days), '-out', str(certificate), '-keyout', str(key)],
+                       check=True, capture_output=True)
+        for path in (certificate, key):
+            path.chmod(0o644)
+        variables[variable] = address
+        servers['otlp/' + name] = {'protocols': {'http': {'endpoint': address, 'tls': {
+            'cert_file': f'/fixture/{name}.pem', 'key_file': f'/fixture/{name}.key'}}}}
+    idle = {'receivers': list(servers), 'exporters': ['file/unused']}
+    native_case(directory, 'certificates', 'collector.yaml', {
+        'receivers': {**servers, 'tls_check': {'collection_interval': '1s'}},
+        'exporters': {'file/unused': {'path': '/output/unused.jsonl', 'format': 'json'}},
+        'service': {'pipelines': {'traces': idle, 'logs': idle, 'metrics': {'exporters': ['file/assertion']}}}},
+        assert_certificates, variables=variables)
+
+
+def native_case(directory, case, base, overlay, assertion, *, offsets=None, after_start=None, variables=None):
     overlay.setdefault('service', {}).setdefault('telemetry', {})['metrics'] = {'level': 'none'}
     output = directory / f'output-{case}'
     output.mkdir(mode=0o777)
@@ -397,6 +445,7 @@ def native_case(directory, case, base, overlay, assertion, *, offsets=None, afte
               '-e', 'FLEET_LOG_STATE_DIR=/offsets',
               '-e', 'OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:9', '-e', 'FLEET_OTLP_TOKEN=synthetic',
               '-e', 'GITHUB_ES_URL=http://127.0.0.1:9', '-e', 'GITHUB_ES_API_KEY=synthetic',
+              *(part for key, item in (variables or {}).items() for part in ('-e', f'{key}={item}')),
               '-v', f'{ROOT}:/config:ro', '-v', f'{directory}:/fixture:ro',
               '-v', f'{directory / "otlp_token"}:/run/secrets/otlp_token:ro',
               '-v', f'{offsets}:/offsets:rw',
@@ -408,7 +457,7 @@ def native_case(directory, case, base, overlay, assertion, *, offsets=None, afte
         environment = dict(os.environ, FLEET_LOG_DIR=str(directory / 'logs'),
                            FLEET_LOG_STATE_DIR=str(offsets),
                            OTEL_EXPORTER_OTLP_ENDPOINT='http://127.0.0.1:9', FLEET_OTLP_TOKEN='synthetic',
-                           GITHUB_ES_URL='http://127.0.0.1:9', GITHUB_ES_API_KEY='synthetic')
+                           GITHUB_ES_URL='http://127.0.0.1:9', GITHUB_ES_API_KEY='synthetic', **(variables or {}))
         local_base = directory / f'{case}-base.yaml'
         local_base.write_text((ROOT / base).read_text().replace('/run/secrets/otlp_token', str(directory / 'otlp_token')))
         overlay_path.write_text(json.dumps(overlay).replace('/output/', str(output) + '/').replace('/fixture/', str(directory) + '/'))
@@ -547,6 +596,7 @@ def run_native(directory):
                                            'exporters': ['file/assertion']},
                                   'logs': {'receivers': ['otlp_json_file/fixture'],
                                            'exporters': ['file/unused']}}}}, assert_traces)
+    run_certificates(directory)
     run_offset_resume(directory)
     run_log_boundaries(directory)
 
