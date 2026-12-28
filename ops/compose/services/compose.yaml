@@ -13,7 +13,8 @@ x-environment: &environment
   # 让基础镜像的入口脚本把 /certificates 下的 CA 并入 JVM 信任库。
   USE_SYSTEM_CA_CERTS: "1"
   TZ: "${FLEET_TZ:-Asia/Singapore}"
-  # 堆取内存上限的一半，另一半留给元空间、代码缓存、线程栈与直接内存（共 700 MiB 上下，算法见 ops/tests/test_memory_limits.py）和 /tmp。
+  # 堆取内存上限的一半，另一半留给元空间、代码缓存、线程栈与直接内存，估算共 700 MiB 上下，算法见 ops/tests/test_memory_limits.py。
+  # 写进 /tmp 的内容也算在上限里，没有另外给它留：堆、堆外与 /tmp 很少同时到顶。
   # 根文件系统只读，user.home 指到 /tmp，Nacos、Dubbo、RocketMQ 客户端的缓存与日志落在那里；
   # 后三项限制这些日志：按客户端的缺省值（Nacos 四个文件各 10MB 留 7 份，RocketMQ 单个 64MB 留 10 份）会把 /tmp 写满。
   JAVA_TOOL_OPTIONS: >-
