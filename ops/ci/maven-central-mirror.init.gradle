@@ -1,0 +1,41 @@
+// 流水线专用的 Gradle 初始化脚本，由 use_maven_mirror.sh 填好镜像地址后放进执行器的 ~/.gradle/init.d/，被引入的构建也会生效。
+// 它在每一处 mavenCentral() 与 gradlePluginPortal() 前面插一个 Maven Central 的镜像，镜像没有的文件再问原来的仓库。
+//
+// 不写成“Central 在前、限流了再换镜像”：jar 只能从给出 POM 的那个仓库拿，Central 给过几个 POM 之后才限流，就换不过去了。
+// 插件门户前面也要插：门户自己没有的第三方库，它会把请求转去 Maven Central。
+//
+// 镜像中途坏了（429、5xx、连不上）不换源：Gradle 试够次数就让这次构建失败，重跑时 use_maven_mirror.sh 探测不通，不再装它。
+// 不要开 allowInsecureContinueWhenDisabled：开了以后，坏掉的镜像不会被跳过，每个依赖都要把重试重新等一遍，会一直等到任务超时。
+def mirrorUrl = '@MIRROR_URL@'
+def targets = [ArtifactRepositoryContainer.DEFAULT_MAVEN_CENTRAL_REPO_NAME, 'Gradle Central Plugin Repository']
+
+def preferMirror = { repositories ->
+    repositories.withType(MavenArtifactRepository).all { target ->
+        if (!(target.name in targets) || repositories.any { it.name == 'MavenCentralMirror' }) {
+            return
+        }
+        def mirror = repositories.maven {
+            name = 'MavenCentralMirror'
+            url = mirrorUrl
+            allowInsecureProtocol = URI.create(mirrorUrl).host == '127.0.0.1' // 用例里的本机假仓库
+        }
+        repositories.remove(mirror)
+        repositories.add(repositories.indexOf(target), mirror)
+    }
+}
+
+beforeSettings {
+    preferMirror(it.buildscript.repositories)
+    preferMirror(it.pluginManagement.repositories)
+}
+settingsEvaluated {
+    // 一个插件仓库都没列的构建，Gradle 缺省就用插件门户，但那一处不经过上面的钩子；这里明着加上，前面才插得进镜像。
+    if (it.pluginManagement.repositories.isEmpty()) {
+        it.pluginManagement.repositories.gradlePluginPortal()
+    }
+    preferMirror(it.dependencyResolutionManagement.repositories)
+}
+beforeProject {
+    preferMirror(it.buildscript.repositories)
+    preferMirror(it.repositories)
+}

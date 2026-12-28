@@ -16,7 +16,8 @@ class GradleRetryTests(unittest.TestCase):
     """Maven Central 对 GitHub 的公用出口限流，冷着解析依赖时会收到 429（2026-12-25 一天两次）。
 
     Gradle 把 429 当暂时性错误重试，但缺省只试 3 次、总共等 3 秒就放弃，这一次运行里那个仓库随即被停用。
-    两个属性名出自 Gradle 9.9.1 的 ErrorHandlingModuleComponentRepository；镜像的打包任务按设计不用依赖缓存，只能靠它。"""
+    两个属性名出自 Gradle 9.9.1 的 ErrorHandlingModuleComponentRepository。现在依赖先问镜像（见 GradleMirrorTests），
+    镜像里没有的文件还得向 Central 要，那几次靠它。"""
 
     def test_every_workflow_that_runs_gradle_waits_out_a_rate_limit(self):
         checked = []
@@ -31,6 +32,29 @@ class GradleRetryTests(unittest.TestCase):
                     self.assertIn(option, options)
         self.assertIn('service-image.yml', checked)
         self.assertIn('ci.yml', checked)
+
+
+class GradleMirrorTests(unittest.TestCase):
+    """跑 Gradle 的任务都要先装 Maven Central 的镜像，并且能用仓库变量停用或换掉它。
+
+    光靠重试不够：限流有时超过 4 分钟（2026-12-25、12-27 各一次）。"""
+
+    def test_every_job_that_runs_gradle_asks_the_mirror_first(self):
+        checked = []
+        for path in sorted(WORKFLOWS.glob('*.yml')):
+            for name, job in yaml_json(path.read_text(encoding='utf-8'))['jobs'].items():
+                steps = job.get('steps') or []
+                gradle = [number for number, step in enumerate(steps) if 'gradlew' in (step.get('run') or '')]
+                if not gradle:
+                    continue
+                checked.append(f'{path.name}:{name}')
+                mirror = [number for number, step in enumerate(steps) if 'ops/ci/use_maven_mirror.sh' in (step.get('run') or '')]
+                with self.subTest(job=checked[-1]):
+                    self.assertTrue(mirror, '没有装镜像')
+                    self.assertLess(mirror[0], gradle[0], '要在第一次跑 Gradle 之前装')
+                    self.assertEqual((steps[mirror[0]].get('env') or {}).get('MAVEN_CENTRAL_MIRROR'), '${{ vars.MAVEN_CENTRAL_MIRROR }}')
+        self.assertIn('service-image.yml:package', checked)
+        self.assertIn('ci.yml:build-test-security', checked)
 
 
 if __name__ == '__main__':

@@ -30,7 +30,7 @@ bash ops/image/check_image.sh "<仓库前缀>/<服务>:<标签>"
 
 - 要用 BuildKit（Docker 23 起 `docker build` 缺省就是）。
 - 要出两个架构时用 `docker buildx build --platform linux/amd64,linux/arm64`。第二阶段没有 `RUN`，不用装模拟器。
-- 内网构建：基础镜像先用 `skopeo copy --all` 搬进内网仓库（这样摘要不变），再加 `--build-arg BASE_IMAGE=<内网仓库>/eclipse-temurin:21-jre-noble@sha256:<同一个摘要>`；Gradle 依赖走内网的 Maven 代理。
+- 内网构建：基础镜像先用 `skopeo copy --all` 搬进内网仓库（这样摘要不变），再加 `--build-arg BASE_IMAGE=<内网仓库>/eclipse-temurin:21-jre-noble@sha256:<同一个摘要>`；Gradle 依赖走内网的 Maven 代理：跑 Gradle 之前执行 `MAVEN_CENTRAL_MIRROR=https://<内网代理>/ bash ops/ci/use_maven_mirror.sh`，它就排在 Maven Central 与插件门户前面。构建机完全不通外网时，代理还要带上插件门户里的插件，各仓库 `settings.gradle` 里的阿里云插件源排在它前面，也要去掉。
 - 不要用构建参数传机密：发布时的构建记录会带出构建参数的值。
 
 ## 镜像里有什么
@@ -82,6 +82,7 @@ OTEL_JAVAAGENT_EXTENSIONS=/opt/otel/fleet-privacy-extension.jar
 各服务的 CI 在 `main` 的推送上调用 `service-image.yml`，产出 `ghcr.io/<属主>/<服务>` 的 `linux/amd64` 与 `linux/arm64` 镜像。拉取请求、分支和手动触发只构建 `linux/amd64` 并跑 `check_image.sh`，不推送。
 
 - 标签有两个：服务的版本号，和 `sha-<完整提交号>`。版本号标签会被同版本的下一次提交盖掉，部署时按摘要引用。摘要写在那次运行的摘要页上，也可以用 `docker buildx imagetools inspect "ghcr.io/<属主>/<服务>:sha-<提交号>" --format '{{json .Manifest.Digest}}'` 查。
+- 依赖先从谷歌存储上的 Maven Central 镜像下载，镜像里没有的才去 Maven Central（它对 GitHub 的公用出口限流）。打包任务不用 Gradle 缓存，每次从头下载。见 [`use_maven_mirror.sh`](../ci/use_maven_mirror.sh)。
 - 物料清单（SPDX）与构建记录是镜像索引里的附加清单，随镜像走：`docker buildx imagetools inspect "ghcr.io/<属主>/<服务>@<摘要>" --format '{{json .SBOM}}'`。
 - 来源证明由 GitHub 签发，核对时要指定签名的工作流，等于确认镜像出自这套构建步骤：
 

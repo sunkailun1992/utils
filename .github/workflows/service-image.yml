@@ -91,13 +91,19 @@ jobs:
           path: utils
           persist-credentials: false
 
-      # 不用 Gradle 缓存：缓存能被同仓库别的任务写入，发布出去的制品只认这一次从源头取到的依赖。
-      # 没有缓存就每次都冷着解析：依赖仓库限流时靠顶层 GRADLE_OPTS 的重试顶住。
+      # 不用 Gradle 缓存：缓存能被同仓库别的任务写入，发布出去的制品只认这一次自己下载的依赖。
+      # 没有缓存就每次都冷着解析，所以下一步让 Gradle 先问镜像；镜像里没有的才问 Maven Central，那几次靠顶层 GRADLE_OPTS 的重试。
       - name: Set up Java
         uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
           java-version: "21"
+
+      # 依赖先问镜像：Maven Central 对 GitHub 的公用出口限流，光靠重试等不过去。要停用或换掉它，在调用方仓库设同名变量，见脚本开头。
+      - name: Use the Maven Central mirror
+        env:
+          MAVEN_CENTRAL_MIRROR: ${{ vars.MAVEN_CENTRAL_MIRROR }}
+        run: bash utils/ops/ci/use_maven_mirror.sh
 
       - name: Publish rpc-api to Maven Local
         working-directory: rpc-api

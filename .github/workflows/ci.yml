@@ -36,6 +36,12 @@ jobs:
           java-version: "21"
           cache: gradle
 
+      # 依赖先问镜像：Maven Central 对 GitHub 的公用出口限流，光靠重试等不过去。要停用或换掉它，设同名的仓库变量，见脚本开头。
+      - name: Use the Maven Central mirror
+        env:
+          MAVEN_CENTRAL_MIRROR: ${{ vars.MAVEN_CENTRAL_MIRROR }}
+        run: bash ops/ci/use_maven_mirror.sh
+
       - name: Prepare scripts
         run: chmod +x gradlew scripts/check-secrets.sh
 

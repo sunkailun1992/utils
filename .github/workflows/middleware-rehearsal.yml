@@ -12,6 +12,7 @@ on:
       - '**'
     paths:
       - .github/workflows/middleware-rehearsal.yml
+      - ops/ci/**
       - ops/compose/**
       - ops/keycloak/**
       - ops/nacos/**
@@ -55,6 +56,12 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
+
+      # 依赖先问镜像：Maven Central 对 GitHub 的公用出口限流，光靠重试等不过去。要停用或换掉它，设同名的仓库变量，见脚本开头。
+      - name: Use the Maven Central mirror
+        env:
+          MAVEN_CENTRAL_MIRROR: ${{ vars.MAVEN_CENTRAL_MIRROR }}
+        run: bash ops/ci/use_maven_mirror.sh
 
       # 执行器没有预装 Terraform。关掉包装脚本：它会改写标准输出，apply_env.py 要读原样的输出与退出码。
       - name: Set up Terraform
