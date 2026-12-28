@@ -52,16 +52,16 @@
         }
       }
     },
-    "openbao/openbao:2.7.3": {
-      "index": "sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9",
+    "openbao/openbao:2.7.4": {
+      "index": "sha256:6e7c059d654591ae0bc342e9d86d7f8e8c63ecc3353d1b7ea9087da302969908",
       "platforms": {
         "linux/amd64": {
-          "config": "sha256:2c755623159d92d5249a3553583ac48c3ebf53e2f4bf0c887384ae8c940df83e",
-          "manifest": "sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b"
+          "config": "sha256:7f2e615f18a78342c07a09b9079f90f1d43cd3e78dd29b577dd6dcf2b38b4b40",
+          "manifest": "sha256:e4041d79e8d97bb94101afcaf3aee114717f4173ca2c68576ef6c815aaa5475f"
         },
         "linux/arm64": {
-          "config": "sha256:06e01126b86fd6d4c92e1f6a47ecb83002056a16e31a18ca67c314c60e0dc04e",
-          "manifest": "sha256:6a68ede0364092d8b93c12f8ea3b8ff1305925a8024511354a0d79a7cca68f23"
+          "config": "sha256:1cf10e47953bd494d74037dca162acba7ca6e52a53bab3530167d6d7321feb9d",
+          "manifest": "sha256:2ddfc649cc122f32af90dbed4c90c0881b869f06720d739b5cd7ac2e0bcd3eb5"
         }
       }
     },

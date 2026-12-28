@@ -155,7 +155,7 @@ class ComposeExampleTests(unittest.TestCase):
 
     def test_agent_shares_the_process_namespace_and_only_writes_the_tls_directory(self):
         agent = service('orb-openbao-agent')
-        self.assertIn('image: openbao/openbao:2.7.3\n', agent)
+        self.assertIn('image: openbao/openbao:2.7.4\n', agent)
         self.assertIn('pull_policy: never', agent)
         self.assertIn('pid: "service:orb-openbao"', agent)
         self.assertIn('command: ["agent", "-config=/openbao/agent/config/agent.hcl"]', agent)

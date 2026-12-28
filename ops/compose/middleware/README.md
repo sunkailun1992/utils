@@ -186,7 +186,7 @@ docker compose logs <服务名>
 - 镜像：2026-12-25 查 Docker Hub 时没有 `2.7.0` 这个标签，只能按摘要拉。引用写成“仓库:版本@摘要”时 Docker 只认摘要，版本号是给人看的。
 - 出处：[容器部署](https://seata.apache.org/docs/ops/deploy-by-docker/)、[源码](https://github.com/apache/incubator-seata/tree/v2.7.0)。
 
-### Keycloak 26.8.2 与 OpenBao 2.7.3（`tls-init`、`keycloak`、`openbao`、`openbao-init`）
+### Keycloak 26.8.2 与 OpenBao 2.7.4（`tls-init`、`keycloak`、`openbao`、`openbao-init`）
 
 - 配置：Keycloak 用官方镜像的生产模式，库在 PostgreSQL，HTTPS 证书由 `tls-init` 建的引导 CA 签。新建容器后第一次启动会先做一次构建，启动会慢一些；嫌慢就用 `MW_KEYCLOAK_IMAGE` 换成预构建的镜像。OpenBao 也存在 PostgreSQL，静态封印，重启后自己解封；服务端配置第一次由模板生成，之后不覆盖。
 - 初始化：`tls-init` 建引导 CA、主环境的身份根与中间 CA、封印密钥，把公开材料放进 `${MW_DATA_ROOT}/public/`。Keycloak 在空库里建引导管理客户端 `fleet-bootstrap`，域与客户端由 `ops/keycloak/apply_env.py` 建。`openbao-init` 初始化 OpenBao、核对审计已打开、把中间 CA 导进 PKI，再把监听证书换成 PKI 签的；策略与认证方式由 `ops/openbao/apply_env.py` 建。
@@ -328,7 +328,7 @@ Keycloak 与 OpenBao 要赶在新机器第一次 `up` 之前搬，已经 `up` �
 | `rocketmq-broker`（`orb-rocketmq-broker`） | 一致：同上 | 一致：10911→10911 | 一致：1536m | 现网没有 |
 | `seata`（`orb-seata`） | 一致：`apache/seata-server:2.7.0` | 7091→7091 一致。现网还映射 8091，但 2.7.0 只听一个端口，那个口连不上 | 现网不限，这里 768m | 现网没有 |
 | `keycloak`（`orb-keycloak`） | 版本一致：26.8.2。现网是自己构建的 optimized 镜像，这里缺省用官方镜像，要换就填 `MW_KEYCLOAK_IMAGE` | 一致：18443→8443 | 一致：1280m | 两边都有 |
-| `openbao`（`orb-openbao`） | 一致：`openbao/openbao:2.7.3` | 18200→8200 一致。现网还有 18210→8210，是给浏览器用的网页界面 | 一致：512m | 两边都有 |
+| `openbao`（`orb-openbao`） | 一致：`openbao/openbao:2.7.4`（盘点时两边都是 2.7.3，之后一起升的） | 18200→8200 一致。现网还有 18210→8210，是给浏览器用的网页界面 | 一致：512m | 两边都有 |
 | `qdrant`（`orb-qdrant`） | 一致：`qdrant/qdrant:v1.20.0` | 6333→6333 一致。现网还发布 6334（gRPC），共享地址表里只用 HTTP 端口 | 现网不限，这里 1024m | 现网没有 |
 | `rocketmq-dashboard`（`orb-rocketmq-dashboard`） | 一致：`apacherocketmq/rocketmq-dashboard:2.1.0` | 一致：18082→8082 | 一致：768m | 现网没有 |
 

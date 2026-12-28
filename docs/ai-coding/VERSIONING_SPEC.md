@@ -62,6 +62,7 @@ version = '1.5.2'
   - 1.0.1：测试域打开 `editUsernameAllowed`，与 Terraform 管理的域一致，user 的账号同步测试才能改用户名；`com:utils` 仍是 2.4.0，用不到共用 Keycloak 的仓库不必跟着升。
   - 1.0.2：`SharedRocketMq` 等 broker 登记到 namesrv 才算就绪，免得第一条消息偶发报 `No route info of this topic`；`com:utils` 仍是 2.4.0，用不到共用 RocketMQ 的仓库不必跟着升。
   - 1.1.0（随 utils 2.5.0）：新 `SharedRedis`（Redis 7.4 前面挡 Toxiproxy，造卡住、断开），`SharedRocketMq.timerProgress()`。
+  - 1.1.1：OpenBao 测试镜像升到 2.7.4，与 NAS 一致；`com:utils` 仍是 2.7.0，用不到 OpenBao 容器的仓库不必跟着升。
 
 ## 交付检查
 

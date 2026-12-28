@@ -370,7 +370,7 @@ services:
 
   # 服务身份的签发方，只服务主环境（MW_HOME_ENV）。存储在 PostgreSQL，静态封印，重启后自己解封。
   openbao:
-    image: openbao/openbao:2.7.3@sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9
+    image: openbao/openbao:2.7.4@sha256:6e7c059d654591ae0bc342e9d86d7f8e8c63ecc3353d1b7ea9087da302969908
     restart: unless-stopped
     mem_limit: ${MW_OPENBAO_MEMORY:-512m}
     cap_drop: ["ALL"]
@@ -420,7 +420,7 @@ services:
   # 一次性任务：初始化 OpenBao，核对审计，把主环境的中间 CA 放进 PKI，再把监听证书换成 PKI 签的 spiffe://<主环境>/openbao；
   # 之后每次 up 只看证书剩余时间，不到 10 天就续签。与 openbao 共用进程命名空间，换好证书后给它发 SIGHUP。
   openbao-init:
-    image: openbao/openbao:2.7.3@sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9
+    image: openbao/openbao:2.7.4@sha256:6e7c059d654591ae0bc342e9d86d7f8e8c63ecc3353d1b7ea9087da302969908
     restart: "no"
     user: "0:0"
     pid: "service:openbao"

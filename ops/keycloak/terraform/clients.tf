@@ -155,7 +155,7 @@ resource "keycloak_openid_client_service_account_role" "user_admin_view_users" {
 }
 
 # OpenBao 管理界面：维护者用浏览器或 bao login -method=oidc 经本域登录，openbao-admin 组的成员拿 admin 策略。
-# 机密客户端、只开授权码；OpenBao 2.7.3 授权码登录总带 S256 PKCE（path_oidc.go），按 RFC 9700 强制要求。
+# 机密客户端、只开授权码；OpenBao 2.7.4 授权码登录总带 S256 PKCE（path_oidc.go），按 RFC 9700 强制要求。
 # 回调：OpenBao 界面与命令行本机回调（OpenBao 文档的 localhost:8250 约定）。
 resource "keycloak_openid_client" "openbao" {
   realm_id                     = keycloak_realm.this.id

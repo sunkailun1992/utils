@@ -6,7 +6,8 @@ import org.testcontainers.utility.DockerImageName;
  * 容器测试用到的中间件镜像，每个都固定到版本与多架构清单摘要（linux/amd64 与 linux/arm64 都有）。
  *
  * <p>版本与 NAS 上运行的一致（Toxiproxy 只在测试里用，NAS 上没有），摘要用 {@code crane digest} 取得：前七个于 2026-12-15，
- * Redis 与 Toxiproxy 于 2026-12-16 补入。升级时版本与摘要一起改，并在同一提交里重新核对多架构。
+ * Redis 与 Toxiproxy 于 2026-12-16 补入，OpenBao 于 2026-12-28 换到 2.7.4。升级时版本与摘要一起改，
+ * 并在同一提交里重新核对多架构。
  * 镜像地址经 {@link FleetImageNameSubstitutor} 可改到内网镜像仓库，摘要不变。</p>
  */
 public enum TestImages {
@@ -24,8 +25,8 @@ public enum TestImages {
     SEATA("apache/seata-server", "2.7.0", "sha256:d71dd804c7438ee4dfdb984d923c110879a8375a951eeeac4d134de069648b2e"),
     /** Keycloak 26.8.2（NAS 上是同版本的预构建镜像）。 */
     KEYCLOAK("quay.io/keycloak/keycloak", "26.8.2", "sha256:8671e6d0c04be1cbad611282a4f01180c548af08a2b028686b00245e90c24406"),
-    /** OpenBao 2.7.3。 */
-    OPENBAO("openbao/openbao", "2.7.3", "sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9"),
+    /** OpenBao 2.7.4。 */
+    OPENBAO("openbao/openbao", "2.7.4", "sha256:6e7c059d654591ae0bc342e9d86d7f8e8c63ecc3353d1b7ea9087da302969908"),
     /** RustFS 1.0.7（S3 兼容对象存储，替换 MinIO）。 */
     RUSTFS("rustfs/rustfs", "1.0.7", "sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c"),
     /** Redis 7.4.7。 */

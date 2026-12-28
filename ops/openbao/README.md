@@ -2,7 +2,7 @@
 
 本文讲开发环境（NAS）那一套。从零搭一套新的用 `ops/compose/middleware`：初始化、PKI 与监听证书都由编排做，见那里 README 的“TLS 与身份”。两边共用本目录的 `terraform/`。
 
-个人 GitHub 服务身份第一期（2026-12-02 部署）：NAS 上的 OpenBao 2.7.3（`orb-openbao`）给 8 个 Dubbo 服务签发 SPIFFE X.509 证书（`spiffe://github-dev/<服务名>`，24 小时），各服务凭当前证书续期，证书缺失或过期时用 AppRole 取证（utils 2.1.3 起的服务身份模块）。设计见 kellen-workspace `docs/superpowers/specs/2026-12-01-dubbo-service-identity-and-user-context-design.md` 第一期，实施见同仓库计划 `2026-12-01-phase1-service-identity-dubbo-mtls.md` 的 Task 13。
+个人 GitHub 服务身份第一期（2026-12-02 部署）：NAS 上的 OpenBao 2.7.4（`orb-openbao`）给 8 个 Dubbo 服务签发 SPIFFE X.509 证书（`spiffe://github-dev/<服务名>`，24 小时），各服务凭当前证书续期，证书缺失或过期时用 AppRole 取证（utils 2.1.3 起的服务身份模块）。设计见 kellen-workspace `docs/superpowers/specs/2026-12-01-dubbo-service-identity-and-user-context-design.md` 第一期，实施见同仓库计划 `2026-12-01-phase1-service-identity-dubbo-mtls.md` 的 Task 13。
 
 第二期（内部 HTTP mTLS，2026-12-03 起）在同一个 PKI 上加了四个身份，都是 24 小时、URI SAN 恰好 `spiffe://github-dev/<名字>`、DNS SAN 只许 `<名字>.github-dev.internal`、不许 IP SAN（同计划 `2026-12-03-phase2-internal-http-mtls.md` 的 Task 11）：
 
@@ -58,7 +58,7 @@ NAS 上的免密 sudo 只放行 docker，文件操作用临时容器做。从 Ma
 
 按顺序做。要口令的步骤由维护者在自己的终端里做，执行者不经手口令。
 
-1. **镜像**：NAS 拉不到 Docker Hub 时，在 Mac 上用 crane 按清单摘要下载 linux/amd64 镜像，NAS 上 `docker load`，核对镜像 ID 后打标签 `openbao/openbao:2.7.3`（编排里 `pull_policy: never`）。
+1. **镜像**：NAS 拉不到 Docker Hub 时，在 Mac 上用 crane 按清单摘要下载 linux/amd64 镜像，NAS 上 `docker load`，核对镜像 ID 后打标签 `openbao/openbao:2.7.4`（编排里 `pull_policy: never`）。
 2. **数据库与封印密钥**：建库 `github_dev_openbao` 与同名属主角色（OpenBao 首次启动自动建表），连接串写进 `openbao/openbao.env`（一行 `BAO_PG_CONNECTION_URL=…`，0600）。封印密钥是 32 字节随机数，写进 `seal/<编号>.key`；模板里的 `__SEAL_KEY_ID__` 换成同一个编号。
 3. **首次启动与初始化**：配置目录放 `openbao.hcl` 与 `listener-bootstrap.hcl`，编排先不映射端口。在容器里 `bao operator init`（恢复密钥 5 份、门限 3），输出只写进 NAS 卷里的 0600 文件。静态封印会自动解封，恢复密钥只在 `generate-root`、`rekey` 时用。
 4. **离线根与中间 CA**：容器里先 `bao secrets enable -max-lease-ttl=43800h pki`，再用 `pki/intermediate/generate/internal`（EC P-256，私钥不出库）取 CSR。然后维护者在自己的终端里用 openssl@3：
@@ -160,13 +160,31 @@ sudo python3 ops/openbao/enroll_service.py --trust-domain <环境> --service use
 12-02 演练过一次，用 1Password 里的封印密钥加外置盘的最新备份，结论记在实施台账里。步骤：
 
 1. 取最新的备份，用同名 `.sha256` 核对。
-2. 起 PostgreSQL（用与 orb-postgres 相同的镜像），建库后 `pg_restore --no-owner --no-privileges --exit-on-error` 导入。
+2. 起 PostgreSQL（用与 orb-postgres 相同的镜像），建同名角色 `github_dev_openbao` 和归它的库，再用超级用户 `pg_restore --exit-on-error` 导入。不要带 `--no-owner`：表会归超级用户，OpenBao 用自己的角色连就读不了。
 3. 从 1Password 取封印密钥：`op read --out-file`，秘密引用要用库、条目、附件的 ID（`op` 的秘密引用不认中文库名）。核对 SHA-256 后放到 OpenBao 的 `seal/<编号>.key`（0600，uid 100）。
 4. 起 OpenBao，配置同 `openbao.hcl`（静态封印的编号不变）。`/openbao/audit` 必须可写：审计设备也存在库里，打不开审计文件的话，OpenBao 会在解封后重新封印（日志报 `failed to setup audit table`）。
 5. `bao status` 应为已解封。用管理登录读 `pki/roles/<服务名>`，结果应与 Terraform 配置一致（`bao_terraform.py plan` 为 0）。
-6. 正式恢复后，再按下一节核对 18200 的证书和 Agent。
+6. 正式恢复后，再按“证书续签与恢复”一节核对 18200 的证书和 Agent。
 
-演练时要隔离：用 `docker network create --internal` 建的网络，不映射端口，不挂生产目录，审计目录用 tmpfs。演练完删掉临时容器、卷、网络和密钥副本。
+演练时要隔离：用 `docker network create --internal` 建的网络，不映射端口，不挂生产目录（升级演练只读挂载，见下一节），审计目录用 tmpfs。演练完删掉临时容器、卷、网络和密钥副本。
+
+## 升级
+
+官方不保证旧程序能打开新程序写过的库，所以退回要连库一起换。小版本也照下面做。
+
+1. 新镜像按“新环境部署”第 1 步放进 NAS，旧镜像留着。
+2. 在 NAS 上隔离演练：
+   - 临时库归同名角色 `github_dev_openbao`，导入最新备份时保留属主（不带 `--no-owner`），OpenBao 用这个角色连接。
+   - 封印密钥、服务端配置、证书目录和 Agent 凭据从生产目录只读挂载，不复制。
+   - 新版本打开备份，三个 Agent 的凭据各登录、签发一次；再按第 6 步盖回备份，换旧版本打开。
+3. 备份编排文件，改 `orb-openbao`、`orb-openbao-agent`、`orb-rag-engine-agent`、`prometheus-openbao-agent` 四处镜像标签，`compose config -q` 通过。
+4. 依次停 `orb-openbao-agent`、`orb-openbao`，停好以后再备份一次库，然后 `up -d --no-deps orb-openbao`。`bao status` 应为新版本、已解封。停的这段时间新的外部请求回 503（签事务令牌要现调 OpenBao），起来后自动恢复，各服务不用重启。
+5. 用 `up -d --no-deps` 依次重建三个 Agent，再跑角色核对。
+6. 要退回时：
+   - 停 `orb-openbao-agent`、`orb-openbao`，镜像标签改回旧版本。
+   - 用 `pg_restore -U postgres -d github_dev_openbao --clean --if-exists --single-transaction` 盖回第 4 步那份备份。不能带 `--no-owner`，否则表归 postgres，OpenBao 读不了。
+   - 按第 4、5 步起旧版本，再重启 user：它手里的令牌不在旧库里。
+   - 只适合当场退。隔得越久，丢掉的签发记录、新登记的凭据和钥轮换越多。
 
 ## 证书续签与恢复
 

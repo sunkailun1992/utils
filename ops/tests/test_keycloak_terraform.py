@@ -63,7 +63,7 @@ class KeycloakTerraformTests(unittest.TestCase):
         self.assertEqual(attr(client, 'direct_access_grants_enabled'), 'false')
         self.assertEqual(attr(client, 'implicit_flow_enabled'), 'false')
         self.assertEqual(attr(client, 'service_accounts_enabled'), 'false')
-        # OpenBao 2.7.3 的授权码登录总带 S256 PKCE（path_oidc.go createOIDCRequest），按 RFC 9700 强制要求
+        # OpenBao 2.7.4 的授权码登录总带 S256 PKCE（path_oidc.go createOIDCRequest），按 RFC 9700 强制要求
         self.assertEqual(attr(client, 'pkce_code_challenge_method'), '"S256"')
         self.assertEqual(attr(client, 'full_scope_allowed'), 'false')
         self.assertEqual(attr(client, 'valid_redirect_uris'),

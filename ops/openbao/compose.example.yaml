@@ -3,12 +3,12 @@
 # 只有 Agent 写）、tls-ui（18210 的 mkcert 证书）、audit（审计日志）、plugins、agent/config 与 agent/auth（Agent 的配置与 AppRole 凭据）；
 # 数据库连接串只在 openbao/openbao.env（0600）。
 services:
-  # OpenBao 2.7.3：服务身份签发方。镜像清单摘要 sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9，
-  # linux/amd64 镜像 ID sha256:2c755623159d92d5…；NAS 拉不到 Docker Hub，在 Mac 上用 crane 按摘要下载、docker load 后核对 ID 并打标签，所以 pull_policy: never。
+  # OpenBao 2.7.4：服务身份签发方。镜像清单摘要 sha256:6e7c059d654591ae0bc342e9d86d7f8e8c63ecc3353d1b7ea9087da302969908，
+  # linux/amd64 镜像 ID sha256:7f2e615f18a78342…；NAS 拉不到 Docker Hub，在 Mac 上用 crane 按摘要下载、docker load 后核对 ID 并打标签，所以 pull_policy: never。
   # 18200：各服务与工具用，服务器证书带 spiffe://github-dev/openbao 与 openbao.github-dev.internal（30 天，orb-openbao-agent 续签后 SIGHUP 重读）。
   # 18210：维护者浏览器用的网页界面，mkcert 证书（Chrome 不认 18200 那张带 URI SAN 的证书）。
   orb-openbao:
-    image: openbao/openbao:2.7.3
+    image: openbao/openbao:2.7.4
     pull_policy: never
     container_name: orb-openbao
     restart: unless-stopped
@@ -52,7 +52,7 @@ services:
   # orb-openbao-agent：AppRole 角色 openbao 登录，按 openbao/agent/config/agent.hcl 续签 18200 的服务器证书；
   # 与 OpenBao 共用进程命名空间，续好后给 PID 1（OpenBao 容器的 dumb-init，转给 bao server）发 SIGHUP。只有它能写 tls 目录。
   orb-openbao-agent:
-    image: openbao/openbao:2.7.3
+    image: openbao/openbao:2.7.4
     pull_policy: never
     container_name: orb-openbao-agent
     restart: unless-stopped

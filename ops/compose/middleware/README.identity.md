@@ -194,7 +194,7 @@ python3 bootstrap.py up
 
 ### 用恢复密钥生成 root token
 
-2.7.3 的 `bao operator generate-root` 走的是要令牌的新接口，手上没有令牌就用不了，要临时放开旧接口：
+2.7.4 的 `bao operator generate-root` 走的是要令牌的新接口，手上没有令牌就用不了，要临时放开旧接口：
 
 1. 在 `openbao/config/openbao.hcl` 的 `listener "tcp"` 里加一行 `disable_unauthed_generate_root_endpoints = false`，再 `docker compose restart openbao`。
 2. 按官方的 [`/sys/generate-root`](https://openbao.org/docs/api/system/generate-root/) 接口走一遍：`attempt` 返回 `nonce` 与只出现这一次的 `otp`；把 3 份恢复密钥连同 `nonce` 逐份交给 `update`；最后一次返回的 `encoded_token` 解 base64 后与 `otp` 逐字节异或，就是 root token。

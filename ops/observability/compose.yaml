@@ -106,7 +106,7 @@ services:
     # 写进与 Prometheus 共用的 prometheus-certs 卷。与 OpenBao 同一版本、锁定清单摘要；NAS 拉不到镜像仓库时按
     # ../openbao/README.md 的做法用 crane 取 linux/amd64 镜像后 docker load、核对镜像 ID，再用 OPENBAO_AGENT_IMAGE 指向本地标签。
     profiles: [mtls]
-    image: ${OPENBAO_AGENT_IMAGE:-openbao/openbao:2.7.3@sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9}
+    image: ${OPENBAO_AGENT_IMAGE:-openbao/openbao:2.7.4@sha256:6e7c059d654591ae0bc342e9d86d7f8e8c63ecc3353d1b7ea9087da302969908}
     command: ["agent", "-config=/openbao/agent/config/agent.hcl"]
     environment:
       # 都给缺省值：Compose 对未启用 profile 的服务也做插值，写成必填会让 off 解析失败。
