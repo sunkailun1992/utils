@@ -49,6 +49,16 @@ class OpenBaoServerConfigTests(unittest.TestCase):
         self.assertEqual(setting(storage, 'ha_enabled'), '"false"')
         self.assertIn('BAO_PG_CONNECTION_URL', self.config)
 
+    def test_storage_opens_fewer_connections_than_the_database_role_allows(self):
+        # 不写 max_parallel 就是 128。解封时 64 个线程同时读租约，超过角色的连接上限（NAS 上是 10）就解封失败，每 5 秒重来一次
+        middleware = OPENBAO.parent / 'compose/middleware/init/openbao/openbao.hcl.template'
+        for config in (self.config, middleware.read_text(encoding='utf-8')):
+            limit = setting(stanza(config, 'storage "postgresql"'), 'max_parallel')
+            self.assertRegex(limit, r'^"\d+"$')
+            self.assertLess(int(limit.strip('"')), 10)
+            # 事务的并发由 OpenBao 压到 max_parallel - 1；小于 3 时它不压，事务会把连接占满
+            self.assertGreaterEqual(int(limit.strip('"')), 3)
+
     def test_static_seal_reads_the_key_from_a_file(self):
         seal = stanza(self.config, 'seal "static"')
         self.assertRegex(setting(seal, 'current_key'), r'^"file:///openbao/seal/[^"]+\.key"$')

@@ -59,7 +59,7 @@ NAS 上的免密 sudo 只放行 docker，文件操作用临时容器做。从 Ma
 按顺序做。要口令的步骤由维护者在自己的终端里做，执行者不经手口令。
 
 1. **镜像**：NAS 拉不到 Docker Hub 时，在 Mac 上用 crane 按清单摘要下载 linux/amd64 镜像，NAS 上 `docker load`，核对镜像 ID 后打标签 `openbao/openbao:2.7.4`（编排里 `pull_policy: never`）。
-2. **数据库与封印密钥**：建库 `github_dev_openbao` 与同名属主角色（OpenBao 首次启动自动建表），连接串写进 `openbao/openbao.env`（一行 `BAO_PG_CONNECTION_URL=…`，0600）。封印密钥是 32 字节随机数，写进 `seal/<编号>.key`；模板里的 `__SEAL_KEY_ID__` 换成同一个编号。
+2. **数据库与封印密钥**：建库 `github_dev_openbao` 与同名属主角色（OpenBao 首次启动自动建表）。角色的连接上限要比模板里的 `max_parallel` 大，NAS 上是 10 和 8；反过来的话，每次启动都可能解封失败、反复重试。连接串写进 `openbao/openbao.env`（一行 `BAO_PG_CONNECTION_URL=…`，0600）。封印密钥是 32 字节随机数，写进 `seal/<编号>.key`；模板里的 `__SEAL_KEY_ID__` 换成同一个编号。
 3. **首次启动与初始化**：配置目录放 `openbao.hcl` 与 `listener-bootstrap.hcl`，编排先不映射端口。在容器里 `bao operator init`（恢复密钥 5 份、门限 3），输出只写进 NAS 卷里的 0600 文件。静态封印会自动解封，恢复密钥只在 `generate-root`、`rekey` 时用。
 4. **离线根与中间 CA**：容器里先 `bao secrets enable -max-lease-ttl=43800h pki`，再用 `pki/intermediate/generate/internal`（EC P-256，私钥不出库）取 CSR。然后维护者在自己的终端里用 openssl@3：
 
@@ -174,7 +174,7 @@ sudo python3 ops/openbao/enroll_service.py --trust-domain <环境> --service use
 
 1. 新镜像按“新环境部署”第 1 步放进 NAS，旧镜像留着。
 2. 在 NAS 上隔离演练：
-   - 临时库归同名角色 `github_dev_openbao`，导入最新备份时保留属主（不带 `--no-owner`），OpenBao 用这个角色连接。
+   - 临时库归同名角色 `github_dev_openbao`，连接上限设成和正式的一样，不然启动时撞上限的问题演练不出来。导入最新备份时保留属主（不带 `--no-owner`），OpenBao 用这个角色连接。
    - 封印密钥、服务端配置、证书目录和 Agent 凭据从生产目录只读挂载，不复制。
    - 新版本打开备份，三个 Agent 的凭据各登录、签发一次；再按第 6 步盖回备份，换旧版本打开。
 3. 备份编排文件，改 `orb-openbao`、`orb-openbao-agent`、`orb-rag-engine-agent`、`prometheus-openbao-agent` 四处镜像标签，`compose config -q` 通过。
