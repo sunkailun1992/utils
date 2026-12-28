@@ -56,7 +56,7 @@ bash ops/image/check_image.sh "<仓库前缀>/<服务>:<标签>"
 | 可写的 `/identity` | 服务身份的私有目录，属主是 10001，目录 0700 |
 | `JAVA_TOOL_OPTIONS` | 堆大小、`-Duser.home=/tmp`（没有家目录，Nacos、Dubbo、RocketMQ 客户端的缓存与日志落在这里）等 JVM 参数 |
 
-`/tmp` 用内存盘时，写进去的内容算在容器的内存上限里，包括上传文件的临时副本和客户端自己写的滚动日志。
+容器的内存上限要同时装得下堆和堆外。堆外（元空间、代码缓存、线程栈、直接内存）按 700 MiB 上下留，算法见 [`test_memory_limits.py`](../tests/test_memory_limits.py)；上面两份清单都是上限 1536 MiB、堆占一半。`/tmp` 用内存盘时，写进去的内容也算在上限里，包括上传文件的临时副本和客户端自己写的滚动日志。
 
 ### 信任自签的 CA
 

@@ -54,12 +54,15 @@ image:
 defaults:
   replicas: 1
   # 内存上限要装下堆、堆外与两个内存盘（写进内存盘的内容计入容器内存）。不设 CPU 上限，免得启动时被限流。
+  # 堆取上限的一半（下面的 javaToolOptions），另一半要装得下元空间、代码缓存、线程栈与直接内存，共 700 MiB 上下，
+  # 算法见 ops/tests/test_memory_limits.py。给小了平时看不出来：起来几分钟时堆外只用 350–530 MiB，涨上去才被内核结束。
+  # 申请量按起来几分钟时的实际占用给，各服务是 460–770 MiB。
   resources:
     requests:
       cpu: 100m
       memory: 768Mi
     limits:
-      memory: 1Gi
+      memory: 1536Mi
   # /tmp 内存盘的大小：客户端缓存与日志、上传的临时文件、并入额外 CA 的信任库都落在这里。
   tmpSizeLimit: 256Mi
   # 启动预算 = 这个数 × 5 秒；用完还没起来，kubelet 就重启容器。

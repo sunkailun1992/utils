@@ -410,7 +410,7 @@ class FleetChartTest(unittest.TestCase):
         self.assertEqual(resources["requests"]["memory"], "768Mi")
         self.assertEqual(resources["limits"], {"memory": "3Gi"})
         self.assertEqual(container(user)["resources"],
-                         {"requests": {"cpu": "100m", "memory": "768Mi"}, "limits": {"memory": "1Gi"}})
+                         {"requests": {"cpu": "100m", "memory": "768Mi"}, "limits": {"memory": "1536Mi"}})
         sizes = [{volume["name"]: volume["emptyDir"]["sizeLimit"] for volume in pod["volumes"] if "emptyDir" in volume}["tmp"]
                  for pod in (rag, user)]
         self.assertEqual(sizes, ["2Gi", "256Mi"])

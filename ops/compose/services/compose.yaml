@@ -13,7 +13,7 @@ x-environment: &environment
   # 让基础镜像的入口脚本把 /certificates 下的 CA 并入 JVM 信任库。
   USE_SYSTEM_CA_CERTS: "1"
   TZ: "${FLEET_TZ:-Asia/Singapore}"
-  # 堆取内存上限的一半，另一半留给元空间、线程、直接内存和 /tmp。
+  # 堆取内存上限的一半，另一半留给元空间、代码缓存、线程栈与直接内存（共 700 MiB 上下，算法见 ops/tests/test_memory_limits.py）和 /tmp。
   # 根文件系统只读，user.home 指到 /tmp，Nacos、Dubbo、RocketMQ 客户端的缓存与日志落在那里；
   # 后三项限制这些日志：按客户端的缺省值（Nacos 四个文件各 10MB 留 7 份，RocketMQ 单个 64MB 留 10 份）会把 /tmp 写满。
   JAVA_TOOL_OPTIONS: >-
@@ -55,7 +55,7 @@ x-service: &service
   # 内存盘，用掉的部分算在 mem_limit 里。Docker 缺省给它加 noexec，本地库解压后就加载不了，所以写明 exec。
   tmpfs:
     - "/tmp:exec,mode=1777,size=${FLEET_TMP_SIZE:-256m}"
-  mem_limit: "${FLEET_SERVICE_MEMORY:-1g}"
+  mem_limit: "${FLEET_SERVICE_MEMORY:-1536m}"
   cap_drop:
     - ALL
   security_opt:
@@ -153,7 +153,7 @@ services:
     # rag 收上传文件，临时副本写在 /tmp。单个文件最大 1 GiB，要收大文件就把这两个值一起调大。
     tmpfs:
       - "/tmp:exec,mode=1777,size=${FLEET_RAG_TMP_SIZE:-256m}"
-    mem_limit: "${FLEET_RAG_MEMORY:-1g}"
+    mem_limit: "${FLEET_RAG_MEMORY:-1536m}"
     healthcheck:
       <<: *healthcheck
       test: ["CMD", "curl", "-ksSf", "-m", "5", "-o", "/dev/null", "https://localhost:7200/actuator/health/readiness"]

@@ -218,7 +218,7 @@ defaults:
 | 日志里连不上 Nacos，或取配置被拒 | 地址与 gRPC 口从 Pod 里通不通；命名空间给错也是取配置被拒，应用账号只对自己那个命名空间有权限 |
 | 日志里登录 OpenBao 被拒 | 角色绑的不是这个命名空间，受众对不上，OpenBao 访问不到集群的 API，验令牌用的那个账号或令牌被删了，或节点时钟偏了 |
 | 都就绪了，但登录入口回 503、带令牌的请求全是 401 | 从 Pod 里连不上 Keycloak，或它的证书由私有 CA 签发而没给 `extraCa.pem`。服务启动不依赖 Keycloak，所以就绪了也看不出来 |
-| `OOMKilled` | 堆（内存上限的 50%）、堆外与两个内存盘加起来超了，放大 `resources.limits.memory` |
+| `OOMKilled` | 堆（内存上限的 50%）、堆外（700 MiB 上下）与两个内存盘加起来超了，放大 `resources.limits.memory` |
 
 Nacos 与 RocketMQ 客户端自己的日志在容器的 `/tmp/logs/` 下，不进标准输出，Pod 没了就没了。
 
