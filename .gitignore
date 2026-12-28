@@ -33,6 +33,8 @@ nbdist/
 
 ### Generated artifacts ###
 *.class
+# IDE 编译输出：仓库根与各子项目各有一份。
 /bin/
 /out/
-/fleet-observability/out/
+/*/bin/
+/*/out/
