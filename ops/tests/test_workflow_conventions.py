@@ -16,7 +16,7 @@ class GradleRetryTests(unittest.TestCase):
     """Maven Central 对 GitHub 的公用出口限流，冷着解析依赖时会收到 429（2026-12-25 一天两次）。
 
     Gradle 把 429 当暂时性错误重试，但缺省只试 3 次、总共等 3 秒就放弃，这一次运行里那个仓库随即被停用。
-    两个属性名出自 Gradle 9.9.1 的 ErrorHandlingModuleComponentRepository。现在依赖先问镜像（见 GradleMirrorTests），
+    两个属性名出自 Gradle 9.9.4 的 ErrorHandlingModuleComponentRepository。现在依赖先问镜像（见 GradleMirrorTests），
     镜像里没有的文件还得向 Central 要，那几次靠它。"""
 
     def test_every_workflow_that_runs_gradle_waits_out_a_rate_limit(self):
