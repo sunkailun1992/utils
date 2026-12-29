@@ -63,6 +63,7 @@ version = '1.5.2'
   - 1.0.2：`SharedRocketMq` 等 broker 登记到 namesrv 才算就绪，免得第一条消息偶发报 `No route info of this topic`；`com:utils` 仍是 2.4.0，用不到共用 RocketMQ 的仓库不必跟着升。
   - 1.1.0（随 utils 2.5.0）：新 `SharedRedis`（Redis 7.4 前面挡 Toxiproxy，造卡住、断开），`SharedRocketMq.timerProgress()`。
   - 1.1.1：OpenBao 测试镜像升到 2.7.4，与 NAS 一致；`com:utils` 仍是 2.7.0，用不到 OpenBao 容器的仓库不必跟着升。
+  - 1.1.2：`SharedRocketMq` 的 broker 端口改从 20000–29999 里挑，不再和 Docker 随机映射的宿主端口出自同一段，免得 broker 偶发起不来、报 `port is already allocated`；`com:utils` 仍是 2.7.0，用不到共用 RocketMQ 的仓库不必跟着升。
 
 ## 交付检查
 

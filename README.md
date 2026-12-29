@@ -6,7 +6,7 @@
 
 ## 当前定位
 
-- 发布坐标：`com:utils:2.7.0`（服务身份核心另发 `com:fleet-identity:1.3.1`，服务间熔断与并发上限另发 `com:fleet-resilience:1.0.0`，utils 都以 api 引入；容器集成测试支撑另发 `com:fleet-test-support:1.1.1`，只进测试类路径）
+- 发布坐标：`com:utils:2.7.0`（服务身份核心另发 `com:fleet-identity:1.3.1`，服务间熔断与并发上限另发 `com:fleet-resilience:1.0.0`，utils 都以 api 引入；容器集成测试支撑另发 `com:fleet-test-support:1.1.2`，只进测试类路径）
 - Java 版本：`21`
 - Gradle：`9.9.4`（wrapper 校验官方分发 SHA-256）
 - Spring Boot：`4.1.3`

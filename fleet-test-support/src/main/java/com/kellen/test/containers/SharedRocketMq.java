@@ -11,8 +11,12 @@ import org.testcontainers.utility.DockerImageName;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.net.BindException;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.time.Duration;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.IntSupplier;
 
 /**
  * 每个 JVM 一份的 RocketMQ：一个 namesrv 加一个 broker，ACL 2.0 开，自动建主题开，属性过滤开（SQL92 订阅要用）。
@@ -21,7 +25,7 @@ import java.time.Duration;
  * 启动失败会记住，后面的调用直接报同一个原因，不再重试（免得每个用例都等一轮超时）。</p>
  *
  * <p>客户端先问 namesrv，再按 broker 登记的地址直连 broker。broker 登记的是 {@code brokerIP1:listenPort}，
- * RocketMQ 没有单独的“对外公布端口”，所以监听端口取宿主上的一个空闲端口，并按同一端口号映射出来，
+ * RocketMQ 没有单独的“对外公布端口”，所以起容器之前就选好宿主上的一个空闲端口当监听端口，并按同一端口号映射出来，
  * 登记的 {@code 127.0.0.1:端口} 在宿主上就能直接连上。</p>
  */
 public final class SharedRocketMq {
@@ -39,10 +43,14 @@ public final class SharedRocketMq {
     /** store.log 里与定时消息有关的行：启动时恢复到的读取时刻、每 10 秒一行的进度、定时服务线程里的报错。 */
     private static final String TIMER_LINES = "Timer recover ok|Timer progress-check|Error occurred in Timer";
     private static final int TIMER_LINE_COUNT = 6;
-    /** broker 还要占用监听端口加一（主从同步）与减二（VIP 通道），所以监听端口两头都留出余量。 */
-    private static final int LOWEST_LISTEN_PORT = 1_026;
-    private static final int HIGHEST_LISTEN_PORT = 65_000;
-    private static final int PORT_ATTEMPTS = 20;
+    /**
+     * 监听端口从这一段里挑，不让系统分。Docker 给容器随机映射的宿主端口也出自系统自动分配的那一段（Linux 缺省从 32768 起），
+     * 从那里挑的话，选好以后、broker 启动之前，先起来的 namesrv 可能分到同一个号。
+     */
+    static final int LOWEST_LISTEN_PORT = 20_000;
+    static final int HIGHEST_LISTEN_PORT = 29_999;
+    /** 连挑这么多个都被占着就放弃：正常情况下第一个就能用。 */
+    static final int PORT_ATTEMPTS = 20;
 
     private static GenericContainer<?> namesrv;
     private static GenericContainer<?> broker;
@@ -138,7 +146,7 @@ public final class SharedRocketMq {
     }
 
     static GenericContainer<?> broker(Network network, String accessKey, String secretKey) {
-        int listenPort = freeListenPort();
+        int listenPort = freeListenPort(SharedRocketMq::listenPortCandidate);
         return new FixedPortBroker(TestImages.ROCKETMQ.imageName(), listenPort)
                 .withNetwork(network)
                 .withEnv("HEAP_OPTS", "-Xms512m -Xmx512m -Xmn256m -XX:MaxDirectMemorySize=512m")
@@ -189,20 +197,31 @@ public final class SharedRocketMq {
                 "");
     }
 
-    private static int freeListenPort() {
+    static int freeListenPort(IntSupplier candidates) {
         for (int attempt = 0; attempt < PORT_ATTEMPTS; attempt++) {
-            int port;
-            try (ServerSocket socket = new ServerSocket(0)) {
-                port = socket.getLocalPort();
-            } catch (IOException e) {
-                throw new UncheckedIOException("取不到宿主上的空闲端口", e);
-            }
-            if (port >= LOWEST_LISTEN_PORT && port <= HIGHEST_LISTEN_PORT) {
+            int port = candidates.getAsInt();
+            if (freeOnEveryAddress(port)) {
                 return port;
             }
         }
-        throw new IllegalStateException("连续 " + PORT_ATTEMPTS + " 次取到的空闲端口都不在 "
-                + LOWEST_LISTEN_PORT + "–" + HIGHEST_LISTEN_PORT + " 之间");
+        throw new IllegalStateException("连挑 " + PORT_ATTEMPTS + " 个监听端口都已被占用");
+    }
+
+    static int listenPortCandidate() {
+        return ThreadLocalRandom.current().nextInt(LOWEST_LISTEN_PORT, HIGHEST_LISTEN_PORT + 1);
+    }
+
+    /** 在通配地址上绑一次，绑上了就马上放开。要关掉地址复用：开着的话，macOS 上看不出只在回环地址上监听的程序。 */
+    private static boolean freeOnEveryAddress(int port) {
+        try (ServerSocket socket = new ServerSocket()) {
+            socket.setReuseAddress(false);
+            socket.bind(new InetSocketAddress(port), 1);
+            return true;
+        } catch (BindException taken) {
+            return false;
+        } catch (IOException e) {
+            throw new UncheckedIOException("核对不了宿主上的端口 " + port + " 有没有人占用", e);
+        }
     }
 
     /** 宿主端口与容器端口同号的 broker：broker 登记的端口就是宿主上的客户端要连的端口。 */
