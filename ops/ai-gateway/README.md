@@ -16,6 +16,19 @@
 
 业务生成参数还要按执行层的显式来源核对：DeepSeek/Qwen 的 `SERVICE` 保留服务参数，`DEPLOYMENT` 才省略服务覆盖并继承原生 deployment 默认；Google direct 选项保持原合同。源码支持该选择不等于所有在运行实例已完成参数迁移，也不能声称已有完整生成策略或 Prompt 管理页面。
 
+## 访问密钥的每分钟次数
+
+虚拟密钥的每分钟次数（`rpm_limit`）只存在 LiteLLM 自己的库里，重建网关时要重新设。超过时网关回 429，带 `retry-after`。RAG 用两把，2026-12-29 起都是 1800：
+
+| 密钥别名 | 谁在用 | 每分钟次数 |
+| --- | --- | --- |
+| `rag-vector` | rag 服务：上传时的向量化，一次请求 10 片 | 1800 |
+| `rag-engine` | RAG 引擎：图谱抽取、检索时的向量化与重排 | 1800 |
+
+1800 取自上游 `text-embedding-v4` 在北京地域的每分钟次数（[阿里云限流说明](https://help.aliyun.com/zh/model-studio/rate-limit)）。图谱抽取用的 `qwen3.7-plus-2026-05-26`，上游限额是每分钟 600 次；抽取并发由引擎的 `RAG_ENGINE_GRAPH_EXTRACTION_WORKERS` 定，1 到 16，NAS 用 16，按每片约 7 秒算每分钟 140 次上下，碰不到上限。
+
+设得太小，rag 1.8.1 起只会变慢：上传和建图都按 `retry-after` 等一等再继续。更早的版本一次 429 就让整份上传作废，原来每分钟 60 次时，一份 866 片的表传不完。其余密钥按各自用量设，不在这里列。
+
 ## 能力范围与页面状态
 
 模型页面覆盖语言/多模态、Embedding、Rerank、OCR、音频转录、语音合成、图像、视频和未识别类型。LiteLLM 是模型协议网关，具体 endpoint 和参数依赖 provider 与固定版本；原生目录中的 mode/provider 是分类依据，不靠名称猜测。多个业务 alias 可以共享同一原生 deployment ID，页面按 `(id, modelName)` 区分记录。
