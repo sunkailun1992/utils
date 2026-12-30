@@ -33,7 +33,7 @@
      --ca-file "<中间件数据根>/public/trust-bundle.pem" --token-file "<管理员令牌文件>"
    ```
 
-   要把这个目录拷到别的机器时，用 root 的 `rsync -a` 或 `tar -p`：服务会核对权限，目录必须是 0700、凭据必须是 0600。
+   可以重复跑：还能用的凭据不换，只补没有的、已经失效的。要把这个目录拷到别的机器时，用 root 的 `rsync -a` 或 `tar -p`：服务会核对权限，目录必须是 0700、凭据必须是 0600。
 
 3. 放好 JVM 要额外信任的 CA，一般就是 Keycloak 服务器证书的签发者，中间件把它导出在 `<中间件数据根>/public/bootstrap-ca.pem`。权限设成 0644，10001 要读得到。Keycloak 用的是公共 CA 时也要给一个文件，放那家 CA 的根证书即可；空文件会让容器起不来。
 
@@ -139,7 +139,7 @@ FLEET_AI_AGENT_IMAGE=ghcr.io/<属主>/ai-agent@sha256:<摘要>
 |---|---|
 | 服务进程环境里的值：Nacos 应用账号、Keycloak 客户端密钥、模型密钥等 | 重跑第 1 步，再重跑第 5 步的 `up`。Compose 只重建变量有变化的容器：`common.env` 变了是 9 个，`<服务>.env` 变了是那一个 |
 | Nacos 配置里的值：数据库、Redis、RocketMQ 的口令与各组件地址 | 重新渲染并发布，再 `docker compose restart`。连接在启动时建立，用到它的服务都要重启 |
-| 服务身份的凭据 | 重跑第 2 步，不用重启。服务平时拿手里的证书续期，只有证书没了或过期才用到凭据 |
+| 服务身份的凭据 | 重跑第 2 步并加 `--rotate`，不用重启。服务平时拿手里的证书续期，只有证书没了或过期才用到凭据 |
 | 额外信任的 CA | 换掉那个文件，再 `docker compose restart`。入口脚本每次启动都重新并入 |
 
 `docker compose up` 与 `docker compose restart` 都管不到灰度实例，有灰度实例在跑时要另外点名：

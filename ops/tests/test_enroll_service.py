@@ -41,7 +41,7 @@ class FakeOpenBao(http.server.BaseHTTPRequestHandler):
 
 
 class OpenBaoServer(http.server.HTTPServer):
-    """登记用到的几个接口：读 role_id、发 secret_id、登录、列出与作废、吊销登录令牌。"""
+    """登记用到的几个接口：读 role_id、发 secret_id、登录、查标识、列出与作废、吊销登录令牌。"""
 
     def __init__(self, chain, key):
         super().__init__(("127.0.0.1", 0), FakeOpenBao)
@@ -49,9 +49,10 @@ class OpenBaoServer(http.server.HTTPServer):
         context.load_cert_chain(chain, key)
         self.socket = context.wrap_socket(self.socket, server_side=True)
 
-    def reset(self, *services):
-        self.roles = {name: {"role_id": f"role-{name}", "policies": ["default", f"{name}-sign"], "secrets": {}} for name in services}
-        self.login_tokens, self.issued, self.requests = set(), 0, 0
+    def reset(self, services, agents):
+        self.roles = {name: {"role_id": f"role-{name}", "policies": ["default", f"{name}-{kind}"], "secrets": {}}
+                      for kind, names in (("sign", services), ("issue", agents)) for name in names}
+        self.login_tokens, self.issued, self.requests, self.login_status = set(), 0, 0, None
         self.on_destroy = lambda accessor: None
 
     def handle_error(self, request, client_address):
@@ -65,6 +66,8 @@ class OpenBaoServer(http.server.HTTPServer):
     def answer(self, method, path, token, body):
         self.requests += 1
         if (method, path) == ("POST", "auth/approle/login"):
+            if self.login_status:
+                return self.login_status, {"errors": ["not now"]}
             for name, role in self.roles.items():
                 if body in self.credentials(name):
                     self.issued += 1
@@ -86,6 +89,9 @@ class OpenBaoServer(http.server.HTTPServer):
             self.issued += 1
             role["secrets"][f"accessor-{self.issued}"] = f"secret-value-{self.issued}"
             return 200, {"data": {"secret_id": f"secret-value-{self.issued}", "secret_id_accessor": f"accessor-{self.issued}"}}
+        if (method, rest) == ("POST", "secret-id/lookup"):
+            accessor, = [accessor for accessor, secret in role["secrets"].items() if secret == body["secret_id"]]
+            return 200, {"data": {"secret_id_accessor": accessor}}
         if (method, rest) == ("LIST", "secret-id"):
             return 200, {"data": {"keys": list(role["secrets"])}}
         if (method, rest) == ("POST", "secret-id-accessor/destroy"):
@@ -120,8 +126,8 @@ class EnrollServiceTests(unittest.TestCase):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
         self.work = Path(work.name)
-        self.identity = self.work / "identity"
-        self.server.reset("user", "gateway")
+        self.identity, self.agents = self.work / "identity", self.work / "agents"
+        self.server.reset(services=("user", "gateway"), agents=("openbao", "prometheus"))
 
     def private(self, name, text):
         path = self.work / name
@@ -129,13 +135,15 @@ class EnrollServiceTests(unittest.TestCase):
         path.chmod(0o600)
         return path
 
-    def enroll(self, *services, **options):
-        """跑一次命令行，返回退出码与全部输出。"""
-        settings = {"trust_domain": "prod-a", "identity_root": self.identity, "ca_file": self.public / "trust-bundle.pem",
-                    "addr": f"https://127.0.0.1:{self.server.server_port}", "token_file": self.private("token", TOKEN + "\n"), **options}
-        arguments = ["--service", *services]
+    def enroll(self, *services, agents=(), **options):
+        """跑一次命令行，返回退出码与全部输出。选项给 None 就是不带它，给 True 就是只带名字。"""
+        settings = {"trust_domain": "prod-a", "ca_file": self.public / "trust-bundle.pem",
+                    "addr": f"https://127.0.0.1:{self.server.server_port}", "token_file": self.private("token", TOKEN + "\n"),
+                    "identity_root": self.identity if services else None, "agent_root": self.agents if agents else None, **options}
+        arguments = [*(["--service", *services] if services else []), *(["--agent", *agents] if agents else [])]
         for name, value in settings.items():
-            arguments += ["--" + name.replace("_", "-"), str(value)]
+            if value is not None:
+                arguments += ["--" + name.replace("_", "-"), *([] if value is True else [str(value)])]
         output = io.StringIO()
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
             try:
@@ -168,11 +176,60 @@ class EnrollServiceTests(unittest.TestCase):
         for secret in (TOKEN, *self.written("user").values()):
             self.assertNotIn(secret, output)
 
-    def test_running_again_replaces_the_credentials_and_leaves_only_one(self):
+    def files(self):
+        """身份目录与代理目录下的每个文件：内容、inode、权限。重写过的文件哪怕内容一样，inode 也会变。"""
+        return {str(path.relative_to(self.work)): (path.read_bytes(), path.stat().st_ino, path.stat().st_mode & 0o777)
+                for root in (self.identity, self.agents) for path in root.rglob("*") if path.is_file() and path.name != "bundle.pem"}
+
+    def test_running_again_keeps_credentials_that_still_work(self):
+        self.succeed("user", agents=["openbao"])
+        files, issued = self.files(), len(self.server.credentials("user") + self.server.credentials("openbao"))
+        output = self.succeed("user", agents=["openbao"])
+        self.assertEqual(files, self.files())
+        self.assertEqual(issued, len(self.server.credentials("user") + self.server.credentials("openbao")))
+        self.assertIn("user：现有凭据仍可用，没有更换", output)
+        self.assertIn("openbao：现有凭据仍可用，没有更换", output)
+        self.assertEqual(self.server.login_tokens, set())
+
+    def test_rotating_replaces_the_credentials_and_leaves_only_one(self):
+        self.succeed("user", agents=["openbao"])
+        first = self.files()
+        self.assertEqual(2, self.succeed("user", agents=["openbao"], rotate=True).count("作废旧凭据 1 份"))
+        self.assertNotEqual(self.written("user")["secret_id"], json.loads(first["identity/prod-a/user/approle.json"][0])["secret_id"])
+        self.assertNotEqual((self.agents / "openbao/secret_id").read_bytes(), first["agents/openbao/secret_id"][0])
+        self.assertEqual([self.written("user")], self.server.credentials("user"))
+        self.assertEqual([self.agent_credentials("openbao")], self.server.credentials("openbao"))
+
+    def test_credentials_that_openbao_no_longer_accepts_are_replaced(self):
+        """库恢复过、或者有人作废过：文件还在，凭据已经没用了。"""
         self.succeed("user")
-        first = self.written("user")
-        self.assertIn("作废旧凭据 1 份", self.succeed("user"))
-        self.assertNotEqual(self.written("user"), first)
+        self.server.roles["user"]["secrets"].clear()
+        self.assertIn("凭据已写入", self.succeed("user"))
+        self.assertEqual([self.written("user")], self.server.credentials("user"))
+        for damaged in ("{", "[]", '{"role_id": "role-user"}', '{"role_id": "role-user", "secret_id": ""}'):
+            with self.subTest(damaged=damaged):
+                (self.identity / "prod-a/user/approle.json").write_text(damaged)
+                self.succeed("user")
+                self.assertEqual([self.written("user")], self.server.credentials("user"))
+
+    def test_a_failing_openbao_never_costs_credentials_that_work(self):
+        """只有明确说凭据无效才换。封着、限流、内部出错都说明不了凭据坏了，换掉就要重启用着它的服务。"""
+        self.succeed("user", agents=["openbao"])
+        files = self.files()
+        for status in (403, 429, 500, 503):
+            self.server.login_status = status
+            for options in ({"services": ["user"]}, {"agents": ["openbao"]}):
+                with self.subTest(status=status, options=options):
+                    code, output = self.enroll(*options.get("services", ()), agents=options.get("agents", ()))
+                    self.assertEqual(code, 1)
+                    self.assertIn(f"返回 {status}", output)
+                    self.assertEqual(files, self.files())
+        self.assertEqual([1, 1], [len(self.server.credentials(name)) for name in ("user", "openbao")])
+
+    def test_leftovers_of_an_interrupted_run_are_destroyed_although_the_current_one_is_kept(self):
+        self.succeed("user")
+        self.server.roles["user"]["secrets"]["accessor-left"] = "secret-left"
+        self.assertIn("没有更换，作废多余凭据 1 份", self.succeed("user"))
         self.assertEqual([self.written("user")], self.server.credentials("user"))
 
     def test_the_old_credentials_are_destroyed_only_after_the_new_file_is_in_place(self):
@@ -181,9 +238,59 @@ class EnrollServiceTests(unittest.TestCase):
         old, seen = self.written("user"), []
         secrets = self.server.roles["user"]["secrets"]
         self.server.on_destroy = lambda accessor: seen.append((secrets[accessor], self.written("user")["secret_id"]))
-        self.succeed("user")
+        self.succeed("user", rotate=True)
         self.assertEqual(seen, [(old["secret_id"], self.written("user")["secret_id"])])
         self.assertNotEqual(old, self.written("user"))
+
+    def agent_credentials(self, name):
+        return {key: (self.agents / name / key).read_text() for key in ("role_id", "secret_id")}
+
+    def test_an_agent_gets_the_two_files_its_configuration_names(self):
+        """OpenBao Agent 从两个单值文件读凭据；它的容器用户与服务的不同，所以放在另一个根目录下。"""
+        output = self.succeed(agents=["openbao", "prometheus"])
+        modes = {str(path.relative_to(self.agents)): path.stat().st_mode & 0o777 for path in self.agents.rglob("*")}
+        self.assertEqual(modes, {f"{name}{file}": mode for name in ("openbao", "prometheus")
+                                 for file, mode in (("", 0o700), ("/role_id", 0o600), ("/secret_id", 0o600))})
+        self.assertEqual(0o755, self.agents.stat().st_mode & 0o777)
+        for name in ("openbao", "prometheus"):
+            self.assertEqual([self.agent_credentials(name)], self.server.credentials(name))
+            self.assertNotIn(self.agent_credentials(name)["secret_id"], output)
+        self.assertFalse(self.identity.exists())
+
+    def test_an_agent_directory_is_there_only_once_it_is_complete(self):
+        """起不起代理的容器只看这个目录在不在：写到一半断了，不能留下一个缺文件的目录。"""
+        real, written = enroll_service.write_file, []
+
+        def interrupted(path, *arguments):
+            if written:
+                raise OSError("断电")
+            written.append(path)
+            real(path, *arguments)
+
+        with mock.patch.object(enroll_service, "write_file", interrupted):
+            self.assertEqual(1, self.enroll(agents=["openbao"])[0])
+        self.assertFalse((self.agents / "openbao").exists())
+        self.succeed(agents=["openbao"])
+        self.assertEqual(["openbao"], [path.name for path in self.agents.iterdir()])
+        self.assertEqual([self.agent_credentials("openbao")], self.server.credentials("openbao"))
+
+    def test_rotating_keeps_the_directory_a_running_agent_has_mounted(self):
+        """容器挂的是这个目录本身，换成另一个同名目录，它读到的还是旧文件。"""
+        self.succeed(agents=["openbao"])
+        directory = (self.agents / "openbao").stat().st_ino
+        self.succeed(agents=["openbao"], rotate=True)
+        self.assertEqual(directory, (self.agents / "openbao").stat().st_ino)
+
+    def test_unreadable_credentials_stop_the_run_instead_of_being_replaced(self):
+        """不是 root 又不是属主时读不到旧凭据：这不等于没有。"""
+        self.succeed("user")
+        issued = self.server.issued
+        with mock.patch.object(Path, "read_text", side_effect=PermissionError(13, "Permission denied")), \
+                mock.patch.object(enroll_service, "single_certificate", return_value=(self.public / "trust-bundle.pem").read_bytes().decode()), \
+                mock.patch.object(enroll_service, "management_token", return_value=TOKEN):
+            code, output = self.enroll("user")
+        self.assertEqual((1, issued), (code, self.server.issued))
+        self.assertIn("登记停止", output)
 
     def test_credentials_without_the_signing_policy_change_nothing(self):
         self.succeed("user")
@@ -226,8 +333,21 @@ class EnrollServiceTests(unittest.TestCase):
             with self.subTest(options=options):
                 self.assertEqual(self.enroll("user", **options)[0], 2)
         self.assertEqual(self.enroll("../user")[0], 2)
+        self.assertEqual(self.enroll(agents=["../openbao"])[0], 2)
+        for options in ({}, {"identity_root": self.identity}, {"services": ["user"], "identity_root": None},
+                        {"agents": ["openbao"], "agent_root": None}):
+            with self.subTest(options=options):
+                self.assertEqual(self.enroll(*options.pop("services", ()), **options)[0], 2)
         self.assertEqual(self.server.requests, 0)
-        self.assertFalse(self.identity.exists())
+        self.assertFalse(self.identity.exists() or self.agents.exists())
+
+    def test_the_token_can_come_from_the_environment_when_the_file_has_been_moved_away(self):
+        with mock.patch.dict(os.environ, {"BAO_TOKEN": TOKEN}):
+            self.succeed("user", token_file=None)
+        with mock.patch.dict(os.environ, {"BAO_TOKEN": ""}):
+            code, output = self.enroll("user", token_file=None)
+        self.assertEqual(code, 2)
+        self.assertIn("BAO_TOKEN", output)
 
     def test_the_token_file_can_be_the_init_output(self):
         self.succeed("user", token_file=self.private("init.json", json.dumps({"recovery_keys_b64": [], "root_token": TOKEN})))
@@ -235,10 +355,23 @@ class EnrollServiceTests(unittest.TestCase):
     def test_owner_is_set_on_both_directories_and_both_files(self):
         """镜像里的服务以 10001 跑，属主不是它就读不到。"""
         with mock.patch.object(os, "chown") as chown, mock.patch.object(os, "fchown") as fchown:
-            self.succeed("user", owner="10001:10001")
-        domain = self.identity / "prod-a"
-        self.assertEqual([call.args for call in chown.call_args_list], [(domain, 10001, 10001), (domain / "user", 10001, 10001)])
-        self.assertEqual([call.args[1:] for call in fchown.call_args_list], [(10001, 10001)] * 2)
+            self.succeed("user", agents=["openbao"], owner="10001:10001", agent_owner="100:1000")
+        self.assertEqual([call.args[1:] for call in chown.call_args_list], [(10001, 10001)] * 2 + [(100, 1000)])
+        self.assertEqual([call.args[1:] for call in fchown.call_args_list], [(10001, 10001)] + [(100, 1000)] * 2 + [(10001, 10001)])
+
+    def test_kept_credentials_get_their_owner_and_modes_back(self):
+        """从备份拷回来的文件常常变成 root 的或人人可读：内容不用换，属主与权限要校正。"""
+        self.succeed("user", agents=["openbao"])
+        files = [self.identity / "prod-a/user/approle.json", self.agents / "openbao/role_id", self.agents / "openbao/secret_id"]
+        for path in files:
+            path.chmod(0o644)
+            path.parent.chmod(0o755)
+        with mock.patch.object(os, "chown") as chown, mock.patch.object(os, "fchown"):
+            self.succeed("user", agents=["openbao"], owner="10001:10001", agent_owner="100:1000")
+        self.assertEqual({(0o600, 0o700)}, {(path.stat().st_mode & 0o777, path.parent.stat().st_mode & 0o777) for path in files})
+        owners = {call.args[0]: call.args[1:] for call in chown.call_args_list}
+        self.assertEqual({(10001, 10001)}, {owners[path] for path in (files[0], files[0].parent, self.identity / "prod-a")})
+        self.assertEqual({(100, 1000)}, {owners[path] for path in (*files[1:], files[1].parent)})
 
 
 if __name__ == "__main__":

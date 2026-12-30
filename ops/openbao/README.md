@@ -35,7 +35,7 @@
 | `compose.example.yaml` | NAS 私有编排里 `orb-openbao` 与 `orb-openbao-agent` 两段的原样 |
 | `terraform/` | PKI 挂载与自动清理、13 个签发角色（8 个服务、`gateway`、`rag-engine`、`prometheus`、`dev-tools` 与 `openbao`）、证书认证与 AppRole 的角色、维护者 OIDC 登录、策略，可选的 Kubernetes 认证；各环境的差别都在 `variables.tf` |
 | `apply_env.py` | 把 `terraform/` 应用到用 `ops/compose/middleware` 建的环境 |
-| `enroll_service.py` | 给服务登记 AppRole 凭据，写成服务认的身份目录 |
+| `enroll_service.py` | 给服务与证书代理登记 AppRole 凭据：服务的写成它认的身份目录，代理的是 `role_id`、`secret_id` 两个文件 |
 
 私有值都不进 Git：NAS 地址、数据库连接串（`openbao/openbao.env`，0600）、封印密钥、恢复密钥、AppRole 凭据、根私钥与口令。
 
@@ -119,13 +119,15 @@ python3 ops/openbao/apply_env.py --env <主环境> --env-file <环境参数文�
 
 ## 服务登记与作废
 
-用 `ops/compose/middleware` 建的环境跑 `enroll_service.py`，做法与下面的私有工具相同：新凭据登录核对过才作废旧的，每个服务只留一份。`--owner` 写服务容器的用户，不是自己时要用 root 跑。
+用 `ops/compose/middleware` 建的环境跑 `enroll_service.py`，服务与证书代理都用它。还登录得上的凭据原样留着，没有的、OpenBao 明确说无效的才换，加 `--rotate` 是都换。换的做法与下面的私有工具相同：新凭据登录核对过才作废旧的，每个身份只留一份。`--owner` 写服务容器的用户，不是自己时要用 root 跑。
 
 ```bash
 sudo python3 ops/openbao/enroll_service.py --trust-domain <环境> --service user --identity-root <身份根目录> \
   --addr https://<主机>:8200 --ca-file <数据根>/public/trust-bundle.pem \
   --token-file <数据根>/openbao/operator/root-token --owner 10001:10001
 ```
+
+证书代理怎么登记，见 [README.identity.md](../compose/middleware/README.identity.md) 的“Terraform 与身份登记”。
 
 开发环境用私有工具 `~/.config/kellen-github/tools/bao_enroll.py`，管理登录同上（浏览器只在后台打开 Chrome 的 Keycloak 登录页，不抢前台）：
 
