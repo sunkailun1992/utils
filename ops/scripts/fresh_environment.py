@@ -323,6 +323,7 @@ def main(arguments=None):
               f"{getattr(error, 'filename', None) or type(error).__name__}", file=sys.stderr)
         return 2
     print(f"{args.env} 已就绪：环境参数文件 {environment.env_file}，服务的环境变量 {work / 'service-env'}", flush=True)
+    print(f"还有哪些要你填，换地址、加分组、升级时要调整什么：{environment.middleware / 'README.adjust.md'}", flush=True)
     return 0
 
 

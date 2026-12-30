@@ -23,6 +23,8 @@ x86_64 与 ARM 的服务器都行。Docker 要 20.10.10 以上：更早的版本
 
 ## 装好以后
 
+哪些要你填、换 IP 或端口时改哪里、加可选分组和升级时跟着做什么，见[装好以后要调整什么](../compose/middleware/README.adjust.md)，服务器上是 `<工作目录>/middleware/README.adjust.md`。
+
 看状态、停容器这些，用 `middleware` 加 [`bootstrap.py`](../compose/middleware/README.tooling.md) 的子命令：
 
 ```bash
@@ -32,7 +34,7 @@ docker run --rm --network host \
 ```
 
 - 装到一半失败了、按 Ctrl-C 停了，修好以后重跑；改了 `middleware/.env` 或环境参数文件，也是重跑。重跑只要 `--work-dir`，已经做好的不动。开着 OpenBao 的 Kubernetes 认证的，那几个参数还要给，漏了会停下来说明。
-- 换新版本的安装镜像也是重跑：部署目录里的脚本与编排换成新的，参数文件、数据与 Terraform 状态不动。
+- 换新版本的安装镜像也是重跑：部署目录里的脚本与编排换成新的，参数文件、数据与 Terraform 状态不动。先看那一页的“每次升级要调整什么”。
 - 吊销并删掉了 OpenBao 的 root token 的，重跑时要给一个管理员令牌：放进当前 shell 的环境变量 `BAO_TOKEN`，命令里加 `-e BAO_TOKEN`。命令前面要加 `sudo` 的，先 `sudo -s` 再放：`sudo` 会清掉环境变量。
 - 命令里的路径都是容器里的，要给它读写的文件放在工作目录里。
 - 镜像仓库要登录的，先在宿主机上 `docker login`，再加 `-v "$HOME/.docker/config.json:/root/.docker/config.json:ro"`，只挂这一个文件：整个目录挂进来，会用上宿主机自己的插件与连接设置。凭据助手是宿主机上的程序，容器里用不了，登录文件里要直接有 `auths`。
@@ -55,9 +57,9 @@ docker run --rm --network host \
 docker build --file ops/installer/Dockerfile --tag fleet-installer:dev .
 ```
 
-`.github/workflows/middleware-rehearsal.yml` 在每个分支上，用 x86_64 与 ARM 的机器各做一遍：构建镜像，照上面的命令从零装，再跑一遍核对没有变更，看 OpenBao 的监听证书自己续签，重启 Docker 看整套自己回来。还会弄坏证书代理的凭据，看重跑一次修不修得好。全部通过以后，`main` 上的那一次发布 `ghcr.io/<属主>/fleet-installer`，版本标签在签好来源证明、读回核对以后才指过去。标签、物料清单与来源证明的做法同[服务镜像](../image/README.md)的“发布与核对”，核对来源证明时签名的工作流是 `middleware-rehearsal.yml`。
+`.github/workflows/middleware-rehearsal.yml` 在每个分支上，用 x86_64 与 ARM 的机器各做一遍：构建镜像，照上面的命令从零装，再跑一遍核对没有变更，给图库、对象存储与日志库各做一次真实读写，看 OpenBao 的监听证书自己续签，重启 Docker 看整套自己回来。还会弄坏证书代理的凭据，看重跑一次修不修得好。全部通过以后，`main` 上的那一次发布 `ghcr.io/<属主>/fleet-installer`，版本标签在签好来源证明、读回核对以后才指过去。标签、物料清单与来源证明的做法同[服务镜像](../image/README.md)的“发布与核对”，核对来源证明时签名的工作流是 `middleware-rehearsal.yml`。
 
-`VERSION` 是镜像的版本号，用法变了（参数、要挂什么、工作目录里的布局）就升。
+`VERSION` 是镜像的版本号，用法变了（参数、可选分组、要挂什么、工作目录里的布局），或者已经装好的环境升级时要跟着调整什么，就升，同时在[装好以后要调整什么](../compose/middleware/README.adjust.md)的“每次升级要调整什么”写一条；没写，用例不过。
 
 换基础镜像：查到新的多架构摘要，改 `Dockerfile` 开头的三行。
 

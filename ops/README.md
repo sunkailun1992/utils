@@ -59,7 +59,7 @@ AI 上传策略、完成登记和展示下载都调用统一门面；小程序�
 
 ## 从零搭一套
 
-中间件的编排、初始化与命令行工具在 [`compose/middleware`](compose/middleware/README.md)：把那个目录拷到一台 NAS 或 Linux 服务器，`bootstrap.py` 生成参数文件、起好中间件，再给每个环境建业务库、消息账号与 Nacos 命名空间。要一条命令做到“Nacos 里有这个环境的全部配置，服务的环境变量与身份都备好”：只装了 Docker 的服务器用[安装镜像](installer/README.md)，服务器上有本仓库的检出时用 `scripts/fresh_environment.py`，两种做的事一样。中间件不归那份编排管时，用 `scripts/provision_env.py` 只置备环境。参数文件的键、换地址与换私有值的步骤见[命令行工具与参数文件](compose/middleware/README.tooling.md)。
+中间件的编排、初始化与命令行工具在 [`compose/middleware`](compose/middleware/README.md)：把那个目录拷到一台 NAS 或 Linux 服务器，`bootstrap.py` 生成参数文件、起好中间件，再给每个环境建业务库、消息账号与 Nacos 命名空间。要一条命令做到“Nacos 里有这个环境的全部配置，服务的环境变量与身份都备好”：只装了 Docker 的服务器用[安装镜像](installer/README.md)，服务器上有本仓库的检出时用 `scripts/fresh_environment.py`，两种做的事一样。中间件不归那份编排管时，用 `scripts/provision_env.py` 只置备环境。参数文件的键、换私有值的步骤见[命令行工具与参数文件](compose/middleware/README.tooling.md)；装好以后哪些要你填、换地址时动哪几处、升级时跟着做什么，见[装好以后要调整什么](compose/middleware/README.adjust.md)。
 
 服务引导配置里的缺省值是 `github-dev` 的账号与口令。在新服务器上重建 `github-dev` 本身时，参数文件的 `GITHUB_NACOS_PASSWORD` 要用那个值，不能用随机生成的：用 `fresh_environment.py` 时第一次就带上 `--set GITHUB_NACOS_PASSWORD=<那个口令>`（它本来就随仓库公开）；分步做时先在参数文件里改好，再建 Nacos 账号（`bootstrap.py provision` 或 `provision_env.py nacos`）。另起名字的环境不用管它，口令随机生成，五个变量都由部署给。这几个工具都不去读服务仓库。
 
@@ -94,14 +94,14 @@ python3 ops/scripts/sync_nacos.py --env github-dev --group FLEET_SECURITY
 
 Nacos 里的地址与端口只有一处：共享地址表 `nacos/DEFAULT_GROUP/reuse-configuration.yaml`，值全部来自环境的私有输入文件；其它 dataId 用 `${custom.*}` 引用，写在别处的地址会被 `verify_configuration.py` 拦住。开发机上各服务的私有运行环境文件里若还留着 `FLEET_SECURITY_IDENTITY_OPENBAO_URI`，它会盖过地址表里的 OpenBao 地址，换地址时要一并删掉或改掉。
 
-用 `compose/middleware` 搭的环境不照下面的第 1 步手改：地址与端口改那台服务器的 `.env`，再重新生成私有输入文件，步骤见[命令行工具与参数文件](compose/middleware/README.tooling.md)的“换地址或端口”。
+用 `compose/middleware` 搭的环境不照下面的第 1 步手改：地址与端口只改那台服务器的 `.env`，要动的几处都在[装好以后要调整什么](compose/middleware/README.adjust.md)的“换 IP、端口或域名”。
 
 1. 改私有输入文件里对应的变量：`GITHUB_<组件>_HOST`、`GITHUB_<组件>_PORT`（PostgreSQL、Redis、Seata、RocketMQ、Qdrant），或带协议的 `GITHUB_KEYCLOAK_ISSUER_URI`、`GITHUB_OPENBAO_URI`、`GITHUB_RAG_ENGINE_URL`、`GITHUB_GATEWAY_PUBLIC_URL`、`GITHUB_ADMIN_WEB_ORIGINS`、各模型的 `GITHUB_*_BASE_URL`。
 2. 给远端留快照（见 [Nacos 配置目录](nacos/README.md)「发布步骤」第 1 步），再渲染：`render_nacos.py --env <环境名> --group DEFAULT_GROUP`。用 `diff -rq <快照目录>/DEFAULT_GROUP <渲染目录>/DEFAULT_GROUP` 比对（渲染目录缺省是 `~/.config/kellen-github/nacos-rendered/<环境名>`），它只列文件名；应当只有 `reuse-configuration.yaml` 一份不同。`sync_nacos.py` 的只读比对遇到第一份不同就停，看不出是不是只有这一份。`FLEET_SECURITY` 的策略文件只引用地址表里的 OpenBao 地址，换地址不用重发。
 3. 发布：`sync_nacos.py --env <环境名> --group DEFAULT_GROUP --publish --previous <快照目录>/DEFAULT_GROUP`，发布后逐项读回。
 4. 重启服务：数据库、Redis、消息队列的连接在启动时建立。
 
-Nacos 自己换地址时，改的是 9 个服务 `application-prod.yml` 里 `custom.nacos-ip` 的缺省值（一起改，`verify_configuration.py` 会点名漏改的服务），以及各部署给进程的 `GITHUB_NACOS_SERVER_ADDR`（开发机的 `dev.env`、服务器的环境文件、Kubernetes 的 values）；Nacos 里的配置不用动。Keycloak 换地址后签发方跟着变，已经签出去的令牌全部失效，用户要重新登录；Keycloak 与 OpenBao 的服务器证书也要覆盖新的主机名。对象存储的入口在存储控制台（数据库）里改，并把新来源加进 ai 进程的 `AI_STORAGE_ALLOWED_ORIGINS`。
+Nacos 自己换地址时，改的是 9 个服务 `application-prod.yml` 里 `custom.nacos-ip` 的缺省值（一起改，`verify_configuration.py` 会点名漏改的服务），以及各部署给进程的 `GITHUB_NACOS_SERVER_ADDR`（开发机的 `dev.env`、服务器的环境文件、Kubernetes 的 values）；Nacos 里的配置不用动。Keycloak 换地址后签发方跟着变，已经签出去的令牌全部失效，用户要重新登录；Keycloak 与 OpenBao 的服务器证书也要覆盖新的主机名。存储控制台里登记过的对象存储，接口地址在后台改不了，改法见[装好以后要调整什么](compose/middleware/README.adjust.md)的“换 IP、端口或域名”；要登记新的地址，先把它加进 ai 进程的 `AI_STORAGE_ALLOWED_ORIGINS`。
 
 ## 部署到 Kubernetes
 

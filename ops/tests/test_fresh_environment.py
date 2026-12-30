@@ -110,6 +110,7 @@ class FreshEnvironmentTests(unittest.TestCase):
         code, output = self.run_command(*FIRST_TIME)
         self.assertEqual(0, code, output)
         self.assertEqual(self.expected(DEFAULTS), self.commands)
+        self.assertIn(str(self.work / "middleware" / "README.adjust.md"), output)
         for name in ("middleware/bootstrap.py", "services/compose.yaml"):
             self.assertTrue((self.work / name).is_file())
         for group in GROUPS:
