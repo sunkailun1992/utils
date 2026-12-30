@@ -375,6 +375,70 @@ class InitTests(HostCase):
         self.assertIn("MW_OTHER_PASSWORD", output)
         self.assertFalse((self.directory / ".env").exists())
 
+    def test_the_first_run_names_every_argument_it_misses(self):
+        for arguments, missing in (((), "--host-type、--advertise-host、--env"), (("--host-type", "linux", "--env", "github-test"), "--advertise-host")):
+            with self.subTest(missing=missing):
+                code, output = self.run_command("init", *arguments)
+                self.assertEqual(2, code)
+                self.assertRegex(output, re.escape(missing) + r"$")
+                self.assertFalse((self.directory / ".env").exists())
+
+    def test_a_later_run_needs_no_arguments(self):
+        self.init()
+        before = (self.directory / ".env").read_bytes()
+        for arguments in ((), ("--env", "github-test"), ("--advertise-host", "192.0.2.10", "--data-root", self.root / "data")):
+            with self.subTest(arguments=arguments):
+                code, output = self.run_command("init", *arguments)
+                self.assertEqual(0, code, output)
+                self.assertIn("没有变化", output)
+                self.assertEqual(before, (self.directory / ".env").read_bytes())
+        self.edit(MW_REDIS_PASSWORD="")
+        self.assertEqual(0, self.run_command("init")[0])
+        self.assertEqual(32, len(self.server()["MW_REDIS_PASSWORD"]))
+
+    def test_a_later_run_follows_the_example_of_the_recorded_host_type(self):
+        (self.directory / "hosts" / "nas.env.example").write_text(EXAMPLE.replace("=linux", "=nas"), encoding="utf-8")
+        self.assertEqual(0, self.run_command("init", "--host-type", "nas", "--advertise-host", "192.0.2.10", "--env", "github-test")[0])
+        for kind in ("linux", "nas"):
+            path = self.directory / "hosts" / (kind + ".env.example")
+            path.write_text(path.read_text(encoding="utf-8") + "MW_NEW_PORT={}\n".format({"linux": 1111, "nas": 2222}[kind]), encoding="utf-8")
+        self.assertEqual(0, self.run_command("init")[0])
+        self.assertEqual(("nas", "2222"), (self.server()["MW_HOST_TYPE"], self.server()["MW_NEW_PORT"]))
+
+    def test_a_file_that_does_not_say_its_host_type_asks_for_it(self):
+        self.init()
+        self.edit(MW_HOST_TYPE="")
+        code, output = self.run_command("init")
+        self.assertEqual(2, code)
+        self.assertIn("--host-type", output)
+        self.assertEqual(0, self.run_command("init", "--host-type", "linux")[0])
+        self.assertEqual("linux", self.server()["MW_HOST_TYPE"])
+
+    def test_groups_are_filled_in_once_and_compared_by_what_they_mean(self):
+        self.init()
+        self.assertEqual(0, self.run_command("init", "--profiles", "console,vector")[0])
+        self.assertEqual("console,vector", self.server()["MW_PROFILES"])
+        before = (self.directory / ".env").read_bytes()
+        for same in ("vector, console", "all"):
+            with self.subTest(same=same):
+                code, output = self.run_command("init", "--profiles", same)
+                self.assertEqual(0, code, output)
+                self.assertEqual(before, (self.directory / ".env").read_bytes())
+        for other in ("vector", ""):
+            with self.subTest(other=other):
+                code, output = self.run_command("init", "--profiles", other)
+                self.assertEqual(2, code)
+                self.assertIn("MW_PROFILES", output)
+                self.assertEqual(before, (self.directory / ".env").read_bytes())
+
+    def test_an_unknown_group_is_refused_before_anything_is_written(self):
+        code, output = self.run_command("init", "--host-type", "linux", "--advertise-host", "192.0.2.10", "--env", "github-test",
+                                        "--profiles", "vector,vektor")
+        self.assertEqual(2, code)
+        for word in ("vektor", "vector、console", "all"):
+            self.assertIn(word, output)
+        self.assertFalse((self.directory / ".env").exists())
+
     def test_the_directory_works_without_the_repository(self):
         for name in ("bootstrap.py", "fleet_provision.py", "lock_images.py"):
             shutil.copy(str(MIDDLEWARE / name), str(self.directory))
@@ -574,6 +638,64 @@ class DockerCommandTests(DockerCase):
             self.assertEqual(["compose", "--project-name", "fleet-test", "--project-directory", str(self.directory), "--env-file",
                               str(self.directory / ".env"), "-f", str(self.directory / "compose.yaml"), "--profile", "vector",
                               "--profile", "console"], call["words"][:13])
+
+    def groups(self, command="status"):
+        """跑一条命令，返回它每次调 Compose 都带着的分组。"""
+        self.docker()
+        code, output = self.run_command(command)
+        self.assertEqual(0, code, output)
+        found = {tuple(call["words"][index + 1] for index, word in enumerate(call["words"]) if word == "--profile")
+                 for call in self.calls("--project-name")}
+        self.assertEqual(1, len(found))
+        return found.pop()
+
+    def test_all_stands_for_every_group(self):
+        self.assertEqual((), self.groups())
+        self.edit(MW_PROFILES="all")
+        self.assertEqual(bootstrap.GROUPS, self.groups())
+        self.edit(MW_PROFILES="console")
+        self.assertEqual(("console",), self.groups())
+
+    def test_a_misspelled_group_stops_every_command(self):
+        """Compose 对不认识的分组一声不吭，只起核心服务。内部的分组也不许手写：没有凭据时它起不来。"""
+        for raw, wrong in (("vector,vektor", "vektor"), ("identity", "identity")):
+            self.edit(MW_PROFILES=raw)
+            for command in (("up",), ("status",), ("down",), ("env-file", "--env", "github-test"), ("init",)):
+                with self.subTest(raw=raw, command=command[0]):
+                    code, output = self.run_command(*command)
+                    self.assertEqual(2, code)
+                    self.assertIn(wrong, output)
+        self.assertEqual([], self.calls())
+
+    def test_the_certificate_agent_comes_along_once_it_is_enrolled(self):
+        """登记时先在旁边写齐再改成这个目录名，所以只看目录；登记之前带上它，整套 up 会因为它起不来而失败。"""
+        self.edit(MW_PROFILES="vector")
+        (self.root / "data" / "agents" / ".openbao.part").mkdir(parents=True)
+        self.assertEqual(("vector",), self.groups())
+        (self.root / "data" / "agents" / "openbao").mkdir()
+        for command in ("status", "up", "down"):
+            with self.subTest(command=command):
+                self.assertEqual(("vector", "identity"), self.groups(command))
+
+    @unittest.skipIf(os.geteuid() == 0, "root 不受目录权限限制")
+    def test_an_agent_directory_that_cannot_be_looked_at_is_not_taken_for_missing(self):
+        agents = self.root / "data" / "agents"
+        (agents / "openbao").mkdir(parents=True)
+        agents.chmod(0)
+        self.addCleanup(agents.chmod, 0o755)
+        code, output = self.run_command("up")
+        self.assertEqual(2, code)
+        self.assertIn(str(agents / "openbao"), output)
+        self.assertEqual([], self.calls())
+
+    def test_the_docker_command_can_be_set_from_outside(self):
+        """安装镜像里没有 sudo，nas 样例的 MW_DOCKER 却带着它。"""
+        command = self.server()["MW_DOCKER"]
+        self.edit(MW_DOCKER="/does/not/exist/docker")
+        with mock.patch.dict(os.environ, {"FLEET_DOCKER": command}):
+            self.assertEqual(0, self.run_command("status")[0])
+        with mock.patch.dict(os.environ, {"FLEET_DOCKER": ""}):
+            self.assertEqual(3, self.run_command("status")[0])
 
     def test_down_keeps_the_data(self):
         self.assertEqual(0, self.run_command("down")[0])

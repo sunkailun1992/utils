@@ -48,7 +48,7 @@ NAS 上现在跑的那一套（容器名 `orb-*`）不归这份编排管，不�
    python3 bootstrap.py init --host-type linux --advertise-host <主机名或地址> --env <环境名>
    ```
 
-   NAS 写 `--host-type nas`，并且必须加 `--data-root <数据卷上的目录>`。口令全部随机生成，只写进 `.env`；另存一份到密码管理器，搬数据、换口令时要用到当时的值。
+   NAS 写 `--host-type nas`，并且必须加 `--data-root <数据卷上的目录>`。要可选分组就加 `--profiles vector,console`，`all` 是全部。口令全部随机生成，只写进 `.env`；另存一份到密码管理器，搬数据、换口令时要用到当时的值。
 
 3. **启动。** 等常驻服务全部健康、一次性任务全部成功才返回：
 
@@ -96,8 +96,9 @@ docker compose logs <服务名>
 `.env` 里的键都以 `MW_` 开头，每个键的意思写在两份样例的注释里。
 
 - 用 `init` 生成，不要手工复制样例：Compose 会把 `键= # 说明` 里的说明读成值。真复制了，`prepare` 会因为口令里有不允许的字符停下来。
-- `.env` 已经存在时 `init` 不覆盖，只补新增的键。
+- `.env` 已经存在时 `init` 不覆盖，只补新增的键。这时参数都可以省，给了又与 `.env` 不同就拒绝。
 - 直接敲 `docker compose` 时，shell 里同名的 `MW_*` 变量会盖过 `.env`；`bootstrap.py` 调用前会清掉它们。可选分组也只有 `bootstrap.py` 会按 `MW_PROFILES` 带上，直接敲要自己加 `--profile`。
+- 续签监听证书的 `openbao-agent` 在分组 `identity` 里。它不写进 `MW_PROFILES`：登记过就由 `bootstrap.py` 自动带上，没登记就不起。
 
 ### 端口
 
@@ -126,7 +127,7 @@ docker compose logs <服务名>
 | `MW_ADVERTISE_HOST`、`MW_*_PORT` | 见「换 IP 或端口」 |
 | 口令、令牌、密钥 | 见「换口令」 |
 | `MW_*_MEMORY`、`MW_*_HEAP`、`MW_REDIS_MAXMEMORY`、`MW_POSTGRES_MAX_CONNECTIONS`、`MW_BIND_ADDRESS`、`MW_TZ`、`MW_KEYCLOAK_IMAGE` | `up`，只重建改到的容器，期间那个中间件短暂不可用 |
-| `MW_PROFILES` 加一个分组 | `up` |
+| `MW_PROFILES` 加一个分组 | `up`；名字写错会停下来报错 |
 | `MW_PROFILES` 去掉一个分组 | 先 `down`，再改，再 `up`。先改的话 Compose 看不见那个分组，它的容器会留着继续跑 |
 | `MW_DATA_ROOT` | 先 `down`，把整个目录连同属主、权限搬过去，再改，再 `up` |
 | `MW_PROJECT` | 先 `down`，再改，再 `up`；先改的话旧容器还占着端口 |
@@ -360,7 +361,7 @@ Keycloak 与 OpenBao 要赶在新机器第一次 `up` 之前搬，已经 `up` �
 | 分组 | 在哪里 | 怎么起 | 要先准备什么 |
 |---|---|---|---|
 | Qdrant（向量库） | 本目录，分组 `vector` | `.env` 里 `MW_PROFILES=vector`，`up` | 无 |
-| RocketMQ 控制台 | 本目录，分组 `console` | `.env` 里 `MW_PROFILES=console`（两个都要就写 `vector,console`），`up` | 无 |
+| RocketMQ 控制台 | 本目录，分组 `console` | `.env` 里 `MW_PROFILES=console`（两个都要就写 `vector,console` 或 `all`），`up` | 无 |
 | 观测：Collector、Jaeger、Prometheus、Grafana | [ops/observability](../../observability/README.md) | `docker compose up -d`；用 HTTPS 抓指标时加 `--profile mtls` | Elasticsearch 端点与密钥、`.private/` 下四个密钥文件、`render.py` 生成的抓取配置。编排与 `render.py` 里写死了开发环境的名字，给别的环境用要先改 |
 | AI 网关：LiteLLM | [ops/ai-gateway](../../ai-gateway/README.md) | `compose.example.yaml` 是叠加用的示例，只加一个服务，不能单独起一套 | 已有的 Docker 网络、PostgreSQL 里的独立库、审过的配置、Git 外的环境文件 |
 | 对象存储：RustFS | [ops/rustfs](../../rustfs/README.md) | 仓库里没有它的编排，只有说明与建桶脚本 | 编排、证书、根密钥 |

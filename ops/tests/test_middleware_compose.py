@@ -6,10 +6,11 @@ import unittest
 from pathlib import Path
 
 OPS = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(OPS / "scripts"))
+MIDDLEWARE = OPS / "compose/middleware"
+sys.path[:0] = [str(OPS / "scripts"), str(MIDDLEWARE)]
+import bootstrap
 from render_nacos import yaml_json
 
-MIDDLEWARE = OPS / "compose/middleware"
 LONG_RUNNING = {"postgres", "redis", "nacos", "rocketmq-namesrv", "rocketmq-broker", "seata", "keycloak", "openbao"}
 ONE_SHOT = {"prepare", "tls-init", "postgres-init", "nacos-init", "rocketmq-init", "openbao-init"}
 OPTIONAL = {"openbao-agent": "identity", "qdrant": "vector", "rocketmq-dashboard": "console"}
@@ -110,6 +111,17 @@ class MiddlewareComposeTests(unittest.TestCase):
         for name, service in self.services.items():
             with self.subTest(service=name):
                 self.assertEqual(service.get("profiles", []), [OPTIONAL[name]] if name in OPTIONAL else [])
+
+    def test_every_group_is_one_that_bootstrap_brings_along(self):
+        """编排里的分组不是能写进 MW_PROFILES 的，就是登记过证书代理才带上的。两边差一个名字，那一组就永远起不来。"""
+        identity = {group: agent for group, agent, _ in bootstrap.IDENTITY_GROUPS}
+        self.assertEqual(set(OPTIONAL.values()), set(bootstrap.GROUPS) | set(identity))
+        self.assertLessEqual({follows for _, _, follows in bootstrap.IDENTITY_GROUPS}, {"", *bootstrap.GROUPS})
+        for group, agent in identity.items():
+            sources = {source for name, service in self.services.items() if OPTIONAL.get(name) == group
+                       for source, _, _ in binds(service, self.host())}
+            with self.subTest(group=group):
+                self.assertIn(self.host()["MW_DATA_ROOT"] + "/agents/" + agent, sources)
 
     def test_only_the_agreed_compose_features_are_used(self):
         """只用老版本 Compose v2 也有的能力；不写死容器名，同一台机器才能起第二套。"""

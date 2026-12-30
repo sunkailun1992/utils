@@ -39,13 +39,15 @@ python3 bootstrap.py provision --env "<环境名>"
 
 | 子命令 | 说明 |
 |---|---|
-| `init --host-type {linux,nas} --advertise-host <主机> --env <主环境> [--data-root <目录>]` | 从 `hosts/<类型>.env.example` 生成 `.env`，私有值随机生成。文件已经在时，只补样例里新增的键和被清空的私有值；参数与已有的值不同就拒绝，不改。不需要 Docker |
+| `init --host-type {linux,nas} --advertise-host <主机> --env <主环境> [--data-root <目录>] [--profiles <分组,…>]` | 从 `hosts/<类型>.env.example` 生成 `.env`，私有值随机生成。文件已经在时，参数都可以省，只补样例里新增的键和被清空的私有值；给了参数又与已有的值不同就拒绝，不改。不需要 Docker |
 | `up [--timeout 秒]` | 启动，等到常驻服务全部通过健康检查、一次性任务全部以 0 退出。下载镜像不算在时限里。改了 `.env` 以后也是跑它，配置变了的容器会重建。没登记证书代理的主机，OpenBao 的监听证书只在这时续签，每周至少跑一次 |
 | `status [--json]` | 每个服务的状态、实际镜像与 `images.lock` 是否一致、与 Docker 主机的时钟差。只读 |
 | `env-file --env <环境> [--out <文件>] [--set 键=值]` | 生成或刷新一个环境的参数文件，缺省 `env/<环境>.env`。不需要 Docker |
 | `provision --env <环境> [--env-file <文件>] [--dry-run]` | 建库与角色、RocketMQ 主题与账号、Nacos 命名空间与应用账号。已有的不动，口令改成参数文件里的 |
 | `images list`、`images save`、`images load` | 离线镜像，见下文 |
 | `down` | 停掉并移除容器，数据目录不动 |
+
+调 Docker 的命令取自 `.env` 的 `MW_DOCKER`；给了环境变量 `FLEET_DOCKER` 就用它，不看 `.env`。
 
 退出码：
 

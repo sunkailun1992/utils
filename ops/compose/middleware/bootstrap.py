@@ -9,6 +9,7 @@
     bootstrap.py provision --env <环境>
 
 服务器参数在 .env（MW_* 键），环境参数在 env/<环境>.env（GITHUB_* 键），都是 0600。输出只有名字、状态、键名与路径。
+环境变量 FLEET_DOCKER 是调 Docker 的命令，给了就盖过 .env 的 MW_DOCKER。
 
 退出码：0 成功；1 provision、images、down 执行中失败；2 参数或参数文件有问题；3 前置检查不过（Docker 与 Compose、时钟、
 端口关系、离线镜像与 compose.yaml 的版本）；4 有服务没起来或不健康；5 实际镜像与 images.lock 不一致（只在 status）。
@@ -175,13 +176,52 @@ def check_host(value):
     raise ProvisionError("对外地址要是主机名或 IPv4 地址，不带协议和端口，也不能是 localhost、127.*、0.0.0.0")
 
 
+# 可选分组：MW_PROFILES 里能写的，按这个顺序交给 Compose。
+GROUPS = ("vector", "console")
+
+# 要证书代理的服务自成一组：(compose.yaml 里的分组, 代理的名字, 跟着哪个可选分组，空串是一直跟着)。不由人写，登记过代理才
+# 带上：没有凭据它们起不来，整套 up 会跟着失败。
+IDENTITY_GROUPS = (("identity", "openbao", ""),)
+
+
+def chosen_groups(text):
+    """把 MW_PROFILES 的写法展开，all 是全部。认不出的在这里报错：Compose 对它一声不吭，只起核心服务。"""
+    names = {name.strip() for name in text.split(",")} - {""}
+    unknown = sorted(names - set(GROUPS) - {"all"})
+    if unknown:
+        raise ProvisionError("不认识的可选分组：{}。MW_PROFILES 能写 {}，用逗号分隔，或者写 all 表示全部".format(
+            "、".join(unknown), "、".join(GROUPS)))
+    return [group for group in GROUPS if "all" in names or group in names]
+
+
+def enrolled(values, agent):
+    """证书代理登记过没有。enroll_service.py 把凭据写齐以后才改成这个目录名，所以只看目录在不在。
+
+    看不了（没有权限）时照常抛出去，不当成没登记：代理悄悄不起，要到监听证书过期那天才会发现。"""
+    if not values.get("MW_DATA_ROOT"):
+        return False  # images save 在没有 .env 的机器上也能跑
+    try:
+        os.stat(os.path.join(values["MW_DATA_ROOT"], "agents", agent))
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
+def enabled_groups(values):
+    """这台机器要带上的分组：人选的，加上登记过代理的。"""
+    chosen = chosen_groups(values.get("MW_PROFILES", ""))
+    return chosen + [group for group, agent, follows in IDENTITY_GROUPS
+                     if (not follows or follows in chosen) and enrolled(values, agent)]
+
+
 def check_server(values):
-    """必填键与端口关系。前者按参数问题报（2），后者按前置检查报（3）。"""
+    """必填键、可选分组与端口关系。前两样按参数问题报（2），后一样按前置检查报（3）。"""
     missing = [key for key in ("MW_ADVERTISE_HOST", "MW_HOME_ENV", "MW_DATA_ROOT") if not values.get(key)]
     if missing:
         raise ProvisionError(".env 里这些键必须有值：" + "、".join(missing))
     check_host(values["MW_ADVERTISE_HOST"])
     environment_names(values["MW_HOME_ENV"])
+    chosen_groups(values.get("MW_PROFILES", ""))
     if not re.fullmatch(r"/[^:]+", values["MW_DATA_ROOT"]):
         raise ProvisionError("MW_DATA_ROOT 要是绝对路径，不能是根目录，不能含冒号")
     ports, problems = collections.OrderedDict(), []
@@ -216,22 +256,33 @@ def load_server(directory, refresh=False):
     return values
 
 
-def command_init(args, directory):
-    environment_names(args.env)
-    given = collections.OrderedDict((
-        ("MW_HOST_TYPE", args.host_type), ("MW_ADVERTISE_HOST", check_host(args.advertise_host)), ("MW_HOME_ENV", args.env)))
-    if args.data_root:
-        given["MW_DATA_ROOT"] = args.data_root
-    example = directory / "hosts" / (args.host_type + ".env.example")
-    entries = example_entries(example.read_text(encoding="utf-8"), example.name)
+def _agrees(key, current, value):
+    """命令行给的值与 .env 里的是不是一回事；可选分组比展开以后的，不比写法。"""
+    return current == value or (key == "MW_PROFILES" and chosen_groups(current) == chosen_groups(value))
 
+
+def command_init(args, directory):
     path = directory / ".env"
     fresh = not path.exists() and not path.is_symlink()
     text = "" if fresh else private_text(path)
     current = parse_server_env(text)
-    different = [key for key, value in given.items() if current.get(key) and current[key] != value]
+    # .env 已经在时，命令行上没给的以它为准。
+    given = collections.OrderedDict((key, value) for key, value in (
+        ("MW_HOST_TYPE", args.host_type), ("MW_ADVERTISE_HOST", args.advertise_host), ("MW_HOME_ENV", args.env),
+        ("MW_DATA_ROOT", args.data_root), ("MW_PROFILES", args.profiles)) if value is not None)
+    if fresh:
+        missing = [flag for flag, value in (("--host-type", args.host_type), ("--advertise-host", args.advertise_host),
+                                            ("--env", args.env)) if value is None]
+        if missing:
+            raise ProvisionError("还没有 .env，第一次要给 " + "、".join(missing))
+    kind = given.get("MW_HOST_TYPE") or current.get("MW_HOST_TYPE")
+    if kind not in HOST_TYPES:
+        raise ProvisionError(".env 的 MW_HOST_TYPE 不是 {}，加上 --host-type".format(" 或 ".join(HOST_TYPES)))
+    different = [key for key, value in given.items() if current.get(key) and not _agrees(key, current[key], value)]
     if different:
         raise ProvisionError(".env 里 {} 已经是别的值，没有改动。要换就直接改 .env，再跑 up 与 env-file".format("、".join(different)))
+    example = directory / "hosts" / (kind + ".env.example")
+    entries = example_entries(example.read_text(encoding="utf-8"), example.name)
 
     lines, generated, added = text.splitlines(), [], []
     for entry in entries:
@@ -254,7 +305,7 @@ def command_init(args, directory):
             added.append(entry.key)
     values = parse_server_env("\n".join(lines))
     for key, value in given.items():
-        if values.get(key) != value:  # 样例里没有这个键
+        if not values.get(key) and value:  # 样例里没有这个键
             set_server_value(lines, key, value)
     if values.get("MW_NACOS_GRPC_PORT", "") != grpc_port(values):
         set_server_value(lines, "MW_NACOS_GRPC_PORT", grpc_port(values))
@@ -310,15 +361,14 @@ class Docker:
     def __init__(self, directory, values, offline=True):
         self.directory = directory
         self.mask = masker(values)
-        self.command = shlex.split(values.get("MW_DOCKER") or "docker")
+        self.command = shlex.split(os.environ.get("FLEET_DOCKER") or values.get("MW_DOCKER") or "docker")
         self.compose = self.command + [
             "compose", "--project-name", values.get("MW_PROJECT") or "fleet-mw", "--project-directory", str(directory),
             "--env-file", str(directory / ".env"), "-f", str(directory / "compose.yaml")]
         if offline and (directory / OFFLINE).is_file():
             self.compose += ["-f", str(directory / OFFLINE)]
-        for profile in (values.get("MW_PROFILES") or "").split(","):
-            if profile.strip():
-                self.compose += ["--profile", profile.strip()]
+        for group in enabled_groups(values):
+            self.compose += ["--profile", group]
 
     def run(self, command, text=None, timeout=None, out=subprocess.PIPE):
         """跑一条命令；text 走标准输入，不进命令行。out 给一个打开的文件时，标准输出直接写进去。"""
@@ -328,7 +378,8 @@ class Docker:
                                        stdin=subprocess.DEVNULL if text is None else subprocess.PIPE, stdout=out,
                                        stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
         except (FileNotFoundError, PermissionError):
-            raise ProvisionError("跑不了 {}：装好 Docker，或在 .env 的 MW_DOCKER 里写对命令".format(command[0]), 3) from None
+            raise ProvisionError("跑不了 {}：装好 Docker，或把调它的命令写对（.env 的 MW_DOCKER，给了环境变量 FLEET_DOCKER 就用它）".format(
+                command[0]), 3) from None
         try:
             output, error = process.communicate(text, timeout)
         except subprocess.TimeoutExpired as expired:
@@ -910,11 +961,13 @@ def build_parser():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True, metavar="命令")
 
-    init = commands.add_parser("init", help="生成 .env：随机生成私有值；已有的值不动，只补新增的键")
-    init.add_argument("--host-type", required=True, choices=HOST_TYPES)
-    init.add_argument("--advertise-host", required=True, metavar="主机", help="服务与别的机器访问这台机器用的主机名或 IPv4 地址")
-    init.add_argument("--env", required=True, metavar="主环境", help="这台机器的主环境名，OpenBao 的信任域跟它走")
+    init = commands.add_parser("init", help="生成 .env：随机生成私有值；已有的值不动，只补新增的键",
+                               description="生成 .env。第一次要给前三个参数；.env 已经在时都可以省，以它为准，给了又不同就拒绝。")
+    init.add_argument("--host-type", choices=HOST_TYPES)
+    init.add_argument("--advertise-host", metavar="主机", help="服务与别的机器访问这台机器用的主机名或 IPv4 地址")
+    init.add_argument("--env", metavar="主环境", help="这台机器的主环境名，OpenBao 的信任域跟它走")
     init.add_argument("--data-root", metavar="目录", help="数据根目录，绝对路径；不给就用样例里的")
+    init.add_argument("--profiles", metavar="分组", help="启用的可选分组，逗号分隔：{}；all 是全部".format("、".join(GROUPS)))
     init.set_defaults(run=command_init)
 
     up = commands.add_parser("up", help="启动，等到常驻服务全部健康、一次性任务全部以 0 退出")

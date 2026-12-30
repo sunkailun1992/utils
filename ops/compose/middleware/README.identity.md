@@ -86,13 +86,14 @@ export BAO_ADDR="https://<主机>:8200" BAO_CACERT="<信任包>" BAO_TLS_SERVER_
 bao login -method=oidc
 ```
 
-再登记 OpenBao 自己的证书代理。`openbao-agent` 有了凭据，监听证书就自己续签，不用再靠定期跑 `up`：
+再登记 OpenBao 自己的证书代理，然后跑一次 `up` 把它起来。`bootstrap.py` 看到 `agents/openbao/` 在，以后每次都带上它；监听证书由它续签，不用再靠定期跑 `up`：
 
 ```bash
 sudo python3 ops/openbao/enroll_service.py --trust-domain "<主环境>" \
   --agent openbao --agent-root "$DATA/agents" --agent-owner 100:1000 \
   --addr "https://<主机>:8200" --ca-file "$DATA/public/trust-bundle.pem" \
   --token-file "$DATA/openbao/operator/root-token"
+(cd "$MW" && python3 bootstrap.py up)
 ```
 
 服务直接跑在服务器上时，给每个服务登记首次取证用的凭据，可以和上面并成一条命令：
@@ -192,7 +193,7 @@ python3 bootstrap.py up
 
 再从 [README.tooling.md](README.tooling.md)“换地址或端口”的第 3 步接着做，做完把这三份文件删掉，里面有私钥。信任包没有变，服务的身份目录照样能用。
 
-新机器已经 `up` 过的，先停掉这两个服务，删掉这两个库和数据根的 `tls/`、`openbao/`，再照上面导入。从 NAS 现网那一套搬过来不能照做：库名、封印密钥编号、监听配置与管理客户端都不同。
+新机器已经 `up` 过的，先停掉这两个服务，删掉这两个库和数据根的 `tls/`、`openbao/`、`agents/`，再照上面导入。从 NAS 现网那一套搬过来不能照做：库名、封印密钥编号、监听配置与管理客户端都不同。
 
 这一节照两边的脚本与官方文档写成，没有实跑过。
 
@@ -223,13 +224,13 @@ python3 bootstrap.py up
 所有服务身份与续签凭据都作废，事务令牌的签名钥也会换。审计日志也在要删的目录里，要留就先拷走。
 
 ```bash
-docker compose stop openbao
+docker compose --profile identity rm --stop --force openbao openbao-agent
 docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -c 'DROP DATABASE openbao'
-sudo rm -rf "${DATA:?}/tls/identity" "${DATA:?}/openbao" "${DATA:?}"/public/trust-bundle.*
+sudo rm -rf "${DATA:?}/tls/identity" "${DATA:?}/openbao" "${DATA:?}/agents" "${DATA:?}"/public/trust-bundle.*
 python3 bootstrap.py up
 ```
 
-`up` 会补建空库，再走一遍第一次的初始化。然后删掉 OpenBao 的 Terraform 状态目录，重跑 `openbao/apply_env.py`，重新登记每个服务，重新裁出服务的环境变量（信任包与指纹都变了），重启服务。没有实跑过。
+`up` 会补建空库，再走一遍第一次的初始化。然后删掉 OpenBao 的 Terraform 状态目录，重跑 `openbao/apply_env.py`，重新登记证书代理与每个服务，重新裁出服务的环境变量（信任包与指纹都变了），重启服务，最后再跑一次 `up` 把证书代理起来。没有实跑过。
 
 ## 进 Keycloak 控制台
 
