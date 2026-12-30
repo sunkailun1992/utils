@@ -36,8 +36,20 @@ def write_log(log, result):
     log.chmod(0o600)
 
 
+def jars(entry):
+    """类路径里的一段有哪些 jar；“目录/*”是 java 自己认的写法，指那个目录里全部的 jar。"""
+    path = Path(entry)
+    return list(path.parent.glob("*.jar")) if path.name == "*" else [path] if path.suffix == ".jar" and path.is_file() else []
+
+
 def nacos_classpath(log):
-    """官方 SDK 的运行类路径，由 ops/tools/nacos-sync 这个独立的 Gradle 工程解析；用不到私有值，也就不传给它。"""
+    """官方 SDK 的运行类路径。环境变量 FLEET_NACOS_CLASSPATH 指着备好的 SDK 时就用它，安装镜像里是这样，不用联网；
+    没给就由 ops/tools/nacos-sync 这个独立的 Gradle 工程解析，用不到私有值，也就不传给它。"""
+    prepared = os.environ.get("FLEET_NACOS_CLASSPATH")
+    if prepared:
+        if not any(jars(entry) for entry in prepared.split(os.pathsep)):
+            raise SystemExit("FLEET_NACOS_CLASSPATH 指的地方没有 jar，没有连接 Nacos")
+        return prepared
     # 经 sh 调用，不靠 gradlew 的可执行位：有的检出方式会丢掉它。
     result = subprocess.run(["sh", "./gradlew", "-q", "-p", "ops/tools/nacos-sync", "printNacosClasspath", "--no-daemon"],
                             cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True)

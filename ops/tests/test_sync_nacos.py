@@ -56,12 +56,12 @@ class SyncNacosTests(unittest.TestCase):
     def answer(self, name, out="", error="", code=0):
         (self.root / (name + ".json")).write_text(json.dumps([out, error, code]))
 
-    def sync(self, *arguments):
+    def sync(self, *arguments, **variables):
         """跑一遍，返回退出码、输出与依次被调起的假命令；口令在哪种情况下都不该出现在输出里。"""
         calls = self.root / "calls"
         calls.write_text("")
-        environment = {key: value for key, value in os.environ.items() if not key.startswith("GITHUB_")}
-        environment["PATH"] = str(self.root / "bin") + os.pathsep + environment.get("PATH", os.defpath)
+        environment = {key: value for key, value in os.environ.items() if not key.startswith(("GITHUB_", "FLEET_"))}
+        environment.update(variables, PATH=str(self.root / "bin") + os.pathsep + environment.get("PATH", os.defpath))
         result = subprocess.run(
             [sys.executable, str(self.utils / "ops" / "scripts" / "sync_nacos.py"), "--env", "github-ci",
              "--env-file", str(self.private), "--directory", str(self.rendered), *arguments],
@@ -97,6 +97,27 @@ class SyncNacosTests(unittest.TestCase):
                 # Gradle 说了什么只留在私有日志里。
                 self.assertNotIn((out + error).strip(), output)
                 self.assertEqual(out + error, self.log())
+
+    def test_a_prepared_class_path_makes_gradle_unnecessary(self):
+        """安装镜像里已经放好 SDK：断网也能发布。目录后面跟 /* 是 java 自己认的写法，原样交给它。"""
+        sdk = self.root / "sdk"
+        sdk.mkdir()
+        (sdk / "a.jar").write_bytes(b"")
+        for prepared in (f"{sdk}/*", f"{sdk}/a.jar", f"{self.root}/conf{os.pathsep}{sdk}/a.jar"):
+            with self.subTest(prepared=prepared.replace(str(self.root), "")):
+                code, output, calls = self.sync("--publish", FLEET_NACOS_CLASSPATH=prepared)
+                self.assertEqual(0, code, output)
+                self.assertEqual([["java", ["--class-path", prepared]]], [[name, words[:2]] for name, words, _, _ in calls])
+
+    def test_a_prepared_class_path_without_a_jar_is_not_taken(self):
+        """指错了地方不能退回去联网解析：断网的机器上只会等到超时，看不出是这个变量写错。"""
+        (self.root / "empty").mkdir()
+        for prepared in (f"{self.root}/empty/*", f"{self.root}/missing/a.jar", f"{self.root}/empty"):
+            with self.subTest(prepared=prepared.replace(str(self.root), "")):
+                code, output, calls = self.sync("--publish", FLEET_NACOS_CLASSPATH=prepared)
+                self.assertEqual((1, []), (code, calls))
+                self.assertIn("FLEET_NACOS_CLASSPATH", output)
+                self.assertIn("没有连接 Nacos", output)
 
     def test_the_exit_code_of_the_sdk_process_is_passed_on(self):
         self.answer("java", "verified a.yaml\n", "conflict b.yaml\n", 3)
