@@ -55,14 +55,10 @@ class FakeDocker:
         raise AssertionError(arguments)
 
 
-class FakeNacos:
-    """按 Nacos v3 的几个接口回话。应用账号缺省能读两个分组、只能写 DEFAULT_GROUP；各用例改这几个开关。"""
+class JsonServer:
+    """本机的一个 HTTP 服务：每个请求交给 answer(方法, 路径, 参数, Authorization 头)，照它给的 (状态, JSON) 回。"""
 
     def __init__(self):
-        self.configs, self.clock = {}, 1000
-        self.app_writes, self.admin_writes = {"DEFAULT_GROUP"}, {"DEFAULT_GROUP", "FLEET_SECURITY"}
-        self.anonymous_reads = False
-        self.stores_what_it_rejects = False
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -98,6 +94,17 @@ class FakeNacos:
         self.server.server_close()
         self.thread.join()
 
+
+class FakeNacos(JsonServer):
+    """按 Nacos v3 的几个接口回话。应用账号缺省能读两个分组、只能写 DEFAULT_GROUP；各用例改这几个开关。"""
+
+    def __init__(self):
+        super().__init__()
+        self.configs, self.clock = {}, 1000
+        self.app_writes, self.admin_writes = {"DEFAULT_GROUP"}, {"DEFAULT_GROUP", "FLEET_SECURITY"}
+        self.anonymous_reads = False
+        self.stores_what_it_rejects = False
+
     def store(self, group, data_id, content):
         self.clock += 1
         self.configs[group, data_id] = (content, self.clock)
@@ -127,6 +134,25 @@ class FakeNacos:
         if allowed or self.stores_what_it_rejects:
             self.store(*key, values["content"])
         return (200, {"code": 0, "message": "success", "data": True}) if allowed else (403, {"code": 403, "data": None})
+
+
+class FakeStores(JsonServer):
+    """Jaeger 的按链路号查询与日志库的查询，听在同一个端口上。"""
+
+    def __init__(self):
+        super().__init__()
+        self.traces, self.asked, self.late, self.logs, self.queries = {}, 0, 0, 3, []
+
+    def answer(self, method, path, values, authorization):
+        if path.startswith("/api/v3/traces/"):
+            self.asked += 1
+            found = self.traces.get(path.rpartition("/")[2]) if self.asked > self.late else None
+            return (200, {"result": {"resourceSpans": [found]}}) if found else (404, {"error": {"httpCode": 404}})
+        if (path, authorization) == ("/github_ci_runtime_log/_search", "Basic " + base64.b64encode(
+                b"github-ci-log-reader:reader-password-123456").decode()):
+            self.queries.append(values["q"])
+            return 200, {"hits": {"total": {"value": self.logs}}}
+        return 401, {}
 
 
 class WorkDirectoryTests(unittest.TestCase):
@@ -423,6 +449,15 @@ class CollectTests(WorkDirectoryTests):
             with self.subTest(name=name):
                 self.assertEqual(texts.get(name), "complained about <已遮:GITHUB_NACOS_PASSWORD>\n")
 
+    def test_containers_of_another_project_are_collected_next_to_it(self):
+        """演练里真起来的那个服务在另一个 Compose 项目里，它起不来时要看的就是它的日志。"""
+        output, docker = self.layout.work / "diagnostics", FakeDocker([inspected("user")], {"user-id": f"login with {APP_PASSWORD}\n"})
+        written = checks.collect(self.layout, output, docker, "fleet-mw", 100, read_tree=lambda location: {}, also=["fleet-services"])
+        self.assertEqual(["containers.json", "logs/user.log", "fleet-services/containers.json", "fleet-services/logs/user.log"], written)
+        self.assertEqual("login with <已遮:GITHUB_NACOS_PASSWORD>\n", (output / "fleet-services/logs/user.log").read_text(encoding="utf-8"))
+        self.assertEqual(["fleet-mw", "fleet-services"], [word.rpartition("=")[2] for call in docker.calls for word in call
+                                                          if word.startswith("label=com.docker.compose.project=")])
+
     def test_values_from_extra_files_are_redacted_as_well(self):
         read_tree = {self.layout.operator: {"root-token": "s.root-token-value"},
                      Path("seed.json"): {"seed.json": json.dumps({"password": "seeded-user-password"})}}
@@ -561,6 +596,73 @@ class BrokenAgentTests(WorkDirectoryTests):
             self.break_agent(status=0)
 
 
+class ObserveTests(WorkDirectoryTests):
+    """真起来一个服务以后，按链路号把它的一次请求找回来，再看它的日志与指标。容器、两个存储与时钟都是假的。"""
+
+    def setUp(self):
+        super().setUp()
+        self.stores = FakeStores()
+        self.addCleanup(self.stores.close)
+        host, _, port = self.stores.address.partition(":")
+        self.write(self.layout.parameters, f"MW_PROJECT=fleet-mw\nMW_ADVERTISE_HOST={host}\nMW_JAEGER_PORT={port}\n"
+                   f"MW_ELASTICSEARCH_PORT={port}\nMW_ELASTICSEARCH_READER_PASSWORD=reader-password-123456\n")
+        self.status, self.reports, self.series, self.now = "200", {"service.name": "user", "deployment.environment.name": ENVIRONMENT}, [{}], 0
+        for target, name, value in ((checks.time, "monotonic", lambda: self.now), (checks.time, "sleep", self.sleep),
+                                    (checks, "Docker", lambda command: self.docker)):
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def docker(self, *arguments, merge=False):
+        if arguments[:2] == ("exec", "user-id"):
+            self.assertEqual("https://localhost:7500/actuator/health/readiness", arguments[-1])
+            trace = re.fullmatch(r"traceparent: 00-([0-9a-f]{32})-[0-9a-f]{16}-01", arguments[arguments.index("-H") + 1]).group(1)
+            self.stores.traces[trace] = {"resource": {"attributes": [
+                {"key": key, "value": {"stringValue": value}} for key, value in self.reports.items()]}, "scopeSpans": []}
+            return self.status
+        if arguments[:2] == ("exec", "prometheus-id"):
+            self.assertIn("query=" + quote('up{job="fleet-user"} == 1'), arguments[-1])
+            return json.dumps({"status": "success", "data": {"resultType": "vector", "result": self.series}})
+        projects = {"fleet-mw": inspected("prometheus"), "fleet-services": inspected("user")}
+        return FakeDocker([item for project, item in projects.items() if arguments[0] == "inspect"
+                           or "label=com.docker.compose.project=" + project in arguments])(*arguments)
+
+    def observe(self):
+        output, error = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(error):
+            code = checks.main(["observe", "--env", ENVIRONMENT, "--work-dir", str(self.layout.work)])
+        self.assertNotIn("reader-password", output.getvalue() + error.getvalue())
+        return code, output.getvalue() + error.getvalue()
+
+    def test_one_request_is_found_again_with_its_logs_and_metrics(self):
+        self.stores.late = 3  # 报上去的过一会儿才查得到
+        code, output = self.observe()
+        self.assertEqual(0, code, output)
+        self.assertEqual((1, 15), (len(self.stores.traces), self.now))
+        query, = self.stores.queries
+        for part in ('Resource.service.name:"user"', 'Resource.deployment.environment.name:"github-ci"',
+                     "_exists_:Resource.service.version", 'NOT Resource.service.version:"unknown"'):
+            self.assertIn(part, query)
+
+    def test_what_did_not_arrive_is_named(self):
+        for change, reason in (({"status": "503"}, "就绪端点"), ({"reports": {}}, "Jaeger"),
+                               ({"reports": {"service.name": "user", "deployment.environment.name": "another"}}, "Jaeger"),
+                               ({"series": []}, "Prometheus"), ({"logs": 0}, "日志库")):
+            with self.subTest(change=change):
+                before = {name: getattr(self, name) for name in ("status", "reports", "series")}
+                self.stores.logs = change.get("logs", 3)
+                for name, value in change.items():
+                    setattr(self, name, value)
+                code, output = self.observe()
+                self.assertEqual(1, code)
+                self.assertIn(reason, output)
+                for name, value in before.items():
+                    setattr(self, name, value)
+
+
 class WorkflowTests(unittest.TestCase):
     """演练工作流里容易悄悄失效的几处。"""
 
@@ -587,6 +689,17 @@ class WorkflowTests(unittest.TestCase):
         order = [list(self.steps).index(name) for name in (
             "Install everything from scratch", "Take a snapshot", "Run everything again", "Compare with the snapshot")]
         self.assertEqual(order, sorted(order))
+
+    def test_one_service_runs_with_the_monitoring_overlay(self):
+        """中间件都健康，不等于服务的监控接上了：真起一个服务，照说明叠上那份文件，再把它报的找回来。"""
+        step = self.steps["Run one service with the monitoring overlay and find what it reports"]
+        self.assertRegex(step["env"]["USER_IMAGE"], r"^user@sha256:[0-9a-f]{64}$")
+        files = [OPS / "compose/services" / name for name in ("compose.yaml", "compose.monitoring.yaml")]
+        self.assertIn("COMPOSE_FILE=" + ":".join(file.name for file in files), step["run"])
+        needed = {name for file in files for name in re.findall(r"(?<!\$)\$\{(FLEET_\w+):\?", file.read_text(encoding="utf-8"))}
+        self.assertEqual(set(), needed - set(re.findall(r"(?m)^\s*(FLEET_\w+)=", step["run"])))
+        self.assertLess(step["run"].index("rehearsal_checks.py observe"), step["run"].index("抓得到指标的有 1 个"))
+        self.assertIn("--also fleet-services", self.steps["Collect redacted diagnostics of the installation"]["run"])
 
     def test_actions_are_pinned_to_full_commits(self):
         for reference in re.findall(r"^\s*(?:- )?uses: (\S+)", self.text, re.M):

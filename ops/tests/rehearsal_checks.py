@@ -2,13 +2,14 @@
 """中间件从零演练的核对：只对真实起来的中间件跑，由 .github/workflows/middleware-rehearsal.yml 调用。
 
 文件名不以 test 开头，`python3 -m unittest discover -s ops/tests` 不会收它；这里的判断逻辑由 test_rehearsal_checks.py
-用假的 Docker 输出和本地 HTTP 服务验证。六个子命令都认 ops/scripts/fresh_environment.py 的工作目录，用谁装的就用谁跑：
+用假的 Docker 输出和本地 HTTP 服务验证。七个子命令都认 ops/scripts/fresh_environment.py 的工作目录，用谁装的就用谁跑：
 
   snapshot  记下第一遍之后的样子：常驻容器、一次性任务、产出文件的摘要、Nacos 每份配置的修改时刻
   compare   第二遍之后再记一次并比对，有变化就列出名字
   verify    应用账号逐份读回两个分组；写 FLEET_SECURITY 必须被拒（带两个正向对照）；不带令牌读不到
   renewal   把 OpenBao 的证书代理临时换成签几分钟证书的，看对外的证书自己换两次、OpenBao 没有重启，再换回来
   break-agent  把证书代理的凭据弄坏，看它反复重启、bootstrap.py status 报得出来；修复由调用方接着做
+  observe   带着一个定好的链路号请求一次真起来的服务，再到 Jaeger、日志库与 Prometheus 里各找一遍
   collect   失败时收集状态与各容器日志的末尾，先遮掉全部私有值再落盘
 
 输出只有名字、状态与路径，不输出任何配置值。退出码：0 全部通过，1 有一项不过，2 命令行写错。
@@ -416,6 +417,65 @@ def middleware_status(layout):
     return subprocess.run([sys.executable, str(layout.middleware / "bootstrap.py"), "status"], cwd=layout.middleware).returncode
 
 
+# ---------- observe ----------
+
+SERVICES_PROJECT = "fleet-services"
+DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def read_json(address, login=None):
+    """读不到、读到的不是 JSON 都给空对象：刚报上去的要过一会儿才查得到。"""
+    request = urllib.request.Request(address)
+    if login:
+        request.add_header("Authorization", "Basic " + base64.b64encode(":".join(login).encode()).decode())
+    try:
+        with DIRECT.open(request, timeout=15) as response:
+            return json.loads(response.read())
+    except (OSError, http.client.HTTPException, ValueError):
+        return {}
+
+
+def observe(layout, docker, project, parameters, service="user", port=7500, seconds=180):
+    """服务叠了 compose.monitoring.yaml 起来以后，带着定好的链路号请求它一次，再到三个地方各找一遍。"""
+    host, trace = "http://" + required(parameters, "MW_ADVERTISE_HOST"), secrets.token_hex(16)
+    status = docker("exec", one_container(docker, SERVICES_PROJECT, service)["id"], "curl", "-ksS", "-m", "10", "-o", "/dev/null",
+                    "-w", "%{http_code}", "-H", f"traceparent: 00-{trace}-{secrets.token_hex(8)}-01",
+                    f"https://localhost:{port}/actuator/health/readiness")
+    if status != "200":
+        raise CheckFailed(f"{service} 的就绪端点没有回 200（HTTP {status}）")
+    whose = {"service.name": service, "deployment.environment.name": layout.environment}
+
+    def traced():
+        found = read_json(f"{host}:{required(parameters, 'MW_JAEGER_PORT')}/api/v3/traces/{trace}")
+        return any(whose.items() <= {item["key"]: item["value"].get("stringValue") for item in spans["resource"]["attributes"]}.items()
+                   for spans in found.get("result", {}).get("resourceSpans", []))
+
+    wanted = " AND ".join((*(f'Resource.{key}:"{value}"' for key, value in whose.items()),
+                           "_exists_:Resource.service.version", 'NOT Resource.service.version:"unknown"'))
+    stream = layout.environment.replace("-", "_") + "_runtime_log"
+    login = layout.environment + "-log-reader", required(parameters, "MW_ELASTICSEARCH_READER_PASSWORD")
+
+    def logged():
+        found = read_json(f"{host}:{required(parameters, 'MW_ELASTICSEARCH_PORT')}/{stream}/_search?size=0&q="
+                          + urllib.parse.quote(wanted), login)
+        return found.get("hits", {}).get("total", {}).get("value", 0)
+
+    prometheus = one_container(docker, project, "prometheus")["id"]  # 它不发布端口，在它自己的容器里问
+
+    def scraped():
+        return json.loads(docker("exec", prometheus, "wget", "-q", "-T", "5", "-O", "-", "http://127.0.0.1:9090/api/v1/query?query="
+                                 + urllib.parse.quote(f'up{{job="fleet-{service}"}} == 1')))["data"]["result"]
+
+    for found, complaint in ((traced, f"{service} 的那一次请求，Jaeger 里查不到，或者写的不是这个服务、这个环境"),
+                             (logged, f"日志库里没有 {service} 的日志，或者没有写明环境与版本"),
+                             (scraped, f"Prometheus 抓不到 {service} 的指标")):
+        deadline = time.monotonic() + seconds
+        while not found():
+            if time.monotonic() >= deadline:
+                raise CheckFailed(f"等了 {seconds} 秒，" + complaint)
+            time.sleep(POLL_SECONDS)
+
+
 # ---------- 遮值与收集 ----------
 
 # 名字说明它是地址、端口、开关这类公开值才放行；不认识的键一律按私有值处理。
@@ -559,8 +619,10 @@ def collect_containers(output, redactor, docker, project, tail, file_logs=FILE_L
     return written
 
 
-def collect(layout, output, docker, project, tail, extra=(), read_tree=read_private_tree):
-    """把中间件的状态与日志末尾写进 output；遮值清单读不全时只留一句说明。返回写了哪些文件。"""
+def collect(layout, output, docker, project, tail, extra=(), read_tree=read_private_tree, also=()):
+    """把中间件的状态与日志末尾写进 output；遮值清单读不全时只留一句说明。返回写了哪些文件。
+
+    also 是另外要收的 Compose 项目，各放进自己名字的子目录。"""
     try:
         redactor = Redactor(private_values(layout, extra, read_tree))
     except (CheckFailed, ValueError, OSError) as error:
@@ -576,7 +638,10 @@ def collect(layout, output, docker, project, tail, extra=(), read_tree=read_priv
     for log in (*sorted(layout.middleware.glob("last-*.log")), layout.environment_file.parent / "last-nacos-sync.log"):
         if log.is_file():
             written.append(write_collected(output, log.name, redactor.clean(log.read_text(encoding="utf-8", errors="replace"))))
-    return written + collect_containers(output, redactor, docker, project, tail)
+    written += collect_containers(output, redactor, docker, project, tail)
+    for other in also:
+        written += [f"{other}/{name}" for name in collect_containers(output / other, redactor, docker, other, tail)]
+    return written
 
 
 # ---------- 命令行 ----------
@@ -587,6 +652,7 @@ def main(argv=None):
     for name, note in (("snapshot", "记下第一遍之后的样子"), ("compare", "与第一遍的快照比对"),
                        ("verify", "逐份读回并核对分组权限"), ("renewal", "看 OpenBao 的监听证书自己续签"),
                        ("break-agent", "弄坏证书代理的凭据，看报不报得出来"),
+                       ("observe", "找回一个真起来的服务报的链路、日志与指标"),
                        ("collect", "失败时收集遮过值的日志")):
         command = commands.add_parser(name, help=note)
         command.add_argument("--env", dest="environment", required=True, metavar="环境名")
@@ -598,6 +664,7 @@ def main(argv=None):
         if name == "collect":
             command.add_argument("--output", type=Path, required=True, help="写到哪个目录")
             command.add_argument("--tail", type=int, default=2000, help="每个容器取末尾多少行，缺省 2000")
+            command.add_argument("--also", action="append", default=[], metavar="项目名", help="另外收哪个 Compose 项目的容器，可以给几次")
     args = parser.parse_args(argv)
     layout = Layout(args.work_dir, args.environment)
     try:
@@ -630,8 +697,11 @@ def main(argv=None):
         elif args.command == "break-agent":
             break_agent(layout, docker, project, lambda: middleware_status(layout))
             print("凭据失效的证书代理一直在重启，bootstrap.py status 报得出来")
+        elif args.command == "observe":
+            observe(layout, docker, project, parameters)
+            print("user 的一次请求在 Jaeger 里按链路号查得到，它的日志写明了环境与版本，Prometheus 抓得到它的指标")
         else:
-            for name in collect(layout, args.output, docker, project, args.tail):
+            for name in collect(layout, args.output, docker, project, args.tail, also=args.also):
                 print("已收集 " + name)
     except (CheckFailed, ValueError, OSError) as error:
         print(f"没有通过：{error}", file=sys.stderr)

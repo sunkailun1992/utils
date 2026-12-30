@@ -207,7 +207,7 @@ jobs:
   installer:
     name: Install with nothing but Docker (${{ matrix.architecture }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 155
+    timeout-minutes: 175
     strategy:
       fail-fast: false
       matrix:
@@ -287,7 +287,8 @@ jobs:
           sudo python3 ops/tests/rehearsal_checks.py verify --env "$FLEET_ENVIRONMENT" --work-dir "$WORK_DIR"
           $INSTALLER middleware --work-dir "$WORK_DIR" status
 
-      # 容器健康只说明它活着：图库、对象存储、日志库各做一次真实读写，再确认越权的、没登录的都被拒绝。
+      # 容器健康只说明它活着：图库、对象存储、日志库各做一次真实读写，监控真报一条日志与一条链路再查回来，再确认越权的、
+      # 没登录的都被拒绝。
       - name: Check the optional components with real reads and writes
         timeout-minutes: 10
         run: |
@@ -312,6 +313,31 @@ jobs:
           set -o pipefail
           $INSTALLER middleware --work-dir "$WORK_DIR" check | tee "$RUNNER_TEMP/check.txt"
           grep -q '5 个模型都调得通' "$RUNNER_TEMP/check.txt"
+
+      # 中间件都健康，不等于服务的监控接上了。照 ops/compose/services/README.md“带上监控”真起一个服务：它的链路、日志、指标都要
+      # 找得回来。镜像是 user 1.9.0，按摘要钉住；别的服务不起，那两项只是编排要求给。内存用量给说明里的数字作依据。
+      - name: Run one service with the monitoring overlay and find what it reports
+        timeout-minutes: 20
+        env:
+          USER_IMAGE: user@sha256:7eb00075aa1bb91f8bc9ef1c56631ffc13a71a5b10869893dc94aead6666f1e4
+        run: |
+          sudo tee "$WORK_DIR/services/.env" > /dev/null <<EOF
+          COMPOSE_FILE=compose.yaml:compose.monitoring.yaml
+          FLEET_IMAGE_REGISTRY=image.invalid
+          FLEET_IMAGE_TAG=not-used
+          FLEET_USER_IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$USER_IMAGE
+          FLEET_SERVICE_ENV_DIR=$WORK_DIR/service-env/compose
+          FLEET_IDENTITY_ROOT=$WORK_DIR/identity
+          FLEET_EXTRA_CA_FILE=$WORK_DIR/data/public/bootstrap-ca.pem
+          FLEET_LOG_DIR=$WORK_DIR/data/service-logs
+          EOF
+          sudo sh -euc 'cd "$1"; docker compose up --detach --no-deps --wait --wait-timeout 600 user' sh "$WORK_DIR/services"
+          sudo python3 ops/tests/rehearsal_checks.py observe --env "$FLEET_ENVIRONMENT" --work-dir "$WORK_DIR"
+          set -o pipefail
+          $INSTALLER middleware --work-dir "$WORK_DIR" check | tee "$RUNNER_TEMP/check.txt"
+          grep -q '抓得到指标的有 1 个' "$RUNNER_TEMP/check.txt"
+          docker stats --no-stream --format 'table {{.Name}}\t{{.MemUsage}}\t{{.MemPerc}}'
+          free -m
 
       - name: Watch the OpenBao certificate renew itself
         timeout-minutes: 15
@@ -339,7 +365,7 @@ jobs:
         run: |
           df -h /
           sudo python3 ops/tests/rehearsal_checks.py collect --env "$FLEET_ENVIRONMENT" --work-dir "$WORK_DIR" \
-            --output "$RUNNER_TEMP/diagnostics"
+            --output "$RUNNER_TEMP/diagnostics" --also fleet-services
           sudo chown -R "$(id -u)" "$RUNNER_TEMP/diagnostics"
 
       - name: Upload redacted diagnostics of the installation
