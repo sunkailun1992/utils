@@ -7,6 +7,7 @@ import itertools
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -19,6 +20,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import rehearsal_checks as checks
+from fleet_provision import GROUP_PLATFORMS, GROUPS
 from rehearsal_checks import CheckFailed
 from render_nacos import yaml_json
 
@@ -608,7 +610,8 @@ class ObserveTests(WorkDirectoryTests):
         host, _, port = self.stores.address.partition(":")
         self.write(self.layout.parameters, f"MW_PROJECT=fleet-mw\nMW_ADVERTISE_HOST={host}\nMW_JAEGER_PORT={port}\n"
                    f"MW_ELASTICSEARCH_PORT={port}\nMW_ELASTICSEARCH_READER_PASSWORD=reader-password-123456\n")
-        self.status, self.reports, self.series, self.now = "200", {"service.name": "user", "deployment.environment.name": ENVIRONMENT}, [{}], 0
+        self.status, self.series, self.now = "200", [{}], 0
+        self.running("user")
         for target, name, value in ((checks.time, "monotonic", lambda: self.now), (checks.time, "sleep", self.sleep),
                                     (checks, "Docker", lambda command: self.docker)):
             patcher = mock.patch.object(target, name, value)
@@ -618,24 +621,28 @@ class ObserveTests(WorkDirectoryTests):
     def sleep(self, seconds):
         self.now += seconds
 
+    def running(self, service):
+        self.service, self.reports = service, {"service.name": service, "deployment.environment.name": ENVIRONMENT}
+
     def docker(self, *arguments, merge=False):
-        if arguments[:2] == ("exec", "user-id"):
-            self.assertEqual("https://localhost:7500/actuator/health/readiness", arguments[-1])
-            trace = re.fullmatch(r"traceparent: 00-([0-9a-f]{32})-[0-9a-f]{16}-01", arguments[arguments.index("-H") + 1]).group(1)
+        if arguments[:2] == ("exec", self.service + "-id"):
+            address = {"user": "https://localhost:7500/actuator/health/readiness", "rag-engine": "http://127.0.0.1:8091/health"}[self.service]
+            self.assertIn(address, " ".join(arguments))
+            trace, = re.findall(r"\b00-([0-9a-f]{32})-[0-9a-f]{16}-01$", "\n".join(arguments), re.M)
             self.stores.traces[trace] = {"resource": {"attributes": [
                 {"key": key, "value": {"stringValue": value}} for key, value in self.reports.items()]}, "scopeSpans": []}
             return self.status
         if arguments[:2] == ("exec", "prometheus-id"):
-            self.assertIn("query=" + quote('up{job="fleet-user"} == 1'), arguments[-1])
+            self.assertIn("query=" + quote(f'up{{job="fleet-{self.service}"}} == 1'), arguments[-1])
             return json.dumps({"status": "success", "data": {"resultType": "vector", "result": self.series}})
-        projects = {"fleet-mw": inspected("prometheus"), "fleet-services": inspected("user")}
+        projects = {"fleet-mw": inspected("prometheus"), "fleet-services": inspected(self.service)}
         return FakeDocker([item for project, item in projects.items() if arguments[0] == "inspect"
                            or "label=com.docker.compose.project=" + project in arguments])(*arguments)
 
-    def observe(self):
+    def observe(self, *arguments):
         output, error = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(error):
-            code = checks.main(["observe", "--env", ENVIRONMENT, "--work-dir", str(self.layout.work)])
+            code = checks.main(["observe", "--env", ENVIRONMENT, "--work-dir", str(self.layout.work), *arguments])
         self.assertNotIn("reader-password", output.getvalue() + error.getvalue())
         return code, output.getvalue() + error.getvalue()
 
@@ -648,6 +655,37 @@ class ObserveTests(WorkDirectoryTests):
         for part in ('Resource.service.name:"user"', 'Resource.deployment.environment.name:"github-ci"',
                      "_exists_:Resource.service.version", 'NOT Resource.service.version:"unknown"'):
             self.assertIn(part, query)
+
+    def test_the_engine_is_found_the_same_way(self):
+        """引擎的镜像里没有 curl，要用别的办法请求它；找的地方一样。"""
+        self.running("rag-engine")
+        code, output = self.observe("--service", "rag-engine")
+        self.assertEqual(0, code, output)
+        self.assertIn("rag-engine 的一次请求", output)
+        self.assertEqual(1, len(self.stores.traces))
+        self.assertIn('Resource.service.name:"rag-engine"', self.stores.queries[0])
+
+    def test_the_request_to_the_engine_is_one_its_image_can_make(self):
+        """真的跑一遍那段 Python：打印状态码，带上链路号。"""
+        asked = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                asked.append((self.path, self.headers["traceparent"]))
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *arguments):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            program, *arguments = checks.REQUESTS["rag-engine"]("00-aa-bb-01")
+            self.assertEqual("python", program)
+            arguments = [argument.replace("127.0.0.1:8091", f"127.0.0.1:{server.server_port}") for argument in arguments]
+            printed = subprocess.run([sys.executable, *arguments], capture_output=True, text=True, timeout=60).stdout
+            server.shutdown()
+        self.assertEqual(("200", [("/health", "00-aa-bb-01")]), (printed.strip(), asked))
 
     def test_what_did_not_arrive_is_named(self):
         for change, reason in (({"status": "503"}, "就绪端点"), ({"reports": {}}, "Jaeger"),
@@ -800,6 +838,39 @@ class WorkflowTests(unittest.TestCase):
         self.assertLess(step["run"].index("rehearsal_checks.py observe"), step["run"].index("抓得到指标的有 1 个"))
         self.assertIn("最近一小时有日志进库的有 1 个", step["run"])
         self.assertIn("--also fleet-services", self.steps["Collect redacted diagnostics of the installation"]["run"])
+
+    ENGINE = "Run the RAG engine behind its entrance and reach it the way rag does"
+
+    def test_every_optional_group_is_installed_where_it_can_run(self):
+        """引擎与 OCR 只有 x86_64 的镜像。另一种机器上逐个写别的分组，一个都不能少；写 all 在那里会被拒绝。"""
+        profiles = {entry["architecture"]: entry["profiles"] for entry in self.document["jobs"]["installer"]["strategy"]["matrix"]["include"]}
+        self.assertEqual({"amd64": "all", "arm64": ",".join(group for group in GROUPS if group not in GROUP_PLATFORMS)}, profiles)
+        self.assertIn("--profiles ${{ matrix.profiles }}", self.steps["Install with the installer image"]["run"])
+
+    def test_the_engine_runs_and_is_reached_through_its_entrance(self):
+        """真起引擎、OCR、入口与证书代理，再照 rag 走的路核对；它报的链路、日志、指标也要找得回来。"""
+        step = self.steps[self.ENGINE]
+        self.assertEqual("matrix.architecture == 'amd64'", step["if"])
+        self.assertEqual({"rag", "rag-engine", "rag-ocr"}, {re.fullmatch(r"([a-z-]+)@sha256:[0-9a-f]{64}", image).group(1)
+                                                           for image in step["env"].values()})
+        files = [OPS / "compose/services" / name for name in ("compose.yaml", "compose.engine.yaml", "compose.monitoring.yaml")]
+        self.assertIn("COMPOSE_FILE=" + ":".join(file.name for file in files), step["run"])
+        before = self.steps["Run one service with the monitoring overlay and find what it reports"]["run"]
+        needed = {name for file in files for name in re.findall(r"(?<!\$)\$\{(FLEET_\w+):\?", file.read_text(encoding="utf-8"))}
+        self.assertEqual(set(), needed - set(re.findall(r"(?m)^\s*(FLEET_\w+)=", before + "\n" + step["run"])))
+        order = [step["run"].index(part) for part in ("docker compose up", "Settings.model_fields", "check_engine.py",
+                                                      "observe --service rag-engine", "RAG 引擎的指标抓得到")]
+        self.assertEqual(order, sorted(order))
+
+    def test_the_engine_comes_back_after_docker_was_restarted(self):
+        """它的证书只在内存盘上，重启以后要自己重新取；那时 OpenBao、图库也都还在起。"""
+        names = list(self.steps)
+        restart = "Restart Docker and wait for everything to come back"
+        again = "Reach the RAG engine again after the restart"
+        self.assertEqual("matrix.architecture == 'amd64'", self.steps[again]["if"])
+        # 照说明里没有仓库检出的办法，用安装镜像跑同一个程序
+        self.assertRegex(self.steps[again]["run"], r"fleet-installer:rehearsal \\\n\s*/opt/fleet/ops/scripts/check_engine\.py")
+        self.assertTrue(names.index(self.ENGINE) < names.index(restart) < names.index(again))
 
     def test_the_log_store_goes_away_while_a_service_is_running(self):
         away = "Stop the log store for a while and find what was logged meanwhile"

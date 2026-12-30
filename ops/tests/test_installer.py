@@ -157,7 +157,7 @@ class WorkflowTests(unittest.TestCase):
     def test_the_second_run_needs_only_the_work_directory(self):
         runs = [step["run"].strip() for step in self.installer["steps"] if step.get("run", "").strip().startswith("$INSTALLER --work-dir")]
         self.assertEqual(2, len(runs))
-        self.assertIn("--profiles all", runs[0])
+        self.assertIn("--profiles ${{ matrix.profiles }}", runs[0])
         self.assertEqual('$INSTALLER --work-dir "$WORK_DIR"', runs[1])
 
     def test_it_is_published_from_main_only_and_after_every_rehearsal(self):

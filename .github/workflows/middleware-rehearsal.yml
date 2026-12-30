@@ -207,15 +207,18 @@ jobs:
   installer:
     name: Install with nothing but Docker (${{ matrix.architecture }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 195
+    timeout-minutes: 235
     strategy:
       fail-fast: false
       matrix:
         include:
           - architecture: amd64
             runner: ubuntu-26.04
+            profiles: all
+          # RAG 引擎与 OCR 只有 x86_64 的镜像，写 all 在这里会被拒绝，所以逐个写。
           - architecture: arm64
             runner: ubuntu-26.04-arm
+            profiles: vector,console,graph,storage,monitoring,kibana,ai
     env:
       FLEET_ENVIRONMENT: github-ci
       WORK_DIR: /srv/fleet
@@ -268,7 +271,7 @@ jobs:
         timeout-minutes: 30
         run: |
           $INSTALLER --work-dir "$WORK_DIR" --env "$FLEET_ENVIRONMENT" --host-type linux --advertise-host "$ADVERTISE_HOST" \
-            --profiles all --set GITHUB_GATEWAY_PUBLIC_URL=https://gateway.invalid \
+            --profiles ${{ matrix.profiles }} --set GITHUB_GATEWAY_PUBLIC_URL=https://gateway.invalid \
             --set GITHUB_ADMIN_WEB_ORIGINS=https://admin.invalid
 
       - name: Take a snapshot of the installation
@@ -345,6 +348,46 @@ jobs:
         timeout-minutes: 20
         run: sudo python3 ops/tests/rehearsal_checks.py outage --env "$FLEET_ENVIRONMENT" --work-dir "$WORK_DIR"
 
+      # 照 ops/compose/services/README.md“带上 RAG 引擎”起它、文字识别（OCR）与双向 TLS 入口，再照 rag 走的路核对：别的服务和没有
+      # 证书的都进不来，图片里的字认得出，图库查得到；它报的链路、日志、指标也要找得回来。核对要用 rag 的证书，所以 rag 也起一次。传文件、
+      # 检索、生成图谱在 kellen-workspace 的端到端里走。
+      - name: Run the RAG engine behind its entrance and reach it the way rag does
+        if: matrix.architecture == 'amd64'
+        timeout-minutes: 25
+        env:
+          RAG_IMAGE: rag@sha256:994790ddf1b6883977d55af612d81a6a091621151e4c0683ad2dc54102eaf69e
+          RAG_ENGINE_IMAGE: rag-engine@sha256:83e32692bd3280f6f4deed31621514bd8ceff79b7f5536f7fada21f7a8613b68
+          RAG_OCR_IMAGE: rag-ocr@sha256:cf306d85456fe73e242ca264437a075f64cc376ce7b02b5d88b530f4e9a95e13
+        run: |
+          registry="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}"
+          sudo sed -i 's#^COMPOSE_FILE=.*#COMPOSE_FILE=compose.yaml:compose.engine.yaml:compose.monitoring.yaml#' "$WORK_DIR/services/.env"
+          sudo tee --append "$WORK_DIR/services/.env" > /dev/null <<EOF
+          FLEET_RAG_IMAGE=$registry/$RAG_IMAGE
+          FLEET_RAG_ENGINE_IMAGE=$registry/$RAG_ENGINE_IMAGE
+          FLEET_RAG_OCR_IMAGE=$registry/$RAG_OCR_IMAGE
+          FLEET_RAG_ENGINE_AGENT_DIR=$WORK_DIR/data/agents/rag-engine
+          FLEET_TRUST_BUNDLE_FILE=$WORK_DIR/data/public/trust-bundle.pem
+          EOF
+          sudo sh -euc 'cd "$1"; docker compose up --detach --wait --wait-timeout 600 rag rag-engine-envoy rag-engine rag-ocr' \
+            sh "$WORK_DIR/services"
+          # 名字写错的变量引擎会悄悄忽略：容器里的每一个都要是它认得的。
+          sudo sh -euc 'cd "$1"; docker compose exec -T rag-engine python -' sh "$WORK_DIR/services" <<'EOF'
+          import os
+          from rag_engine.config import Settings
+          names = [name for name in os.environ if name.startswith("RAG_ENGINE_")]
+          unknown = [name for name in names if name.removeprefix("RAG_ENGINE_").lower() not in Settings.model_fields]
+          assert names and not unknown, unknown
+          print(f"引擎的 {len(names)} 个变量它都认得")
+          EOF
+          sudo python3 ops/scripts/check_engine.py --env "$FLEET_ENVIRONMENT" --env-file "$WORK_DIR/env/$FLEET_ENVIRONMENT.env" \
+            --identity-root "$WORK_DIR/identity" --public "$WORK_DIR/data/public"
+          sudo python3 ops/tests/rehearsal_checks.py observe --service rag-engine --env "$FLEET_ENVIRONMENT" --work-dir "$WORK_DIR"
+          set -o pipefail
+          $INSTALLER middleware --work-dir "$WORK_DIR" check | tee "$RUNNER_TEMP/check.txt"
+          grep -q 'RAG 引擎的指标抓得到' "$RUNNER_TEMP/check.txt"
+          docker stats --no-stream --format 'table {{.Name}}\t{{.MemUsage}}\t{{.MemPerc}}'
+          free -m
+
       - name: Watch the OpenBao certificate renew itself
         timeout-minutes: 15
         run: sudo python3 ops/tests/rehearsal_checks.py renewal --env "$FLEET_ENVIRONMENT" --work-dir "$WORK_DIR"
@@ -365,6 +408,16 @@ jobs:
           until $INSTALLER middleware --work-dir "$WORK_DIR" status > "$RUNNER_TEMP/status.txt" 2>&1; do sleep 10; done
           cat "$RUNNER_TEMP/status.txt"
           $INSTALLER middleware --work-dir "$WORK_DIR" check
+
+      # 引擎入口的证书只在内存盘上，Docker 一停就没了：证书代理要自己重新取，那时 OpenBao、图库也都还在起。
+      # 这一次照说明里没有仓库检出的办法，用安装镜像跑同一个程序。
+      - name: Reach the RAG engine again after the restart
+        if: matrix.architecture == 'amd64'
+        timeout-minutes: 15
+        run: |
+          docker run --rm --network host -v "$WORK_DIR:$WORK_DIR:ro" --entrypoint python3 fleet-installer:rehearsal \
+            /opt/fleet/ops/scripts/check_engine.py --env "$FLEET_ENVIRONMENT" --env-file "$WORK_DIR/env/$FLEET_ENVIRONMENT.env" \
+            --identity-root "$WORK_DIR/identity" --public "$WORK_DIR/data/public"
 
       - name: Collect redacted diagnostics of the installation
         if: failure()

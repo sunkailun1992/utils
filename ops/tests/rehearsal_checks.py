@@ -455,12 +455,22 @@ def count_logs(layout, parameters, query):
     return found.get("hits", {}).get("total", {}).get("value", 0)
 
 
-def observe(layout, docker, project, parameters, service="user", port=7500, seconds=180):
+# 在服务自己的容器里带着链路号请求它一次，打印状态码。引擎的镜像里没有 curl，用它的 Python。
+ENGINE_REQUEST = """import sys, urllib.request
+request = urllib.request.Request("http://127.0.0.1:8091/health", headers={"traceparent": sys.argv[1]})
+print(urllib.request.urlopen(request, timeout=10).status)"""
+REQUESTS = {
+    "user": lambda parent: ("curl", "-ksS", "-m", "10", "-o", "/dev/null", "-w", "%{http_code}", "-H", "traceparent: " + parent,
+                            "https://localhost:7500/actuator/health/readiness"),
+    "rag-engine": lambda parent: ("python", "-c", ENGINE_REQUEST, parent),
+}
+
+
+def observe(layout, docker, project, parameters, service, seconds=180):
     """服务叠了 compose.monitoring.yaml 起来以后，带着定好的链路号请求它一次，再到三个地方各找一遍。"""
     host, trace = "http://" + required(parameters, "MW_ADVERTISE_HOST"), secrets.token_hex(16)
-    status = docker("exec", one_container(docker, SERVICES_PROJECT, service)["id"], "curl", "-ksS", "-m", "10", "-o", "/dev/null",
-                    "-w", "%{http_code}", "-H", f"traceparent: 00-{trace}-{secrets.token_hex(8)}-01",
-                    f"https://localhost:{port}/actuator/health/readiness")
+    status = docker("exec", one_container(docker, SERVICES_PROJECT, service)["id"],
+                    *REQUESTS[service](f"00-{trace}-{secrets.token_hex(8)}-01")).strip()
     if status != "200":
         raise CheckFailed(f"{service} 的就绪端点没有回 200（HTTP {status}）")
     whose = {"service.name": service, "deployment.environment.name": layout.environment}
@@ -710,6 +720,8 @@ def main(argv=None):
             command.add_argument("--output", type=Path, required=True, help="快照写到哪个文件")
         if name == "compare":
             command.add_argument("--before", type=Path, required=True, help="第一遍的快照文件")
+        if name == "observe":
+            command.add_argument("--service", choices=sorted(REQUESTS), default="user", help="哪一个，缺省 user")
         if name == "collect":
             command.add_argument("--output", type=Path, required=True, help="写到哪个目录")
             command.add_argument("--tail", type=int, default=2000, help="每个容器取末尾多少行，缺省 2000")
@@ -747,8 +759,8 @@ def main(argv=None):
             break_agent(layout, docker, project, lambda: middleware_status(layout))
             print("凭据失效的证书代理一直在重启，bootstrap.py status 报得出来")
         elif args.command == "observe":
-            observe(layout, docker, project, parameters)
-            print("user 的一次请求在 Jaeger 里按链路号查得到，它的日志写明了环境与版本，Prometheus 抓得到它的指标")
+            observe(layout, docker, project, parameters, args.service)
+            print(f"{args.service} 的一次请求在 Jaeger 里按链路号查得到，它的日志写明了环境与版本，Prometheus 抓得到它的指标")
         elif args.command == "outage":
             print(f"日志库停着的时候 user 写了 {outage(layout, docker, project, parameters)} 条日志，它回来以后都补进去了")
         else:
