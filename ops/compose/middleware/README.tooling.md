@@ -7,7 +7,7 @@
 | `bootstrap.py` | 服务器上，拷过来的这个目录里 | 生成参数文件，起停与核对中间件，给每个环境建库、建消息账号、建 Nacos 命名空间。只要 Python 3.8 以上与 Docker（带 Compose 插件，2.3.0 以上） |
 | `ops/scripts/fresh_environment.py` | 服务器上的仓库检出里 | 从空机器到“Nacos 里有这个环境的全部配置、各服务的环境变量已裁好”，把下面各步串成一条 |
 | `ops/scripts/provision_env.py` | 仓库检出里 | 只置备一个环境，中间件可以是任意一套；也负责裁出各服务进程的环境变量 |
-| `ops/openbao/enroll_service.py` | 仓库检出里，用 root | 给直接跑在服务器上的服务登记身份、写好身份目录。集群里用不到 |
+| `ops/openbao/enroll_service.py` | 仓库检出里，用 root | 给 OpenBao 的证书代理、直接跑在服务器上的服务登记身份，写好它们登录用的凭据。服务跑在集群里时只登记代理 |
 | `lock_images.py` | 仓库检出里，能上网 | 升级镜像版本时更新 `compose.yaml` 里的摘要与 `images.lock` |
 
 ## 第一次装
@@ -40,7 +40,7 @@ python3 bootstrap.py provision --env "<环境名>"
 | 子命令 | 说明 |
 |---|---|
 | `init --host-type {linux,nas} --advertise-host <主机> --env <主环境> [--data-root <目录>]` | 从 `hosts/<类型>.env.example` 生成 `.env`，私有值随机生成。文件已经在时，只补样例里新增的键和被清空的私有值；参数与已有的值不同就拒绝，不改。不需要 Docker |
-| `up [--timeout 秒]` | 启动，等到常驻服务全部通过健康检查、一次性任务全部以 0 退出。下载镜像不算在时限里。改了 `.env` 以后也是跑它，配置变了的容器会重建。OpenBao 的监听证书只在这时续签，每周至少跑一次 |
+| `up [--timeout 秒]` | 启动，等到常驻服务全部通过健康检查、一次性任务全部以 0 退出。下载镜像不算在时限里。改了 `.env` 以后也是跑它，配置变了的容器会重建。没登记证书代理的主机，OpenBao 的监听证书只在这时续签，每周至少跑一次 |
 | `status [--json]` | 每个服务的状态、实际镜像与 `images.lock` 是否一致、与 Docker 主机的时钟差。只读 |
 | `env-file --env <环境> [--out <文件>] [--set 键=值]` | 生成或刷新一个环境的参数文件，缺省 `env/<环境>.env`。不需要 Docker |
 | `provision --env <环境> [--env-file <文件>] [--dry-run]` | 建库与角色、RocketMQ 主题与账号、Nacos 命名空间与应用账号。已有的不动，口令改成参数文件里的 |

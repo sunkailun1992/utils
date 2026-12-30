@@ -160,6 +160,7 @@ ensure_dir "$DATA/openbao/seal" "$OPENBAO_OWNER" 0700
 ensure_dir "$LISTENER" "$OPENBAO_OWNER" 0750
 ensure_dir "$DATA/openbao/audit" "$OPENBAO_OWNER" 0700
 ensure_dir "$DATA/openbao/plugins" 0:0 0755
+ensure_dir "$DATA/openbao/run" 0:1000 0750
 ensure_dir "$OPERATOR" "$OPERATOR_OWNER" 0700
 ensure_dir "$DATA/openbao/state" 0:0 0700
 ensure_dir "$DATA/public" 0:0 0755
@@ -226,7 +227,8 @@ put "$WORK/trust-bundle.sha256" "$DATA/public/trust-bundle.sha256" 0:0 0644
 cat "$CA_CERT" "$IDENTITY/root.pem" >"$WORK/listener-ca.pem"
 put "$WORK/listener-ca.pem" "$LISTENER/ca.pem" "$OPENBAO_OWNER" 0644
 
-# 监听证书：首次用引导证书起来，之后由 openbao-init 换成 PKI 签的。没有、过期或与私钥不配时放回引导证书，openbao-init 再接着换。
+# 监听证书：首次用引导证书起来，之后由 openbao-init 换成 PKI 签的，登记过 openbao-agent 的主机上再由它续签。
+# 没有、过期或与私钥不配时放回引导证书，openbao-init 再接着换。
 if paired "$LISTENER/server.pem" "$LISTENER/server.key" && valid_for "$LISTENER/server.pem" 0; then
   own "$LISTENER/server.key" "$OPENBAO_OWNER" 0600
   own "$LISTENER/server.pem" "$OPENBAO_OWNER" 0644
@@ -236,6 +238,16 @@ else
   put "$DATA/tls/openbao/server.pem" "$LISTENER/server.pem" "$OPENBAO_OWNER" 0644
   say "OpenBao 的监听先用引导证书"
 fi
+# 剩不到 10 天就留个记号，openbao-init 见到就续签：OpenBao 的镜像里没有 openssl，它自己看不了证书。
+if valid_for "$LISTENER/server.pem" 864000; then
+  rm -f "$DATA/openbao/state/listener-due"
+else
+  : >"$DATA/openbao/state/listener-due"
+fi
+
+# OpenBao 与 openbao-agent 要读的脚本和配置，镜像用户的组读得到。
+put "$INIT/openbao/serve.sh" "$DATA/openbao/run/serve.sh" 0:1000 0640
+put "$INIT/openbao/agent.hcl" "$DATA/openbao/run/agent.hcl" 0:1000 0640
 
 # 封印密钥与服务端配置一起建。密钥写成 64 位十六进制、不带换行（static 封印按文件长度认格式）。
 # 已有的配置不覆盖：换封印密钥要改它，盖回去 OpenBao 就解不开封了。

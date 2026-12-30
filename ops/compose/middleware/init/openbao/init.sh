@@ -3,8 +3,9 @@
 # 说明见 README 的“TLS 与身份”。之后的角色、策略、认证方式由 ops/openbao/terraform 管。
 #
 # 在 OpenBao 镜像里以 root 跑，只用 busybox 与 bao；与 openbao 共用进程命名空间，换好证书后给它的 PID 1 发 SIGHUP
-# （dumb-init 转给 bao server，重读证书、不重启，与 ops/openbao/agent 的做法相同）。
-# 每次 up 都会跑：监听证书剩余超过 10 天就不动，不到 10 天就续签。每一步先看做过没有，中途断了重跑即可。输出只有名字与状态。
+# （dumb-init 转给 bao server，重读证书与审计配置、不重启）。
+# 每次 up 都会跑：监听证书剩余超过 10 天就不动，不到 10 天（tls-init 留了记号）就续签；有 openbao-agent 的主机上平时由它续签，
+# 这里没有可用的令牌也不要紧。每一步先看做过没有，中途断了重跑即可。输出只有名字与状态。
 set -eu
 umask 077
 
@@ -15,13 +16,13 @@ WAIT_SECONDS=${FLEET_WAIT_SECONDS:-300}
 
 ENV_NAME=${MW_HOME_ENV:?缺少 MW_HOME_ENV}
 OPENBAO_OWNER=100:1000
-# 剩余时间少于它就续签：10 天
-RENEW_BEFORE=864000
 
 IDENTITY=$DATA/tls/identity
 OPERATOR=$DATA/openbao/operator
 LISTENER=$DATA/openbao/tls
 STATE=$DATA/openbao/state
+# tls-init 留的记号：监听证书剩不到 10 天
+DUE=$STATE/listener-due
 
 SERVER_NAME=openbao.$ENV_NAME.internal
 export BAO_TLS_SERVER_NAME="$SERVER_NAME"
@@ -65,10 +66,8 @@ unsealed() { bao status >/dev/null 2>&1; }
 # 只信身份根也连得上，说明监听已经是 PKI 签的证书。
 on_identity_certificate() { BAO_CACERT="$IDENTITY/root.pem" bao status >/dev/null 2>&1; }
 audited() { bao audit list -format=json 2>/dev/null | grep -q '"file/"'; }
-
-listener_not_after() {
-  if [ -s "$STATE/listener-not-after" ]; then cat "$STATE/listener-not-after"; else echo 0; fi
-}
+# openbao-agent 签过证书就有它的缓存：这台主机上由它续签。
+has_agent() { [ -s "$LISTENER/agent-cache.pem" ]; }
 
 # 依次试几个令牌文件，用第一个有效的。
 use_token() {
@@ -84,7 +83,6 @@ use_token() {
 
 # 从 bao -format=json 的输出里取一个顶格字段；字符串里的 \n 留给 printf %b。
 text_field() { printf '%s\n' "$REPLY_JSON" | sed -n "s/^[[:space:]]*\"$1\": \"\(.*\)\",*\$/\1/p"; }
-number_field() { printf '%s\n' "$REPLY_JSON" | sed -n "s/^[[:space:]]*\"$1\": \([0-9][0-9]*\),*\$/\1/p"; }
 
 ensure_pki() {
   mounts=$(bao secrets list -format=json)
@@ -136,8 +134,7 @@ renew_listener() {
     uri_sans="spiffe://$ENV_NAME/openbao" ttl=720h)
   certificate=$(text_field certificate)
   private_key=$(text_field private_key)
-  not_after=$(number_field expiration)
-  [ -n "$certificate" ] && [ -n "$private_key" ] && [ -n "$not_after" ] || die "pki/issue/openbao 的返回里缺证书、私钥或到期时间"
+  [ -n "$certificate" ] && [ -n "$private_key" ] || die "pki/issue/openbao 的返回里缺证书或私钥"
   # 叶子在前、中间 CA 在后
   {
     printf '%b\n' "$certificate"
@@ -149,9 +146,9 @@ renew_listener() {
   chmod 0600 "$LISTENER/server.key.part"
   mv -f "$LISTENER/server.key.part" "$LISTENER/server.key"
   mv -f "$LISTENER/server.pem.part" "$LISTENER/server.pem"
-  printf '%s\n' "$not_after" >"$STATE/listener-not-after"
   kill -HUP "$OPENBAO_PID"
   wait_until 60 on_identity_certificate || die "换上 PKI 签的监听证书后仍连不上：看 openbao 容器的日志"
+  rm -f "$DUE"
   say "监听证书已换成 PKI 签的 spiffe://$ENV_NAME/openbao，30 天"
 }
 
@@ -174,18 +171,25 @@ wait_until "$WAIT_SECONDS" reachable || die "一直连不上 OpenBao：看 openb
 if [ ! -e "$IDENTITY/intermediate.key" ]; then
   [ "$INITIALIZED" = yes ] || die "OpenBao 的库是空的，中间 CA 的私钥却已经用过并删除：这不是原来那个库，先恢复库；真要从头来见 README"
   wait_until "$WAIT_SECONDS" unsealed || die "OpenBao 没有自动解封：看 openbao 容器的日志"
-  if [ "$(listener_not_after)" -gt "$(($(now) + RENEW_BEFORE))" ] && on_identity_certificate; then
+  if [ ! -e "$DUE" ] && on_identity_certificate; then
     if use_token "$STATE/renew-token" "$OPERATOR/root-token"; then
       ensure_renew_token
-    else
+    elif ! has_agent; then
       say "续签令牌失效了：监听证书剩不到 10 天时要用它续签，在那之前按 README 换一个"
     fi
     say "已初始化，监听证书不用换"
     exit 0
   fi
-  use_token "$STATE/renew-token" "$OPERATOR/root-token" || die "监听证书要续签，却没有可用的令牌：" \
-    "把一个管理员令牌写进数据根的 openbao/operator/root-token（0600）再跑一次 up，" \
-    "失效的 openbao/state/renew-token 会换成新的；跑完删掉 root-token"
+  if ! use_token "$STATE/renew-token" "$OPERATOR/root-token"; then
+    # 有代理的主机上几个月没跑 up，续签令牌就失效了。证书过期过的话，tls-init 刚放回引导证书，代理又连得上了，等它换好
+    if has_agent && wait_until "$WAIT_SECONDS" on_identity_certificate; then
+      say "监听证书由 openbao-agent 续签"
+      exit 0
+    fi
+    die "监听证书要续签，却没有可用的令牌：" \
+      "把一个管理员令牌写进数据根的 openbao/operator/root-token（0600）再跑一次 up，" \
+      "失效的 openbao/state/renew-token 会换成新的；跑完删掉 root-token"
+  fi
   renew_listener
   ensure_renew_token
   exit 0

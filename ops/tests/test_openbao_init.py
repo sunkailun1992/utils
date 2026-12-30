@@ -3,6 +3,7 @@
 假 bao 真用 openssl 校验“进程手里的证书”，也真用导入的中间 CA 签证书，所以核对得了：首次初始化走完、第二次不动东西、快到期续签、
 过期后恢复、中途断了接着做、库不是原来那个就停下。真 OpenBao 的行为以中间件演练工作流为准。
 """
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
@@ -235,9 +236,23 @@ class OpenBaoInitTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn(reason, result.stderr)
 
-    def expires_in(self, seconds):
-        """改脚本自己记下的到期时间，等于把时钟往后拨。"""
-        (self.data / "openbao/state/listener-not-after").write_text(str(int(time.time()) + seconds))
+    def up(self):
+        """一次 up：两个任务按编排里的顺序各跑一遍。"""
+        self.prepare()
+        return self.succeed()
+
+    def listener_from_elsewhere(self, days):
+        """监听证书被别人换成了 PKI 签的另一张（平时是 openbao-agent），进程也重读了；days 是还剩几天，-1 是已经过期。"""
+        issuer, listener = self.bao / "issuer.pem", self.data / "openbao/tls/server.pem"
+        self.host.sign(listener, "openbao/tls/server.key", issuer, issuer,
+                       "DNS:openbao.prod-a.internal,URI:spiffe://prod-a/openbao", days)
+        with listener.open("a") as chain:
+            chain.write((self.data / "tls/identity/intermediate.pem").read_text())
+        os.kill(self.server.pid, signal.SIGHUP)
+        deadline = time.monotonic() + 10
+        while (self.bao / "loaded.pem").read_bytes() != listener.read_bytes():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
 
     def serves_identity_certificate(self):
         """进程手里的证书是 PKI 签的 spiffe://<主环境>/openbao，只信身份根也认。"""
@@ -287,31 +302,65 @@ class OpenBaoInitTests(unittest.TestCase):
         del state["tokens"]["root-token-value"]
         self.set_state(**state)
         certificate = self.data / "openbao/tls/server.pem"
+        self.listener_from_elsewhere(11)
         first = certificate.read_bytes()
-        self.expires_in(11 * DAY)
-        self.succeed()
+        self.up()
         self.assertEqual(certificate.read_bytes(), first)
-        self.expires_in(9 * DAY)
-        self.succeed()
+        self.listener_from_elsewhere(9)
+        first = certificate.read_bytes()
+        self.up()
         self.assertNotEqual(certificate.read_bytes(), first)
         self.assertTrue(self.serves_identity_certificate())
-        self.assertGreater(int((self.data / "openbao/state/listener-not-after").read_text()), time.time() + 29 * DAY)
+        run_openssl("x509", "-in", certificate, "-noout", "-checkend", 29 * DAY)
+        renewed = certificate.read_bytes()
+        self.up()
+        self.assertEqual(certificate.read_bytes(), renewed)
+
+    def leave_it_to_the_agent(self, days):
+        """openbao-agent 签过一张还剩 days 天的；操作者挪走了初始化产出，几个月没跑 up，续签令牌也失效了。返回那张证书。"""
+        self.listener_from_elsewhere(days)
+        (self.data / "openbao/tls/agent-cache.pem").write_text("cache")
+        (self.data / "openbao/operator/root-token").unlink(missing_ok=True)
+        self.set_state(**{**self.state(), "tokens": {}})
+        return (self.data / "openbao/tls/server.pem").read_bytes()
+
+    def test_a_listener_kept_fresh_by_the_agent_needs_no_token_at_all(self):
+        """代理要到剩两三天才续签：这之前跑 up，证书原样留给它换，也不催人去换用不着的续签令牌。"""
+        self.succeed()
+        for days, expected in ((25, "监听证书不用换"), (5, "由 openbao-agent 续签")):
+            with self.subTest(days=days):
+                certificate = self.leave_it_to_the_agent(days)
+                output = self.up()
+                self.assertIn(expected, output)
+                self.assertNotIn("失效", output)
+                self.assertEqual((self.data / "openbao/tls/server.pem").read_bytes(), certificate)
+
+    def test_after_a_long_outage_the_agent_replaces_the_listener_while_up_waits(self):
+        """停机太久、证书过期：代理连不上，别的令牌也没有。up 放回引导证书之后代理就连得上了，等它换好，不叫人去找令牌。"""
+        self.succeed()
+        self.leave_it_to_the_agent(-1)
+        self.prepare()
+        done = len(self.calls())
+
+        def agent():
+            """试过令牌才轮到等代理；这时 OpenBao 手里已经是引导证书。"""
+            deadline = time.monotonic() + 20
+            while "token lookup" not in self.calls()[done:]:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
+            self.listener_from_elsewhere(30)
+
+        with ThreadPoolExecutor() as background:
+            renewal = background.submit(agent)
+            self.assertIn("由 openbao-agent 续签", self.succeed())
+            renewal.result()
+        self.assertTrue(self.serves_identity_certificate())
 
     def test_an_expired_listener_recovers_by_running_up_again(self):
         """进程手里还是过期的那张，谁都连不上：tls-init 放回引导证书，这里让进程重读，再换成新签的。"""
         self.succeed()
-        issuer = self.bao / "issuer.pem"
-        self.host.sign("openbao/tls/server.pem", "openbao/tls/server.key", issuer, issuer,
-                       "DNS:openbao.prod-a.internal,URI:spiffe://prod-a/openbao", -1)
-        self.expires_in(-DAY)
-        expired = (self.data / "openbao/tls/server.pem").read_bytes()
-        os.kill(self.server.pid, signal.SIGHUP)
-        deadline = time.monotonic() + 10
-        while (self.bao / "loaded.pem").read_bytes() != expired:
-            self.assertLess(time.monotonic(), deadline)
-            time.sleep(0.05)
-        self.prepare()
-        self.succeed()
+        self.listener_from_elsewhere(-1)
+        self.up()
         self.assertTrue(self.serves_identity_certificate())
 
     def test_an_interrupted_first_run_continues_where_it_stopped(self):
@@ -338,7 +387,8 @@ class OpenBaoInitTests(unittest.TestCase):
         self.set_state(**{**self.state(), "tokens": {}})
         # 证书还长：只提醒，不算失败
         self.assertIn("续签令牌失效了", self.succeed())
-        self.expires_in(9 * DAY)
+        self.listener_from_elsewhere(9)
+        self.prepare()
         self.refuse("openbao/operator/root-token")
         # 照它说的放一个管理员令牌进去：留在 state/ 里的仍是只能签监听证书的那种，不是管理员的
         self.set_state(**{**self.state(), "tokens": {"admin-token-value": ["root"]}})

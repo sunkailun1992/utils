@@ -15,6 +15,8 @@ FILES = """
 openbao/config/openbao.hcl
 openbao/operator/identity-root.key
 openbao/operator/identity-root.pem
+openbao/run/agent.hcl
+openbao/run/serve.sh
 openbao/seal/prod-a-1.key
 openbao/tls/ca.pem
 openbao/tls/server.key
@@ -137,7 +139,8 @@ class TlsInitTests(unittest.TestCase):
         self.succeed()
         for name, owner in {"tls/keycloak/server.key": "1000:0", "openbao/tls/server.key": "100:1000",
                             "openbao/seal/prod-a-1.key": "100:1000", "openbao/audit": "100:1000",
-                            "openbao/config/openbao.hcl": "0:1000", "tls/bootstrap-ca.key": "0:0",
+                            "openbao/config/openbao.hcl": "0:1000", "openbao/run": "0:1000", "openbao/run/serve.sh": "0:1000",
+                            "openbao/run/agent.hcl": "0:1000", "tls/bootstrap-ca.key": "0:0",
                             "tls/identity/intermediate.key": "0:0"}.items():
             self.assertEqual(self.host.owner(name), owner, name)
 
@@ -209,25 +212,44 @@ class TlsInitTests(unittest.TestCase):
         self.assertIn("保留现有的", self.succeed())
         self.assertEqual(self.host.snapshot(), before)
 
+    def listener_from_pki(self, days):
+        self.host.sign("openbao/tls/server.pem", "openbao/tls/server.key", "tls/identity/intermediate.pem",
+                       "tls/identity/intermediate.key", "URI:spiffe://prod-a/openbao", days)
+
     def test_the_listener_certificate_is_only_replaced_when_it_cannot_be_used(self):
         self.succeed()
         certificate, key = self.data / "openbao/tls/server.pem", self.data / "openbao/tls/server.key"
         bootstrap = (self.data / "tls/openbao/server.pem").read_bytes()
-
-        def issued_by_pki(days):
-            self.host.sign(certificate, key, "tls/identity/intermediate.pem", "tls/identity/intermediate.key",
-                           "URI:spiffe://prod-a/openbao", days)
-
-        issued_by_pki(1)
+        self.listener_from_pki(11)
         before = self.host.snapshot()
         self.assertIn("监听证书在位", self.succeed())
         self.assertEqual(self.host.snapshot(), before)
-        issued_by_pki(-1)
+        self.listener_from_pki(-1)
         self.assertIn("先用引导证书", self.succeed())
         self.assertEqual(certificate.read_bytes(), bootstrap)
         run_openssl("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", key)
         self.assertIn("先用引导证书", self.succeed())
         self.assertEqual(key.read_bytes(), (self.data / "tls/openbao/server.key").read_bytes())
+
+    def test_a_listener_with_less_than_ten_days_left_is_marked_until_it_is_replaced(self):
+        """openbao-init 看这个记号决定续不续签；够用的时候不留文件。"""
+        self.succeed()
+        certificate, due = self.data / "openbao/tls/server.pem", self.data / "openbao/state/listener-due"
+        for days, marked in ((11, False), (9, True), (11, False)):
+            self.listener_from_pki(days)
+            content = certificate.read_bytes()
+            self.succeed()
+            self.assertEqual((due.exists(), certificate.read_bytes()), (marked, content), days)
+
+    def test_the_scripts_openbao_runs_follow_the_deployed_version(self):
+        self.succeed()
+        for name in ("agent.hcl", "serve.sh"):
+            copy = self.data / "openbao/run" / name
+            copy.write_text("旧版本", encoding="utf-8")
+        self.succeed()
+        for name in ("agent.hcl", "serve.sh"):
+            self.assertEqual((self.data / "openbao/run" / name).read_bytes(),
+                             (middleware_init_harness.INIT / "openbao" / name).read_bytes(), name)
 
 
 if __name__ == "__main__":

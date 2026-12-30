@@ -1,4 +1,5 @@
-"""compose.yaml 里 tls-init、keycloak、openbao、openbao-init 四个服务：换地址只改一处、口令不进连接串与命令行、谁等谁、谁能写哪里。
+"""compose.yaml 里 tls-init、keycloak、openbao、openbao-init、openbao-agent 五个服务：换地址只改一处、口令不进连接串与命令行、
+谁等谁、谁能写哪里。
 
 两条健康检查命令都真跑一遍：Keycloak 的对着假的管理端口，OpenBao 的对着假的 bao。其余只读 YAML，真实启动以中间件演练工作流为准。
 镜像锁定、内存上限、依赖条件这些各服务共同的约定在 test_middleware_compose.py。
@@ -14,11 +15,12 @@ import unittest
 from pathlib import Path
 
 OPS = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(OPS / "scripts"))
+sys.path[:0] = [str(OPS / "scripts"), str(OPS / "openbao")]
+from enroll_service import _CREDENTIALS as CREDENTIAL_FILES
 from render_nacos import yaml_json
 
 MIDDLEWARE = OPS / "compose/middleware"
-SERVICES = ("tls-init", "keycloak", "openbao", "openbao-init")
+SERVICES = ("tls-init", "keycloak", "openbao", "openbao-init", "openbao-agent")
 DATA_ROOT = r"\$\{MW_DATA_ROOT(?::\?[^}]*)?\}"
 
 # bao status 的替身，退出码与输出由用例给；带 -tls-skip-verify 才连得上，等于监听证书已经过期。
@@ -108,6 +110,40 @@ class IdentityComposeTests(unittest.TestCase):
         self.assertEqual(self.services["openbao-init"]["pid"], "service:openbao")
         self.assertEqual(self.services["openbao-init"]["user"], "0:0")
 
+    def test_no_long_running_service_depends_on_the_processes_of_another(self):
+        """主机重启时 Docker 不按先后起这样的容器，先起的那个失败了也不再试；代理因此只写文件，不发信号。"""
+        self.assertEqual([name for name, service in self.services.items() if "pid" in service], ["openbao-init"])
+
+    def test_openbao_and_its_agent_run_what_tls_init_prepared(self):
+        """两个容器都不以 root 运行，在只认主组的 NAS 上读不到绑进来的 init/。"""
+        for name, file in (("openbao", "serve.sh"), ("openbao-agent", "agent.hcl")):
+            service = self.services[name]
+            with self.subTest(service=name):
+                self.assertIn(f"/openbao/run/{file}", " ".join([*service.get("entrypoint", []), *service["command"]]))
+                self.assertTrue((MIDDLEWARE / "init/openbao" / file).is_file())
+                self.assertEqual([volume for volume in service["volumes"] if volume.startswith("./")], [])
+                self.assertRegex("\n".join(service["volumes"]), rf"(?m)^{DATA_ROOT}/openbao/run:/openbao/run:ro$")
+
+    def test_the_agent_configuration_fits_its_container(self):
+        """配置里用到的变量、目录与凭据文件，编排和登记脚本都真的给；有效期与 openbao-init 签的一样长。"""
+        agent = self.services["openbao-agent"]
+        config = (MIDDLEWARE / "init/openbao/agent.hcl").read_text(encoding="utf-8")
+        self.assertEqual(set(re.findall(r'env "(\w+)"', config)), {"MW_HOME_ENV", "LISTENER_TTL"})
+        self.assertLessEqual({"MW_HOME_ENV", "LISTENER_TTL", "BAO_ADDR", "BAO_CACERT", "BAO_TLS_SERVER_NAME"},
+                             set(agent["environment"]))
+        targets = {volume.removesuffix(":ro").rsplit(":", 1)[1] for volume in agent["volumes"]}
+        self.assertEqual(set(re.findall(r'"(/openbao/[a-z]+)/', config)) | {"/openbao/run"}, targets)
+        self.assertEqual(re.findall(r'"/openbao/agent/(\w+)"', config), list(CREDENTIAL_FILES))
+        script = (MIDDLEWARE / "init/openbao/init.sh").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r" ttl=(\d+h)", script), [agent["environment"]["LISTENER_TTL"]])
+
+    def test_the_agent_can_only_write_the_listener_certificate(self):
+        agent = self.services["openbao-agent"]
+        self.assertEqual([volume for volume in agent["volumes"] if not volume.endswith(":ro")],
+                         ["${MW_DATA_ROOT}/openbao/tls:/openbao/tls"])
+        self.assertEqual((agent["image"], agent["cap_drop"], agent["security_opt"]),
+                         tuple(self.services["openbao"][key] for key in ("image", "cap_drop", "security_opt")))
+
     def test_servers_wait_for_certificates_and_their_databases(self):
         for name in ("keycloak", "openbao"):
             self.assertEqual(set(self.services[name]["depends_on"]), {"tls-init", "postgres", "postgres-init"}, name)
@@ -134,7 +170,7 @@ class IdentityComposeTests(unittest.TestCase):
         template = (MIDDLEWARE / "init/openbao/openbao.hcl.template").read_text(encoding="utf-8")
         targets = {volume.removesuffix(":ro").rsplit(":", 1)[1] for volume in self.services["openbao"]["volumes"]}
         used = set(re.findall(r'"(?:file://)?(/openbao/[a-z]+)', template))
-        self.assertEqual(used | {"/openbao/config"}, targets)
+        self.assertEqual(used | {"/openbao/config", "/openbao/run"}, targets)
 
     def test_keycloak_health_check_follows_the_management_endpoint(self):
         command = self.services["keycloak"]["healthcheck"]["test"]

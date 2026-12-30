@@ -12,7 +12,7 @@ from render_nacos import yaml_json
 MIDDLEWARE = OPS / "compose/middleware"
 LONG_RUNNING = {"postgres", "redis", "nacos", "rocketmq-namesrv", "rocketmq-broker", "seata", "keycloak", "openbao"}
 ONE_SHOT = {"prepare", "tls-init", "postgres-init", "nacos-init", "rocketmq-init", "openbao-init"}
-OPTIONAL = {"qdrant": "vector", "rocketmq-dashboard": "console"}
+OPTIONAL = {"openbao-agent": "identity", "qdrant": "vector", "rocketmq-dashboard": "console"}
 
 # 样例里有、compose.yaml 用不到的键，各有各的用途；别的键没人用就该删掉。
 KEYS_FOR_BOOTSTRAP = {
@@ -105,7 +105,7 @@ class MiddlewareComposeTests(unittest.TestCase):
         return published
 
     def test_core_services_are_complete_and_optional_ones_sit_behind_their_profile(self):
-        """14 个核心服务都在；Qdrant 与 RocketMQ 控制台不点名分组就不会起。"""
+        """14 个核心服务都在；OPTIONAL 里的不带上它的分组就不会起。"""
         self.assertEqual(set(self.services), LONG_RUNNING | ONE_SHOT | set(OPTIONAL))
         for name, service in self.services.items():
             with self.subTest(service=name):

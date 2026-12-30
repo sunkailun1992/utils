@@ -186,13 +186,13 @@ docker compose logs <服务名>
 - 镜像：2026-12-25 查 Docker Hub 时没有 `2.7.0` 这个标签，只能按摘要拉。引用写成“仓库:版本@摘要”时 Docker 只认摘要，版本号是给人看的。
 - 出处：[容器部署](https://seata.apache.org/docs/ops/deploy-by-docker/)、[源码](https://github.com/apache/incubator-seata/tree/v2.7.0)。
 
-### Keycloak 26.8.2 与 OpenBao 2.7.4（`tls-init`、`keycloak`、`openbao`、`openbao-init`）
+### Keycloak 26.8.2 与 OpenBao 2.7.4（`tls-init`、`keycloak`、`openbao`、`openbao-init`、`openbao-agent`）
 
 - 配置：Keycloak 用官方镜像的生产模式，库在 PostgreSQL，HTTPS 证书由 `tls-init` 建的引导 CA 签。新建容器后第一次启动会先做一次构建，启动会慢一些；嫌慢就用 `MW_KEYCLOAK_IMAGE` 换成预构建的镜像。OpenBao 也存在 PostgreSQL，静态封印，重启后自己解封；服务端配置第一次由模板生成，之后不覆盖。
 - 初始化：`tls-init` 建引导 CA、主环境的身份根与中间 CA、封印密钥，把公开材料放进 `${MW_DATA_ROOT}/public/`。Keycloak 在空库里建引导管理客户端 `fleet-bootstrap`，域与客户端由 `ops/keycloak/apply_env.py` 建。`openbao-init` 初始化 OpenBao、核对审计已打开、把中间 CA 导进 PKI，再把监听证书换成 PKI 签的；策略与认证方式由 `ops/openbao/apply_env.py` 建。
-- **每周至少跑一次 `up`**：OpenBao 的监听证书只有 30 天，只在跑 `up` 时续签（剩不到 10 天就换）。它过期以后服务续不了自己的证书，一天之内服务之间的调用会全断。
+- **监听证书续签**：OpenBao 的监听证书只有 30 天，过期以后服务续不了自己的证书，一天之内服务之间的调用会全断。登记过证书代理的主机由 `openbao-agent` 自己续；没登记的只在跑 `up` 时续签（剩不到 10 天就换），每周至少跑一次 `up`。怎么登记见 [TLS 与身份](README.identity.md) 的“Terraform 与身份登记”。
 - 判健康：Keycloak 读管理端口 9000 的 `/health/ready`，镜像里没有 curl，用 bash 的 `/dev/tcp` 发请求。OpenBao 用 `bao status`：已解封、或还没初始化都算健康，初始化过却封着、连不上都不算；它不核对证书，证书过期从这里看不出来。
-- 产出放哪、操作者要保管什么、两套 Terraform 怎么跑、服务怎么登记、出了问题怎么办、官方出处，都在 [TLS 与身份](README.identity.md)。
+- 产出放哪、操作者要保管什么、两套 Terraform 怎么跑、身份怎么登记、出了问题怎么办、官方出处，都在 [TLS 与身份](README.identity.md)。
 
 ### Qdrant 1.20.0（`qdrant`，分组 `vector`）
 
@@ -295,7 +295,7 @@ docker compose exec rocketmq-broker bash -c '
 | RocketMQ | 不搬：先停发送方，等消费完再切；主题与账号由 `provision` 重建 |
 | Seata | 不搬：切换前确认没有进行中的全局事务 |
 | Qdrant | 逐个集合建快照、下载，在新机器上用 `POST /collections/<集合>/snapshots/upload?priority=snapshot` 上传；新机器的版本要与旧的同一个小版本，或者只高一个小版本（[快照](https://qdrant.tech/documentation/concepts/snapshots/)） |
-| Keycloak、OpenBao | 数据在 PostgreSQL 的 `keycloak`、`openbao` 两个库里，但新机器第一次 `up` 时已经建了表，不能直接还原。OpenBao 的库是加密的，必须连同封印密钥一起搬 |
+| Keycloak、OpenBao | 数据在 PostgreSQL 的 `keycloak`、`openbao` 两个库里，但新机器第一次 `up` 时已经建了表，不能直接还原。OpenBao 的库是加密的，必须连同封印密钥一起搬；登记过的证书代理凭据在数据根的 `agents/`，也跟着搬 |
 
 目录拷过来以后属主不用管，`prepare` 看到不对会整棵改过来。
 
@@ -351,7 +351,7 @@ Keycloak 与 OpenBao 要赶在新机器第一次 `up` 之前搬，已经 `up` �
 - 现网 Redis、Nacos、Seata、Qdrant 的重启策略是 `always`，这里一律 `unless-stopped`。
 - 现网 `orb-rocketmq-prepare` 准备数据卷，这里并进 `prepare`；现网 `orb-rocketmq-init` 写入主题、账号和授权，这里由 `provision` 做，`rocketmq-init` 只核对。
 - 现网 Nacos 里有一个给 Seata 服务端用的账号（`seata-server`，只对 public 命名空间的 `SEATA_GROUP` 读写）；这里 Seata 不连 Nacos，没有这个账号。
-- 现网 OpenBao 的库名带环境名，这里固定叫 `openbao`；现网另有一个 `orb-openbao-agent` 容器续签监听证书。
+- 现网 OpenBao 的库名带环境名，这里固定叫 `openbao`；续签监听证书的 `orb-openbao-agent` 一直在，这里的 `openbao-agent` 登记过才起。
 
 ## 可选分组登记表
 
@@ -391,4 +391,4 @@ python3 -m unittest discover -s ops/tests
 
 - `test_middleware_compose.py`：编排的结构。服务齐全、有健康检查与上限、镜像带摘要、不绑单个文件、不带私有值与地址、两份样例的键与编排对得上。
 - `test_middleware_init_scripts.py`：用替身命令跑 `init/` 下的真脚本。第二次执行不改任何东西、出错时停下来说清原因、口令不进输出。SQL 与官方工具的真实行为要靠从零实跑验证。
-- `test_identity_compose.py`、`test_tls_init.py`、`test_openbao_init.py`：身份那四个服务的编排与初始化脚本。证书真用 openssl 签发和校验，`bao` 用替身。
+- `test_identity_compose.py`、`test_tls_init.py`、`test_openbao_init.py`、`test_openbao_serve.py`：身份那五个服务的编排、初始化脚本与 OpenBao 的启动脚本。证书真用 openssl 签发和校验，`bao` 用替身。

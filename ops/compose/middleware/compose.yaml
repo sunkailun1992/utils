@@ -375,6 +375,8 @@ services:
     mem_limit: ${MW_OPENBAO_MEMORY:-512m}
     cap_drop: ["ALL"]
     security_opt: ["no-new-privileges:true"]
+    # 官方入口外面包一层：监听证书的文件换过就让 OpenBao 重读。
+    entrypoint: ["sh", "/openbao/run/serve.sh"]
     command: ["server"]
     environment:
       TZ: ${MW_TZ:-Asia/Singapore}
@@ -391,6 +393,7 @@ services:
       - "${MW_BIND_ADDRESS:-0.0.0.0}:${MW_OPENBAO_PORT:-8200}:8200"
     volumes:
       - ${MW_DATA_ROOT:?先运行 bootstrap.py init}/openbao/config:/openbao/config:ro
+      - ${MW_DATA_ROOT:?先运行 bootstrap.py init}/openbao/run:/openbao/run:ro
       - ${MW_DATA_ROOT:?先运行 bootstrap.py init}/openbao/seal:/openbao/seal:ro
       - ${MW_DATA_ROOT:?先运行 bootstrap.py init}/openbao/tls:/openbao/tls:ro
       - ${MW_DATA_ROOT:?先运行 bootstrap.py init}/openbao/plugins:/openbao/plugins:ro
@@ -418,7 +421,7 @@ services:
     logging: *logging
 
   # 一次性任务：初始化 OpenBao，核对审计，把主环境的中间 CA 放进 PKI，再把监听证书换成 PKI 签的 spiffe://<主环境>/openbao；
-  # 之后每次 up 只看证书剩余时间，不到 10 天就续签。与 openbao 共用进程命名空间，换好证书后给它发 SIGHUP。
+  # 之后每次 up 只看证书剩余时间，不到 10 天就续签。与 openbao 共用进程命名空间：审计配置要靠 SIGHUP 重读，换好证书也当场发一次。
   openbao-init:
     image: openbao/openbao:2.7.4@sha256:6e7c059d654591ae0bc342e9d86d7f8e8c63ecc3353d1b7ea9087da302969908
     restart: "no"
@@ -438,8 +441,46 @@ services:
         condition: service_healthy
     logging: *logging
 
-  # 可选分组 vector：在 .env 的 MW_PROFILES 里写 vector 才会起。
   # 可选分组的服务不用必填插值：没启用时 Compose 也会解析它们。
+
+  # 内部分组 identity，不用人填：ops/openbao/enroll_service.py --agent openbao 登记过，bootstrap.py 就自动带上。
+  # 监听证书 30 天，快到期时由它续签，平时不用再靠 up。它只写证书文件，OpenBao 见到文件变了自己重读。
+  openbao-agent:
+    profiles: ["identity"]
+    image: openbao/openbao:2.7.4@sha256:6e7c059d654591ae0bc342e9d86d7f8e8c63ecc3353d1b7ea9087da302969908
+    restart: unless-stopped
+    mem_limit: ${MW_OPENBAO_AGENT_MEMORY:-128m}
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    command: ["agent", "-config=/openbao/run/agent.hcl"]
+    environment:
+      TZ: ${MW_TZ:-Asia/Singapore}
+      SKIP_CHOWN: "true"
+      BAO_ADDR: https://openbao:8200
+      BAO_CACERT: /openbao/tls/ca.pem
+      BAO_TLS_SERVER_NAME: openbao.${MW_HOME_ENV}.internal
+      MW_HOME_ENV: ${MW_HOME_ENV}
+      # 与 openbao-init 签的一样长，也是 PKI 角色的上限。
+      LISTENER_TTL: 720h
+    volumes:
+      - ${MW_DATA_ROOT}/openbao/run:/openbao/run:ro
+      - ${MW_DATA_ROOT}/openbao/tls:/openbao/tls
+      - ${MW_DATA_ROOT}/agents/openbao:/openbao/agent:ro
+    depends_on:
+      openbao:
+        condition: service_healthy
+      openbao-init:
+        condition: service_completed_successfully
+    healthcheck:
+      # 有缓存就是签到过证书；之后续不上时它会退出、由 Docker 反复拉起。
+      test: ["CMD", "test", "-s", "/openbao/tls/agent-cache.pem"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 120s
+    logging: *logging
+
+  # 可选分组 vector：在 .env 的 MW_PROFILES 里写 vector 才会起。
   # 安全缺口（合入主干前要补）：这里没有给 Qdrant 配 API key，端口又跟着 MW_BIND_ADDRESS 发布，连得到这个端口的人都能读写向量库。
   # rag 的 Java 客户端（rag.vector.qdrant-url）还不会带 key，所以现在不能直接要求 key；补法是客户端、Nacos 地址表与这里一起加。
   # 在那之前：只在可信网段启用 vector，或用主机防火墙把这个端口限制到跑服务的主机。
