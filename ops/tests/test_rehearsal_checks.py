@@ -1,6 +1,7 @@
 """从零演练的核对逻辑：快照比对、分组权限、遮值，以及演练工作流本身的几条不变量。不起任何容器。"""
 import base64
 import contextlib
+import gzip
 import io
 import itertools
 import json
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -663,6 +665,103 @@ class ObserveTests(WorkDirectoryTests):
                     setattr(self, name, value)
 
 
+class OutageTests(WorkDirectoryTests):
+    """停掉日志库一会儿：停着的时候服务写的，它回来以后要一条不少。容器、日志库与时钟都是假的。"""
+
+    def setUp(self):
+        super().setUp()
+        self.stores = FakeStores()
+        self.addCleanup(self.stores.close)
+        host, _, port = self.stores.address.partition(":")
+        self.write(self.layout.parameters, f"MW_PROJECT=fleet-mw\nMW_ADVERTISE_HOST={host}\n"
+                   f"MW_ELASTICSEARCH_PORT={port}\nMW_ELASTICSEARCH_READER_PASSWORD=reader-password-123456\n")
+        self.begin()
+        for target, name, value in ((checks.time, "monotonic", lambda: self.now), (checks.time, "time", lambda: self.now),
+                                    (checks.time, "sleep", self.sleep), (checks, "Docker", lambda command: self.docker)):
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def begin(self, written=2, arriving=2, back=True, healthy=True, rolled=False):
+        """定下这一次：服务停机时写几行，事后库里最多有几条，日志库回不回得来，服务重启以后健不健康，中途换没换日志文件。"""
+        self.now, self.events, self.ready, self.stores.logs, self.stores.queries = 1_798_700_000.5, [], {}, 0, []
+        self.plan = {"written": written, "arriving": arriving, "back": back, "healthy": healthy, "rolled": rolled}
+        self.log = self.layout.work / "data/service-logs/user.json"
+        for path in self.log.parent.glob("*") if self.log.parent.is_dir() else ():
+            path.unlink()
+        self.write(self.log, "")
+        self.report()
+
+    def report(self, count=1):
+        """服务这时写几行日志。"""
+        moment = datetime.fromtimestamp(self.now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        with self.log.open("a", encoding="utf-8") as stream:
+            stream.write((json.dumps({"@timestamp": moment, "message": "什么都行"}, ensure_ascii=False) + "\n") * count)
+
+    def sleep(self, seconds):
+        self.now += seconds
+        if self.healthy("elasticsearch"):
+            self.stores.logs = min(self.plan["arriving"], self.stores.logs + 1)
+
+    def healthy(self, service):
+        return service in self.ready and self.now >= self.ready[service]
+
+    def docker(self, *arguments, merge=False):
+        if arguments[0] in ("stop", "start", "restart"):
+            self.events.append((*arguments, self.now))
+            self.now += 5
+        if arguments == ("restart", "user-id"):
+            self.report(self.plan["written"])
+            if self.plan["rolled"]:
+                with gzip.open(self.log.with_name("user.json.2026-12-31.0.gz"), "wb") as old:
+                    old.write(self.log.read_bytes())
+                self.write(self.log, "")
+            self.ready["user"] = self.now + (20 if self.plan["healthy"] else 10_000)
+        if arguments == ("start", "elasticsearch-id"):
+            self.report(5)  # 起回来以后写的，不在要核对的那一段里
+            with self.log.open("a", encoding="utf-8") as stream:
+                stream.write('{"@timestamp": "2026-12')
+            self.ready["elasticsearch"] = self.now + (20 if self.plan["back"] else 10_000)
+        if arguments[0] in ("stop", "start", "restart"):
+            return ""
+        containers = {"fleet-mw": inspected("elasticsearch"), "fleet-services": inspected("user")}
+        for service, item in zip(("elasticsearch", "user"), containers.values()):
+            item["State"]["Health"] = {"Status": "healthy" if self.healthy(service) else "starting"}
+        return FakeDocker([item for project, item in containers.items() if arguments[0] == "inspect"
+                           or "label=com.docker.compose.project=" + project in arguments])(*arguments)
+
+    def outage(self):
+        output, error = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(error):
+            code = checks.main(["outage", "--env", ENVIRONMENT, "--work-dir", str(self.layout.work)])
+        self.assertNotIn("reader-password", output.getvalue() + error.getvalue())
+        return code, output.getvalue() + error.getvalue()
+
+    def test_everything_written_while_the_store_was_away_is_looked_for(self):
+        for rolled in (False, True):  # 停着的时候正好换了日志文件，旧的那份是压缩过的
+            self.begin(rolled=rolled)
+            code, output = self.outage()
+            with self.subTest(rolled=rolled):
+                self.assertEqual(0, code, output)
+                self.assertIn(" 2 条", output)
+                stopped, restarted, started = self.events
+                self.assertEqual([("stop", "elasticsearch-id"), ("restart", "user-id"), ("start", "elasticsearch-id")],
+                                 [event[:2] for event in self.events])
+                first, last = re.fullmatch(r'Resource\.service\.name:"user" AND @timestamp:\[(\S+) TO (\S+)\}', self.stores.queries[-1]).groups()
+                self.assertTrue(stopped[2] <= checks.bootstrap._timestamp(first) <= restarted[2] + 5)
+                self.assertTrue(restarted[2] + 5 < checks.bootstrap._timestamp(last) <= started[2])
+
+    def test_what_cannot_be_shown_is_a_failure_and_the_store_is_running_again(self):
+        for change, reason in (({"arriving": 1}, "没有补齐"), ({"written": 0}, "一行日志都没有写"), ({"back": False}, "起回来以后没有健康"),
+                               ({"healthy": False}, "user 重启以后")):
+            self.begin(**change)
+            code, output = self.outage()
+            with self.subTest(change=change):
+                self.assertEqual(1, code, output)
+                self.assertIn(reason, output)
+                self.assertEqual(("start", "elasticsearch-id"), self.events[-1][:2])
+
+
 class WorkflowTests(unittest.TestCase):
     """演练工作流里容易悄悄失效的几处。"""
 
@@ -699,7 +798,16 @@ class WorkflowTests(unittest.TestCase):
         needed = {name for file in files for name in re.findall(r"(?<!\$)\$\{(FLEET_\w+):\?", file.read_text(encoding="utf-8"))}
         self.assertEqual(set(), needed - set(re.findall(r"(?m)^\s*(FLEET_\w+)=", step["run"])))
         self.assertLess(step["run"].index("rehearsal_checks.py observe"), step["run"].index("抓得到指标的有 1 个"))
+        self.assertIn("最近一小时有日志进库的有 1 个", step["run"])
         self.assertIn("--also fleet-services", self.steps["Collect redacted diagnostics of the installation"]["run"])
+
+    def test_the_log_store_goes_away_while_a_service_is_running(self):
+        away = "Stop the log store for a while and find what was logged meanwhile"
+        self.assertIn(away, self.steps)
+        self.assertIn("rehearsal_checks.py outage", self.steps[away]["run"])
+        order = [list(self.steps).index(name) for name in ("Run one service with the monitoring overlay and find what it reports", away,
+                                                           "Restart Docker and wait for everything to come back")]
+        self.assertEqual(order, sorted(order))
 
     def test_actions_are_pinned_to_full_commits(self):
         for reference in re.findall(r"^\s*(?:- )?uses: (\S+)", self.text, re.M):

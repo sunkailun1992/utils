@@ -207,7 +207,7 @@ jobs:
   installer:
     name: Install with nothing but Docker (${{ matrix.architecture }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 175
+    timeout-minutes: 195
     strategy:
       fail-fast: false
       matrix:
@@ -336,8 +336,14 @@ jobs:
           set -o pipefail
           $INSTALLER middleware --work-dir "$WORK_DIR" check | tee "$RUNNER_TEMP/check.txt"
           grep -q '抓得到指标的有 1 个' "$RUNNER_TEMP/check.txt"
+          grep -q '最近一小时有日志进库的有 1 个' "$RUNNER_TEMP/check.txt"
           docker stats --no-stream --format 'table {{.Name}}\t{{.MemUsage}}\t{{.MemPerc}}'
           free -m
+
+      # 日志库升级、重启的那一会儿，服务照样在写日志。停掉它，这时重启一次服务，再把它起回来：停着的时候写的要一条不少地补进去。
+      - name: Stop the log store for a while and find what was logged meanwhile
+        timeout-minutes: 20
+        run: sudo python3 ops/tests/rehearsal_checks.py outage --env "$FLEET_ENVIRONMENT" --work-dir "$WORK_DIR"
 
       - name: Watch the OpenBao certificate renew itself
         timeout-minutes: 15
