@@ -32,7 +32,7 @@ def digest(key):
 
 class Gateway:
     """只有脚本用到的那些接口，规则与 LiteLLM 1.108.4 相同：没带密钥、不认识的密钥回 401；接口、模型不在名单里回 403；
-    /metrics 不管为什么不许都回 401；改凭据是与原来的合并；删掉的密钥还查得到，状态是 deleted。"""
+    /metrics 不管为什么不许都回 401；改凭据是与原来的合并；删掉的密钥还查得到，状态是 deleted；模型的编号重复了回 500。"""
 
     UPSTREAM = {"/v1/chat/completions": "/chat/completions", "/v1/embeddings": "/embeddings", "/v1/rerank": "/reranks"}
 
@@ -65,7 +65,7 @@ class Gateway:
             return 200, {"data": self.models}
         if path == "/model/new":
             if body["model_info"]["id"] in [item["model_info"]["id"] for item in self.models]:
-                return 400, {}
+                return 500, {}
             self.models.append(body)
             return 200, {}
         if path == "/credentials":
@@ -198,6 +198,10 @@ class GatewayCase(unittest.TestCase):
     def names(self):
         return sorted(item["model_name"] for item in self.gateway.models)
 
+    def rename(self, name, other):
+        item, = [item for item in self.gateway.models if item["model_name"] == name]
+        item["model_name"] = other
+
     def aliases(self):
         return {key["key_alias"]: token for token, key in self.gateway.keys.items()}
 
@@ -295,6 +299,15 @@ class InitializeTests(GatewayCase):
         self.gateway.models.append({"model_name": "qwen-plus", "litellm_params": {}, "model_info": {"id": "made-by-hand"}})
         self.initialized(MW_QWEN_API_KEY=UPSTREAM_KEY)
         self.assertEqual([item["model_info"]["id"] for item in self.gateway.models if item["model_name"] == "qwen-plus"], ["made-by-hand"])
+
+    def test_a_model_renamed_on_the_page_does_not_stop_the_start(self):
+        """改名只换名字，编号不变，照原来的编号再登记会失败。服务按名字调它，所以不替人改，只点名。"""
+        self.initialized(MW_QWEN_API_KEY=UPSTREAM_KEY)
+        self.rename("qwen-plus", "my-model")
+        output = self.initialized()
+        self.assertEqual(self.gateway.writes, [])
+        line, = [line for line in output.splitlines() if "my-model" in line]
+        self.assertIn("qwen-plus", line)
 
     def test_a_rotated_access_key_replaces_the_old_one_only(self):
         self.initialized()
@@ -450,6 +463,27 @@ class CheckTests(GatewayCase):
                 self.assertEqual(code, 1)
                 self.assertIn(route if alias != "rag-vector" else "text-embedding-v4", error)
             self.gateway.keys[token] = original
+
+    def test_an_access_key_the_gateway_does_not_know_is_found_without_any_model(self):
+        """一个模型都没登记时，没有能真调的。密钥没登记、停用了，也是样样都进不去，不能当成都拦对了。"""
+        self.initialized()
+        for alias, token in self.aliases().items():
+            with self.subTest(alias=alias):
+                removed = self.gateway.keys.pop(token)
+                code, _, error = self.checked()
+                self.gateway.keys[token] = removed
+                self.assertEqual(code, 1)
+                self.assertEqual([name for name in self.aliases() if "访问密钥 " + name in error], [alias])
+        self.assertEqual(self.checked()[0], 0)
+
+    def test_a_renamed_model_is_named_and_not_sent_to_up(self):
+        self.ready()
+        self.rename("qwen-plus", "my-model")
+        code, _, error = self.checked()
+        self.assertEqual(code, 1)
+        for word in ("qwen-plus", "my-model"):
+            self.assertIn(word, error)
+        self.assertNotIn("bootstrap.py up", error)
 
     def test_a_gateway_that_lets_strangers_in_is_found(self):
         self.ready()

@@ -143,21 +143,22 @@ DERIVED = (
 DERIVED_GROUPS = {"GITHUB_RUSTFS_URL": "storage", "GITHUB_AI_MODEL_CATALOG_URL": "ai", "GITHUB_AI_MODEL_CATALOG_KEY": "ai",
                   "GITHUB_AI_MODEL_CONSOLE_URL": "ai"}
 
-# 可选分组 -> 开了它就由它给、不再由人填的外部输入：(键, 怎么由服务器参数文件拼出来)。关掉以后还是由人填。
-# 访问密钥与模型名要和 init/litellm/init.py 登记的对得上。
+# 可选分组 -> 开了它就由它给、不再由人填的外部输入：(键, 怎么拼出来)。关掉以后还是由人填。
+# {MW_*} 是服务器参数文件里的键，{GITHUB_*} 是跟着这个分组走的派生键。访问密钥与模型名要和 init/litellm/init.py 登记的对得上。
 SUPPLIED = {"ai": (
     ("GITHUB_DEEPSEEK_API_KEY", "sk-{MW_LITELLM_AGENT_SECRET}"),
-    ("GITHUB_DEEPSEEK_BASE_URL", "http://{MW_ADVERTISE_HOST}:{MW_LITELLM_PORT}/v1"),
+    ("GITHUB_DEEPSEEK_BASE_URL", "{GITHUB_AI_MODEL_CATALOG_URL}/v1"),
     ("GITHUB_DEEPSEEK_MODEL", "deepseek-v4-flash"),
     ("GITHUB_QWEN_API_KEY", "sk-{MW_LITELLM_AGENT_SECRET}"),
-    ("GITHUB_QWEN_BASE_URL", "http://{MW_ADVERTISE_HOST}:{MW_LITELLM_PORT}/v1"),
+    ("GITHUB_QWEN_BASE_URL", "{GITHUB_AI_MODEL_CATALOG_URL}/v1"),
     ("GITHUB_QWEN_CHAT_MODEL", "qwen-plus"),
     ("GITHUB_RAG_QWEN_API_KEY", "sk-{MW_LITELLM_RAG_VECTOR_SECRET}"),
-    ("GITHUB_RAG_QWEN_BASE_URL", "http://{MW_ADVERTISE_HOST}:{MW_LITELLM_PORT}/v1"),
+    ("GITHUB_RAG_QWEN_BASE_URL", "{GITHUB_AI_MODEL_CATALOG_URL}/v1"),
 )}
-# 人填在环境参数文件里的上游密钥 -> 开了分组 ai，改填到服务器参数文件的哪个键。
-TAKEN_OVER = {"GITHUB_DEEPSEEK_API_KEY": "MW_DEEPSEEK_API_KEY", "GITHUB_QWEN_API_KEY": "MW_QWEN_API_KEY",
-              "GITHUB_RAG_QWEN_API_KEY": "MW_QWEN_API_KEY"}
+# 其中人填过就不能丢的 -> 开了分组以后，改填到服务器参数文件的哪个键。
+TAKEN_OVER = {"GITHUB_DEEPSEEK_API_KEY": "MW_DEEPSEEK_API_KEY", "GITHUB_DEEPSEEK_BASE_URL": "MW_DEEPSEEK_BASE_URL",
+              "GITHUB_QWEN_API_KEY": "MW_QWEN_API_KEY", "GITHUB_QWEN_BASE_URL": "MW_QWEN_BASE_URL",
+              "GITHUB_RAG_QWEN_API_KEY": "MW_QWEN_API_KEY", "GITHUB_RAG_QWEN_BASE_URL": "MW_QWEN_BASE_URL"}
 
 # (键, 怎么来, 说明)。name:<写法> 是账号名，{E} 环境名、{U} 下划线写法；random:<种类> 见 random_value。
 OWN = (
@@ -228,6 +229,7 @@ EXTERNAL = (
 DERIVED_KEYS = tuple(row[0] for row in DERIVED)
 OWN_KEYS = tuple(row[0] for row in OWN)
 EXTERNAL_KEYS = tuple(row[0] for row in EXTERNAL)
+FIRST = {row[0]: row[1] for row in EXTERNAL}
 KNOWN_KEYS = DERIVED_KEYS + OWN_KEYS + EXTERNAL_KEYS
 NOTES = {row[0]: row[-1] for row in DERIVED + OWN + EXTERNAL}
 
@@ -414,55 +416,58 @@ def parse_settings(items, allowed=KNOWN_KEYS):
     return settings
 
 
-def _missing(templates, server):
-    """拼这些键要用、服务器参数文件里却没有值的键。"""
-    return [key for key in sorted(set(re.findall(r"\{(MW_[A-Z0-9_]+)\}", " ".join(templates.values())))) if not server.get(key)]
-
-
-def _filled_in(templates, name, server):
-    context = dict(server, E=name)
-    return collections.OrderedDict((key, template.format_map(context)) for key, template in templates.items())
-
-
 def derived_values(name, server):
     """按服务器参数文件（MW_* 的字典）算出派生键，连同开着的可选分组给的外部输入；没开的分组，它的派生键是空的。"""
     environment_names(name)
     chosen = chosen_groups(server.get("MW_PROFILES", ""))
     templates = collections.OrderedDict(
         (key, template if DERIVED_GROUPS.get(key) in (None, *chosen) else "") for key, template, _, _ in DERIVED)
-    for group in chosen:
-        templates.update(SUPPLIED.get(group, ()))
-    missing = _missing(templates, server)
+    supplied = [row for group in chosen for row in SUPPLIED.get(group, ())]
+    wanted = re.findall(r"\{(MW_[A-Z0-9_]+)\}", " ".join([*templates.values(), *(template for _, template in supplied)]))
+    missing = [key for key in sorted(set(wanted)) if not server.get(key)]
     if missing:
         raise ProvisionError("服务器参数文件里这些键没有值：" + "、".join(missing))
-    return _filled_in(templates, name, server)
+    context = dict(server, E=name)
+    values = collections.OrderedDict((key, template.format_map(context)) for key, template in templates.items())
+    context.update(values)
+    values.update((key, template.format_map(context)) for key, template in supplied)
+    return values
 
 
-def without_closed_groups(name, existing, server):
-    """分组关掉以后，把它给过的外部输入从 existing 里去掉，让它们回到缺省：不然服务还指着没在跑的组件。
+def _was_open(group, existing):
+    """上次刷新这份环境参数文件时，这个分组开着：跟着它走的派生键有值。"""
+    return any(existing.get(key) for key, owner in DERIVED_GROUPS.items() if owner == group)
 
-    整组都还是它给的值才去掉。有一项不一样，就是有人接手自己填了，一项都不动。"""
-    chosen = chosen_groups(server.get("MW_PROFILES", ""))
+
+def without_closed_groups(existing, server):
+    """分组关掉以后，把它给过的外部输入从 existing 里去掉，让它们回到缺省。返回 (剩下的, 当成人填的留着的键)。
+
+    不去掉，服务还指着没在跑的组件，新填的上游密钥也会发到那里去。地址按上次刷新时的认：关分组和换主机、换端口可以是同一次。"""
+    chosen, rest, kept = chosen_groups(server.get("MW_PROFILES", "")), collections.OrderedDict(existing), []
+    # .env 里已经删掉的键按空的算，那一项就认不出来，留着。
+    context = collections.defaultdict(str, {**server, **existing})
     for group, rows in SUPPLIED.items():
-        templates = collections.OrderedDict(rows)
-        if group in chosen or _missing(templates, server):
+        if group in chosen or not _was_open(group, existing):
             continue
-        given = _filled_in(templates, name, server)
-        if all(existing.get(key) == value for key, value in given.items()):
-            existing = collections.OrderedDict((key, value) for key, value in existing.items() if key not in given)
-    return existing
+        for key, template in rows:
+            value = existing.get(key)
+            if value == template.format_map(context):
+                del rest[key]
+            elif value and value != FIRST[key]:
+                kept.append(key)
+    return rest, kept
 
 
 def check_taken_over(existing, server):
-    """分组 ai 刚打开时，手填的上游密钥会换成模型网关的访问密钥。还没抄到服务器参数文件里就停下，不然它就没了。
-
-    模型目录的地址有值，说明上次生成时分组就开着，文件里的已经是网关给的。"""
-    if "ai" not in chosen_groups(server.get("MW_PROFILES", "")) or existing.get("GITHUB_AI_MODEL_CATALOG_URL"):
-        return
-    waiting = ["{} 抄到 {}".format(key, target) for key, target in TAKEN_OVER.items() if existing.get(key) and not server.get(target)]
-    if waiting:
-        raise ProvisionError("分组 ai 刚打开，环境参数文件里手填的密钥会换成模型网关的，先抄到 .env 再重跑：{}。不要了的，在环境参数文件里清空".format(
-            "，".join(waiting)))
+    """分组刚打开时，手填的上游密钥与接口地址会换成它给的。和服务器参数文件里的不一样就停下：直接换掉，手填的就没了。"""
+    for group in chosen_groups(server.get("MW_PROFILES", "")):
+        if _was_open(group, existing):  # 文件里的已经是它给的
+            continue
+        waiting = ["{}（{}）".format(key, TAKEN_OVER[key]) for key, _ in SUPPLIED.get(group, ())
+                   if key in TAKEN_OVER and existing.get(key) not in (None, "", FIRST[key], server.get(TAKEN_OVER[key]))]
+        if waiting:
+            raise ProvisionError("分组 {} 刚打开，环境参数文件里手填的这几项会换成它给的，可是和 .env 里对应的键（括号里的）不一样：{}。"
+                                 "还要用的抄到 .env，不要的在环境参数文件里清空，再重跑".format(group, "、".join(waiting)))
 
 
 def check_origins(values):
@@ -543,10 +548,11 @@ def build_environment(name, existing, derived, settings=None, redis_database="")
         blank=[key for key in empty if key not in reminded])
 
 
-def report_lines(path, fresh, changed, report):
-    """生成或刷新环境参数文件之后给操作者的说明，只有键名。"""
+def report_lines(path, fresh, changed, report, kept=()):
+    """生成或刷新环境参数文件之后给操作者的说明，只有键名。kept 是关掉的分组给过、现在留着没动的。"""
     lines = ["环境参数文件 {}：{}".format(path, "已生成" if fresh else "已更新" if changed else "没有变化")]
-    for title, keys in (("按服务器参数刷新的派生键", report.refreshed),
+    for title, keys in (("关掉的分组以前给的，现在的值和它给的不一样，当成你自己填的留着，不是的话清空", kept),
+                        ("按服务器参数刷新的派生键", report.refreshed),
                         ("新生成的私有值", report.generated),
                         ("还空着、要你填的（直接改文件，真实密钥别放命令行；逐键说明见 README.adjust.md）", report.needed),
                         ("空着也能用的", report.blank)):

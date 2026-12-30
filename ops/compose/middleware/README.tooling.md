@@ -124,7 +124,7 @@ python3 bootstrap.py provision --env "<环境名>"
 
 各服务的引导配置（`application-prod.yml`）给 Nacos 的地址、命名空间、账号、口令带缺省值，开发机上不给变量直接启动用的就是它们，指的是哪个环境见 [环境配置入口规范](../../../docs/ai-coding/ENVIRONMENT_CONFIG_SPEC.md)。建的正是那个环境时，`GITHUB_NACOS_PASSWORD` 不能用随机生成的：`env-file` 之后、`provision` 之前改成引导配置里的口令；已经建好的，改完再跑一次 `provision`。用 Compose 或 chart 部署的服务不看缺省值，这四项由 `service-env` 的产物显式给。
 
-**外部输入**：首次写空值或缺省值，之后保留，直接在文件里改。例外是开了分组 `ai` 的：千问、DeepSeek 与嵌入模型的地址、密钥和模型名（`GITHUB_DEEPSEEK_*`、`GITHUB_QWEN_*`、`GITHUB_RAG_QWEN_*` 八个）由模型网关给，和派生键一样每次刷新，手改会被盖掉，也不收 `--set`；分组关掉以后退回首次的值，重新由你填。`env-file` 每次都会列出还空着、要你填的。每个键填什么、空着会怎样、改完重启谁，见[装好以后要调整什么](README.adjust.md)的“要你填的”。
+**外部输入**：首次写空值或缺省值，之后保留，直接在文件里改。例外是开了分组 `ai` 的：千问、DeepSeek 与嵌入模型的地址、密钥和模型名（`GITHUB_DEEPSEEK_*`、`GITHUB_QWEN_*`、`GITHUB_RAG_QWEN_*` 八个）由模型网关给，和派生键一样每次刷新，手改会被盖掉，也不收 `--set`；分组关掉以后退回首次的值，重新由你填。开、关它之前要先做什么，见[装好以后要调整什么](README.adjust.md)的“加一个可选分组”。`env-file` 每次都会列出还空着、要你填的。每个键填什么、空着会怎样、改完重启谁，见同一页的“要你填的”。
 
 真实密钥直接写进文件，不用 `--set`：命令行参数会留在 shell 历史和进程列表里。
 
@@ -150,6 +150,8 @@ python3 ops/scripts/provision_env.py postgres --env "<新环境>" --env-file "<�
 python3 ops/scripts/provision_env.py rocketmq --env "<新环境>" --env-file "<参数文件>" \
   | docker exec -i "<broker 容器>" sh -c 'cd "$ROCKETMQ_HOME/bin" && exec sh'
 ```
+
+已有环境开着分组 `ai` 的，模型网关给它的八个键（`GITHUB_DEEPSEEK_*`、`GITHUB_QWEN_*`、`GITHUB_RAG_QWEN_*`）不会抄过来，要自己从它的参数文件抄。
 
 后两条的输出含口令，只能交给管道或重定向到 0600 的文件，直接打到终端会被拒绝。
 
@@ -266,5 +268,5 @@ python3 bootstrap.py images load --from "<目录>"
 
 - 发布到一半失败时，先用原来的参数重跑到成功，再改别的参数。否则远端有几份既不是旧快照、也不是新的候选，会被当成有人改过而拒绝覆盖。
 - ai 的模型控制面变量（`AI_MODELCONTROLPLANE_*`）只在开了分组 `ai` 时由 `service-env` 给。用别处的模型网关时自己加到 ai 的进程环境，三个一起给：只给一部分，ai 起不来。
-- `GITHUB_GOOGLE_API_KEY` 空着时，`service-env` 给 ai-agent 写一个用不了的占位值 `not-configured`：它没有值就起不来。这时千问又有密钥的，另外给 ai 写 `AI_AGENTCLIENT_DEFAULTPROVIDER=qwen`，新装好的环境第一次对话就用千问；在后台选过缺省模型的，以选过的为准。
+- `GITHUB_GOOGLE_API_KEY` 空着时，`service-env` 给 ai-agent 写一个用不了的占位值 `not-configured`：它没有值就起不来。这时 `GITHUB_QWEN_API_KEY` 又有值的（开了分组 `ai` 就一直有值，哪怕还没填千问的上游密钥），另外给 ai 写 `AI_AGENTCLIENT_DEFAULTPROVIDER=qwen`，新装好的环境第一次对话就用千问；在后台选过缺省模型的，以选过的为准。
 - 给 `hosts/*.env.example` 加私有值时，值留空，行尾写 `# generate:<种类>`。种类只有三种：`password`（32 位字母数字）、`base64-32`（32 个随机字节的标准 Base64）、`hex-32`（32 个随机字节的十六进制），写别的 `init` 会报错。两份样例都要加，已经部署的机器再跑一次 `init` 就会补上。

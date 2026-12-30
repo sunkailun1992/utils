@@ -252,8 +252,8 @@ docker compose logs <服务名>
 ### LiteLLM 1.108.4（`litellm`、`litellm-init`，分组 `ai`）
 
 - 配置：模型网关，走明文 HTTP。ai-agent、rag 与 RAG 引擎调千问、DeepSeek 都经过它，各用各的访问密钥；上游的密钥只有它有，加密存在它自己的库里。Google 的模型不经过它，由 ai-agent 直连。每次调用只记一行不带内容的日志，做法见 [ops/ai-gateway](../../ai-gateway/README.md)。
-- 上游的密钥：由你填进 `.env` 的 `MW_QWEN_API_KEY`、`MW_DEEPSEEK_API_KEY`，可以装好以后再填。没填的，那一家的模型先不登记，填好再 `up` 一次就补上，服务不用重启。
-- 初始化：`litellm-init` 登记上游凭据、五个模型（`deepseek-v4-flash`、`qwen-plus`、`qwen3.7-plus-2026-05-26`、`qwen3-rerank`、`text-embedding-v4`）与五把访问密钥。已有的不动：在网页界面上换过的上游密钥、改过的模型参数与限额，重跑不会盖掉；`.env` 里的改了，才把改了的那一项写进去。
+- 上游的密钥：由你填进 `.env` 的 `MW_QWEN_API_KEY`、`MW_DEEPSEEK_API_KEY`，可以装好以后再填。没填的，那一家的模型先不登记，填好再 `up` 一次就补上，服务不用重启。登记过以后再清空，网关照用原来的；要停用一家，清空以后还要到网页界面上删掉它的模型与凭据。
+- 初始化：`litellm-init` 登记上游凭据、五个模型（`deepseek-v4-flash`、`qwen-plus`、`qwen3.7-plus-2026-05-26`、`qwen3-rerank`、`text-embedding-v4`）与五把访问密钥。已有的不动：在网页界面上换过的上游密钥、改过的模型参数与限额，重跑不会盖掉；`.env` 里的改了，才把改了的那一项写进去。模型的名字别改，服务按名字调它：改了的，`up` 会提醒，`check` 算没过。
 - 网页界面：打开 `http://<主机>:<MW_LITELLM_PORT>/ui`，账号是 `admin`，口令是 `MW_LITELLM_UI_PASSWORD`。
 - `check` 真的调模型，每次会产生很少的一点上游费用。
 - 同一台机器上的第二个环境共用这一套：访问密钥相同，每分钟的次数也合在一起算。

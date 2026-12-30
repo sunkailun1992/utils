@@ -157,7 +157,7 @@ class ModelGatewayTests(unittest.TestCase):
                "GITHUB_AI_MODEL_CONSOLE_URL": ADDRESS + "/ui"}
 
     def build(self, server, existing=None, **settings):
-        existing = provision.without_closed_groups("github-test", existing or {}, server)
+        existing = provision.without_closed_groups(existing or {}, server)[0]
         return provision.build_environment("github-test", existing, provision.derived_values("github-test", server), settings, "0")
 
     def test_the_gateway_gives_everything_but_the_google_key(self):
@@ -190,35 +190,77 @@ class ModelGatewayTests(unittest.TestCase):
         self.assertEqual({key: fresh[key] for key in self.TYPED_BY_HAND}, {key: closed[key] for key in self.TYPED_BY_HAND})
         self.assertEqual(opened["GITHUB_NACOS_PASSWORD"], closed["GITHUB_NACOS_PASSWORD"])
 
-    def test_values_typed_by_hand_are_never_taken_for_the_gateways(self):
-        """整组都还是网关给的才退回：关掉以后自己填过一项的，和从没开过、只是模型名碰巧一样的，都不动。"""
-        for changes in ({"GITHUB_QWEN_BASE_URL": "https://own.example/v1"}, {"GITHUB_RAG_QWEN_API_KEY": "own-key"}):
-            existing = {**self.build(self.OPEN)[0], **changes}
-            with self.subTest(changes=changes):
-                closed = self.build(self.CLOSED, existing)[0]
-                self.assertEqual({key: existing[key] for key in self.TYPED_BY_HAND}, {key: closed[key] for key in self.TYPED_BY_HAND})
-        existing = {**self.build(self.CLOSED)[0], "GITHUB_DEEPSEEK_MODEL": "deepseek-v4-flash"}
-        self.assertEqual("deepseek-v4-flash", self.build(self.CLOSED, existing)[0]["GITHUB_DEEPSEEK_MODEL"])
+    def closed(self, existing, **changes):
+        """关掉分组再刷新一次，返回 (网关给过的那几项现在的值, 当成人填的留着的)。"""
+        server = {**self.CLOSED, **changes}
+        rest, kept = provision.without_closed_groups(existing, server)
+        values = provision.build_environment("github-test", rest, provision.derived_values("github-test", server), {}, "0")[0]
+        return {key: values[key] for key in self.TYPED_BY_HAND}, kept
 
-    def test_a_key_typed_by_hand_is_not_lost_when_the_group_opens(self):
-        """手填的上游密钥会被网关的访问密钥换掉：还没抄到服务器参数文件里就停下，点名往哪儿抄，不带出密钥。"""
-        typed = {**self.build(self.CLOSED)[0], "GITHUB_QWEN_API_KEY": "own-qwen-key", "GITHUB_DEEPSEEK_API_KEY": "own-deepseek-key"}
-        with self.assertRaises(provision.ProvisionError) as caught:
-            provision.check_taken_over(typed, {**self.OPEN, "MW_QWEN_API_KEY": "own-qwen-key"})
-        message = str(caught.exception)
-        self.assertEqual({"GITHUB_DEEPSEEK_API_KEY", "MW_DEEPSEEK_API_KEY"}, set(re.findall(r"[A-Z]+_[A-Z_]*API_KEY", message)))
-        self.assertNotIn("own-", message)
+    def test_what_is_typed_while_closing_stays_and_the_rest_goes_back(self):
+        """关掉的同时填了自己的上游密钥：别的照样退回，不然这把密钥会发到关掉的网关去。留着的点名，免得认错。"""
+        fresh, opened = self.closed({})[0], self.build(self.OPEN)[0]
+        for typed in ({"GITHUB_QWEN_API_KEY": "own-key"}, {"GITHUB_RAG_QWEN_BASE_URL": "https://own.example/v1"},
+                      {"GITHUB_DEEPSEEK_API_KEY": "own-key", "GITHUB_DEEPSEEK_MODEL": "own-model"}):
+            with self.subTest(typed=list(typed)):
+                self.assertEqual(({**fresh, **typed}, list(typed)), self.closed({**opened, **typed}))
+
+    def test_closing_the_group_can_go_with_other_changes(self):
+        """同一次里还换了主机、端口或访问密钥，或者把网关的键从 .env 里删了：地址按上次刷新时的认。"""
+        fresh, opened = self.closed({})[0], self.build(self.OPEN)[0]
+        for changes in ({"MW_ADVERTISE_HOST": "192.0.2.99"}, {"MW_LITELLM_PORT": "4000"}):
+            with self.subTest(changes=list(changes)):
+                self.assertEqual((fresh, []), self.closed(opened, **changes))
+        # 访问密钥对不上了，认不出是谁的，留着并点名；地址照样退回官方的。
+        keys = {key: opened[key] for key in self.TYPED_BY_HAND if key.endswith("_API_KEY")}
+        for title, value in (("换了访问密钥", "another-secret"), ("从 .env 里删了", "")):
+            with self.subTest(title):
+                self.assertEqual(({**fresh, **keys}, list(keys)), self.closed(opened, **dict.fromkeys(GATEWAY, value)))
+
+    def test_values_typed_by_hand_stay_when_the_group_was_never_on(self):
+        """自己另起过一个模型网关，填的碰巧与这里给的一样。"""
+        existing = {**self.build(self.CLOSED)[0], **self.TYPED_BY_HAND}
+        self.assertEqual((self.TYPED_BY_HAND, []), self.closed(existing))
+
+    def test_what_was_typed_by_hand_is_not_lost_when_the_group_opens(self):
+        """手填的上游密钥与接口地址会换成网关给的：和 .env 里对应的不一样就停下，只点名，不带出内容。"""
+        own = {"GITHUB_DEEPSEEK_API_KEY": "own-deepseek-key", "GITHUB_DEEPSEEK_BASE_URL": "https://own.example/v1",
+               "GITHUB_QWEN_API_KEY": "own-qwen-key", "GITHUB_RAG_QWEN_API_KEY": "own-rag-key"}
+        existing = {**self.build(self.CLOSED)[0], **own}
+        copied = {"MW_DEEPSEEK_API_KEY": "own-deepseek-key", "MW_DEEPSEEK_BASE_URL": "https://own.example/v1", "MW_QWEN_API_KEY": "own-qwen-key"}
+        for title, server, named in (
+                ("还没抄", {}, set(own)),
+                (".env 里是以前的", dict.fromkeys(copied, "older"), set(own)),
+                ("两处的千问密钥不是同一把", copied, {"GITHUB_RAG_QWEN_API_KEY"})):
+            with self.subTest(title):
+                with self.assertRaises(provision.ProvisionError) as caught:
+                    provision.check_taken_over(existing, {**self.OPEN, **server})
+                message = str(caught.exception)
+                self.assertEqual(named, set(re.findall(r"GITHUB_[A-Z_]+", message)))
+                self.assertEqual({provision.TAKEN_OVER[key] for key in named}, set(re.findall(r"MW_[A-Z_]+", message)))
+                self.assertNotRegex(message, "own|older")
         for title, existing, server in (
-                ("抄过了", typed, {**self.OPEN, "MW_QWEN_API_KEY": "one", "MW_DEEPSEEK_API_KEY": "two"}),
-                ("没开分组", typed, self.CLOSED),
+                ("抄过了，不要的清空了", {**existing, "GITHUB_RAG_QWEN_API_KEY": ""}, {**self.OPEN, **copied}),
+                ("没开分组", existing, self.CLOSED),
                 ("上次就开着，文件里的是网关给的", self.build(self.OPEN)[0], {**self.OPEN, "MW_LITELLM_AGENT_SECRET": "rotated"}),
+                ("自己没填过，.env 里换了地域", self.build(self.CLOSED)[0], {**self.OPEN, "MW_QWEN_BASE_URL": "https://abroad.example/v1"}),
                 ("第一次装", {}, self.OPEN)):
             with self.subTest(title):
                 provision.check_taken_over(existing, server)
 
+    def test_everything_taken_over_has_a_place_to_copy_it_to(self):
+        """两边的缺省也要一样：不然没动过的人开了分组，请求就换了一个入口。"""
+        self.assertEqual({key for key in self.TYPED_BY_HAND if not key.endswith("_MODEL")}, set(provision.TAKEN_OVER))
+        first = {key: value for key, value, _, _ in provision.EXTERNAL}
+        for host in ("linux", "nas"):
+            sample = (OPS / "compose/middleware/hosts" / (host + ".env.example")).read_text(encoding="utf-8")
+            for key, target in provision.TAKEN_OVER.items():
+                with self.subTest(host=host, key=key):
+                    self.assertIn("\n{}={}\n".format(target, first[key]), sample)
+
     def test_a_server_file_from_before_the_group_existed_is_fine(self):
         values = filled()
-        self.assertEqual(values, provision.without_closed_groups("github-test", values, SERVER))
+        self.assertEqual((values, []), provision.without_closed_groups(values, SERVER))
         with self.assertRaisesRegex(provision.ProvisionError, "MW_LITELLM_PORT"):
             provision.derived_values("github-test", dict(SERVER, MW_PROFILES="ai"))
 

@@ -537,7 +537,7 @@ def command_up(args, directory):
             blank = [key for group in chosen_groups(values.get("MW_PROFILES", "")) for key in GROUP_INPUTS.get(group, ())
                      if not values.get(key)]
             if blank:
-                say("模型网关还没有这几家上游的密钥，它们的模型先没有登记：{}。填进 .env 再 up 一次".format("、".join(blank)))
+                say("这几家上游的密钥空着，它们的模型还用不了（以前登记过的照用）：{}。填进 .env 再 up 一次".format("、".join(blank)))
             return 0
         if any(row.failed for row in rows):
             return _not_up(docker, "有服务失败", attempt, rows)
@@ -636,7 +636,7 @@ def command_env_file(args, directory):
     server = load_server(directory)
     path = Path(args.out) if args.out else directory / "env" / (args.env + ".env")
     text = private_text(path) if path.exists() or path.is_symlink() else None
-    existing = without_closed_groups(args.env, parse_environment(text, path.name), server) if text else {}
+    existing, kept = without_closed_groups(parse_environment(text, path.name) if text else {}, server)
     check_taken_over(existing, server)
     settings = parse_settings(args.set, OWN_KEYS + EXTERNAL_KEYS)
     home = args.env == server["MW_HOME_ENV"]
@@ -647,7 +647,7 @@ def command_env_file(args, directory):
     if other:
         raise ProvisionError("GITHUB_REDIS_DATABASE 与 {} 相同，两个环境会读写同一份缓存；换一个号".format(other))
     changed = write_private(path, environment_text(args.env, values, text))
-    for line in report_lines(path, text is None, changed, report):
+    for line in report_lines(path, text is None, changed, report, kept):
         say(line)
     return 0
 

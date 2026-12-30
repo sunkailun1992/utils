@@ -923,6 +923,24 @@ class EnvironmentFileTests(DockerCase):
         self.assertEqual(0, self.run_command(*command)[0])
         self.assertEqual(before, self.environment())
 
+    def test_a_key_typed_while_closing_the_model_gateway_is_kept_and_named(self):
+        """新填的密钥留着，地址退回官方的：不然它会发到关掉的网关去。"""
+        command = ("env-file", "--env", "github-test")
+        self.edit(MW_PROFILES="ai")
+        self.run_command(*command)
+        path = self.directory / "env" / "github-test.env"
+        text = re.sub(r"(?m)^GITHUB_QWEN_API_KEY=.*$", "GITHUB_QWEN_API_KEY=own-upstream-key", path.read_text(encoding="utf-8"))
+        provision.write_private(path, text)
+        self.edit(MW_PROFILES="")
+        code, output = self.run_command(*command)
+        self.assertEqual(0, code, output)
+        values = self.environment()
+        self.assertEqual(("own-upstream-key", "https://dashscope.aliyuncs.com/compatible-mode/v1", ""),
+                         tuple(values["GITHUB_" + name] for name in ("QWEN_API_KEY", "QWEN_BASE_URL", "DEEPSEEK_API_KEY")))
+        self.assertEqual([["GITHUB_QWEN_API_KEY"]], [re.findall(r"GITHUB_\w+", line) for line in output.splitlines() if "留着" in line])
+        self.assertNotIn("own-upstream-key", output)
+        self.assertNotIn("留着", self.run_command(*command)[1])
+
     def test_opening_the_model_gateway_never_drops_a_key_typed_by_hand(self):
         """MW_PROFILES 写成 all 的老环境，升级以后一重跑就会打开它。"""
         command = ("env-file", "--env", "github-test")

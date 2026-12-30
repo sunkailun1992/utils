@@ -22,7 +22,7 @@
 
 | 键 | 填什么 | 空着会怎样 | 重启 |
 |---|---|---|---|
-| `GITHUB_GOOGLE_API_KEY` | Google 的模型密钥，不经过模型网关 | Google 的模型用不了，别的照常。千问有密钥的，还没在后台选过缺省模型的话先用千问 | ai-agent、ai |
+| `GITHUB_GOOGLE_API_KEY` | Google 的模型密钥，不经过模型网关 | Google 的模型用不了，别的照常。填了千问密钥的、开了分组 `ai` 的，后台没选过缺省模型时对话先用千问；只有 DeepSeek 密钥的，到后台把缺省模型改成它 | ai-agent、ai |
 | `GITHUB_DEEPSEEK_API_KEY` | DeepSeek 的密钥 | DeepSeek 的模型用不了，别的照常 | ai-agent |
 | `GITHUB_QWEN_API_KEY` | 通义千问的密钥 | 通义千问的模型用不了，别的照常 | ai-agent |
 | `GITHUB_RAG_QWEN_API_KEY` | 嵌入模型的密钥，可以与上一个相同 | 知识库算不了向量，上传的文档进不了库，也检索不了 | rag |
@@ -133,7 +133,17 @@ SQL
 | `storage` | 重启 ai，再到后台“文件存储”里登记它；打开后台的电脑要信任 `public/bootstrap-ca.pem`。步骤见 [README.md](README.md) 的 RustFS 一节 |
 | `monitoring` | 不用。现在还没有服务往里写日志 |
 | `kibana` | 不用。要和 `monitoring` 一起开 |
-| `ai` | **开之前**先看环境参数文件：以前在 `GITHUB_QWEN_API_KEY`、`GITHUB_RAG_QWEN_API_KEY`、`GITHUB_DEEPSEEK_API_KEY` 里填过上游密钥的，先抄到服务器参数文件的 `MW_QWEN_API_KEY`、`MW_DEEPSEEK_API_KEY`，开了以后那几项会换成模型网关的访问密钥。没抄就重跑，它会停下来点名，不会盖掉。重跑以后重启 ai、ai-agent、rag。以后关掉它，那几项退回空的，要重新填上游密钥、重启这三个 |
+| `ai` | **开之前**先把自己填过的上游密钥抄走，开了以后重启 ai、ai-agent、rag；关掉也有几步。都在下面 |
+
+**开 `ai`**：千问、DeepSeek 与嵌入模型的密钥、接口基址、模型 ID 都换成模型网关给的。环境参数文件里自己填过的，先处理再重跑：
+
+1. `GITHUB_QWEN_API_KEY`、`GITHUB_RAG_QWEN_API_KEY`、`GITHUB_DEEPSEEK_API_KEY` 里的上游密钥，抄到服务器参数文件的 `MW_QWEN_API_KEY`、`MW_DEEPSEEK_API_KEY`。前两个不是同一把的只能留一把，另一把在环境参数文件里清空。
+2. 改过 `GITHUB_QWEN_BASE_URL`、`GITHUB_RAG_QWEN_BASE_URL`、`GITHUB_DEEPSEEK_BASE_URL` 的，抄到 `MW_QWEN_BASE_URL`、`MW_DEEPSEEK_BASE_URL`。
+3. 改过模型 ID 的记下来：开了以后固定用 `deepseek-v4-flash` 与 `qwen-plus`。
+
+前两步漏了，重跑会停下来点名，不会盖掉；第三步不会停。重跑以后重启 ai、ai-agent、rag。
+
+**关 `ai`**：先用 `bootstrap.py down` 停掉容器，再从 `MW_PROFILES` 里去掉它、重跑；不先停，它的容器会留着继续跑、占着端口。用安装镜像装的，`down` 怎么跑见[安装镜像](../../installer/README.md)的“装好以后”。上面那几项会退回首次的值，重新填上游密钥，再重跑一次，重启 ai、ai-agent、rag。去掉分组的同时就填好也行：填了的会留着，并且点名。
 
 ## 每次升级要调整什么
 
@@ -144,8 +154,8 @@ SQL
 ### 1.2.0（2026-12-30）：模型网关
 
 - 多了可选分组 `ai`：千问、DeepSeek 与嵌入模型都经过自己的 LiteLLM，上游密钥只放在它那里。不开就不用管，这几家的地址与密钥照旧由你填。
-- 自动补上的键：服务器参数文件里它的端口、内存、口令与访问密钥，还有等你填的 `MW_QWEN_API_KEY`、`MW_DEEPSEEK_API_KEY`；环境参数文件里的 `GITHUB_AI_MODEL_CATALOG_URL`、`GITHUB_AI_MODEL_CATALOG_KEY`、`GITHUB_AI_MODEL_CONSOLE_URL`。PostgreSQL 里多一个空库 `litellm`。
-- 要你做的：不开这个分组，不用做什么。`MW_PROFILES` 写的是 `all` 的，重跑就会开它。要开的，先照上文“加一个可选分组”里 `ai` 那一行做；自己给 ai 配过 `AI_MODELCONTROLPLANE_*` 的，重跑以后删掉手配的。以前给 `GITHUB_GOOGLE_API_KEY` 随便填过一个值的，现在可以清空：空着 ai-agent 也起得来。
+- 自动补上的键：服务器参数文件里它的端口、内存、口令与访问密钥，两家上游的接口基址 `MW_QWEN_BASE_URL`、`MW_DEEPSEEK_BASE_URL`，还有等你填的 `MW_QWEN_API_KEY`、`MW_DEEPSEEK_API_KEY`；环境参数文件里的 `GITHUB_AI_MODEL_CATALOG_URL`、`GITHUB_AI_MODEL_CATALOG_KEY`、`GITHUB_AI_MODEL_CONSOLE_URL`。PostgreSQL 里多一个空库 `litellm`。
+- 要你做的：不开这个分组，不用做什么。`MW_PROFILES` 写的是 `all` 的，重跑就会开它：多一个容器，内存上限 1.5 GB，占端口 4000（NAS 是 14000）；不想开，先把 `all` 换成现在用的几个分组。要开的，先照上文“加一个可选分组”里的“开 `ai`”做；自己给 ai 配过 `AI_MODELCONTROLPLANE_*` 的，重跑以后删掉手配的。以前给 `GITHUB_GOOGLE_API_KEY` 随便填过一个值的，现在可以清空：空着 ai-agent 也起得来。
 - 要重启的：不开这个分组的不用；开了的是 ai、ai-agent、rag。
 
 ### 1.1.0（2026-12-30）：图库、对象存储、日志库
