@@ -349,8 +349,8 @@ jobs:
         run: sudo python3 ops/tests/rehearsal_checks.py outage --env "$FLEET_ENVIRONMENT" --work-dir "$WORK_DIR"
 
       # 照 ops/compose/services/README.md“带上 RAG 引擎”起它、文字识别（OCR）与双向 TLS 入口，再照 rag 走的路核对：别的服务和没有
-      # 证书的都进不来，图片里的字认得出，图库查得到；它报的链路、日志、指标也要找得回来。核对要用 rag 的证书，所以 rag 也起一次。传文件、
-      # 检索、生成图谱在 kellen-workspace 的端到端里走。
+      # 证书的都进不来，图片里的字认得出，图库查得到；它报的链路、日志、指标也要找得回来。核对要用 rag 的证书，所以 rag 也起一次。没有引擎
+      # 时就传过文件的，那时建的集合要补一次才收得了新文件，这里也照着走一遍。传文件、检索、生成图谱在 kellen-workspace 的端到端里走。
       - name: Run the RAG engine behind its entrance and reach it the way rag does
         if: matrix.architecture == 'amd64'
         timeout-minutes: 25
@@ -379,8 +379,21 @@ jobs:
           assert names and not unknown, unknown
           print(f"引擎的 {len(names)} 个变量它都认得")
           EOF
-          sudo python3 ops/scripts/check_engine.py --env "$FLEET_ENVIRONMENT" --env-file "$WORK_DIR/env/$FLEET_ENVIRONMENT.env" \
-            --identity-root "$WORK_DIR/identity" --public "$WORK_DIR/data/public"
+          check() {
+            sudo python3 ops/scripts/check_engine.py --env "$FLEET_ENVIRONMENT" --env-file "$WORK_DIR/env/$FLEET_ENVIRONMENT.env" \
+              --identity-root "$WORK_DIR/identity" --public "$WORK_DIR/data/public"
+          }
+          check
+          # 没有引擎时 rag 建的集合只有稠密向量：核对要报出来，照它给的命令跑过以后就要好。
+          curl --fail --silent --show-error --request PUT --header 'Content-Type: application/json' \
+            --data '{"vectors":{"size":1024,"distance":"Cosine"}}' "http://$ADVERTISE_HOST:6333/collections/${FLEET_ENVIRONMENT//-/_}_rag"
+          code=0
+          check 2> "$RUNNER_TEMP/unprepared.txt" || code=$?
+          cat "$RUNNER_TEMP/unprepared.txt"
+          test "$code" = 1
+          prepare="$(grep -o 'docker compose exec rag-engine .*' "$RUNNER_TEMP/unprepared.txt")"
+          sudo sh -euc 'cd "$1"; eval "$2"' sh "$WORK_DIR/services" "${prepare/exec/exec -T}"
+          check
           sudo python3 ops/tests/rehearsal_checks.py observe --service rag-engine --env "$FLEET_ENVIRONMENT" --work-dir "$WORK_DIR"
           set -o pipefail
           $INSTALLER middleware --work-dir "$WORK_DIR" check | tee "$RUNNER_TEMP/check.txt"

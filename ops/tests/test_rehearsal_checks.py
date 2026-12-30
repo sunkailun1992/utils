@@ -862,6 +862,15 @@ class WorkflowTests(unittest.TestCase):
                                                       "observe --service rag-engine", "RAG 引擎的指标抓得到")]
         self.assertEqual(order, sorted(order))
 
+    def test_a_collection_from_before_the_engine_is_prepared_as_the_check_says(self):
+        """没有引擎时传过文件的，开了引擎要补一次。真建一个那时候的集合：核对要报出来，照它给的命令跑过就要好。"""
+        run = self.steps[self.ENGINE]["run"]
+        order = [run.index(part) for part in ("--request PUT", "/collections/${FLEET_ENVIRONMENT//-/_}_rag", 'test "$code" = 1',
+                                              "grep -o 'docker compose exec rag-engine .*'", "${prepare/exec/exec -T}")]
+        self.assertEqual(order, sorted(order))
+        checks = [found.start() for found in re.finditer(r"(?m)^check$", run)]
+        self.assertTrue(len(checks) == 2 and checks[0] < order[0] and order[-1] < checks[1], checks)
+
     def test_the_engine_comes_back_after_docker_was_restarted(self):
         """它的证书只在内存盘上，重启以后要自己重新取；那时 OpenBao、图库也都还在起。"""
         names = list(self.steps)
