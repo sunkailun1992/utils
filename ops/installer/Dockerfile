@@ -35,7 +35,7 @@ FROM ${TERRAFORM_IMAGE} AS terraform
 
 FROM ${BASE_IMAGE}
 RUN apt-get update \
-    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 ruby \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 ruby tini \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/
 COPY --from=docker-cli /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/
@@ -44,5 +44,6 @@ COPY --from=providers /providers/ /opt/terraform/providers/
 COPY --from=nacos-sdk /build/ops/tools/nacos-sync/build/nacos-sdk/ /opt/nacos-sdk/
 COPY ops/ /opt/fleet/ops/
 # 容器里已经是 root，调 Docker 不用 sudo（NAS 的样例缺省带着它）。
-ENV FLEET_DOCKER=docker FLEET_NACOS_CLASSPATH=/opt/nacos-sdk/* TF_CLI_CONFIG_FILE=/opt/fleet/ops/installer/offline.tfrc
-ENTRYPOINT ["python3", "/opt/fleet/ops/installer/entrypoint.py"]
+ENV FLEET_DOCKER=docker DOCKER_HOST=unix:///var/run/docker.sock FLEET_NACOS_CLASSPATH=/opt/nacos-sdk/* TF_CLI_CONFIG_FILE=/opt/fleet/ops/installer/offline.tfrc
+# docker run 只把 Ctrl-C 转给 1 号进程。tini -g 转给整个进程组，与在终端里直接跑一样：terraform 做完手上的、写好状态再退。
+ENTRYPOINT ["tini", "-g", "--", "python3", "/opt/fleet/ops/installer/entrypoint.py"]

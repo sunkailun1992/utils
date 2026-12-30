@@ -11,7 +11,7 @@ docker run --rm --network host \
   --work-dir /srv/fleet --env "<环境名>" --host-type linux --advertise-host "<主机>"
 ```
 
-x86_64 与 ARM 的服务器都行。镜像里的 Docker 命令行连得上 19.03 以上的 Docker，流水线里实跑的是较新的版本。NAS 写 `--host-type nas`，工作目录换成数据卷上的目录；登录账号不在 docker 组里的，命令前面加 `sudo`。
+x86_64 与 ARM 的服务器都行。Docker 要 20.10.10 以上：更早的版本会拦下新系统建线程用的系统调用 `clone3`，这个镜像里的 Java 起不来。流水线里实跑的是较新的版本。NAS 写 `--host-type nas`，工作目录换成数据卷上的目录；登录账号不在 docker 组里的，命令前面加 `sudo`。
 
 三个开关都要带，后两个写错了会在动手之前停下并说明：
 
@@ -31,10 +31,11 @@ docker run --rm --network host \
   "ghcr.io/<属主>/fleet-installer:<版本>" middleware --work-dir /srv/fleet status
 ```
 
-- 装到一半失败了，修好以后重跑；改了 `middleware/.env` 或环境参数文件，也是重跑。重跑只要 `--work-dir`，已经做好的不动。
+- 装到一半失败了、按 Ctrl-C 停了，修好以后重跑；改了 `middleware/.env` 或环境参数文件，也是重跑。重跑只要 `--work-dir`，已经做好的不动。开着 OpenBao 的 Kubernetes 认证的，那几个参数还要给，漏了会停下来说明。
 - 换新版本的安装镜像也是重跑：部署目录里的脚本与编排换成新的，参数文件、数据与 Terraform 状态不动。
+- 吊销并删掉了 OpenBao 的 root token 的，重跑时要给一个管理员令牌：放进当前 shell 的环境变量 `BAO_TOKEN`，命令里加 `-e BAO_TOKEN`。命令前面要加 `sudo` 的，先 `sudo -s` 再放：`sudo` 会清掉环境变量。
 - 命令里的路径都是容器里的，要给它读写的文件放在工作目录里。
-- 镜像仓库要登录的，先在宿主机上 `docker login`，再加 `-v "$HOME/.docker:/root/.docker:ro"`。凭据助手是宿主机上的程序，容器里用不了，登录文件里要直接有 `auths`。
+- 镜像仓库要登录的，先在宿主机上 `docker login`，再加 `-v "$HOME/.docker/config.json:/root/.docker/config.json:ro"`，只挂这一个文件：整个目录挂进来，会用上宿主机自己的插件与连接设置。凭据助手是宿主机上的程序，容器里用不了，登录文件里要直接有 `auths`。
 
 ## 镜像里有什么
 
@@ -54,7 +55,7 @@ docker run --rm --network host \
 docker build --file ops/installer/Dockerfile --tag fleet-installer:dev .
 ```
 
-`.github/workflows/middleware-rehearsal.yml` 在每个分支上，用 x86_64 与 ARM 的机器各做一遍：构建镜像，照上面的命令从零装，再跑一遍核对没有变更，看 OpenBao 的监听证书自己续签，重启 Docker 看整套自己回来。全部通过以后，`main` 上的那一次发布 `ghcr.io/<属主>/fleet-installer`。标签、物料清单与来源证明的做法同[服务镜像](../image/README.md)的“发布与核对”，核对来源证明时签名的工作流是 `middleware-rehearsal.yml`。
+`.github/workflows/middleware-rehearsal.yml` 在每个分支上，用 x86_64 与 ARM 的机器各做一遍：构建镜像，照上面的命令从零装，再跑一遍核对没有变更，看 OpenBao 的监听证书自己续签，重启 Docker 看整套自己回来。还会弄坏证书代理的凭据，看重跑一次修不修得好。全部通过以后，`main` 上的那一次发布 `ghcr.io/<属主>/fleet-installer`，版本标签在签好来源证明、读回核对以后才指过去。标签、物料清单与来源证明的做法同[服务镜像](../image/README.md)的“发布与核对”，核对来源证明时签名的工作流是 `middleware-rehearsal.yml`。
 
 `VERSION` 是镜像的版本号，用法变了（参数、要挂什么、工作目录里的布局）就升。
 

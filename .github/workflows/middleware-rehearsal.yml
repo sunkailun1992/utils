@@ -40,7 +40,8 @@ env:
 
 concurrency:
   group: middleware-rehearsal-${{ github.ref }}
-  cancel-in-progress: true
+  # 主干上排队，不取消：安装镜像推上去了、来源证明还没签时被取消，会留下一份没有证明的镜像。
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   rehearsal:
@@ -204,7 +205,7 @@ jobs:
   installer:
     name: Install with nothing but Docker (${{ matrix.architecture }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 110
+    timeout-minutes: 130
     strategy:
       fail-fast: false
       matrix:
@@ -288,6 +289,14 @@ jobs:
         timeout-minutes: 15
         run: sudo python3 ops/tests/rehearsal_checks.py renewal --env "$FLEET_ENVIRONMENT" --work-dir "$WORK_DIR"
 
+      # 凭据失效时证书代理要退出、反复重启，status 报得出来；照说明再跑一次安装镜像就换上新的，不会被 OpenBao 的登录锁定挡住。
+      - name: Break the credentials of the certificate agent and repair them by running the installer again
+        timeout-minutes: 15
+        run: |
+          sudo python3 ops/tests/rehearsal_checks.py break-agent --env "$FLEET_ENVIRONMENT" --work-dir "$WORK_DIR"
+          $INSTALLER --work-dir "$WORK_DIR"
+          $INSTALLER middleware --work-dir "$WORK_DIR" status
+
       # 服务器重启以后没有人去敲命令：整套中间件连同证书代理要自己回来。
       - name: Restart Docker and wait for everything to come back
         timeout-minutes: 10
@@ -365,9 +374,7 @@ jobs:
           push: true
           build-args: |
             MAVEN_CENTRAL_MIRROR=${{ vars.MAVEN_CENTRAL_MIRROR }}
-          tags: |
-            ${{ steps.image.outputs.name }}:${{ steps.image.outputs.version }}
-            ${{ steps.image.outputs.name }}:sha-${{ github.sha }}
+          tags: ${{ steps.image.outputs.name }}:sha-${{ github.sha }}
           # 不写的话会沿用基础镜像的标签，版本显示成 Ubuntu 的版本号。
           labels: |
             org.opencontainers.image.title=fleet-installer
@@ -386,7 +393,7 @@ jobs:
           # 存储记录只有组织名下的仓库能建，还要多一项权限，这里不用。
           create-storage-record: false
 
-      # 照使用者的办法读一遍：两个架构都在，各带一份附加清单（物料清单与构建记录），来源证明的签名者是这个工作流。
+      # 照使用者的办法读一遍：两个架构都在，各带一份附加清单（物料清单与构建记录），来源证明的签名者是这个工作流，也起得来。
       - name: Read back the published image
         env:
           GH_TOKEN: ${{ github.token }}
@@ -399,3 +406,11 @@ jobs:
           jq --exit-status '[.manifests[] | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest")] | length == 2' index.json
           gh attestation verify "oci://$IMAGE" --repo "$GITHUB_REPOSITORY" \
             --signer-workflow "$GITHUB_REPOSITORY_OWNER/utils/.github/workflows/middleware-rehearsal.yml"
+          docker run --rm "$IMAGE" --help > /dev/null
+
+      # 版本标签最后才指过来：照说明里的版本号拉到的，一定是上面都通过了的那一份。
+      - name: Point the version tag at the published image
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}@${{ steps.build.outputs.digest }}
+          TAG: ${{ steps.image.outputs.name }}:${{ steps.image.outputs.version }}
+        run: docker buildx imagetools create --tag "$TAG" "$IMAGE"

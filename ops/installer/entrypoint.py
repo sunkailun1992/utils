@@ -7,7 +7,7 @@
 三个开关都要带：--network host 让它按这台机器的地址连中间件；docker.sock 让它调这台机器的 Docker；工作目录从宿主机挂进来，
 里外同一个路径，因为它里面的目录还要由 Docker 挂给中间件。
 
-重跑只要 --work-dir。看状态、停容器这些命令在 ops/compose/middleware/README.md，写成：
+重跑只要 --work-dir。看状态、停容器这些命令在 ops/compose/middleware/README.tooling.md，写成：
 
     docker run <同上> <安装镜像> middleware --work-dir /srv/fleet status
 
@@ -102,6 +102,8 @@ def main(arguments=None):
     arguments = sys.argv[1:] if arguments is None else arguments
     try:
         return middleware(arguments[1:]) if arguments[:1] == ["middleware"] else install(arguments)
+    except KeyboardInterrupt:
+        return 130
     except ValueError as error:  # ProvisionError 也是它，自带退出码
         print(f"{NAME}：{error}", file=sys.stderr)
         return getattr(error, "code", 2)

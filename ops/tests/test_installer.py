@@ -85,12 +85,20 @@ class DockerfileTests(unittest.TestCase):
         environment = dict(item.split("=", 1) for keyword, value in stages()[""] if keyword == "ENV" for item in value.split())
         source, = [value.split()[-1] for keyword, value in stages()[""] if keyword == "COPY" and value.startswith("ops/ ")]
         self.assertEqual("docker", environment["FLEET_DOCKER"])
+        # 挂进来的登录文件里可能记着宿主机当前用的连接，容器里没有那一份；写明地址，docker 就不看它。
+        self.assertEqual("unix:///var/run/docker.sock", environment["DOCKER_HOST"])
         self.assertEqual(copied("nacos-sdk", "/") + "*", environment["FLEET_NACOS_CLASSPATH"])
         self.assertEqual(source + "installer/offline.tfrc", environment["TF_CLI_CONFIG_FILE"])
-        self.assertEqual(("ENTRYPOINT", json.dumps(["python3", source + "installer/entrypoint.py"])), stages()[""][-1])
+        self.assertEqual(("ENTRYPOINT", json.dumps(["tini", "-g", "--", "python3", source + "installer/entrypoint.py"])), stages()[""][-1])
         settings = re.sub(r"#.*", "", (INSTALLER / "offline.tfrc").read_text(encoding="utf-8"))
         self.assertEqual([copied("providers", "/").rstrip("/")], re.findall(r'path\s*=\s*"([^"]+)"', settings))
         self.assertEqual(["provider_installation", "filesystem_mirror"], re.findall(r"(\w+)\s*\{", settings))
+
+    def test_an_interrupt_reaches_every_process_as_it_does_in_a_terminal(self):
+        """docker run 只把 Ctrl-C 转给 1 号进程。tini 带 -g 发给整个进程组，terraform 才收得到，做完手上的再退。"""
+        self.assertEqual(["tini", "-g"], json.loads(stages()[""][-1][1])[:2])
+        install, = [value for keyword, value in stages()[""] if keyword == "RUN"]
+        self.assertRegex(install, r"apt-get install [^&]* tini( |$)")
 
     def test_every_module_has_its_providers_inside(self):
         script, = [value for keyword, value in stages()["providers"] if keyword == "RUN"]
@@ -156,6 +164,28 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(set(self.jobs) - {"publish-installer"}, set(self.publish["needs"]))
         self.assertEqual("github.ref == 'refs/heads/main'", self.publish["if"])
         self.assertEqual(["publish-installer"], [name for name, job in self.jobs.items() if "write" in (job.get("permissions") or {}).values()])
+
+    def test_a_later_push_does_not_cancel_a_publication(self):
+        """镜像推上去了、来源证明还没签时被取消，就留下一份没有证明的镜像。别的分支上旧的那次照样取消。"""
+        self.assertEqual("${{ github.ref != 'refs/heads/main' }}", workflow()["concurrency"]["cancel-in-progress"])
+
+    def test_the_version_tag_moves_only_after_everything_else_passed(self):
+        """照说明里的版本号拉到的，一定是签过来源证明、读回核对过、跑得起来的那一份。"""
+        steps = self.publish["steps"]
+        pushed, = [step["with"]["tags"].splitlines() for step in steps if "tags" in step.get("with", {})]
+        self.assertEqual(["${{ steps.image.outputs.name }}:sha-${{ github.sha }}"], pushed)
+        attest, = [number for number, step in enumerate(steps) if "actions/attest@" in step.get("uses", "")]
+        read, = [number for number, step in enumerate(steps) if "gh attestation verify" in step.get("run", "")]
+        self.assertLess(attest, read)
+        self.assertIn('docker run --rm "$IMAGE" --help', steps[read]["run"])
+        self.assertEqual(len(steps) - 1, read + 1)
+        self.assertIn('docker buildx imagetools create --tag "$TAG" "$IMAGE"', steps[-1]["run"])
+
+    def test_dead_credentials_are_repaired_by_running_the_installer_again(self):
+        """弄坏证书代理的凭据，再照说明重跑一次：真的 OpenBao 会不会把它锁住，只有这里看得出来。"""
+        step, = [step for step in self.installer["steps"] if "break-agent" in step.get("run", "")]
+        lines = [line.strip() for line in step["run"].splitlines() if line.strip()]
+        self.assertEqual(['$INSTALLER --work-dir "$WORK_DIR"', '$INSTALLER middleware --work-dir "$WORK_DIR" status'], lines[-2:])
 
     def test_every_published_architecture_was_installed_with(self):
         rehearsed = sorted("linux/" + row["architecture"] for row in self.installer["strategy"]["matrix"]["include"])

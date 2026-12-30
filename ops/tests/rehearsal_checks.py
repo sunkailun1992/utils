@@ -2,12 +2,13 @@
 """中间件从零演练的核对：只对真实起来的中间件跑，由 .github/workflows/middleware-rehearsal.yml 调用。
 
 文件名不以 test 开头，`python3 -m unittest discover -s ops/tests` 不会收它；这里的判断逻辑由 test_rehearsal_checks.py
-用假的 Docker 输出和本地 HTTP 服务验证。五个子命令都认 ops/scripts/fresh_environment.py 的工作目录，用谁装的就用谁跑：
+用假的 Docker 输出和本地 HTTP 服务验证。六个子命令都认 ops/scripts/fresh_environment.py 的工作目录，用谁装的就用谁跑：
 
   snapshot  记下第一遍之后的样子：常驻容器、一次性任务、产出文件的摘要、Nacos 每份配置的修改时刻
   compare   第二遍之后再记一次并比对，有变化就列出名字
   verify    应用账号逐份读回两个分组；写 FLEET_SECURITY 必须被拒（带两个正向对照）；不带令牌读不到
-  renewal   把 OpenBao 的证书代理临时换成签几分钟证书的，看对外的证书自己换两次，再换回来
+  renewal   把 OpenBao 的证书代理临时换成签几分钟证书的，看对外的证书自己换两次、OpenBao 没有重启，再换回来
+  break-agent  把证书代理的凭据弄坏，看它反复重启、bootstrap.py status 报得出来；修复由调用方接着做
   collect   失败时收集状态与各容器日志的末尾，先遮掉全部私有值再落盘
 
 输出只有名字、状态与路径，不输出任何配置值。退出码：0 全部通过，1 有一项不过，2 命令行写错。
@@ -31,6 +32,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 OPS = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(OPS / "scripts"), str(OPS / "compose" / "middleware")]
@@ -134,6 +136,11 @@ def container_states(docker, project):
         raise CheckFailed(f"没有找到 Compose 项目 {project} 的容器")
     states = [container_state(item) for item in json.loads(docker("inspect", *listed))]
     return sorted(states, key=lambda state: state["service"])
+
+
+def one_container(docker, project, service):
+    state, = [state for state in container_states(docker, project) if state["service"] == service]
+    return state
 
 
 def container_snapshot(states):
@@ -353,11 +360,12 @@ def wait_until_replaced(read, before, seconds, complaint):
     raise CheckFailed(complaint)
 
 
-def watch_renewal(compose, docker, cache, read, lifetime=180):
+def watch_renewal(compose, docker, cache, read, openbao, lifetime=180):
     """常驻的代理隔二十几天才换一次证书，等不了：停掉它，用同一份配置起一个只签几分钟证书的。
 
-    第一次换是它刚起来时签的，第二次是到期之前自己续的。代理留下的缓存每次都删掉，下一个起来才会当场去签。"""
-    before = read()
+    第一次换是它刚起来时签的，第二次是到期之前自己续的。代理留下的缓存每次都删掉，下一个起来才会当场去签。
+    openbao 给出 OpenBao 是哪一次启动：重启也会换上新证书，前后要是同一次，才说明是重读的。"""
+    before, started = read(), openbao()
     compose("stop", "openbao-agent")
     try:
         cache.unlink()
@@ -369,16 +377,43 @@ def watch_renewal(compose, docker, cache, read, lifetime=180):
         cache.unlink(missing_ok=True)
         compose("start", "openbao-agent")
     wait_until_replaced(read, before, 120, "常驻的证书代理起来 120 秒，OpenBao 对外的证书没有换")
+    if openbao() != started:
+        raise CheckFailed("换证书的时候 OpenBao 重启过：它该重读证书，不该重启")
 
 
-def renewal(layout, docker):
+def renewal(layout, docker, project):
     server = bootstrap.load_server(layout.middleware)
     middleware = bootstrap.Docker(layout.middleware, server)
 
     def compose(*arguments):
         middleware.must(middleware.compose + list(arguments), f"docker compose {arguments[0]} ")
     watch_renewal(compose, docker, Path(server["MW_DATA_ROOT"]) / "openbao" / "tls" / "agent-cache.pem",
-                  lambda: served_certificate(server["MW_ADVERTISE_HOST"], server.get("MW_OPENBAO_PORT") or "8200"))
+                  lambda: served_certificate(server["MW_ADVERTISE_HOST"], server.get("MW_OPENBAO_PORT") or "8200"),
+                  lambda: [one_container(docker, project, "openbao")[key] for key in ("id", "startedAt", "restarts")])
+
+
+# ---------- break-agent ----------
+
+# OpenBao 缺省连着登录失败 5 次就锁定一个身份。代理每起来一次登录一次，失败得比这多，之后重新登记成功才证明没有被锁住。
+FAILED_LOGINS = 6
+
+
+def break_agent(layout, docker, project, status, seconds=300):
+    """把 OpenBao 证书代理的凭据换成没用的：它要退出、被 Docker 反复拉起，bootstrap.py status 也要报得出来。"""
+    (layout.agents / "openbao" / "secret_id").write_text(str(uuid.uuid4()), encoding="utf-8")  # 原地改写，属主与权限不变
+    docker("restart", one_container(docker, project, "openbao-agent")["id"])
+    first, deadline = one_container(docker, project, "openbao-agent")["restarts"], time.monotonic() + seconds
+    while one_container(docker, project, "openbao-agent")["restarts"] - first < FAILED_LOGINS:
+        if time.monotonic() >= deadline:
+            raise CheckFailed(f"证书代理的凭据失效了，{seconds} 秒里却没有反复重启：看不出来它没在续签")
+        time.sleep(POLL_SECONDS)
+    if status() == 0:
+        raise CheckFailed("证书代理一直在重启，bootstrap.py status 却说正常")
+
+
+def middleware_status(layout):
+    """bootstrap.py status 的退出码，0 是正常。"""
+    return subprocess.run([sys.executable, str(layout.middleware / "bootstrap.py"), "status"], cwd=layout.middleware).returncode
 
 
 # ---------- 遮值与收集 ----------
@@ -551,6 +586,7 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     for name, note in (("snapshot", "记下第一遍之后的样子"), ("compare", "与第一遍的快照比对"),
                        ("verify", "逐份读回并核对分组权限"), ("renewal", "看 OpenBao 的监听证书自己续签"),
+                       ("break-agent", "弄坏证书代理的凭据，看报不报得出来"),
                        ("collect", "失败时收集遮过值的日志")):
         command = commands.add_parser(name, help=note)
         command.add_argument("--env", dest="environment", required=True, metavar="环境名")
@@ -589,8 +625,11 @@ def main(argv=None):
             print("应用账号写 FLEET_SECURITY 被拒；同一个请求管理员能写，应用账号也能写自己的 DEFAULT_GROUP")
             print(f"应用账号逐份读回 {verify_readback(nacos, app, layout)} 份配置，与渲染结果逐字节一致")
         elif args.command == "renewal":
-            renewal(layout, docker)
+            renewal(layout, docker, project)
             print("几分钟的证书到期之前自己换过了，OpenBao 没有重启；常驻的证书代理已换回来")
+        elif args.command == "break-agent":
+            break_agent(layout, docker, project, lambda: middleware_status(layout))
+            print("凭据失效的证书代理一直在重启，bootstrap.py status 报得出来")
         else:
             for name in collect(layout, args.output, docker, project, args.tail):
                 print("已收集 " + name)

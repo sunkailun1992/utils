@@ -475,7 +475,7 @@ class RenewalTests(unittest.TestCase):
 
     def test_the_certificate_changes_twice_and_the_resident_agent_is_back(self):
         certificates = itertools.chain(["常驻"] * 3, [OSError("正在重读"), "第一张"], ["第一张"] * 30, itertools.repeat("第二张"))
-        checks.watch_renewal(self.command, self.command, self.cache, self.reader(certificates, last=["第三张"]), lifetime=180)
+        checks.watch_renewal(self.command, self.command, self.cache, self.reader(certificates, last=["第三张"]), lambda: "同一次启动", lifetime=180)
         # 每次换代理之前都把上一个留下的缓存删掉：有缓存它就不会当场去签。
         self.assertEqual(self.events, [("stop", "openbao-agent", True), ("run", "openbao-agent", False),
                                        ("rm", checks.TEMPORARY_AGENT, True), ("start", "openbao-agent", False)])
@@ -491,12 +491,63 @@ class RenewalTests(unittest.TestCase):
             return found
         return read
 
+    def test_an_openbao_that_was_restarted_for_it_fails(self):
+        """换证书只该让 OpenBao 重读。重启过一次也会换上新证书，光看证书看不出来。"""
+        certificates = itertools.chain(["常驻"], ["第一张"], itertools.repeat("第二张"))
+        runs = iter(["第一次启动", "第二次启动"])
+        with self.assertRaisesRegex(CheckFailed, "重启"):
+            checks.watch_renewal(self.command, self.command, self.cache, self.reader(certificates, last=["第三张"]), lambda: next(runs))
+
     def test_a_certificate_that_is_not_renewed_in_time_fails_and_the_resident_agent_is_back(self):
         certificates = itertools.chain(["常驻"], itertools.repeat("第一张"))
         with self.assertRaisesRegex(CheckFailed, "到期之前"):
-            checks.watch_renewal(self.command, self.command, self.cache, self.reader(certificates), lifetime=180)
+            checks.watch_renewal(self.command, self.command, self.cache, self.reader(certificates), lambda: "同一次启动", lifetime=180)
         self.assertLess(self.now, 600)
         self.assertEqual([event[0] for event in self.events], ["stop", "run", "rm", "start"])
+
+
+class BrokenAgentTests(WorkDirectoryTests):
+    """把证书代理的凭据弄坏：要看它反复重启，status 也要报得出来。容器与时钟是假的。"""
+
+    def setUp(self):
+        super().setUp()
+        self.secret = self.layout.agents / "openbao/secret_id"
+        self.write(self.secret, "good-credential")
+        self.agent, self.crashes, self.now = inspected("openbao-agent"), False, 0
+        self.agent["RestartCount"] = 9  # 以前重启过几次
+        for name, value in (("monotonic", lambda: self.now), ("sleep", self.sleep)):
+            patcher = mock.patch.object(checks.time, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def sleep(self, seconds):
+        self.now += seconds
+        self.agent["RestartCount"] += self.crashes
+
+    def docker(self, *arguments, **options):
+        if arguments == ("restart", "openbao-agent-id"):
+            self.assertNotEqual("good-credential", self.secret.read_text())
+            self.agent["RestartCount"], self.crashes = 0, self.exits
+            return ""
+        return FakeDocker([self.agent, inspected("openbao")])(*arguments, **options)
+
+    def break_agent(self, exits=True, status=4):
+        self.exits = exits
+        checks.break_agent(self.layout, self.docker, "fleet-mw", lambda: status)
+
+    def test_it_waits_until_openbao_would_have_locked_the_role(self):
+        """缺省连错 5 次就锁：失败得不够多，后面那次重新登记成功也证明不了什么。"""
+        self.break_agent()
+        self.assertGreater(self.agent["RestartCount"], 5)
+        self.assertEqual(0o600, self.secret.stat().st_mode & 0o777)
+
+    def test_an_agent_that_only_keeps_trying_fails(self):
+        with self.assertRaisesRegex(CheckFailed, "看不出来"):
+            self.break_agent(exits=False)
+
+    def test_a_status_that_says_all_is_well_fails(self):
+        with self.assertRaisesRegex(CheckFailed, "status"):
+            self.break_agent(status=0)
 
 
 class WorkflowTests(unittest.TestCase):
