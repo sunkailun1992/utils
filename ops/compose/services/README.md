@@ -17,7 +17,7 @@
 
 用 root 跑过 `fresh_environment.py` 的服务器不用做前三步，东西都在它的工作目录里（那个目录只有 root 进得去，下面的命令也用 root 跑）：`services/` 是这个目录的副本，第 4 步的 `.env` 写在那里；后三个路径依次是 `<工作目录>/service-env/compose`、`<工作目录>/identity`、`<工作目录>/data/public/bootstrap-ca.pem`。
 
-1. 裁出每个服务的环境变量文件，得到 `common.env` 与 9 个 `<服务>.env`，里面有口令。
+1. 裁出每个服务的环境变量文件，得到 `common.env` 与 9 个 `<服务>.env`，中间件开着监控的还有一个 `monitoring.env`，里面有口令。
 
    ```bash
    python3 ops/scripts/provision_env.py service-env --env "<环境名>" --env-file "<环境参数文件>" \
@@ -73,6 +73,20 @@ FLEET_AI_AGENT_IMAGE=ghcr.io/<属主>/ai-agent@sha256:<摘要>
 变量名是服务名转大写、连字符换成下划线。给了的服务用它，没给的仍按前缀加标签；9 个都给了，那两项就可以不写。摘要从哪里查、部署前怎么核对来源证明见 [服务镜像](../../image/README.md)。仓库是私有的时先 `docker login`。
 
 服务器连不到镜像仓库时，在能联网的机器上按摘要拉下来（架构与服务器不同要加 `--platform`），`docker tag` 成同一个前缀与标签，`docker save` 成文件带过去 `docker load`，`.env` 里写这个前缀与标签。这时不要按摘要引用：有的镜像存储在导入后不保留仓库摘要。
+
+## 带上监控
+
+中间件开了分组 `monitoring` 的，再叠一份 `compose.monitoring.yaml`，服务的日志、链路与指标才进得了监控；没叠的照常跑，只是那边查不到。在 `.env` 里加两行，再跑一次“第一次部署”第 5 步的 `up`，9 个容器会重建：
+
+```dotenv
+COMPOSE_FILE=compose.yaml:compose.monitoring.yaml
+FLEET_LOG_DIR=<中间件数据根>/service-logs
+```
+
+- 有 `compose.override.yaml` 的，把它接在 `COMPOSE_FILE` 最后：写了这一行，Compose 就不再自动叠它。
+- 服务改接进中间件的网络，Prometheus 才抓得到没有发布的管理端口。所以中间件要在同一台机器上，先于服务起来；它的 `MW_PROJECT` 改过的，把 `FLEET_MIDDLEWARE_NETWORK` 写成 `<MW_PROJECT>_default`。
+- 每个容器另写一份给采集容器读的 JSON 日志，只有时间、级别、链路号这些，没有正文，每个最多占 40 MB。正文照旧用 `docker compose logs` 看。
+- 在哪里看、告警怎么通知到人，见[中间件说明](../middleware/README.md)的 Grafana 一节。
 
 ## 对外提供服务
 
@@ -139,7 +153,7 @@ FLEET_AI_AGENT_IMAGE=ghcr.io/<属主>/ai-agent@sha256:<摘要>
 
 | 换了什么 | 之后怎么做 |
 |---|---|
-| 服务进程环境里的值：Nacos 应用账号、Keycloak 客户端密钥、模型密钥等 | 重跑第 1 步，再重跑第 5 步的 `up`。Compose 只重建变量有变化的容器：`common.env` 变了是 9 个，`<服务>.env` 变了是那一个 |
+| 服务进程环境里的值：Nacos 应用账号、Keycloak 客户端密钥、模型密钥等 | 重跑第 1 步，再重跑第 5 步的 `up`。Compose 只重建变量有变化的容器：`common.env`、`monitoring.env` 变了是 9 个，`<服务>.env` 变了是那一个 |
 | Nacos 配置里的值：数据库、Redis、RocketMQ 的口令与各组件地址 | 重新渲染并发布，再 `docker compose restart`。连接在启动时建立，用到它的服务都要重启 |
 | 服务身份的凭据 | 重跑第 2 步并加 `--rotate`，不用重启。服务平时拿手里的证书续期，只有证书没了或过期才用到凭据 |
 | 额外信任的 CA | 换掉那个文件，再 `docker compose restart`。入口脚本每次启动都重新并入 |
@@ -160,6 +174,8 @@ docker compose --profile canary restart <服务>-canary
 | `FLEET_SERVICE_ENV_DIR` | 必填 | 第 1 步的产物目录，绝对路径 |
 | `FLEET_IDENTITY_ROOT` | 必填 | 第 2 步的身份根目录，绝对路径，挂到容器的 `/identity` |
 | `FLEET_EXTRA_CA_FILE` | 必填 | JVM 要额外信任的 CA 证书，PEM，可以有几张，每张都要有 CN；绝对路径 |
+| `FLEET_LOG_DIR` | 带监控时必填 | 中间件数据根下的 `service-logs`，绝对路径，挂到容器的 `/logs`。目录由中间件建好 |
+| `FLEET_MIDDLEWARE_NETWORK` | `fleet-mw_default` | 带监控时接进的那个网络，由中间件建 |
 | `FLEET_<服务>_IMAGE` | 无 | 某个服务的完整镜像引用，见上文 |
 | `FLEET_<服务>_CANARY_IMAGE` | 无 | 某个服务灰度实例的完整镜像引用，见“灰度”；不会退回正常实例的那一版 |
 | `FLEET_GATEWAY_PUBLISH` | `7100` | 网关在宿主机上的发布口，可以写成“绑定地址:端口” |
@@ -169,7 +185,7 @@ docker compose --profile canary restart <服务>-canary
 | `FLEET_EXTRA_HOST` | 无 | 把一个域名指到指定地址，写成“域名:地址”。容器里解析不了 Keycloak 等组件的域名，或要让它指到内网入口时用 |
 | `FLEET_TZ` | `Asia/Singapore` | 时区 |
 
-别的改动写进旁边的 `compose.override.yaml`，Compose 会自动叠加上去：多指几个域名、换 JVM 参数、给某个服务打开 OTel agent（变量见 [服务镜像](../../image/README.md)）。叠加按服务名对应，灰度实例是另一个服务 `<服务>-canary`，要它也用上就照样再写一份。
+别的改动写进旁边的 `compose.override.yaml`，Compose 会自动叠加上去（`.env` 里写了 `COMPOSE_FILE` 的，要自己接在它后面）：多指几个域名、换 JVM 参数、把链路报给别处的采集器（变量见 [服务镜像](../../image/README.md)）。叠加按服务名对应，灰度实例是另一个服务 `<服务>-canary`，要它也用上就照样再写一份。
 
 要给某个服务加第 1 步的产物里没有的私有值，写进另一份 0600 的文件，值用单引号括起来，再在 `compose.override.yaml` 里加上它；叠加文件里的 `env_file` 是追加，原来那两份照样读。例如中间件没开分组 `ai`、后台的模型目录要读别处的模型网关，就给 ai 加 `AI_MODELCONTROLPLANE_APIBASEURL`、`AI_MODELCONTROLPLANE_APIKEY`、`AI_MODELCONTROLPLANE_CONSOLEBASEURL`，三个一起给：
 
@@ -187,6 +203,7 @@ services:
 - 日志里反复出现某个变量“没有给”：环境变量文件不是第 1 步生成的，或者拷漏了。
 - `不存在（本服务还没登记？）`、`的权限是 …，应为 …`：身份目录没登记到这个服务，或者拷贝时丢了属主与权限。
 - 健康检查一直是 403：匿名探针开关没开，见“开始之前”。
+- 报 `monitoring.env` 找不到：叠了 `compose.monitoring.yaml`，中间件却没开分组 `monitoring`，或者开了以后没有重跑第 1 步。报找不到网络：中间件还没起，或者它的 `MW_PROJECT` 改过。
 - 中间件在同一台机器上却连不上：宿主机的防火墙拦了从 Docker 网桥过来的连接，放行中间件的端口。
 - 登录后跳回 http 的内部地址，或者一登录就又变成没登录：见“对外提供服务”。
 
@@ -194,6 +211,7 @@ services:
 
 - 9 个服务要在同一台机器上。服务之间按登记的容器地址直连，这个地址出了本机就不通。要拆到几台机器，得让每个服务登记宿主机的地址（`DUBBO_IP_TO_REGISTRY` 与 `SPRING_CLOUD_NACOS_DISCOVERY_IP`）并发布端口，这种部署没有验证过。
 - 9 个容器用同一个用户、挂同一个身份目录，其中一个被攻破就能读到其余 8 个的凭据。集群里没有这个问题，每个 Pod 只拿得到自己的身份。
+- 带上监控以后，9 个服务与中间件在同一个 Docker 网络里，也连得到那边没有发布、没有登录的端口，例如 Prometheus 的。
 - 同一个服务的正常实例与灰度实例共用一份身份。两边恰好同时续期时，磁盘上可能留下不成对的证书与私钥：正在跑的进程用的是内存里那份，不受影响；下次启动会发现对不上，用凭据重新取一份。
 - 经反向代理从外网登录这条路没有在 CI 里走过，CI 只在本机冒烟。
 - 宿主机重启后，容器各自拉起，不按依赖顺序；服务会自己重连，全部就绪比第一次启动慢一些。

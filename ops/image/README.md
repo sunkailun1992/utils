@@ -68,7 +68,7 @@ Keycloak 的证书由私有 CA 签发时，把 CA 证书挂到 `/certificates/` 
 
 ### 打开 OTel agent
 
-缺省不启用。要开时给这个容器加环境变量，两个文件必须一起挂，不能只挂官方 agent：
+缺省不启用。用 [`ops/compose/services`](../compose/services/README.md) 起的，叠上那里的 `compose.monitoring.yaml` 就都带上了。自己开时给这个容器加环境变量，两个文件必须一起挂，不能只挂官方 agent：
 
 ```dotenv
 JDK_JAVA_OPTIONS=-javaagent:/opt/otel/opentelemetry-javaagent.jar

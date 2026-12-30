@@ -1,5 +1,7 @@
 # 个人微服务观测与极空间部署
 
+新装的服务器不用照这一页做：中间件编排的可选分组 [`monitoring`](../compose/middleware/README.md) 带着同一套配置，跟中间件一起起来。这里是 NAS 现网那一套；改了采集器、告警、看板或 ES 模板，那边的副本要一起改，`ops/tests/test_middleware_monitoring.py` 会核对。
+
 ## 目标与状态
 
 覆盖 gateway、user、message、ai、ai-agent、ai-memory、rag、report、mcp，以及Python rag-engine。这里是独立观测编排，不包含业务服务、数据库或RAG图谱重建。代码/配置检查、镜像启动、目标采集、日志入库与真实链路分别验收；文件存在不表示已安装。

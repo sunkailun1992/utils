@@ -52,7 +52,7 @@ python3 bootstrap.py provision --env "<环境名>"
 | `init --host-type {linux,nas} --advertise-host <主机> --env <主环境> [--data-root <目录>] [--profiles <分组,…>]` | 从 `hosts/<类型>.env.example` 生成 `.env`，私有值随机生成。文件已经在时，参数都可以省，只补样例里新增的键和被清空的私有值；给了参数又与已有的值不同就拒绝，不改。不需要 Docker |
 | `up [--timeout 秒] [--skip-identity]` | 启动，等到常驻服务全部通过健康检查、一次性任务全部以 0 退出。下载镜像不算在时限里。改了 `.env` 以后也是跑它，配置变了的容器会重建。没登记证书代理的主机，OpenBao 的监听证书只在这时续签，每周至少跑一次。登记过的代理缺省都带上；它们的凭据失效、要重新登记时，先加 `--skip-identity` 把别的起来 |
 | `status [--json]` | 每个服务的状态、实际镜像与 `images.lock` 是否一致、与 Docker 主机的时钟差。只读 |
-| `check` | 开了图库、对象存储、日志库的，给它们各做一次真实的写、读、删，用过的探针当场删掉；开了模型网关的，把登记了的模型各真调一次，会花很少的一点上游费用，还没填密钥的只列出来，不算没过。再确认越权的、口令不对的都被拒绝。一个都没开就说没有要核对的。要先 `up` |
+| `check` | 开了图库、对象存储、日志库的，给它们各做一次真实的写、读、删，用过的探针当场删掉；开了监控的，再像服务那样报一条日志与一条链路、查回来，并看 Prometheus 与 Grafana 的三个数据源通不通；开了模型网关的，把登记了的模型各真调一次，会花很少的一点上游费用，还没填密钥的只列出来，不算没过。再确认越权的、口令不对的都被拒绝。一个都没开就说没有要核对的。要先 `up` |
 | `env-file --env <环境> [--out <文件>] [--set 键=值]` | 生成或刷新一个环境的参数文件，缺省 `env/<环境>.env`。不需要 Docker |
 | `provision --env <环境> [--env-file <文件>] [--dry-run]` | 建库与角色、RocketMQ 主题与账号、Nacos 命名空间与应用账号。已有的不动，口令改成参数文件里的 |
 | `images list`、`images save`、`images load` | 离线镜像，见下文 |
@@ -108,6 +108,7 @@ python3 bootstrap.py provision --env "<环境名>"
 | `GITHUB_OPENBAO_URI` | `https://<MW_ADVERTISE_HOST>:<MW_OPENBAO_PORT>` |
 | `GITHUB_RUSTFS_URL` | `https://<MW_ADVERTISE_HOST>:<MW_RUSTFS_PORT>`；`MW_PROFILES` 里没有 `storage` 时是空的。ai 只许连允许过的 S3 兼容存储，这个地址会自动加进去 |
 | `GITHUB_AI_MODEL_CATALOG_URL`、`GITHUB_AI_MODEL_CONSOLE_URL`、`GITHUB_AI_MODEL_CATALOG_KEY` | `http://<MW_ADVERTISE_HOST>:<MW_LITELLM_PORT>`、前一个加 `/ui`、`sk-` 加 `MW_LITELLM_CATALOG_SECRET`；`MW_PROFILES` 里没有 `ai` 时都是空的。后台的模型目录从这里读，只进 ai 的进程环境 |
+| `GITHUB_OTLP_URL`、`GITHUB_OTLP_TOKEN` | `http://<MW_ADVERTISE_HOST>:<MW_OTLP_PORT>`、`MW_OTLP_TOKEN`；`MW_PROFILES` 里没有 `monitoring` 时都是空的。服务往这里报链路，`service-env` 把它们单独写进 `monitoring.env`，Kubernetes 的是 Secret `fleet-otel` |
 
 **环境自己的账号与私有值**：首次生成，之后保留。清空一个私有值再跑一次 `env-file`，就重新生成。
 
@@ -124,7 +125,7 @@ python3 bootstrap.py provision --env "<环境名>"
 
 各服务的引导配置（`application-prod.yml`）给 Nacos 的地址、命名空间、账号、口令带缺省值，开发机上不给变量直接启动用的就是它们，指的是哪个环境见 [环境配置入口规范](../../../docs/ai-coding/ENVIRONMENT_CONFIG_SPEC.md)。建的正是那个环境时，`GITHUB_NACOS_PASSWORD` 不能用随机生成的：`env-file` 之后、`provision` 之前改成引导配置里的口令；已经建好的，改完再跑一次 `provision`。用 Compose 或 chart 部署的服务不看缺省值，这四项由 `service-env` 的产物显式给。
 
-**外部输入**：首次写空值或缺省值，之后保留，直接在文件里改。例外是开了分组 `ai` 的：千问、DeepSeek 与嵌入模型的地址、密钥和模型名（`GITHUB_DEEPSEEK_*`、`GITHUB_QWEN_*`、`GITHUB_RAG_QWEN_*` 八个）由模型网关给，和派生键一样每次刷新，手改会被盖掉，也不收 `--set`；分组关掉以后退回首次的值，重新由你填。开、关它之前要先做什么，见[装好以后要调整什么](README.adjust.md)的“加一个可选分组”。`env-file` 每次都会列出还空着、要你填的。每个键填什么、空着会怎样、改完重启谁，见同一页的“要你填的”。
+**外部输入**：首次写空值或缺省值，之后保留，直接在文件里改。例外是开了分组 `ai` 的：千问、DeepSeek 与嵌入模型的地址、密钥和模型名（`GITHUB_DEEPSEEK_*`、`GITHUB_QWEN_*`、`GITHUB_RAG_QWEN_*` 八个）由模型网关给，和派生键一样每次刷新，手改会被盖掉，也不收 `--set`；分组关掉以后退回首次的值，重新由你填。开了 `monitoring` 的，`GITHUB_ACTUATOR_TOKEN` 也是这样，由 `MW_ACTUATOR_TOKEN` 给。开、关它们之前要先做什么，见[装好以后要调整什么](README.adjust.md)的“加一个可选分组”。`env-file` 每次都会列出还空着、要你填的。每个键填什么、空着会怎样、改完重启谁，见同一页的“要你填的”。
 
 真实密钥直接写进文件，不用 `--set`：命令行参数会留在 shell 历史和进程列表里。
 
@@ -258,6 +259,8 @@ python3 bootstrap.py images load --from "<目录>"
 | `MW_NACOS_AUTH_TOKEN` | `up`。已经登录的令牌全部失效 | 每个环境的 9 个 |
 | `MW_QWEN_API_KEY`、`MW_DEEPSEEK_API_KEY` | 这两个不会生成，直接把新的写进去，再 `up` | 不用 |
 | `MW_LITELLM_AGENT_SECRET`、`MW_LITELLM_RAG_VECTOR_SECRET`、`MW_LITELLM_CATALOG_SECRET` | `up`、每个环境 `env-file`、`service-env`。`up` 一做完旧的就作废，几步连着做 | 依次是 ai-agent、rag、ai |
+| `MW_OTLP_TOKEN` | `up`、每个环境 `env-file`、`service-env` | 带着监控的服务，再对它们跑一次 `up` 就会重建 |
+| `MW_ACTUATOR_TOKEN` | `up`、每个环境 `env-file`、渲染并发布 `DEFAULT_GROUP`，几步连着做 | 不用 |
 | 其余 | 有的只在第一次建数据时写进组件，例如 Nacos 管理员口令、Keycloak 引导客户端的密钥，之后改 `.env` 不会跟着变，要先在组件里改。各组件的做法见 [README.md](README.md) | 不用。`MW_NACOS_ADMIN_PASSWORD` 换完，每个环境再跑一次 `env-file` |
 
 ## 升级镜像

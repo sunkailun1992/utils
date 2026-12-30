@@ -37,7 +37,7 @@
 | `GITHUB_REDIS_DATABASE` | Redis 逻辑库号 | 主环境是 `0`。同一套中间件上的第二个环境必须给一个没用过的 | 9 个 |
 | `GITHUB_FLEET_HTTP_ANONYMOUS_PROBES` | 存活、就绪探针不带客户端证书也放行，`true` 或 `false` | 第一次装时写成 `true`，分步装的是 `false`。服务跑在容器里就要 `true`，不然健康检查一直不过 | 不用 |
 
-其余的有缺省值，用得到再改。开了分组 `ai` 的，千问、DeepSeek 与嵌入模型的模型 ID 和接口基址也由模型网关给，改了会被盖掉：
+其余的有缺省值，用得到再改。开了分组 `ai` 的，千问、DeepSeek 与嵌入模型的模型 ID 和接口基址也由模型网关给；开了 `monitoring` 的，`GITHUB_ACTUATOR_TOKEN` 由它给。这些改了会被盖掉：
 
 | 键 | 是什么 | 缺省 | 重启 |
 |---|---|---|---|
@@ -47,7 +47,7 @@
 | `GITHUB_RAG_ENGINE_URL` | RAG 的 Python 引擎根地址，不含路径 | 空，没有引擎 | rag |
 | `GITHUB_RAG_DEFAULT_KNOWLEDGE_BASE`、`GITHUB_RAG_HYBRID_WRITE_ENABLED` | 缺省知识库的编码；稠密与稀疏向量两种都写 | `general-knowledge`、`false` | rag |
 | `GITHUB_AI_STORAGE_ALLOWED_ORIGINS` | 后台“文件存储”另外许填的 S3 兼容存储地址，协议、主机、端口写全，多个用逗号分隔 | 空。这套中间件自己的 RustFS 不用写；阿里云 OSS、腾讯 COS 不受它限制 | ai |
-| `GITHUB_ACTUATOR_TOKEN` | 管理端点的运维令牌 | 空，关掉令牌入口 | 9 个 |
+| `GITHUB_ACTUATOR_TOKEN` | 管理端点的运维令牌 | 空，关掉令牌入口 | 不用 |
 | `GITHUB_SWAGGER_ENABLED` | 接口文档开关 | `false` | 9 个 |
 | `GITHUB_CANARY_SERVICES`、`GITHUB_CANARY_USERS`、`GITHUB_CANARY_PERCENT` | 有灰度实例的服务、走灰度的登录名、其余登录用户走灰度的百分比，见 [Nacos 配置目录](../../nacos/README.md)「灰度的名单与比例改哪里」 | 空、空、`0`，没有灰度 | 不用 |
 
@@ -87,7 +87,7 @@
 | `model-qwen-base-url` | 同上，没开时是 `GITHUB_QWEN_BASE_URL` | 同上 |
 | `model-google-base-url` | 环境参数文件的 `GITHUB_GOOGLE_BASE_URL` | 走别的入口才改 |
 
-还有几个地址不在 Nacos 里，写在服务自己的环境变量里，也是自动算的：Nacos 的（`GITHUB_NACOS_SERVER_ADDR`）、RustFS 的（`GITHUB_RUSTFS_URL`）和后台模型目录读的模型网关（`GITHUB_AI_MODEL_CATALOG_URL`、`GITHUB_AI_MODEL_CONSOLE_URL`）。
+还有几个地址不在 Nacos 里，写在服务自己的环境变量里，也是自动算的：Nacos 的（`GITHUB_NACOS_SERVER_ADDR`）、RustFS 的（`GITHUB_RUSTFS_URL`）、后台模型目录读的模型网关（`GITHUB_AI_MODEL_CATALOG_URL`、`GITHUB_AI_MODEL_CONSOLE_URL`）和收链路的采集器（`GITHUB_OTLP_URL`）。
 
 ## 换 IP、端口或域名
 
@@ -106,7 +106,7 @@
 | 后台“文件存储”里登记过的 RustFS | 换了主机地址或 `MW_RUSTFS_PORT` | 接口地址在后台改不了，在数据库里改，命令见下 |
 | 9 个服务仓库的 `application-prod.yml`，Nacos 的缺省地址 | 它写的就是这台机器 | 9 个一起改，或者在开发机上用变量 `GITHUB_NACOS_SERVER_ADDR` 覆盖。只有开发机直接启动时用它，用 Compose 或 chart 部署的服务不看 |
 | 开发机上各服务的私有运行环境文件 | 里面有 `FLEET_SECURITY_IDENTITY_OPENBAO_URI` | 删掉或改掉，它会盖过 Nacos 里的 OpenBao 地址 |
-| 防火墙、域名解析、反向代理 | 换了端口或主机名 | 浏览器要连得到网关（7100，或它前面的代理）、Keycloak（`MW_KEYCLOAK_PORT`）和 RustFS（`MW_RUSTFS_PORT`）；模型网关的网页界面（`MW_LITELLM_PORT`）只给管理员在内网打开；其余端口只给服务用，不对外开 |
+| 防火墙、域名解析、反向代理 | 换了端口或主机名 | 浏览器要连得到网关（7100，或它前面的代理）、Keycloak（`MW_KEYCLOAK_PORT`）和 RustFS（`MW_RUSTFS_PORT`）；模型网关与 Grafana 的网页界面（`MW_LITELLM_PORT`、`MW_GRAFANA_PORT`）只给管理员在内网打开，Jaeger 的（`MW_JAEGER_PORT`）没有登录，更要拦住别人；其余端口只给服务用，不对外开 |
 
 改登记过的 RustFS 地址，在服务器参数文件所在的目录里执行。库名是环境名把连字符换成下划线，再加 `_ai`；地址末尾不带斜杠：
 
@@ -123,7 +123,7 @@ SQL
 
 ## 加一个可选分组
 
-把名字写进服务器参数文件的 `MW_PROFILES`，几个用逗号分隔，再重跑。分步装的跑 `python3 bootstrap.py up`，开了 `storage` 或 `ai` 的每个环境再跑一次 `env-file` 与 `service-env`，`ai` 的还要渲染并发布 `DEFAULT_GROUP`。然后：
+把名字写进服务器参数文件的 `MW_PROFILES`，几个用逗号分隔，再重跑。分步装的跑 `python3 bootstrap.py up`，开了 `storage`、`monitoring` 或 `ai` 的每个环境再跑一次 `env-file` 与 `service-env`，`monitoring` 与 `ai` 的还要渲染并发布 `DEFAULT_GROUP`；`monitoring` 的另外登记证书代理 `prometheus`，再跑一次 `up`，见 [TLS 与身份](README.identity.md)的“Terraform 与身份登记”。然后：
 
 | 分组 | 还要你做什么 |
 |---|---|
@@ -131,9 +131,18 @@ SQL
 | `console` | 不用。怎么登录见 [README.md](README.md) 的 RocketMQ 控制台一节 |
 | `graph` | 不用。它给 RAG 引擎用，引擎还没有并进这套编排 |
 | `storage` | 重启 ai，再到后台“文件存储”里登记它；打开后台的电脑要信任 `public/bootstrap-ca.pem`。步骤见 [README.md](README.md) 的 RustFS 一节 |
-| `monitoring` | 不用。现在还没有服务往里写日志 |
+| `monitoring` | 起服务时多叠一份编排，它们的日志、链路与指标才进得来；自己填过运维令牌的，**开之前**先处理。都在下面 |
 | `kibana` | 不用。要和 `monitoring` 一起开 |
 | `ai` | **开之前**先把自己填过的上游密钥抄走，开了以后重启 ai、ai-agent、rag；关掉也有几步。都在下面 |
+
+**开 `monitoring`**：
+
+1. 环境参数文件里自己填过 `GITHUB_ACTUATOR_TOKEN` 的，先抄到服务器参数文件的 `MW_ACTUATOR_TOKEN`，或者清空它、改用随机生成的那个。漏了，重跑会停下来点名，不会盖掉。
+2. 用 root 重跑。Prometheus 抓服务要客户端证书，替它登记要 root；不用 root 的，Prometheus 先不起，照 [TLS 与身份](README.identity.md)单独登记。
+3. 起服务时叠上 `compose.monitoring.yaml`，见[服务的编排](../services/README.md)的“带上监控”。没叠的服务照常跑，只是查不到它的日志、链路与指标。
+4. 打开 `http://<主机>:<MW_GRAFANA_PORT>`，账号 `admin`，口令是服务器参数文件的 `MW_GRAFANA_PASSWORD`。告警只在那里看得到，要通知到人，自己在它的 Alerting 页面加联系点。
+
+**关 `monitoring`**：先从服务的 `.env` 里去掉 `COMPOSE_FILE` 那一行，重建服务；再用 `bootstrap.py down` 停掉中间件，从 `MW_PROFILES` 里去掉它（开着 `kibana` 的一起去掉）、重跑。运维令牌会清空，自己还要用的再填。
 
 **开 `ai`**：千问、DeepSeek 与嵌入模型的密钥、接口基址、模型 ID 都换成模型网关给的。环境参数文件里自己填过的，先处理再重跑：
 
@@ -150,6 +159,13 @@ SQL
 最新的在最上面，编号是[安装镜像](../../installer/README.md)的版本；用仓库检出的，看检出里 `ops/installer/VERSION` 写到哪一版。
 
 升级就是换上新的安装镜像或者更新仓库检出，然后重跑；分步装的换掉这个目录，跑 `init` 补上新增的键，再 `up`。参数文件里已有的值不动。配置变了的中间件会重建，那一会儿不可用。
+
+### 1.3.0（2026-12-31）：监控
+
+- 分组 `monitoring` 从一个日志库变成整套监控：多了采集器、Jaeger、Prometheus 与 Grafana，9 个服务的日志、链路与指标都能在 Grafana 里看。没开这个分组的不用管。
+- 自动补上的键：服务器参数文件里 `MW_OTLP_PORT`、`MW_GRAFANA_PORT`、`MW_JAEGER_PORT` 三个端口，它们的内存，还有 `MW_GRAFANA_PASSWORD`、`MW_OTLP_TOKEN`、`MW_ACTUATOR_TOKEN`；环境参数文件里的 `GITHUB_OTLP_URL`、`GITHUB_OTLP_TOKEN`。
+- 要你做的：没开 `monitoring` 的，不用做什么。`MW_PROFILES` 写着 `monitoring` 或 `all` 的，重跑就会多起六个容器，内存上限多约 3.4 GB，多占端口 4318、3000、16686（NAS 是 14318、13000、16686）；不想要的，先照上文“关 `monitoring`”去掉它，写的是 `all` 的换成现在用的几个分组。要用的，照上文“开 `monitoring`”做：手填过 `GITHUB_ACTUATOR_TOKEN` 的先处理，再给服务叠上 `compose.monitoring.yaml`。
+- 要重启的：叠上 `compose.monitoring.yaml` 时 9 个服务会重建一次。没叠的不用重启，运维令牌发布以后就生效。
 
 ### 1.2.0（2026-12-30）：模型网关
 

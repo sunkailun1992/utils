@@ -1,6 +1,6 @@
 # TLS 与身份
 
-`tls-init`、`keycloak`、`openbao`、`openbao-init`、`openbao-agent` 五个服务，以及起来之后的两套 Terraform 与身份登记。整套编排见 [README.md](README.md)，命令行工具与参数文件见 [README.tooling.md](README.tooling.md)。
+`tls-init`、`keycloak`、`openbao`、`openbao-init`、`openbao-agent` 五个服务，以及起来之后的两套 Terraform 与身份登记。监控的 `prometheus-agent` 与 `openbao-agent` 是同一种证书代理，登记也在这一页。整套编排见 [README.md](README.md)，命令行工具与参数文件见 [README.tooling.md](README.tooling.md)。
 
 命令里的约定：
 
@@ -12,7 +12,7 @@
 | 根 | 签什么 | 谁信任它 | 私钥在哪 |
 |---|---|---|---|
 | 引导 CA，`public/bootstrap-ca.pem`，10 年 | Keycloak 与 RustFS 的 HTTPS 证书，OpenBao 第一次启动用的证书（825 天，剩 60 天内跑 `up` 会重签） | 各服务的 JVM，OpenBao（读 Keycloak 的发现文档时），Terraform | 留在服务器：`tls/bootstrap-ca.key` |
-| 身份根，`public/trust-bundle.pem`，10 年 | 中间 CA（5 年）；中间 CA 在 OpenBao 的 `pki` 挂载里，签各服务的证书与 OpenBao 的监听证书 | 各服务（按信任包和它的指纹核对），访问 OpenBao 的工具 | 交给操作者：`openbao/operator/identity-root.key` |
+| 身份根，`public/trust-bundle.pem`，10 年 | 中间 CA（5 年）；中间 CA 在 OpenBao 的 `pki` 挂载里，签各服务的证书、OpenBao 的监听证书和 Prometheus 的客户端证书 | 各服务（按信任包和它的指纹核对），访问 OpenBao 的工具 | 交给操作者：`openbao/operator/identity-root.key` |
 
 信任域就是 `MW_HOME_ENV`：服务的身份是 `spiffe://<主环境>/<服务>`，OpenBao 自己是 `spiffe://<主环境>/openbao`。中间 CA 的名字约束只许 `<主环境>.internal` 的 DNS 名与 `<主环境>` 的 URI，签不出别的环境的身份。
 
@@ -97,6 +97,8 @@ sudo python3 ops/openbao/enroll_service.py --trust-domain "<主环境>" \
   --token-file "$DATA/openbao/operator/root-token"
 (cd "$MW" && python3 bootstrap.py up)
 ```
+
+开着分组 `monitoring` 的，上面 `--agent openbao` 改成 `--agent openbao prometheus`：有了 `agents/prometheus/`，`up` 才带上 Prometheus 和替它取证书的 `prometheus-agent`。
 
 服务直接跑在服务器上时，给每个服务登记首次取证用的凭据，可以和上面并成一条命令：
 
@@ -206,7 +208,7 @@ python3 bootstrap.py up
 | 第一次初始化中途断了 | 再跑一次 `up`，会接着做 |
 | 停机以后监听证书过期了（登记过证书代理的主机停 3 天以上就可能）：`openbao-agent` 反复重启，日志里是证书过期，各服务取不到证书 | 跑一次 `up`：先放回引导证书，再换成 PKI 签的 |
 | `openbao-init` 说续签令牌失效，或没有可用的令牌（隔了 32 天以上没跑 `up`，或者从更早的备份恢复，都会这样） | 把一个管理员令牌写进 `openbao/operator/root-token`（0600），跑一次 `up`，它会建新的续签令牌；然后删掉这个文件 |
-| `openbao-agent` 反复重启，日志里是登录被拒 | 凭据失效了：照登记时的命令再跑一次 `enroll_service.py`，或者重跑一次 `fresh_environment.py` |
+| `openbao-agent` 或 `prometheus-agent` 反复重启，日志里是登录被拒 | 凭据失效了：照登记时的命令再跑一次 `enroll_service.py`，或者重跑一次 `fresh_environment.py` |
 | 手上没有管理员令牌 | 维护者登录通的话，`bao login -method=oidc` 就能拿到；监听证书已经过期时，`up` 放回的是引导证书，登录要把 `BAO_CACERT` 换成 `public/bootstrap-ca.pem`。登录不通就用恢复密钥生成 root token，见下 |
 | 引导 CA 的私钥丢了 | 从备份放回。没有备份就删掉 `tls/bootstrap-ca.pem` 再跑 `up`，会建新的引导 CA；之后重跑 Terraform、重新裁出服务的环境变量、重启服务 |
 | 封印密钥丢了且没有备份，或初始化产出丢了还没做完初始化 | 只能重建 OpenBao，见下 |
