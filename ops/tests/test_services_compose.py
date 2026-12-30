@@ -14,11 +14,14 @@ import unittest
 from pathlib import Path
 
 OPS = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(OPS / 'scripts'))
+sys.path[:0] = [str(OPS / 'scripts'), str(OPS / 'compose' / 'middleware')]
+import fleet_provision as provision
 from render_nacos import yaml_json
+from test_fleet_provision import ENGINE, GATEWAY, MONITORING, SERVER, certificate, compose_values
 
 COMPOSE = OPS / 'compose' / 'services' / 'compose.yaml'
 OVERLAY = OPS / 'compose' / 'services' / 'compose.monitoring.yaml'
+ENGINE_OVERLAY = OPS / 'compose' / 'services' / 'compose.engine.yaml'
 
 # 服务名 → 健康检查打的端口。gateway 的主端口是明文的浏览器入口，打独立的管理端口；其余打主端口。
 HEALTH_PORTS = {
@@ -257,6 +260,138 @@ class MonitoringOverlayTests(unittest.TestCase):
         self.assertEqual(set(middleware['services']) & set(self.services), set(), '同一个网络里两个服务重名，就不知道问到的是谁')
 
 
+class EngineOverlayTests(unittest.TestCase):
+    """compose.engine.yaml：带上它，同一台机器上才有 RAG 引擎、它的文字识别（OCR）与双向 TLS 入口。"""
+
+    ENVOY, AGENT, OCR, CONFIG = 'rag-engine-envoy', 'rag-engine-agent', 'rag-ocr', 'rag-engine-config'
+
+    @classmethod
+    def setUpClass(cls):
+        text = ENGINE_OVERLAY.read_text(encoding='utf-8')
+        cls.code = '\n'.join(line for line in text.splitlines() if not line.lstrip().startswith('#'))
+        cls.overlay = yaml_json(text)
+        cls.services = cls.overlay['services']
+        cls.middleware = yaml_json((OPS / 'compose/middleware/compose.yaml').read_text(encoding='utf-8'))['services']
+
+    def volumes(self, name):
+        """具名卷挂在哪里：{容器里的目录: (卷名, 选项)}。"""
+        mounts = [volume.split(':') for volume in self.services[name].get('volumes', []) if isinstance(volume, str)]
+        return {target: (volume, set(options[0].split(',')) if options else set()) for volume, target, *options in mounts}
+
+    def binds(self, name):
+        return {volume['target']: volume for volume in self.services[name].get('volumes', []) if isinstance(volume, dict)}
+
+    def files(self, name):
+        return [re.sub(r'^\$\{FLEET_SERVICE_ENV_DIR:\?[^{}]+\}/', '', path) for path in self.services[name].get('env_file', [])]
+
+    def test_it_only_adds_containers_of_its_own(self):
+        """带上监控时它们和中间件在同一个网络里，重名就不知道问到的是谁。"""
+        self.assertEqual(set(self.services), {'rag-engine', self.ENVOY, self.AGENT, self.OCR, self.CONFIG})
+        self.assertEqual(set(self.services) & (set(compose_services()) | set(self.middleware)), set())
+
+    def test_the_engine_is_only_reached_through_its_entrance(self):
+        """引擎听的是明文，绕过入口直接连它就没有身份核对。OCR 只有引擎用，也不需要连任何地方。"""
+        self.assertEqual({name: service['ports'] for name, service in self.services.items() if 'ports' in service},
+                         {self.ENVOY: ['${FLEET_RAG_ENGINE_PUBLISH:-18091}:8443']})
+        networks = {name: set(service.get('networks', [])) for name, service in self.services.items()}
+        self.assertEqual(networks, {self.CONFIG: set(), self.AGENT: {'rag-engine'}, self.OCR: {'rag-ocr'},
+                                    'rag-engine': {'rag-engine', 'rag-ocr'}, self.ENVOY: {'rag-engine', 'default'}})
+        self.assertEqual(self.services[self.CONFIG]['network_mode'], 'none')
+        self.assertIs(self.overlay['networks']['rag-ocr']['internal'], True)
+
+    def test_rag_and_prometheus_look_for_it_where_it_is(self):
+        for kind in ('linux', 'nas'):
+            sample = (OPS / ('compose/middleware/hosts/%s.env.example' % kind)).read_text(encoding='utf-8')
+            self.assertIn('\nMW_RAG_ENGINE_PORT=18091\n', sample, '两边的缺省端口要相同')
+        scrape = (OPS / 'compose/middleware/init/observability/prometheus.yml').read_text(encoding='utf-8')
+        self.assertIn('targets: ["%s:8443"]' % self.ENVOY, scrape)
+
+    def test_containers_are_restricted_and_bounded(self):
+        for name, service in self.services.items():
+            self.assertIs(service['read_only'], True, name)
+            self.assertEqual((service['cap_drop'], service['security_opt']), (['ALL'], ['no-new-privileges:true']), name)
+            self.assertTrue(service['mem_limit'] and service['pids_limit'], name)
+            self.assertEqual(service['restart'], 'no' if name == self.CONFIG else 'unless-stopped')
+            # 入口的镜像没有外壳，check_engine.py 从外面核对它；一次性任务看退出码。
+            self.assertEqual('healthcheck' in service, name not in (self.CONFIG, self.ENVOY), name)
+            for mount in self.binds(name).values():
+                self.assertEqual((mount['read_only'], mount['bind']), (True, {'create_host_path': False}), name)
+
+    def test_each_container_reads_only_its_own_file(self):
+        files = {name: self.files(name) for name in self.services}
+        self.assertEqual(files, {'rag-engine': ['rag-engine.env'], self.OCR: ['rag-ocr.env'], self.AGENT: ['rag-engine-agent.env'],
+                                 self.CONFIG: ['rag-engine-agent.env'], self.ENVOY: []})
+        self.assertEqual({file for names in files.values() for file in names}, set(provision.GROUP_FILES['engine']))
+
+    def test_addresses_and_secrets_only_come_from_service_env(self):
+        """编排里写的会盖掉 env_file 里的，所以两边不能有同一个键；私有值与地址只在后一处。"""
+        server = {**SERVER, **GATEWAY, **MONITORING, **ENGINE, 'MW_RUSTFS_PORT': '18900', 'MW_PROFILES': 'all'}
+        values = provision.build_environment('demo-a', {}, provision.derived_values('demo-a', server), {}, '0')[0]
+        given = provision.compose_service_files('demo-a', values, certificate(b'root'))
+        for name, service in self.services.items():
+            written = set(service.get('environment', {}))
+            for file in self.files(name):
+                self.assertEqual(written & set(compose_values(given[file])), set(), name)
+            self.assertEqual({key for key in written if re.search(r'KEY|PASSWORD|SECRET|TOKEN', key)}, set(), name)
+        self.assertLessEqual(set(re.findall(r'\b\d{1,3}(?:\.\d{1,3}){3}\b', self.code)), {'127.0.0.1'})
+        self.assertNotRegex(self.code, r'github-[a-z]')
+
+    def test_the_agent_gets_what_it_needs_to_log_in(self):
+        """它和中间件里的那几个代理是同一个程序，要的东西也一样：连哪里、信谁、按什么名字核对、自己的凭据。"""
+        agent = self.services[self.AGENT]
+        self.assertEqual(agent['image'], self.middleware['openbao-agent']['image'])
+        given = set(agent['environment']) | {'BAO_ADDR', 'BAO_TLS_SERVER_NAME', 'RAG_ENGINE_TRUST_DOMAIN'}  # 后三个在 rag-engine-agent.env 里
+        self.assertLessEqual({key for key in self.middleware['openbao-agent']['environment'] if key.startswith('BAO_')}, given)
+        binds = self.binds(self.AGENT)
+        self.assertEqual(set(binds), {'/openbao/agent/auth', agent['environment']['BAO_CACERT']})
+        self.assertIn('FLEET_RAG_ENGINE_AGENT_DIR', binds['/openbao/agent/auth']['source'])
+        self.assertIn('FLEET_TRUST_BUNDLE_FILE', binds[agent['environment']['BAO_CACERT']]['source'])
+
+    def test_the_configuration_comes_with_the_engine_image(self):
+        """入口与证书代理的配置由引擎镜像写进两个卷。Compose 看不出卷里的文件换了内容，换了引擎镜像要连它们一起重建。"""
+        image = self.services['rag-engine']['image']
+        self.assertEqual(self.services[self.CONFIG]['image'], image)
+        # 另一种模式只在日志里记下本该拒绝的，并不拦。
+        self.assertEqual(self.services[self.CONFIG]['environment'], {'RAG_ENGINE_TLS_MODE': 'strict'})
+        written = self.volumes(self.CONFIG)
+        folder = self.services[self.CONFIG]['command'][-1]
+        for name, part, argument in ((self.ENVOY, 'envoy', '/etc/envoy/envoy.yaml'),
+                                     (self.AGENT, 'openbao-agent', '-config=/openbao/agent/config/agent.hcl')):
+            service = self.services[name]
+            self.assertIn(argument, service['command'])
+            volume, options = self.volumes(name)[argument.removeprefix('-config=').rpartition('/')[0]]
+            # 入口的镜像自带一份 /etc/envoy：不写 nocopy，Docker 会先把它连同属主拷进空卷。写它的那一头也一样，两处都要。
+            self.assertEqual((written[folder + '/' + part], options), ((volume, {'nocopy'}), {'ro', 'nocopy'}), name)
+            self.assertEqual(service['environment']['FLEET_CONFIG_FROM'], image)
+
+    def test_the_private_key_stays_in_memory(self):
+        volume = self.overlay['volumes']['rag-engine-certs']
+        self.assertEqual((volume['driver'], volume['driver_opts']['type']), ('local', 'tmpfs'))
+        self.assertEqual({name: self.volumes(name)['/certs'] for name in (self.AGENT, self.ENVOY)},
+                         {self.AGENT: ('rag-engine-certs', set()), self.ENVOY: ('rag-engine-certs', {'ro'})})
+        # 证书代理以 100:1000 跑，私钥是 0640：入口靠主组读，有些 NAS 上附加组不管用。
+        self.assertIn('uid=100,gid=1000,mode=0750', volume['driver_opts']['o'])
+        self.assertEqual(self.services[self.ENVOY]['user'], '65532:1000')
+
+    def test_the_entrance_waits_for_its_certificate_but_not_for_the_graph_store(self):
+        """图库连不上时引擎一直不健康，检索与解析却还能用，不能把入口也挡住。"""
+        needs = {name: {dependency: rule['condition'] for dependency, rule in service.get('depends_on', {}).items()}
+                 for name, service in self.services.items()}
+        self.assertEqual({name: rules for name, rules in needs.items() if rules}, {
+            self.AGENT: {self.CONFIG: 'service_completed_successfully'},
+            self.ENVOY: {self.AGENT: 'service_healthy', 'rag-engine': 'service_started'}})
+
+    def test_the_engine_trusts_the_certificate_of_keycloak(self):
+        engine = self.services['rag-engine']
+        self.assertEqual(set(self.binds('rag-engine')), {engine['environment']['SSL_CERT_FILE']})
+        self.assertIn('FLEET_EXTRA_CA_FILE', self.binds('rag-engine')[engine['environment']['SSL_CERT_FILE']]['source'])
+
+    def test_whoever_connects_to_the_public_address_can_resolve_it(self):
+        """对外地址是个只在这里指定的域名时，9 个服务靠 FLEET_EXTRA_HOST；引擎与证书代理连的是同一个地址。"""
+        for name in ('rag-engine', self.AGENT):
+            self.assertEqual(self.services[name]['extra_hosts'], compose_services()['rag']['extra_hosts'], name)
+
+
 class StartGuardTests(unittest.TestCase):
     """容器入口的守卫：把 Compose 的转义还原，启动命令换成 echo，用 sh 真跑。"""
 
@@ -310,7 +445,7 @@ class ComposeInterpolationTests(unittest.TestCase):
             Path(directory, 'common.env').write_text(
                 "APP_ENV='test'\nGITHUB_NACOS_PASSWORD='a$b #c'\n", encoding='utf-8')
             Path(directory, 'monitoring.env').write_text('OTEL_EXPORTER_OTLP_ENDPOINT=http://collector.invalid:4318\n', encoding='utf-8')
-            for name in HEALTH_PORTS:
+            for name in (*HEALTH_PORTS, 'rag-engine', 'rag-ocr', 'rag-engine-agent'):
                 Path(directory, name + '.env').write_text("OWN_FILE='%s'\n" % name, encoding='utf-8')
             settings = {**self.SETTINGS, 'FLEET_SERVICE_ENV_DIR': directory, **changes}
             environment = {key: value for key, value in settings.items() if value is not None}
@@ -361,6 +496,26 @@ class ComposeInterpolationTests(unittest.TestCase):
         missing = self.config(files=(COMPOSE, OVERLAY))
         self.assertNotEqual(missing.returncode, 0)
         self.assertIn('FLEET_LOG_DIR', missing.stderr)
+
+    def test_the_engine_overlay_adds_its_containers_with_or_without_monitoring(self):
+        ours = {'FLEET_RAG_ENGINE_AGENT_DIR': '/srv/fleet/data/agents/rag-engine',
+                'FLEET_TRUST_BUNDLE_FILE': '/srv/fleet/data/public/trust-bundle.pem'}
+        added = set(yaml_json(ENGINE_OVERLAY.read_text(encoding='utf-8'))['services'])
+        for files, network in (((COMPOSE, ENGINE_OVERLAY), 'fleet-services_default'), ((COMPOSE, ENGINE_OVERLAY, OVERLAY), 'fleet-mw_default')):
+            result = self.config(files=files, FLEET_LOG_DIR='/srv/fleet/data/service-logs', FLEET_RAG_ENGINE_PUBLISH='28091', **ours)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            document = json.loads(result.stdout)
+            services = document['services']
+            self.assertEqual(set(services), set(HEALTH_PORTS) | added)
+            self.assertEqual(document['networks']['default']['name'], network)
+            self.assertEqual(services['rag-engine']['image'], 'registry.example/fleet/rag-engine:check')
+            self.assertEqual([port['published'] for port in services['rag-engine-envoy']['ports']], ['28091'])
+            self.assertEqual({name: services[name]['environment'].get('OWN_FILE') for name in ('rag-engine', 'rag-ocr', 'rag-engine-agent')},
+                             {name: name for name in ('rag-engine', 'rag-ocr', 'rag-engine-agent')})
+        for name in ours:
+            result = self.config(files=(COMPOSE, ENGINE_OVERLAY), **{**ours, name: None})
+            self.assertNotEqual(result.returncode, 0, name)
+            self.assertIn(name, result.stderr)
 
     def test_each_required_setting_is_named_when_missing(self):
         for name in REQUIRED_SETTINGS:

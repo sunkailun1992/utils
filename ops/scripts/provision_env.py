@@ -17,7 +17,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "compose" / "middleware"))
-from fleet_provision import (RUNTIME_KEYS, ProvisionError, build_environment, compose_service_files,
+from fleet_provision import (GROUP_FILES, RUNTIME_KEYS, ProvisionError, build_environment, compose_service_files,
                              derived_names, environment_text, excluded_autoconfigurations, k8s_service_files,
                              manual_values, masker,
                              parse_environment, parse_settings, postgres_sql, provision_nacos, read_environment,
@@ -105,11 +105,11 @@ def command_service_env(args):
     files = build(args.env, values, bundle, extra_ca)
     out.mkdir(parents=True, exist_ok=True, mode=0o700)
     changed = [name for name, text in files.items() if write_private(out / name, text)]
-    stale = out / "monitoring.env"
-    if args.format == "compose" and stale.name not in files and stale.exists():
-        # 关掉分组 monitoring 以后留着它，带着叠加文件的服务会照旧往没在跑的采集器报。
-        stale.unlink()
-        print(f"没开分组 monitoring，删掉了上次留下的 {stale.name}")
+    for group, names in GROUP_FILES.items() if args.format == "compose" else ():
+        for stale in [out / name for name in names if name not in files and (out / name).exists()]:
+            # 留着它，带着叠加文件的服务会照旧去连没在跑的组件。
+            stale.unlink()
+            print(f"没开分组 {group}，删掉了上次留下的 {stale.name}")
     print(f"{out}：{'写了 ' + '、'.join(changed) if changed else '没有变化'}")
     empty = [key for keys in RUNTIME_KEYS.values() for key in keys if not values.get(key)]
     if empty:

@@ -9,7 +9,7 @@ OPS = Path(__file__).resolve().parents[1]
 MIDDLEWARE = OPS / "compose/middleware"
 sys.path[:0] = [str(OPS / "scripts"), str(MIDDLEWARE)]
 import bootstrap
-from fleet_provision import GROUP_NEEDS
+from fleet_provision import GROUP_NEEDS, SERVICE_GROUPS
 from render_nacos import yaml_json
 
 LONG_RUNNING = {"postgres", "redis", "nacos", "rocketmq-namesrv", "rocketmq-broker", "seata", "keycloak", "openbao"}
@@ -26,9 +26,12 @@ KEYS_FOR_BOOTSTRAP = {
     "MW_HOST_TYPE": "只作记录",
     "MW_DOCKER": "bootstrap.py 调 Docker 的命令",
     "MW_START_TIMEOUT_SECONDS": "bootstrap.py up 的等待上限",
+    "MW_RAG_ENGINE_PORT": "服务目录里的 RAG 引擎对外的端口，环境参数里它的地址由这个拼",
 }
 # 不进这个分组任何容器的环境变量、由 prepare 写成文件给服务读的私有值。
-THROUGH_FILES = {"monitoring": {"MW_ACTUATOR_TOKEN"}}
+THROUGH_FILES = {"monitoring": {"MW_ACTUATOR_TOKEN"}, "engine": {"MW_KEYCLOAK_PROMETHEUS_SECRET"}}
+# 容器在服务目录里的分组，它发布的端口。
+PORTS_ELSEWHERE = {"engine": {"MW_RAG_ENGINE_PORT"}}
 GENERATED = {"password", "base64-32", "hex-32"}
 PRIVATE_KEY = re.compile(r"(?:PASSWORD|SECRET|TOKEN|IDENTITY_KEY|IDENTITY_VALUE)$")
 # 由人填的私有值：init 不替它生成，样例里空着。
@@ -127,7 +130,7 @@ class MiddlewareComposeTests(unittest.TestCase):
         for name, group in GROUP_OF.items():
             for dependency in self.services[name].get("depends_on", {}):
                 with self.subTest(service=name, dependency=dependency):
-                    self.assertIn(GROUP_OF.get(dependency), (None, group, GROUP_NEEDS.get(group)))
+                    self.assertIn(GROUP_OF.get(dependency), (None, group, *GROUP_NEEDS.get(group, ())))
 
     def test_every_private_value_of_a_group_is_checked_before_it_starts(self):
         """可选分组里不写必填插值，缺了值 Compose 不会说；bootstrap.py 照 GROUP_KEYS 在起之前报。"""
@@ -144,12 +147,13 @@ class MiddlewareComposeTests(unittest.TestCase):
             ports = {key for name in GROUP_OF if GROUP_OF[name] == group for port in self.services[name].get("ports", [])
                      for key, _, _ in INTERPOLATION.findall(port) if key.endswith("_PORT")}
             with self.subTest(group=group):
-                self.assertEqual(ports, set(bootstrap.GROUP_PORTS.get(group, ())))
+                self.assertEqual(ports | PORTS_ELSEWHERE.get(group, set()), set(bootstrap.GROUP_PORTS.get(group, ())))
 
     def test_every_group_is_one_that_bootstrap_brings_along(self):
         """编排里的分组不是能写进 MW_PROFILES 的，就是登记过证书代理才带上的。两边差一个名字，那一组就永远起不来。"""
         identity = {group: agent for group, agent, _ in bootstrap.IDENTITY_GROUPS}
-        self.assertEqual(set(OPTIONAL.values()), set(bootstrap.GROUPS) | set(identity))
+        self.assertEqual(set(OPTIONAL.values()), set(bootstrap.GROUPS) - set(SERVICE_GROUPS) | set(identity))
+        self.assertEqual(set(PORTS_ELSEWHERE), set(SERVICE_GROUPS))
         self.assertLessEqual({follows for _, _, follows in bootstrap.IDENTITY_GROUPS}, {"", *bootstrap.GROUPS})
         for group, agent in identity.items():
             sources = {source for name, service in self.services.items() if OPTIONAL.get(name) == group

@@ -50,9 +50,9 @@ python3 bootstrap.py provision --env "<环境名>"
 | 子命令 | 说明 |
 |---|---|
 | `init --host-type {linux,nas} --advertise-host <主机> --env <主环境> [--data-root <目录>] [--profiles <分组,…>]` | 从 `hosts/<类型>.env.example` 生成 `.env`，私有值随机生成。文件已经在时，参数都可以省，只补样例里新增的键和被清空的私有值；给了参数又与已有的值不同就拒绝，不改。不需要 Docker |
-| `up [--timeout 秒] [--skip-identity]` | 启动，等到常驻服务全部通过健康检查、一次性任务全部以 0 退出。下载镜像不算在时限里。改了 `.env` 以后也是跑它，配置变了的容器会重建。该登记还没登记的证书代理，最后会点名并说少了什么：没有 `openbao` 的，OpenBao 的监听证书只在这时续签，每周至少跑一次；没有 `prometheus` 的，Prometheus 不会起。登记过的代理缺省都带上；它们的凭据失效、要重新登记时，先加 `--skip-identity` 把别的起来 |
+| `up [--timeout 秒] [--skip-identity]` | 启动，等到常驻服务全部通过健康检查、一次性任务全部以 0 退出。下载镜像不算在时限里。改了 `.env` 以后也是跑它，配置变了的容器会重建。该登记还没登记的证书代理，最后会点名并说少了什么：没有 `openbao` 的，OpenBao 的监听证书只在这时续签，每周至少跑一次；没有 `prometheus` 的，Prometheus 不会起；没有 `rag-engine` 的，RAG 引擎的入口没有证书，rag 连不上它。登记过的代理缺省都带上；它们的凭据失效、要重新登记时，先加 `--skip-identity` 把别的起来 |
 | `status [--json]` | 每个服务的状态、实际镜像与 `images.lock` 是否一致、与 Docker 主机的时钟差；还没登记的证书代理也点名，只提醒，不算问题。只读 |
-| `check` | 开了图库、对象存储、日志库的，给它们各做一次真实的写、读、删，用过的探针当场删掉；开了监控的，再给采集器报一条日志与一条链路、查回来，看 Prometheus 与 Grafana 的三个数据源通不通，最后说 9 个服务里几个抓得到指标、几个最近一小时有日志进库（只数出来，不算没过）；开了模型网关的，把登记了的模型各真调一次，会花很少的一点上游费用，还没填密钥的只列出来，不算没过。再确认越权的、口令不对的都被拒绝。一个都没开就说没有要核对的。要先 `up` |
+| `check` | 开了图库、对象存储、日志库的，给它们各做一次真实的写、读、删，用过的探针当场删掉；开了监控的，再给采集器报一条日志与一条链路、查回来，看 Prometheus 与 Grafana 的三个数据源通不通，最后说 9 个服务里几个抓得到指标、几个最近一小时有日志进库，开了 `engine` 的还说 RAG 引擎抓不抓得到（只说出来，不算没过）；开了模型网关的，把登记了的模型各真调一次，会花很少的一点上游费用，还没填密钥的只列出来，不算没过。再确认越权的、口令不对的都被拒绝。一个都没开就说没有要核对的。要先 `up` |
 | `env-file --env <环境> [--out <文件>] [--set 键=值]` | 生成或刷新一个环境的参数文件，缺省 `env/<环境>.env`。不需要 Docker |
 | `provision --env <环境> [--env-file <文件>] [--dry-run]` | 建库与角色、RocketMQ 主题与账号、Nacos 命名空间与应用账号。已有的不动，口令改成参数文件里的 |
 | `images list`、`images save`、`images load` | 离线镜像，见下文 |
@@ -67,7 +67,7 @@ python3 bootstrap.py provision --env "<环境名>"
 | 0 | 成功 |
 | 1 | `provision`、`images`、`down` 执行到一半失败，或者 `check` 有一项没有通过 |
 | 2 | 参数或参数文件有问题 |
-| 3 | 前置检查不过：Docker 或 Compose 用不了、Compose 低于 2.3.0、时钟差到 30 秒、端口关系不对、离线镜像与 `compose.yaml` 不是一个版本 |
+| 3 | 前置检查不过：Docker 或 Compose 用不了、Compose 低于 2.3.0、时钟差到 30 秒、端口关系不对、离线镜像与 `compose.yaml` 不是一个版本、开了这台机器没有镜像的分组 |
 | 4 | 有服务没起来或不健康 |
 | 5 | 实际镜像与 `images.lock` 不一致，只在 `status` |
 
@@ -109,6 +109,7 @@ python3 bootstrap.py provision --env "<环境名>"
 | `GITHUB_RUSTFS_URL` | `https://<MW_ADVERTISE_HOST>:<MW_RUSTFS_PORT>`；`MW_PROFILES` 里没有 `storage` 时是空的。ai 只许连允许过的 S3 兼容存储，这个地址会自动加进去 |
 | `GITHUB_AI_MODEL_CATALOG_URL`、`GITHUB_AI_MODEL_CONSOLE_URL`、`GITHUB_AI_MODEL_CATALOG_KEY` | `http://<MW_ADVERTISE_HOST>:<MW_LITELLM_PORT>`、前一个加 `/ui`、`sk-` 加 `MW_LITELLM_CATALOG_SECRET`；`MW_PROFILES` 里没有 `ai` 时都是空的。后台的模型目录从这里读，只进 ai 的进程环境 |
 | `GITHUB_OTLP_URL`、`GITHUB_OTLP_TOKEN` | `http://<MW_ADVERTISE_HOST>:<MW_OTLP_PORT>`、`MW_OTLP_TOKEN`；`MW_PROFILES` 里没有 `monitoring` 时都是空的。服务往这里报链路，`service-env` 把它们单独写进 `monitoring.env`，Kubernetes 的是 Secret `fleet-otel` |
+| `GITHUB_NEO4J_URL`、`GITHUB_NEO4J_PASSWORD`、`GITHUB_RAG_ENGINE_MODEL_KEY` | `bolt://<MW_ADVERTISE_HOST>:<MW_NEO4J_BOLT_PORT>`、`MW_NEO4J_PASSWORD`、`sk-` 加 `MW_LITELLM_RAG_ENGINE_SECRET`；`MW_PROFILES` 里没有 `engine` 时都是空的。只给 RAG 引擎，`service-env` 把它们写进 `rag-engine.env` |
 
 **环境自己的账号与私有值**：首次生成，之后保留。清空一个私有值再跑一次 `env-file`，就重新生成。
 
@@ -119,13 +120,14 @@ python3 bootstrap.py provision --env "<环境名>"
 | `GITHUB_ROCKETMQ_USER_ACCESS_KEY`、`GITHUB_ROCKETMQ_USER_SECRET_KEY` | `<环境名>-user`、随机 | user 的消息账号，只许发送 |
 | `GITHUB_ROCKETMQ_MESSAGE_ACCESS_KEY`、`GITHUB_ROCKETMQ_MESSAGE_SECRET_KEY` | `<环境名>-message`、随机 | message 的消息账号，只许订阅 |
 | `GITHUB_KEYCLOAK_GATEWAY_CLIENT_SECRET`、`GITHUB_KEYCLOAK_AI_CLIENT_SECRET`、`GITHUB_KEYCLOAK_RAG_CLIENT_SECRET`、`GITHUB_KEYCLOAK_USER_ADMIN_CLIENT_SECRET` | 随机 | Keycloak 客户端密钥，依次只进 gateway、ai、rag、user 的进程环境，不进 Nacos |
-| `GITHUB_KEYCLOAK_PROMETHEUS_CLIENT_SECRET`、`GITHUB_KEYCLOAK_OPENBAO_CLIENT_SECRET` | 随机 | 只给 Terraform，不进服务 |
+| `GITHUB_KEYCLOAK_PROMETHEUS_CLIENT_SECRET`、`GITHUB_KEYCLOAK_OPENBAO_CLIENT_SECRET` | 随机 | 只给 Terraform，不进服务。开了分组 `engine` 的，前一个由 `MW_KEYCLOAK_PROMETHEUS_SECRET` 给，每次刷新 |
 | `GITHUB_PERSONAL_CANARY_SIGNING_KEY` | 随机，32 字节 | 灰度凭据的签名密钥，网关和各服务共用一把（进 `canary.yaml`）；没在用灰度也要有，渲染 `DEFAULT_GROUP` 时必须给 |
 | `GITHUB_AI_STORAGE_ENCRYPTION_KEY` | 随机，32 字节 | 后台“文件存储”拿它加密存进数据库的存储凭据，只进 ai 的进程环境，不进 Nacos。换掉它，存过的凭据就解不开了；从别的环境搬 ai 的数据库时要一起带过来 |
+| `GITHUB_RAG_OCR_KEY` | 随机 | RAG 引擎调它的文字识别（OCR）用的密钥，只进它们两个的进程环境 |
 
 各服务的引导配置（`application-prod.yml`）给 Nacos 的地址、命名空间、账号、口令带缺省值，开发机上不给变量直接启动用的就是它们，指的是哪个环境见 [环境配置入口规范](../../../docs/ai-coding/ENVIRONMENT_CONFIG_SPEC.md)。建的正是那个环境时，`GITHUB_NACOS_PASSWORD` 不能用随机生成的：`env-file` 之后、`provision` 之前改成引导配置里的口令；已经建好的，改完再跑一次 `provision`。用 Compose 或 chart 部署的服务不看缺省值，这四项由 `service-env` 的产物显式给。
 
-**外部输入**：首次写空值或缺省值，之后保留，直接在文件里改。例外是开了分组 `ai` 的：千问、DeepSeek 与嵌入模型的地址、密钥和模型名（`GITHUB_DEEPSEEK_*`、`GITHUB_QWEN_*`、`GITHUB_RAG_QWEN_*` 八个）由模型网关给，和派生键一样每次刷新，手改会被盖掉，也不收 `--set`；分组关掉以后退回首次的值，重新由你填。开了 `monitoring` 的，`GITHUB_ACTUATOR_TOKEN` 也是这样，由 `MW_ACTUATOR_TOKEN` 给。开、关它们之前要先做什么，见[装好以后要调整什么](README.adjust.md)的“加一个可选分组”。`env-file` 每次都会列出还空着、要你填的。每个键填什么、空着会怎样、改完重启谁，见同一页的“要你填的”。
+**外部输入**：首次写空值或缺省值，之后保留，直接在文件里改。例外是开了分组 `ai` 的：千问、DeepSeek 与嵌入模型的地址、密钥和模型名（`GITHUB_DEEPSEEK_*`、`GITHUB_QWEN_*`、`GITHUB_RAG_QWEN_*` 八个）由模型网关给，和派生键一样每次刷新，手改会被盖掉，也不收 `--set`；分组关掉以后退回首次的值，重新由你填。开了 `monitoring` 的，`GITHUB_ACTUATOR_TOKEN` 也是这样，由 `MW_ACTUATOR_TOKEN` 给；开了 `engine` 的，`GITHUB_RAG_ENGINE_URL` 与 `GITHUB_RAG_HYBRID_WRITE_ENABLED` 也是。开、关它们之前要先做什么，见[装好以后要调整什么](README.adjust.md)的“加一个可选分组”。`env-file` 每次都会列出还空着、要你填的。每个键填什么、空着会怎样、改完重启谁，见同一页的“要你填的”。
 
 真实密钥直接写进文件，不用 `--set`：命令行参数会留在 shell 历史和进程列表里。
 
@@ -196,7 +198,7 @@ python3 bootstrap.py images load --from "<目录>"
 - 导入后多一份 `compose.images.yaml`，让 Compose 按版本标签用已导入的镜像、不去拉取；`images/loaded.json` 记下导入后的镜像 ID，`status` 靠它核对。
 - 两种镜像存储之间可以互相导入。`.github/workflows/middleware-rehearsal.yml` 的 `offline-images` 任务每次用真的 Docker 把四种组合各走一遍：存包、清掉本机镜像、导入、`up`、`status`。
 - 升级了镜像版本，或者新版多了服务，都要重新存、重新导入；没做的话 `up` 与 `status` 都以 3 退出，不会悄悄去网上拉。要改回在线拉取，删掉 `compose.images.yaml`。
-- 只包含中间件。[安装镜像](../../installer/README.md)自己不联网取东西；在仓库检出里直接跑 `fresh_environment.py` 的，第一次还要下载 Gradle、Nacos SDK 与 Terraform 的 provider，完全不能上网的话要先备好带过来：SDK 的 jar 用环境变量 `FLEET_NACOS_CLASSPATH` 指过去（可以写 `<目录>/*`），就用不到 Gradle；provider 用 `TF_CLI_CONFIG_FILE` 指到本地的镜像目录。
+- 只包含中间件。9 个服务与 RAG 引擎的镜像另外带，见[服务的编排](../services/README.md)的“选镜像”。[安装镜像](../../installer/README.md)自己不联网取东西；在仓库检出里直接跑 `fresh_environment.py` 的，第一次还要下载 Gradle、Nacos SDK 与 Terraform 的 provider，完全不能上网的话要先备好带过来：SDK 的 jar 用环境变量 `FLEET_NACOS_CLASSPATH` 指过去（可以写 `<目录>/*`），就用不到 Gradle；provider 用 `TF_CLI_CONFIG_FILE` 指到本地的镜像目录。
 
 ## 换地址或端口
 
@@ -244,9 +246,10 @@ python3 bootstrap.py images load --from "<目录>"
 | `GITHUB_ROCKETMQ_USER_SECRET_KEY`、`GITHUB_ROCKETMQ_MESSAGE_SECRET_KEY` | 同上 | user 或 message，也要连着做 |
 | `GITHUB_KEYCLOAK_{GATEWAY,AI,RAG,USER_ADMIN}_CLIENT_SECRET` | Keycloak 的 `apply_env.py`、`service-env` | 依次是 gateway、ai、rag、user |
 | `GITHUB_KEYCLOAK_OPENBAO_CLIENT_SECRET` | Keycloak 与 OpenBao 的 `apply_env.py` | 不用 |
-| `GITHUB_KEYCLOAK_PROMETHEUS_CLIENT_SECRET` | Keycloak 的 `apply_env.py` | 不用 |
+| `GITHUB_KEYCLOAK_PROMETHEUS_CLIENT_SECRET` | Keycloak 的 `apply_env.py`。开了分组 `engine` 的不在这里换，见下一张表 | 不用 |
 | `GITHUB_PERSONAL_CANARY_SIGNING_KEY` | 渲染并发布 `DEFAULT_GROUP`，立刻换上；那一刻还在路上的灰度请求会被拒一次 | 不用 |
 | `GITHUB_AI_STORAGE_ENCRYPTION_KEY` | `service-env`。之后在后台“文件存储”里把每个存储的凭据重新输一遍；没有泄露就别换 | ai |
+| `GITHUB_RAG_OCR_KEY` | `service-env` | RAG 引擎与 OCR，到服务那边跑一次 `up` 就会重建 |
 | 模型密钥 | 直接改文件，再 `service-env`。开了分组 `ai` 的，除了 Google 的都不在这里改，见下一张表 | ai-agent；`GITHUB_RAG_QWEN_API_KEY` 是 rag；`GITHUB_GOOGLE_API_KEY` 是 ai-agent 与 ai |
 | `GITHUB_AI_STORAGE_ALLOWED_ORIGINS` | 直接改文件，再 `service-env` | ai |
 | 其余外部输入 | 直接改文件，再渲染并发布它所在的分组 | 用到它的服务 |
@@ -258,9 +261,10 @@ python3 bootstrap.py images load --from "<目录>"
 | `MW_REDIS_PASSWORD` | `up`、每个环境 `env-file`、渲染并发布 `DEFAULT_GROUP` | 每个环境的 9 个 |
 | `MW_NACOS_AUTH_TOKEN` | `up`。已经登录的令牌全部失效 | 每个环境的 9 个 |
 | `MW_QWEN_API_KEY`、`MW_DEEPSEEK_API_KEY` | 这两个不会生成，直接把新的写进去，再 `up` | 不用 |
-| `MW_LITELLM_AGENT_SECRET`、`MW_LITELLM_RAG_VECTOR_SECRET`、`MW_LITELLM_CATALOG_SECRET` | `up`、每个环境 `env-file`、`service-env`。`up` 一做完旧的就作废，几步连着做 | 依次是 ai-agent、rag、ai |
-| `MW_OTLP_TOKEN` | `up`、每个环境 `env-file`、`service-env` | 带着监控的服务，再对它们跑一次 `up` 就会重建 |
+| `MW_LITELLM_AGENT_SECRET`、`MW_LITELLM_RAG_VECTOR_SECRET`、`MW_LITELLM_RAG_ENGINE_SECRET`、`MW_LITELLM_CATALOG_SECRET` | `up`、每个环境 `env-file`、`service-env`。`up` 一做完旧的就作废，几步连着做 | 依次是 ai-agent、rag、RAG 引擎、ai |
+| `MW_OTLP_TOKEN` | `up`、每个环境 `env-file`、`service-env` | 带着监控的服务与 RAG 引擎，再对它们跑一次 `up` 就会重建 |
 | `MW_ACTUATOR_TOKEN` | `up`、每个环境 `env-file`、渲染并发布 `DEFAULT_GROUP`，几步连着做 | 不用 |
+| `MW_KEYCLOAK_PROMETHEUS_SECRET` | `up`、每个环境 `env-file`、Keycloak 的 `apply_env.py`，几步连着做 | 不用 |
 | 其余 | 有的只在第一次建数据时写进组件，例如 Nacos 管理员口令、Keycloak 引导客户端的密钥，之后改 `.env` 不会跟着变，要先在组件里改。各组件的做法见 [README.md](README.md) | 不用。`MW_NACOS_ADMIN_PASSWORD` 换完，每个环境再跑一次 `env-file` |
 
 ## 升级镜像

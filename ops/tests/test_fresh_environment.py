@@ -159,7 +159,7 @@ class FreshEnvironmentTests(unittest.TestCase):
                            *(part for item in (*DEFAULTS, given) for part in ("--set", item))]], self.commands[:2])
         self.commands, self.codes = [], {}
         self.assertEqual(0, self.run_command()[0])
-        agents = ("openbao", "prometheus")  # 记下的分组是 all，监控要的那个代理也登记
+        agents = ("openbao", "prometheus", "rag-engine")  # 记下的分组是 all，监控与引擎要的代理也登记
         self.assertEqual(self.expected(given=("--env", "github-ci"), agents=agents), self.commands)
         # 停得更早，环境参数文件还没有：网关地址按记下的对外地址补。
         (self.work / "env" / "github-ci.env").unlink()
@@ -167,12 +167,14 @@ class FreshEnvironmentTests(unittest.TestCase):
         self.assertEqual(0, self.run_command()[0])
         self.assertEqual(self.expected(DEFAULTS, given=("--env", "github-ci"), previous=True, agents=agents), self.commands)
 
-    def test_monitoring_opened_later_gets_its_agent_on_the_next_run(self):
+    def test_a_group_opened_later_gets_its_agent_on_the_next_run(self):
         self.assertEqual(0, self.run_command(*FIRST_TIME)[0])
-        self.server(MW_PROFILES="monitoring")
-        self.commands.clear()
-        self.assertEqual(0, self.run_command()[0])
-        self.assertEqual(self.expected(given=("--env", "github-ci"), previous=True, agents=("openbao", "prometheus")), self.commands)
+        for groups, agent in (("monitoring", "prometheus"), ("vector,graph,ai,engine", "rag-engine")):
+            with self.subTest(groups=groups):
+                self.server(MW_PROFILES=groups)
+                self.commands.clear()
+                self.assertEqual(0, self.run_command()[0])
+                self.assertEqual(self.expected(given=("--env", "github-ci"), previous=True, agents=("openbao", agent)), self.commands)
 
     def test_what_the_operator_gives_wins_over_the_first_time_defaults(self):
         given = ["GITHUB_GATEWAY_PUBLIC_URL=https://gateway.example.test", "GITHUB_REDIS_DATABASE=3"]

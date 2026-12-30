@@ -1,5 +1,5 @@
 # Prometheus 抓哪些目标。由 prepare.sh 放进数据根，换了内容它自己重读；#@if 的写法见 collector.local.yaml。
-# 9 个服务的任务与 ops/observability/render.py 给现网渲染的逐项相同，只是目标写同一个 Docker 网络里的服务名：管理端口没有发布。
+# 9 个服务与 RAG 引擎的任务同 ops/observability/render.py 给现网渲染的逐项相同，只是目标写同一个 Docker 网络里的名字：管理端口没有发布。
 # 目标写死，不用 DNS 发现：发现不到就当没有这个目标，服务停了也看不出来。跑在集群里的服务它抓不到，那边另用集群自己的。
 global:
   scrape_interval: 15s
@@ -97,6 +97,25 @@ scrape_configs:
       - source_labels: [__name__]
         regex: (litellm_callback_logging_failures_metric_total|litellm_input_tokens_metric_total|litellm_output_tokens_metric_total|litellm_proxy_failed_requests_metric_total|litellm_proxy_total_requests_metric_total|litellm_request_total_latency_metric_bucket|litellm_request_total_latency_metric_sum|litellm_request_total_latency_metric_count|process_cpu_seconds_total|process_max_fds|process_open_fds|process_resident_memory_bytes|process_start_time_seconds|process_virtual_memory_bytes)
         action: keep
+  #@end
+  #@if engine
+  # RAG 引擎。先拿自己的客户端凭证向 Keycloak 取令牌，再带着令牌与客户端证书去抓它的入口，两样都要。
+  - job_name: fleet-rag-engine
+    metrics_path: /metrics
+    scheme: https
+    scrape_timeout: 3s
+    sample_limit: 10000
+    label_limit: 30
+    oauth2:
+      client_id: github-prometheus
+      client_secret_file: /run/secrets/prometheus_client_secret
+      token_url: https://keycloak:8443/realms/@MW_HOME_ENV@/protocol/openid-connect/token
+      tls_config:
+        ca_file: /public/bootstrap-ca.pem
+    tls_config: {<<: *tls, server_name: rag-engine.@MW_HOME_ENV@.internal}
+    static_configs:
+      - targets: ["rag-engine-envoy:8443"]
+        labels: {application: rag-engine, environment: "@MW_HOME_ENV@"}
   #@end
   - job_name: collector
     static_configs:

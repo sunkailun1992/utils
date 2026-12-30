@@ -38,7 +38,7 @@ for key in \
     MW_LITELLM_DB_PASSWORD MW_LITELLM_MASTER_SECRET MW_LITELLM_SALT_SECRET MW_LITELLM_UI_PASSWORD \
     MW_LITELLM_AGENT_SECRET MW_LITELLM_RAG_VECTOR_SECRET MW_LITELLM_RAG_ENGINE_SECRET \
     MW_LITELLM_CATALOG_SECRET MW_LITELLM_METRICS_SECRET \
-    MW_GRAFANA_PASSWORD MW_OTLP_TOKEN MW_ACTUATOR_TOKEN; do
+    MW_GRAFANA_PASSWORD MW_OTLP_TOKEN MW_ACTUATOR_TOKEN MW_KEYCLOAK_PROMETHEUS_SECRET; do
     plain "$key"
 done
 # 这几样太短，组件自己不收，起来之后才在它的日志里说。
@@ -224,6 +224,9 @@ if opened monitoring; then
     render observability/actuator_token prometheus/secrets/actuator_token 65534:1000
     if opened ai; then
         render observability/litellm_metrics_token prometheus/secrets/litellm_metrics_token 65534:1000
+    fi
+    if opened engine; then
+        render observability/prometheus_client_secret prometheus/secrets/prometheus_client_secret 65534:1000
     fi
     render observability/alerts.yaml prometheus/config/alerts.yaml 65534:1000
     render observability/prometheus.yml prometheus/config/prometheus.yml 65534:1000

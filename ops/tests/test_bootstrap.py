@@ -49,6 +49,7 @@ MW_OPENBAO_PORT=8200
 MW_QDRANT_PORT=6333
 MW_LITELLM_PORT=4000
 MW_OTLP_PORT=4318
+MW_RAG_ENGINE_PORT=18091
 
 # 上游模型的密钥，由人填。
 MW_QWEN_API_KEY=
@@ -85,13 +86,15 @@ MW_LITELLM_METRICS_SECRET= # generate:password
 MW_GRAFANA_PASSWORD= # generate:password
 MW_OTLP_TOKEN= # generate:password
 MW_ACTUATOR_TOKEN= # generate:password
+MW_KEYCLOAK_PROMETHEUS_SECRET= # generate:password
 """
 GENERATED = ("MW_POSTGRES_SUPERUSER_PASSWORD", "MW_REDIS_PASSWORD", "MW_NACOS_AUTH_TOKEN", "MW_NACOS_IDENTITY_KEY",
              "MW_NACOS_ADMIN_PASSWORD", "MW_NEO4J_PASSWORD", "MW_RUSTFS_ROOT_PASSWORD", "MW_RUSTFS_APP_PASSWORD",
              "MW_ELASTICSEARCH_PASSWORD", "MW_ELASTICSEARCH_WRITER_PASSWORD", "MW_ELASTICSEARCH_READER_PASSWORD",
              "MW_KIBANA_PASSWORD", "MW_KIBANA_ENCRYPTION_SECRET", "MW_LITELLM_DB_PASSWORD", "MW_LITELLM_MASTER_SECRET", "MW_LITELLM_SALT_SECRET", "MW_LITELLM_UI_PASSWORD",
              "MW_LITELLM_AGENT_SECRET", "MW_LITELLM_RAG_VECTOR_SECRET", "MW_LITELLM_RAG_ENGINE_SECRET",
-             "MW_LITELLM_CATALOG_SECRET", "MW_LITELLM_METRICS_SECRET", "MW_GRAFANA_PASSWORD", "MW_OTLP_TOKEN", "MW_ACTUATOR_TOKEN")
+             "MW_LITELLM_CATALOG_SECRET", "MW_LITELLM_METRICS_SECRET", "MW_GRAFANA_PASSWORD", "MW_OTLP_TOKEN", "MW_ACTUATOR_TOKEN",
+             "MW_KEYCLOAK_PROMETHEUS_SECRET")
 SECRET = re.compile(r"(?:PASSWORD|SECRET|TOKEN|SECRET_KEY|SIGNING_KEY|IDENTITY_KEY|IDENTITY_VALUE)$")
 
 
@@ -183,7 +186,7 @@ if has(WORDS, "info"):
     if not STATE["daemon"]:
         answer(error="Cannot connect to the Docker daemon.\n", code=1)
     now = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=STATE["skew"])
-    answer(json.dumps({"SystemTime": now.strftime("%Y-%m-%dT%H:%M:%S.%f000Z"), "OSType": "linux", "Architecture": "x86_64"}))
+    answer(json.dumps({"SystemTime": now.strftime("%Y-%m-%dT%H:%M:%S.%f000Z"), "OSType": "linux", "Architecture": STATE["architecture"]}))
 if has(WORDS, "config", "--services"):
     if STATE["config"]:
         answer(error="invalid interpolation near " + STATE["secret"] + "\n", code=STATE["config"])
@@ -313,7 +316,7 @@ class HostCase(unittest.TestCase):
         for path in [self.directory / ".env", *self.directory.glob("env/*.env")]:
             for line in path.read_text(encoding="utf-8").splitlines() if path.is_file() else ():
                 key, _, value = line.partition("=")
-                if (SECRET.search(key) or key.endswith("_API_KEY")) and value:
+                if (SECRET.search(key) or key.endswith(("_API_KEY", "_MODEL_KEY", "_OCR_KEY"))) and value:
                     found.add(value)
         return found
 
@@ -477,12 +480,14 @@ class InitTests(HostCase):
 
     def test_a_group_that_needs_another_one_names_it(self):
         """Kibana 只是日志库的界面：单开它，Compose 会说依赖的服务没有定义，看不出要改哪里。"""
-        code, output = self.run_command("init", "--host-type", "linux", "--advertise-host", "192.0.2.10", "--env", "github-test",
-                                        "--profiles", "kibana")
-        self.assertEqual(2, code)
-        self.assertIn("kibana", output)
-        self.assertIn("monitoring", output)
-        self.assertFalse((self.directory / ".env").exists())
+        for given, named in (("kibana", "kibana 要和 monitoring 一起开"), ("engine", "engine 要和 vector、graph、ai 一起开"),
+                             ("engine,ai,vector", "engine 要和 graph 一起开")):
+            with self.subTest(given=given):
+                code, output = self.run_command("init", "--host-type", "linux", "--advertise-host", "192.0.2.10", "--env", "github-test",
+                                                "--profiles", given)
+                self.assertEqual(2, code)
+                self.assertIn(named, output)
+                self.assertFalse((self.directory / ".env").exists())
         self.assertEqual(["monitoring", "kibana"], bootstrap.chosen_groups("kibana, monitoring"))
 
     def test_the_directory_works_without_the_repository(self):
@@ -573,7 +578,7 @@ class DockerCase(HostCase):
         defaults = {"compose": "2.39.1", "daemon": True, "skew": 0, "config": 0, "create": 0, "up": [0], "hang": 0, "exec": {},
                     "save_platform": True, "secret": self.server()["MW_REDIS_PASSWORD"], "rounds": list(rounds) or [HEALTHY],
                     "layout": "classic", "configs": {name: config_text(name) for name in (POSTGRES, KEYCLOAK)}, "extra": [],
-                    "inspect": {}}
+                    "inspect": {}, "architecture": "x86_64"}
         (self.root / "state.json").write_text(json.dumps(dict(defaults, **state)), encoding="utf-8")
         (self.root / "calls.jsonl").write_text("", encoding="utf-8")
 
@@ -684,6 +689,20 @@ class UpTests(DockerCase):
         self.edit(MW_DOCKER="/does/not/exist/docker")
         self.assertEqual(3, self.run_command("up")[0])
 
+    def test_a_group_without_an_image_for_this_machine_is_refused_before_anything_starts(self):
+        """引擎与 OCR 只有 x86_64 的镜像。别的机器上不拦，要到起它们那一步才失败，报的又是 exec format error。"""
+        for architecture, groups, expected in (("aarch64", "all", 3), ("aarch64", "vector,graph,ai,engine", 3),
+                                               ("aarch64", "vector,graph,ai", 0), ("x86_64", "all", 0)):
+            with self.subTest(architecture=architecture, groups=groups):
+                self.edit(MW_PROFILES=groups)
+                self.docker(architecture=architecture)
+                code, output = self.run_command("up")
+                self.assertEqual(expected, code, output)
+                if expected:
+                    for word in ("engine", "linux/amd64", "linux/arm64", "MW_PROFILES"):
+                        self.assertIn(word, output)
+                    self.assertEqual([], self.calls("up"))
+
     def test_a_compose_file_that_does_not_resolve_is_a_parameter_problem(self):
         self.docker(config=15)
         code, output = self.run_command("up")
@@ -732,9 +751,11 @@ class DockerCommandTests(DockerCase):
         return found.pop()
 
     def test_all_stands_for_every_group(self):
+        """engine 的容器在服务目录里，这份 compose.yaml 没有它：不交给 Compose。"""
         self.assertEqual((), self.groups())
         self.edit(MW_PROFILES="all")
-        self.assertEqual(bootstrap.GROUPS, self.groups())
+        self.assertEqual(tuple(group for group in bootstrap.GROUPS if group != "engine"), self.groups())
+        self.assertIn("engine", bootstrap.GROUPS)
         self.edit(MW_PROFILES="console")
         self.assertEqual(("console",), self.groups())
 
@@ -755,7 +776,7 @@ class DockerCommandTests(DockerCase):
         for group, keys in bootstrap.GROUP_KEYS.items():
             with self.subTest(group=group):
                 (self.directory / ".env").write_bytes(original)
-                self.edit(MW_PROFILES=",".join(filter(None, (provision.GROUP_NEEDS.get(group), group))), **{keys[-1]: ""})
+                self.edit(MW_PROFILES=",".join((*provision.GROUP_NEEDS.get(group, ()), group)), **{keys[-1]: ""})
                 self.docker()
                 code, output = self.run_command("up")
                 self.assertEqual((2, []), (code, self.calls()), output)
@@ -792,7 +813,8 @@ class DockerCommandTests(DockerCase):
         """没登记的代理和要它的 Prometheus 都不在这一套里，别的容器又都健康：不说，就以为监控已经看着了。只提醒，不算没起来。"""
         agents = self.root / "data" / "agents"
         for groups, enrolled, missing in (("", None, ["openbao"]), ("monitoring", None, ["openbao", "prometheus"]),
-                                          ("monitoring", "openbao", ["prometheus"]), ("vector", None, []), ("all", "prometheus", [])):
+                                          ("monitoring", "openbao", ["prometheus"]), ("vector", None, []),
+                                          ("all", "prometheus", ["rag-engine"]), ("all", "rag-engine", [])):
             if enrolled:
                 (agents / enrolled).mkdir(parents=True)
             self.edit(MW_PROFILES=groups)
@@ -801,7 +823,7 @@ class DockerCommandTests(DockerCase):
                 code, output = self.run_command(command)
                 with self.subTest(groups=groups, enrolled=enrolled, command=command):
                     self.assertEqual(0, code, output)
-                    self.assertEqual(missing, re.findall(r"证书代理 (\w+) 还没有登记", output))
+                    self.assertEqual(missing, re.findall(r"证书代理 ([\w-]+) 还没有登记", output))
                     self.assertEqual(bool(missing), "README.identity.md" in output)
             self.docker()
             with self.subTest(groups=groups, enrolled=enrolled, command="up --skip-identity"):
@@ -810,7 +832,7 @@ class DockerCommandTests(DockerCase):
             document = json.loads(self.run_command("status", "--json")[1])
             with self.subTest(groups=groups, enrolled=enrolled, command="status --json"):
                 self.assertEqual((True, [], len(missing)), (document["ok"], document["problems"], len(document.get("notes", ()))))
-        self.assertEqual({agent for _, agent, _ in bootstrap.IDENTITY_GROUPS}, set(bootstrap.WITHOUT_AGENT))
+        self.assertEqual({agent for _, agent, _ in bootstrap.IDENTITY_GROUPS} | set(provision.SERVICE_GROUPS.values()), set(bootstrap.WITHOUT_AGENT))
 
     def test_up_can_leave_the_certificate_agents_out(self):
         """登记之前的那次 up 不带它们：凭据失效时它们起不来，不能挡住后面重新登记的那一步。"""

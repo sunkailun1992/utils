@@ -31,7 +31,7 @@ from nacos_groups import GROUPS
 from provision_env import ProvisionError, derived_names, outside_git, write_private
 from terraform_env import interrupts_deferred, kubernetes_choice, server_settings, service_url
 # 这两个在 compose/middleware 里，路径由 provision_env 加好
-from bootstrap import IDENTITY_GROUPS, chosen_groups, enrolled, unregistered
+from bootstrap import chosen_groups, enrolled, expected_agents, unregistered
 from fleet_provision import SERVICES
 
 REPOSITORY = Path(__file__).resolve().parents[2]
@@ -80,11 +80,6 @@ class FreshEnvironment:
     def server(self):
         """这台机器的服务器参数，init 之后才有。"""
         return server_settings(self.middleware)
-
-    def agents(self):
-        """这台机器上该有的证书代理。"""
-        chosen = chosen_groups(self.server().get("MW_PROFILES", ""))
-        return [agent for _, agent, follows in IDENTITY_GROUPS if not follows or follows in chosen]
 
     def copy(self):
         copy_deployment("middleware", self.middleware)
@@ -179,7 +174,7 @@ class FreshEnvironment:
 
     def enroll(self):
         """给证书代理与各服务登记 OpenBao 身份。服务装在集群里时凭 ServiceAccount 取证，只登记代理。"""
-        server, agents = self.server(), self.agents()
+        server = self.server()
         if os.geteuid() != 0:
             print("不是 root，跳过：凭据要归容器里的用户。用 root 跑 ops/openbao/enroll_service.py 登记，命令见 "
                   "ops/compose/middleware/README.identity.md", flush=True)
@@ -190,14 +185,14 @@ class FreshEnvironment:
         command = [sys.executable, str(REPOSITORY / "ops/openbao/enroll_service.py"), "--trust-domain", self.args.env,
                    "--addr", service_url(server, "MW_OPENBAO_PORT", "8200"), "--ca-file", str(self.data / "public" / "trust-bundle.pem"),
                    *(["--token-file", str(token)] if token.exists() else []),  # 初始化产出挪走以后，用环境变量 BAO_TOKEN 给
-                   "--agent", *agents, "--agent-root", str(self.data / "agents"), "--agent-owner", "100:1000"]
+                   "--agent", *expected_agents(server), "--agent-root", str(self.data / "agents"), "--agent-owner", "100:1000"]
         if not self.args.kubernetes_auth:
             command += ["--service", *SERVICES, "--identity-root", str(self.work / "identity"), "--owner", "10001:10001"]
         return [command]
 
     def up_with_identity(self):
         server = self.server()
-        return [self.bootstrap("up")] if any(enrolled(server, agent) for agent in self.agents()) else []
+        return [self.bootstrap("up")] if any(enrolled(server, agent) for agent in expected_agents(server)) else []
 
 
 STEPS = (

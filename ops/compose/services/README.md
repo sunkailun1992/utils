@@ -17,7 +17,7 @@
 
 用 root 跑过 `fresh_environment.py` 的服务器不用做前三步，东西都在它的工作目录里（那个目录只有 root 进得去，下面的命令也用 root 跑）：`services/` 是这个目录的副本，第 4 步的 `.env` 写在那里；后三个路径依次是 `<工作目录>/service-env/compose`、`<工作目录>/identity`、`<工作目录>/data/public/bootstrap-ca.pem`。
 
-1. 裁出每个服务的环境变量文件，得到 `common.env` 与 9 个 `<服务>.env`，中间件开着监控的还有一个 `monitoring.env`，里面有口令。
+1. 裁出每个服务的环境变量文件，得到 `common.env` 与 9 个 `<服务>.env`，中间件开着监控的还有一个 `monitoring.env`，开着 `engine` 的还有三份 `rag-*.env`，里面都有口令。
 
    ```bash
    python3 ops/scripts/provision_env.py service-env --env "<环境名>" --env-file "<环境参数文件>" \
@@ -88,6 +88,49 @@ FLEET_LOG_DIR=<中间件数据根>/service-logs
 - 每个容器另写一份给采集容器读的 JSON 日志，每个最多占约 50 MB。进得了日志库的有时间、级别、链路号、一句写法固定的摘要，以及请求与响应里筛过的内容：只留分页、结果码这类公共字段，别的都删掉，规则见 [fleet-observability](../../../fleet-observability/README.md) 的“HTTP合同”；调模型只记用了哪个提示词、多少字，不记内容。它们留 30 天多一点，拿着 Grafana 口令的人都看得到。日志原文不在里面，照旧用 `docker compose logs` 看。
 - 在哪里看、告警怎么通知到人，见[中间件说明](../middleware/README.md)的 Grafana 一节。
 
+## 带上 RAG 引擎
+
+中间件开了分组 `engine` 的，再叠一份 `compose.engine.yaml`，在同一台机器上起 RAG 引擎、它的文字识别（OCR）和入口。对话查知识库、收 PDF 与图片、知识图谱都靠它。只有 x86_64 的镜像，内存上限一共约 3.75 GB。
+
+1. 在 `.env` 里加这几行。还要监控的，`COMPOSE_FILE` 最后再接上 `:compose.monitoring.yaml`；摘要的查法见“选镜像”：
+
+   ```dotenv
+   COMPOSE_FILE=compose.yaml:compose.engine.yaml
+   FLEET_RAG_ENGINE_IMAGE=ghcr.io/<属主>/rag-engine@sha256:<摘要>
+   FLEET_RAG_OCR_IMAGE=ghcr.io/<属主>/rag-ocr@sha256:<摘要>
+   FLEET_RAG_ENGINE_AGENT_DIR=<中间件数据根>/agents/rag-engine
+   FLEET_TRUST_BUNDLE_FILE=<中间件数据根>/public/trust-bundle.pem
+   ```
+
+2. 再跑一次“第一次部署”第 5 步的 `up`。rag 是没有引擎时就在跑的，接着 `docker compose restart rag`，它才会去连。
+3. 核对。照 rag 走的路连一次，看别的服务是不是进不去、图片里的字认不认得出、图库查不查得到；不写数据，不调模型：
+
+   ```bash
+   sudo python3 ops/scripts/check_engine.py --env "<环境名>" --env-file "<环境参数文件>" \
+     --identity-root /srv/fleet/identity --public "<中间件数据根>/public"
+   ```
+
+   没有仓库检出的，用安装镜像跑同一个程序，后面的参数一样：
+
+   ```bash
+   docker run --rm --network host -v "<工作目录>:<工作目录>:ro" --entrypoint python3 \
+     "ghcr.io/<属主>/fleet-installer:<版本>" /opt/fleet/ops/scripts/check_engine.py --env "<环境名>" …
+   ```
+
+4. 没有引擎时就传过文档的，每个知识库补一遍，这一会儿别上传。不补的话，这个知识库查不了：
+
+   ```bash
+   docker compose exec rag-engine python -m rag_engine.sparse_index prepare --apply
+   docker compose exec rag-engine python -m rag_engine.sparse_index backfill \
+     --tenant "<租户编号>" --knowledge-base "<知识库编码>" --apply --writers-paused
+   ```
+
+   要知识图谱的，再到后台的知识图谱页点“重新构建图谱”。
+
+- 入口是 `rag-engine-envoy`，发布在 18091：它看调用方的证书，只放 rag 进去，监控只拿得到指标。引擎与 OCR 没有发布端口。
+- `docker compose ps` 里 `rag-engine` 不健康，多半是图库连不上：检索与解析照常能用，图谱用不了，它自己会一直重试。
+- 引擎与 rag 各有各的版本，升级前先看 rag 仓库的 `engine/README.md`。
+
 ## 对外提供服务
 
 网关的 7100 是明文 HTTP，登录令牌也从这里过，而登录 Cookie 只在 https 下生效（浏览器在服务器本机上用 `localhost` 打开时除外）。要给别的机器用，前面放一层终止 TLS 的反向代理：
@@ -153,7 +196,7 @@ FLEET_LOG_DIR=<中间件数据根>/service-logs
 
 | 换了什么 | 之后怎么做 |
 |---|---|
-| 服务进程环境里的值：Nacos 应用账号、Keycloak 客户端密钥、模型密钥等 | 重跑第 1 步，再重跑第 5 步的 `up`。Compose 只重建变量有变化的容器：`common.env`、`monitoring.env` 变了是 9 个，`<服务>.env` 变了是那一个 |
+| 服务进程环境里的值：Nacos 应用账号、Keycloak 客户端密钥、模型密钥等 | 重跑第 1 步，再重跑第 5 步的 `up`。Compose 只重建变量有变化的容器：`common.env`、`monitoring.env` 变了是 9 个，`<服务>.env` 变了是那一个，`rag-*.env` 变了是 RAG 引擎那几个 |
 | Nacos 配置里的值：数据库、Redis、RocketMQ 的口令与各组件地址 | 重新渲染并发布，再 `docker compose restart`。连接在启动时建立，用到它的服务都要重启 |
 | 服务身份的凭据 | 重跑第 2 步并加 `--rotate`，不用重启。服务平时拿手里的证书续期，只有证书没了或过期才用到凭据 |
 | 额外信任的 CA | 换掉那个文件，再 `docker compose restart`。入口脚本每次启动都重新并入 |
@@ -182,6 +225,11 @@ docker compose --profile canary restart <服务>-canary
 | `FLEET_SERVICE_MEMORY` | `1536m` | 每个容器的内存上限，rag 以外的 8 个服务和它们的灰度实例都按它算。堆占一半，另一半要装得下元空间、代码缓存、线程栈与直接内存，估算共 702 MiB，所以不要低于 `1408m`。上限不是预留：端到端里起来几分钟、跑完一遍灰度，六套部署里各服务最多用到 472–754 MiB，只有 message 有一次到 879 MiB，之后随用量涨。带上监控时每个容器多一个链路代理，只量过 user：起来几分钟后用到 636–704 MiB；带着它就别低于缺省的 `1536m` |
 | `FLEET_TMP_SIZE` | `256m` | `/tmp` 内存盘的大小，用掉的部分算在内存上限里 |
 | `FLEET_RAG_MEMORY`、`FLEET_RAG_TMP_SIZE` | `1536m`、`256m` | rag 和它的灰度实例单独的两项，内存的下限同上。它收上传文件，临时副本写在 `/tmp`，单个文件最大 1 GiB，要收大文件时两个一起调大 |
+| `FLEET_RAG_ENGINE_AGENT_DIR` | 带引擎时必填 | 引擎的证书代理登录 OpenBao 用的凭据目录，中间件数据根下的 `agents/rag-engine`，绝对路径 |
+| `FLEET_TRUST_BUNDLE_FILE` | 带引擎时必填 | 中间件数据根下的 `public/trust-bundle.pem`，绝对路径 |
+| `FLEET_RAG_ENGINE_IMAGE`、`FLEET_RAG_OCR_IMAGE` | 无 | 引擎与 OCR 的完整镜像引用；不给就按共同的前缀加标签 |
+| `FLEET_RAG_ENGINE_PUBLISH` | `18091` | 引擎的入口在宿主机上的发布口，可以写成“绑定地址:端口”。端口要和中间件 `.env` 的 `MW_RAG_ENGINE_PORT` 相同 |
+| `FLEET_RAG_ENGINE_MEMORY`、`FLEET_RAG_OCR_MEMORY` | `1536m`、`2g` | 引擎与 OCR 的内存上限 |
 | `FLEET_EXTRA_HOST` | 无 | 把一个域名指到指定地址，写成“域名:地址”。容器里解析不了 Keycloak 等组件的域名，或要让它指到内网入口时用 |
 | `FLEET_TZ` | `Asia/Singapore` | 时区 |
 
@@ -203,7 +251,8 @@ services:
 - 日志里反复出现某个变量“没有给”：环境变量文件不是第 1 步生成的，或者拷漏了。
 - `不存在（本服务还没登记？）`、`的权限是 …，应为 …`：身份目录没登记到这个服务，或者拷贝时丢了属主与权限。
 - 健康检查一直是 403：匿名探针开关没开，见“开始之前”。
-- 报 `monitoring.env` 找不到：叠了 `compose.monitoring.yaml`，中间件却没开分组 `monitoring`，或者开了以后没有重跑第 1 步。报找不到网络：中间件还没起，或者它的 `MW_PROJECT` 改过。
+- 报 `monitoring.env` 找不到：叠了 `compose.monitoring.yaml`，中间件却没开分组 `monitoring`，或者开了以后没有重跑第 1 步。`rag-engine.env` 找不到也一样，看的是 `compose.engine.yaml` 与分组 `engine`。报找不到网络：中间件还没起，或者它的 `MW_PROJECT` 改过。
+- 说 `rag-engine-agent` 不健康：引擎的证书代理登录不上 OpenBao，照 [TLS 与身份](../middleware/README.identity.md)的“出了问题”重新登记。
 - 中间件在同一台机器上却连不上：宿主机的防火墙拦了从 Docker 网桥过来的连接，放行中间件的端口。
 - 登录后跳回 http 的内部地址，或者一登录就又变成没登录：见“对外提供服务”。
 
@@ -214,6 +263,7 @@ services:
 - 带上监控以后，9 个服务与中间件在同一个 Docker 网络里，也连得到那边没有发布、没有登录的端口，例如 Prometheus 的。
 - 同一个服务的正常实例与灰度实例共用一份身份。两边恰好同时续期时，磁盘上可能留下不成对的证书与私钥：正在跑的进程用的是内存里那份，不受影响；下次启动会发现对不上，用凭据重新取一份。
 - 经反向代理从外网登录这条路没有在 CI 里走过，CI 只在本机冒烟。
+- RAG 引擎在 CI 里只做到第 3 步的核对。传文件、检索、生成图谱要真的模型，没有在那里走过。
 - 宿主机重启后，容器各自拉起，不按依赖顺序；服务会自己重连，全部就绪比第一次启动慢一些。
 - 进程起不来或参数没给齐时，Docker 会一直重试，间隔逐渐拉长。
 - 容器日志由 Docker 保管，缺省不轮转。在服务器的 `/etc/docker/daemon.json` 里给日志驱动设 `max-size` 与 `max-file`。

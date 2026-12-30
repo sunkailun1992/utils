@@ -1,0 +1,205 @@
+# 带上 RAG 引擎：叠在 compose.yaml 后面，在同一台机器上起引擎、它的文字识别（OCR）与双向 TLS 入口（可选分组 engine）。
+#   docker compose -f compose.yaml -f compose.engine.yaml up -d
+# 或者在 .env 里写 COMPOSE_FILE=compose.yaml:compose.engine.yaml，以后的命令都带上它；还要监控的，再接 :compose.monitoring.yaml。
+# 多要两个变量 FLEET_RAG_ENGINE_AGENT_DIR、FLEET_TRUST_BUNDLE_FILE；地址与密钥在 FLEET_SERVICE_ENV_DIR 的三份 rag-*.env 里，开着分组
+# engine 时 service-env 才写出它们，所以没有引擎的环境误带了这一份，会当场报缺文件。说明见 README.md“带上 RAG 引擎”。
+#
+# rag 连的是 rag-engine-envoy：它核对调用方的客户端证书，再转给只听明文的 rag-engine；OCR 只有引擎连得到。
+# 容器限制、时限与并发照 rag 仓库的 engine/compose.nas.yaml。镜像只有 x86_64 的。
+
+x-engine-image: &engine-image "${FLEET_RAG_ENGINE_IMAGE:-${FLEET_IMAGE_REGISTRY:?镜像仓库前缀}/rag-engine:${FLEET_IMAGE_TAG:?镜像标签}}"
+
+x-hardened: &hardened
+  read_only: true
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  pids_limit: 64
+
+services:
+  # 一次性任务：入口与证书代理的配置由引擎镜像按环境名写出来，引擎换了版本它们跟着换。每次 up 都会再跑一遍。
+  rag-engine-config:
+    <<: *hardened
+    image: *engine-image
+    restart: "no"
+    # 新建的卷归 root。写出来的文件人人可读，里面没有私有值。
+    user: "0:0"
+    network_mode: none
+    mem_limit: 128m
+    command: ["python", "envoy/render.py", "--directory", "/fleet-config"]
+    env_file:
+      - "${FLEET_SERVICE_ENV_DIR:?service-env 产物目录的绝对路径}/rag-engine-agent.env"
+    environment:
+      RAG_ENGINE_TLS_MODE: strict
+    volumes:
+      # 三处都写 nocopy：入口的镜像自带一份 /etc/envoy，不写的话，Docker 建容器时会先把它连同属主拷进空卷。
+      - rag-engine-envoy-config:/fleet-config/envoy:nocopy
+      - rag-engine-agent-config:/fleet-config/openbao-agent:nocopy
+
+  # 给入口签服务端证书并续签，证书与私钥只在内存盘上。凭据由 ops/openbao/enroll_service.py --agent rag-engine 登记。
+  rag-engine-agent:
+    <<: *hardened
+    image: openbao/openbao:2.7.4@sha256:6e7c059d654591ae0bc342e9d86d7f8e8c63ecc3353d1b7ea9087da302969908
+    restart: unless-stopped
+    mem_limit: 128m
+    cpus: 0.25
+    command: ["agent", "-config=/openbao/agent/config/agent.hcl"]
+    env_file:
+      - "${FLEET_SERVICE_ENV_DIR:?service-env 产物目录的绝对路径}/rag-engine-agent.env"
+    environment:
+      BAO_CACERT: /openbao/ca/ca.pem
+      # 以 100:1000 运行，下面两样入口脚本都做不了，也用不着。
+      SKIP_CHOWN: "true"
+      SKIP_SETCAP: "true"
+      # 配置是引擎镜像写的，Compose 看不出挂进来的文件换了内容；换了引擎镜像，靠这一项重建它。
+      FLEET_CONFIG_FROM: *engine-image
+    # 与 9 个服务用同一项：中间件的对外地址是个只在这里指定的域名时，连 OpenBao、Keycloak 也要靠它。
+    extra_hosts:
+      - "${FLEET_EXTRA_HOST:-host.docker.internal:host-gateway}"
+    tmpfs:
+      - /tmp:size=8m,mode=1777
+    networks:
+      - rag-engine
+    volumes:
+      - rag-engine-agent-config:/openbao/agent/config:ro,nocopy
+      - rag-engine-certs:/certs
+      - type: bind
+        source: "${FLEET_RAG_ENGINE_AGENT_DIR:?引擎证书代理的凭据目录的绝对路径，由 enroll_service.py 登记}"
+        target: /openbao/agent/auth
+        read_only: true
+        bind:
+          create_host_path: false
+      # 核对 OpenBao 用它；代理也把它写给入口，核对调用方的证书用。
+      - type: bind
+        source: "${FLEET_TRUST_BUNDLE_FILE:?中间件数据根下 public/trust-bundle.pem 的绝对路径}"
+        target: /openbao/ca/ca.pem
+        read_only: true
+        bind:
+          create_host_path: false
+    depends_on:
+      rag-engine-config:
+        condition: service_completed_successfully
+    healthcheck:
+      # 三个文件都写好了，入口才有证书可用。登录不上、续不了，代理都会退出，由 Docker 反复拉起。
+      test: ["CMD-SHELL", "test -s /certs/cert.pem && test -s /certs/key.pem && test -s /certs/ca.pem"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 120s
+
+  # 文字识别：扫描件与图片。识别时才起子进程，模型带在镜像里，不联网。
+  rag-ocr:
+    <<: *hardened
+    image: "${FLEET_RAG_OCR_IMAGE:-${FLEET_IMAGE_REGISTRY:?镜像仓库前缀}/rag-ocr:${FLEET_IMAGE_TAG:?镜像标签}}"
+    restart: unless-stopped
+    init: true
+    mem_limit: "${FLEET_RAG_OCR_MEMORY:-2g}"
+    cpus: 2.0
+    env_file:
+      - "${FLEET_SERVICE_ENV_DIR:?service-env 产物目录的绝对路径}/rag-ocr.env"
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    networks:
+      - rag-ocr
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as r; r.urlopen('http://127.0.0.1:8092/health', timeout=4)"]
+      interval: 10s
+      timeout: 6s
+      retries: 6
+      start_period: 120s
+
+  rag-engine:
+    <<: *hardened
+    image: *engine-image
+    restart: unless-stopped
+    init: true
+    mem_limit: "${FLEET_RAG_ENGINE_MEMORY:-1536m}"
+    cpus: 1.0
+    env_file:
+      - "${FLEET_SERVICE_ENV_DIR:?service-env 产物目录的绝对路径}/rag-engine.env"
+    environment:
+      TZ: "${FLEET_TZ:-Asia/Singapore}"
+      # 取 Keycloak 的公钥时信这个 CA。引擎连的别的都在内网，走明文。
+      SSL_CERT_FILE: /certificates/fleet-extra-ca.crt
+      RAG_ENGINE_OCR_URL: http://rag-ocr:8092
+      RAG_ENGINE_PARSE_WORKERS: "1"
+      # 稠密与稀疏两种向量一起检索；rag 写入时两种都写，开着分组 engine 时由环境参数文件打开。
+      RAG_ENGINE_HYBRID_ENABLED: "true"
+      # 重排走模型网关，它的接口是 Cohere 的写法。
+      RAG_ENGINE_RERANK_WIRE: cohere
+      RAG_ENGINE_GRAPH_ENABLED: "true"
+      RAG_ENGINE_GRAPH_RETRIEVAL_ENABLED: "true"
+      # 大表要抽上千片，半小时内做完：同时抽 16 片，每片最多 8 条关系。
+      RAG_ENGINE_GRAPH_BUILD_TIMEOUT_SECONDS: "1800"
+      RAG_ENGINE_GRAPH_EXTRACTION_WORKERS: "16"
+      RAG_ENGINE_GRAPH_MAX_TRIPLETS_PER_CHUNK: "8"
+      # 采不采样跟着 rag 走；没有上游的也全采，和 9 个服务一样。
+      RAG_ENGINE_TRACE_SAMPLE_RATIO: "1"
+    extra_hosts:
+      - "${FLEET_EXTRA_HOST:-host.docker.internal:host-gateway}"
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    networks:
+      - rag-engine
+      - rag-ocr
+    volumes:
+      - type: bind
+        source: "${FLEET_EXTRA_CA_FILE:?JVM 要额外信任的 CA 证书（PEM）的绝对路径}"
+        target: /certificates/fleet-extra-ca.crt
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      # 图库连不上时也是 503：检索与解析还能用，图谱用不了，引擎自己一直重试。
+      test: ["CMD", "python", "-c", "import urllib.request as r; r.urlopen('http://127.0.0.1:8091/health', timeout=4)"]
+      interval: 10s
+      timeout: 6s
+      retries: 6
+      start_period: 120s
+
+  # 对外的入口：核对客户端证书，按调用方的身份放行，再转给 rag-engine:8091。它的镜像没有外壳，做不了健康检查，用 check_engine.py 从外面核对。
+  rag-engine-envoy:
+    <<: *hardened
+    image: envoyproxy/envoy:distroless-v1.40.2@sha256:09ca6f2140a61ad8df11779a4a30d52b48433d444466328494f9188c9c35eded
+    restart: unless-stopped
+    mem_limit: 128m
+    cpus: 0.5
+    # 主组与证书代理的相同，才读得到私钥。
+    user: "65532:1000"
+    # 工作线程缺省有几个核就起几个，核多的机器上会超过进程数上限。
+    command: ["-c", "/etc/envoy/envoy.yaml", "--concurrency", "2"]
+    environment:
+      FLEET_CONFIG_FROM: *engine-image
+    ports:
+      # 中间件 .env 的 MW_RAG_ENGINE_PORT 要写成同一个端口：rag 连哪里是照那边算的。
+      - "${FLEET_RAG_ENGINE_PUBLISH:-18091}:8443"
+    networks:
+      # 引擎的明文端口只在前一个里。带上监控时 default 是中间件的网络，Prometheus 从那里抓引擎的指标。
+      - rag-engine
+      - default
+    volumes:
+      - rag-engine-envoy-config:/etc/envoy:ro,nocopy
+      - rag-engine-certs:/certs:ro
+    depends_on:
+      rag-engine-agent:
+        condition: service_healthy
+      # 不等它健康：图库连不上时它一直不健康，检索与解析却还能用。
+      rag-engine:
+        condition: service_started
+
+networks:
+  rag-engine:
+  rag-ocr:
+    internal: true
+
+volumes:
+  rag-engine-envoy-config:
+  rag-engine-agent-config:
+  # 内存盘，私钥不落盘。用它的两个容器都停下就清空，代理下次起来重新签发。
+  rag-engine-certs:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,uid=100,gid=1000,mode=0750"

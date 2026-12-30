@@ -86,9 +86,13 @@ def derived_names(name):
 # ---------------------------------------------------------------- 中间件的可选分组
 
 # 服务器参数文件的 MW_PROFILES 里能写的，bootstrap.py 按这个顺序交给 Compose。
-GROUPS = ("vector", "console", "graph", "storage", "monitoring", "kibana", "ai")
+GROUPS = ("vector", "console", "graph", "storage", "monitoring", "kibana", "ai", "engine")
+# 其中容器在服务目录（ops/compose/services）里的：分组 -> 它的证书代理登记成哪个名字。中间件的编排里没有它们，不交给它的 Compose。
+SERVICE_GROUPS = {"engine": "rag-engine"}
 # 分组 -> 它离不开的分组。
-GROUP_NEEDS = {"kibana": "monitoring"}
+GROUP_NEEDS = {"kibana": ("monitoring",), "engine": ("vector", "graph", "ai")}
+# 分组 -> 只有哪个平台的镜像。没列出来的，amd64 与 arm64 都有。
+GROUP_PLATFORMS = {"engine": "linux/amd64"}
 
 
 def chosen_groups(text):
@@ -100,8 +104,9 @@ def chosen_groups(text):
             "、".join(unknown), "、".join(GROUPS)))
     chosen = [group for group in GROUPS if "all" in names or group in names]
     for group in chosen:
-        if GROUP_NEEDS.get(group, group) not in chosen:
-            raise ProvisionError("可选分组 {} 要和 {} 一起开".format(group, GROUP_NEEDS[group]))
+        missing = [name for name in GROUP_NEEDS.get(group, ()) if name not in chosen]
+        if missing:
+            raise ProvisionError("可选分组 {} 要和 {} 一起开".format(group, "、".join(missing)))
     return chosen
 
 
@@ -141,12 +146,17 @@ DERIVED = (
     ("GITHUB_OTLP_URL", "http://{MW_ADVERTISE_HOST}:{MW_OTLP_PORT}", "",
      "采集器的地址，服务把链路报到这里；没开分组 monitoring 就是空的"),
     ("GITHUB_OTLP_TOKEN", "{MW_OTLP_TOKEN}", "", "往采集器报链路时带的令牌；只进服务的进程环境"),
+    ("GITHUB_NEO4J_URL", "bolt://{MW_ADVERTISE_HOST}:{MW_NEO4J_BOLT_PORT}", "",
+     "图库的地址，RAG 引擎连它；没开分组 engine 就是空的"),
+    ("GITHUB_NEO4J_PASSWORD", "{MW_NEO4J_PASSWORD}", "", "图库的口令，账号是 neo4j；只给 RAG 引擎"),
+    ("GITHUB_RAG_ENGINE_MODEL_KEY", "sk-{MW_LITELLM_RAG_ENGINE_SECRET}", "", "RAG 引擎调模型网关的访问密钥；只给 RAG 引擎"),
 )
 # 跟着可选分组走的派生键：没开那个分组就是空的，也不提醒去填。
 DERIVED_GROUPS = {"GITHUB_RUSTFS_URL": "storage", "GITHUB_AI_MODEL_CATALOG_URL": "ai", "GITHUB_AI_MODEL_CATALOG_KEY": "ai",
-                  "GITHUB_AI_MODEL_CONSOLE_URL": "ai", "GITHUB_OTLP_URL": "monitoring", "GITHUB_OTLP_TOKEN": "monitoring"}
+                  "GITHUB_AI_MODEL_CONSOLE_URL": "ai", "GITHUB_OTLP_URL": "monitoring", "GITHUB_OTLP_TOKEN": "monitoring",
+                  "GITHUB_NEO4J_URL": "engine", "GITHUB_NEO4J_PASSWORD": "engine", "GITHUB_RAG_ENGINE_MODEL_KEY": "engine"}
 
-# 可选分组 -> 开了它就由它给、不再由人填的外部输入：(键, 怎么拼出来)。关掉以后还是由人填。
+# 可选分组 -> 开了它就由它给、不再由人填或随机生成的：(键, 怎么拼出来)。关掉以后照原来的来。
 # {MW_*} 是服务器参数文件里的键，{GITHUB_*} 是跟着这个分组走的派生键。访问密钥与模型名要和 init/litellm/init.py 登记的对得上。
 SUPPLIED = {"ai": (
     ("GITHUB_DEEPSEEK_API_KEY", "sk-{MW_LITELLM_AGENT_SECRET}"),
@@ -160,6 +170,12 @@ SUPPLIED = {"ai": (
 ), "monitoring": (
     # 两头要一样：服务从 Nacos 的 actuator.yaml 拿到它来核对，Prometheus 抓指标时带着它。
     ("GITHUB_ACTUATOR_TOKEN", "{MW_ACTUATOR_TOKEN}"),
+), "engine": (
+    ("GITHUB_RAG_ENGINE_URL", "https://{MW_ADVERTISE_HOST}:{MW_RAG_ENGINE_PORT}"),
+    # 引擎检索时稠密、稀疏两种向量都用，所以 rag 写入时两种都要写。
+    ("GITHUB_RAG_HYBRID_WRITE_ENABLED", "true"),
+    # 两头要一样：Prometheus 拿它向 Keycloak 取令牌，再去抓引擎。
+    ("GITHUB_KEYCLOAK_PROMETHEUS_CLIENT_SECRET", "{MW_KEYCLOAK_PROMETHEUS_SECRET}"),
 )}
 # 其中人填过就不能丢的 -> 开了分组以后，改填到服务器参数文件的哪个键。
 TAKEN_OVER = {"GITHUB_DEEPSEEK_API_KEY": "MW_DEEPSEEK_API_KEY", "GITHUB_DEEPSEEK_BASE_URL": "MW_DEEPSEEK_BASE_URL",
@@ -188,13 +204,14 @@ OWN = (
     ("GITHUB_KEYCLOAK_USER_ADMIN_CLIENT_SECRET", "random:password",
      "客户端 github-user-admin 的密钥；只进 user 的进程环境"),
     ("GITHUB_KEYCLOAK_PROMETHEUS_CLIENT_SECRET", "random:password",
-     "客户端 github-prometheus 的密钥；只给 Keycloak 的 Terraform，不进服务"),
+     "客户端 github-prometheus 的密钥；只给 Keycloak 的 Terraform，不进服务。开了分组 engine 由它给"),
     ("GITHUB_KEYCLOAK_OPENBAO_CLIENT_SECRET", "random:password",
      "客户端 github-openbao 的密钥；只给 Keycloak 与 OpenBao 的 Terraform，不进服务"),
     ("GITHUB_PERSONAL_CANARY_SIGNING_KEY", "random:base64url",
      "灰度路由凭据的签名密钥，32 字节的 base64url；9 个服务共用，渲染 DEFAULT_GROUP 必须有"),
     ("GITHUB_AI_STORAGE_ENCRYPTION_KEY", "random:base64",
      "存储控制台拿它加密存进数据库的存储凭据；只进 ai 的进程环境。换掉它，存过的凭据就解不开了"),
+    ("GITHUB_RAG_OCR_KEY", "random:password", "RAG 引擎调文字识别（OCR）那个容器用的密钥；只给它们两个"),
 )
 
 # (键, 首次写入的值, 空着要不要提醒, 说明)
@@ -219,9 +236,9 @@ EXTERNAL = (
      "通义千问的 OpenAI 兼容接口基址。开了分组 ai 由它给；走别的模型网关时改"),
     ("GITHUB_RAG_QWEN_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1", False,
      "嵌入模型的 OpenAI 兼容接口基址。开了分组 ai 由它给；走别的模型网关时改"),
-    ("GITHUB_RAG_ENGINE_URL", "", False, "RAG 的 Python 引擎根地址；空值表示没有引擎"),
+    ("GITHUB_RAG_ENGINE_URL", "", False, "RAG 的 Python 引擎根地址；空值表示没有引擎。开了分组 engine 由它给"),
     ("GITHUB_RAG_DEFAULT_KNOWLEDGE_BASE", "general-knowledge", False, "缺省知识库编码"),
-    ("GITHUB_RAG_HYBRID_WRITE_ENABLED", "false", False, "双写稠密与稀疏向量"),
+    ("GITHUB_RAG_HYBRID_WRITE_ENABLED", "false", False, "双写稠密与稀疏向量。开了分组 engine 由它给"),
     ("GITHUB_AI_STORAGE_ALLOWED_ORIGINS", "", False,
      "存储控制台另外许填的 S3 兼容存储地址，写全协议、主机、端口，多个用逗号分隔；本套 RustFS 的不用写，会自己加上"),
     ("GITHUB_ACTUATOR_TOKEN", "", False, "管理端点的运维令牌；空值关闭令牌入口。开了分组 monitoring 由它给"),
@@ -424,7 +441,7 @@ def parse_settings(items, allowed=KNOWN_KEYS):
 
 
 def derived_values(name, server):
-    """按服务器参数文件（MW_* 的字典）算出派生键，连同开着的可选分组给的外部输入；没开的分组，它的派生键是空的。"""
+    """按服务器参数文件（MW_* 的字典）算出派生键，连同开着的可选分组给的那些；没开的分组，它的派生键是空的。"""
     environment_names(name)
     chosen = chosen_groups(server.get("MW_PROFILES", ""))
     templates = collections.OrderedDict(
@@ -447,7 +464,7 @@ def _was_open(group, existing):
 
 
 def without_closed_groups(existing, server):
-    """分组关掉以后，把它给过的外部输入从 existing 里去掉，让它们回到缺省。返回 (剩下的, 当成人填的留着的键)。
+    """分组关掉以后，把它给过的从 existing 里去掉，让它们回到缺省或重新生成。返回 (剩下的, 当成人填的留着的键)。
 
     不去掉，服务还指着没在跑的组件，新填的上游密钥也会发到那里去。地址按上次刷新时的认：关分组和换主机、换端口可以是同一次。"""
     chosen, rest, kept = chosen_groups(server.get("MW_PROFILES", "")), collections.OrderedDict(existing), []
@@ -460,7 +477,7 @@ def without_closed_groups(existing, server):
             value = existing.get(key)
             if value == template.format_map(context):
                 del rest[key]
-            elif value and value != FIRST[key]:
+            elif value and value != FIRST.get(key):
                 kept.append(key)
     return rest, kept
 
@@ -518,17 +535,20 @@ Report = collections.namedtuple("Report", "refreshed generated needed blank")
 def build_environment(name, existing, derived, settings=None, redis_database=""):
     """合出环境参数文件的全部值，返回 (值, Report)；Report 里只有键名。
 
-    existing 是原文件的值（首次为空字典）；derived 整组覆盖派生键，里面有外部输入时也用它的；settings 是 --set；
+    existing 是原文件的值（首次为空字典）；derived 整组覆盖派生键，可选分组给的那些也在里面；settings 是 --set；
     redis_database 是首次写入的逻辑库号，由调用方按“这个实例是不是只有这一个环境用”决定。
     """
     names, settings = environment_names(name), settings or {}
     if existing and existing.get("GITHUB_NACOS_NAMESPACE") != name:
         raise ProvisionError("原来的环境参数文件不属于 {}（看它的 GITHUB_NACOS_NAMESPACE），没有改动".format(name))
+    for key in settings:
+        if key in derived and key not in DERIVED_KEYS:
+            raise ProvisionError("{} 由开着的可选分组给，不能用 --set 改；要自己填，就从 .env 的 MW_PROFILES 里去掉那个分组".format(key))
     values, generated = collections.OrderedDict(), []
     for key in DERIVED_KEYS:
         values[key] = settings.get(key, derived.get(key, ""))
     for key, how, _ in OWN:
-        value = settings.get(key) or existing.get(key)
+        value = derived.get(key) or settings.get(key) or existing.get(key)
         if not value:
             kind, _, detail = how.partition(":")
             if kind == "name":
@@ -538,8 +558,6 @@ def build_environment(name, existing, derived, settings=None, redis_database="")
                 generated.append(key)
         values[key] = value
     for key, first, _, _ in EXTERNAL:
-        if key in derived and key in settings:
-            raise ProvisionError("{} 由开着的可选分组给，不能用 --set 改；要自己填，就从 .env 的 MW_PROFILES 里去掉那个分组".format(key))
         values[key] = derived.get(key, settings.get(key, existing.get(
             key, redis_database if key == "GITHUB_REDIS_DATABASE" else first)))
     if values["GITHUB_REDIS_DATABASE"] and not re.fullmatch(r"[0-9]{1,4}", values["GITHUB_REDIS_DATABASE"]):
@@ -918,9 +936,38 @@ def _otlp_headers(values):
     return "OTEL_EXPORTER_OTLP_HEADERS", "Authorization=" + urllib.parse.quote("Bearer " + required(values, "GITHUB_OTLP_TOKEN"), safe="")
 
 
+# 可选分组 -> 只有它的叠加文件（compose.<分组>.yaml）才读的那几份。关掉分组以后，provision_env.py 照这张表删掉留下的。
+GROUP_FILES = {"monitoring": ("monitoring.env",), "engine": ("rag-engine.env", "rag-ocr.env", "rag-engine-agent.env")}
+
+
+def _engine_files(name, values):
+    """RAG 引擎、OCR、引擎的证书代理各一份，只有它们自己要的地址与密钥；时限、并发这些写在 compose.engine.yaml 里。"""
+    issuer, gateway = required(values, "GITHUB_KEYCLOAK_ISSUER_URI"), required(values, "GITHUB_AI_MODEL_CATALOG_URL")
+    engine = [
+        ("RAG_ENGINE_KEYCLOAK_ISSUER", issuer),
+        ("RAG_ENGINE_JWKS_URL", issuer + "/protocol/openid-connect/certs"),
+        ("RAG_ENGINE_QDRANT_URL", "http://{}:{}".format(required(values, "GITHUB_QDRANT_HOST"), required(values, "GITHUB_QDRANT_PORT"))),
+        ("RAG_ENGINE_COLLECTION", derived_names(name)["qdrantCollection"]),
+        ("RAG_ENGINE_QWEN_BASE_URL", gateway + "/v1"),
+        ("RAG_ENGINE_QWEN_API_KEY", required(values, "GITHUB_RAG_ENGINE_MODEL_KEY")),
+        ("RAG_ENGINE_RERANK_ENDPOINT", gateway + "/v1/rerank"),
+        ("RAG_ENGINE_NEO4J_URL", required(values, "GITHUB_NEO4J_URL")),
+        ("RAG_ENGINE_NEO4J_PASSWORD", required(values, "GITHUB_NEO4J_PASSWORD")),
+        ("RAG_ENGINE_OCR_API_KEY", required(values, "GITHUB_RAG_OCR_KEY")),
+        ("RAG_ENGINE_OBSERVABILITY_ENVIRONMENT", name),
+    ]
+    if values.get("GITHUB_OTLP_URL"):
+        engine += [("RAG_ENGINE_OBSERVABILITY_ENABLED", "true"),
+                   ("RAG_ENGINE_OTLP_TRACES_ENDPOINT", values["GITHUB_OTLP_URL"] + "/v1/traces"), _otlp_headers(values)]
+    ocr = [("RAG_OCR_API_KEY", required(values, "GITHUB_RAG_OCR_KEY"))]
+    agent = [("BAO_ADDR", required(values, "GITHUB_OPENBAO_URI")), ("BAO_TLS_SERVER_NAME", "openbao.{}.internal".format(name)),
+             ("RAG_ENGINE_TRUST_DOMAIN", name)]
+    return zip(GROUP_FILES["engine"], (engine, ocr, agent))
+
+
 def compose_service_files(name, values, bundle, extra_ca=None):
-    """服务器上的 Compose 用：common.env 加 9 个 <服务>.env，返回 {文件名: 正文}。管理员账号不在里面。
-    开着分组 monitoring 时另有 monitoring.env，叠加文件 compose.monitoring.yaml 才读它。
+    """服务器上的 Compose 用：common.env 加 9 个 <服务>.env，再加开着的分组各自的（GROUP_FILES）。返回 {文件名: 正文}，
+    管理员账号不在里面。
 
     OpenBao 的地址不写进来：服务从 Nacos 的地址表取，换地址时只改一处。"""
     address, namespace, username, password = _nacos_bootstrap(name, values)
@@ -941,17 +988,15 @@ def compose_service_files(name, values, bundle, extra_ca=None):
     excluded = excluded_autoconfigurations(values)
     if excluded:
         common.append(("SPRING_AUTOCONFIGURE_EXCLUDE", excluded))
-    header = "# provision_env.py service-env 生成，含私有值，不进 Git；改环境参数文件后重新生成，不手改。\n"
-    files = collections.OrderedDict()
-    files["common.env"] = header + "".join(_compose_line(key, value) + "\n" for key, value in common)
-    for service in SERVICES:
-        files[service + ".env"] = header + "".join(
-            _compose_line(key, value) + "\n" for key, value in service_variables(service, values))
+    files = [("common.env", common)] + [(service + ".env", service_variables(service, values)) for service in SERVICES]
     if values.get("GITHUB_OTLP_URL"):
-        files["monitoring.env"] = header + "".join(_compose_line(key, value) + "\n" for key, value in (
-            ("OTEL_EXPORTER_OTLP_ENDPOINT", values["GITHUB_OTLP_URL"]), _otlp_headers(values),
-            ("OTEL_RESOURCE_ATTRIBUTES", "deployment.environment.name=" + name)))
-    return files
+        files.append(("monitoring.env", (("OTEL_EXPORTER_OTLP_ENDPOINT", values["GITHUB_OTLP_URL"]), _otlp_headers(values),
+                                         ("OTEL_RESOURCE_ATTRIBUTES", "deployment.environment.name=" + name))))
+    if values.get("GITHUB_RAG_ENGINE_MODEL_KEY"):  # 引擎的地址是人填的话，它不在这台机器上，用不着
+        files += _engine_files(name, values)
+    header = "# provision_env.py service-env 生成，含私有值，不进 Git；改环境参数文件后重新生成，不手改。\n"
+    return collections.OrderedDict(
+        (file, header + "".join(_compose_line(key, value) + "\n" for key, value in rows)) for file, rows in files)
 
 
 def k8s_service_files(name, values, bundle, extra_ca=None):

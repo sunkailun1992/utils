@@ -107,7 +107,7 @@ class PrepareCase(InitScriptTests):
                 "MW_KIBANA_ENCRYPTION_SECRET", "MW_LITELLM_DB_PASSWORD", "MW_LITELLM_MASTER_SECRET",
                 "MW_LITELLM_SALT_SECRET", "MW_LITELLM_UI_PASSWORD", "MW_LITELLM_AGENT_SECRET", "MW_LITELLM_RAG_VECTOR_SECRET", "MW_LITELLM_RAG_ENGINE_SECRET",
                 "MW_LITELLM_CATALOG_SECRET", "MW_LITELLM_METRICS_SECRET", "MW_GRAFANA_PASSWORD", "MW_OTLP_TOKEN",
-                "MW_ACTUATOR_TOKEN")
+                "MW_ACTUATOR_TOKEN", "MW_KEYCLOAK_PROMETHEUS_SECRET")
     OWNERS = {"postgres/data": "999:999", "redis/config": "999:999", "redis/data": "999:999", "nacos/data": "0:0",
               "rocketmq-namesrv/logs": "3000:3000", "rocketmq-broker/config": "3000:3000",
               "rocketmq-broker/logs": "3000:3000", "rocketmq-broker/store": "3000:3000",

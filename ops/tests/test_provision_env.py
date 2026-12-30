@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -12,7 +13,7 @@ TESTS = Path(__file__).resolve().parent
 sys.path[:0] = [str(TESTS), str(TESTS.parent / "scripts")]
 import provision_env
 import fleet_provision as provision
-from test_fleet_provision import SERVER, certificate, filled, generated
+from test_fleet_provision import ENGINE, GATEWAY, MONITORING, SERVER, certificate, filled, generated
 
 
 class Terminal(io.StringIO):
@@ -217,18 +218,22 @@ class ServiceEnvironmentTests(CommandCase):
         self.assertIn("GITHUB_RAG_QWEN_API_KEY", output)
         self.assertIn("没有给全 mybatis-mate 的授权", output)
 
-    def test_a_closed_monitoring_group_leaves_no_old_collector_behind(self):
-        """分组关了还留着 monitoring.env，带着叠加文件的服务会照旧往没在跑的采集器报；删掉以后它们当场报缺文件。"""
-        file = self.root / "out" / "compose" / "monitoring.env"
-        opened = dict(self.values, GITHUB_OTLP_URL="http://192.0.2.10:4318", GITHUB_OTLP_TOKEN="otlp-secret")
-        for values, present in ((opened, True), (self.values, False), (self.values, False)):
+    def test_a_closed_group_leaves_none_of_its_files_behind(self):
+        """分组关了还留着它的文件，带着叠加文件的服务会照旧去连没在跑的组件；删掉以后它们当场报缺文件。"""
+        folder = self.root / "out" / "compose"
+        server = {**SERVER, **GATEWAY, **MONITORING, **ENGINE, "MW_PROFILES": "vector,graph,ai,engine,monitoring"}
+        derived = provision.derived_values("github-test", server)
+        opened = provision.build_environment("github-test", self.values, derived, {}, "0")[0]
+        names = {name for files in provision.GROUP_FILES.values() for name in files}
+        for values, expected in ((opened, names), (self.values, set()), (self.values, set())):
             provision.write_private(self.path, provision.environment_text("github-test", values))
-            before = file.exists()
+            before = {name for name in names if (folder / name).exists()}
             code, output = self.service_env("compose")
-            with self.subTest(before=before, present=present):
-                self.assertEqual((0, present), (code, file.exists()), output)
-                self.assertEqual(before and not present, "删掉了上次留下的 monitoring.env" in output)
-                self.assertNotIn("otlp-secret", output)
+            with self.subTest(before=len(before), expected=len(expected)):
+                self.assertEqual((0, expected), (code, {name for name in names if (folder / name).exists()}), output)
+                self.assertEqual(before - expected, set(re.findall(r"删掉了上次留下的 ([a-z.-]+)", output)))
+                for secret in ("otlp-secret", "engine-secret", "neo4j-secret", opened["GITHUB_RAG_OCR_KEY"]):
+                    self.assertNotIn(secret, output)
 
     def test_a_form_has_exactly_one_way_to_get_its_identity(self):
         for kind, own, other in (("compose", "approle", "kubernetes"), ("k8s", "kubernetes", "approle")):

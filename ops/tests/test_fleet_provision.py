@@ -34,6 +34,9 @@ GATEWAY = {"MW_LITELLM_PORT": "14000", "MW_LITELLM_AGENT_SECRET": "agent-secret"
            "MW_LITELLM_CATALOG_SECRET": "catalog-secret"}
 # 开了分组 monitoring 才要的。
 MONITORING = {"MW_OTLP_PORT": "14318", "MW_OTLP_TOKEN": "otlp-secret", "MW_ACTUATOR_TOKEN": "actuator-secret"}
+# 开了分组 engine 才要的；它离不开的 ai 另外还要 GATEWAY。
+ENGINE = {"MW_RAG_ENGINE_PORT": "18091", "MW_NEO4J_BOLT_PORT": "17687", "MW_NEO4J_PASSWORD": "neo4j-secret",
+          "MW_LITELLM_RAG_ENGINE_SECRET": "engine-secret", "MW_KEYCLOAK_PROMETHEUS_SECRET": "scrape-secret"}
 PLACEHOLDER = re.compile(r"\$\{(GITHUB_[A-Z0-9_]+)(?::([^{}]*))?\}")
 TEMPLATES = {file.name: file.read_text(encoding="utf-8")
              for group in GROUPS for file in sorted((OPS / "nacos" / group).iterdir())}
@@ -136,7 +139,7 @@ class KeyTableTests(unittest.TestCase):
         """没开对象存储就没有它的地址：键留空，也不提醒去填。老的 .env 里还没有那个端口键，不能因此报错。"""
         key, address = "GITHUB_RUSTFS_URL", "https://192.0.2.10:18900"
         for profiles, more, expected in (("", {}, ""), ("vector,graph", {}, ""), ("storage", {"MW_RUSTFS_PORT": "18900"}, address),
-                                         ("all", {"MW_RUSTFS_PORT": "18900", **GATEWAY, **MONITORING}, address)):
+                                         ("all", {"MW_RUSTFS_PORT": "18900", **GATEWAY, **MONITORING, **ENGINE}, address)):
             with self.subTest(profiles=profiles):
                 self.assertEqual(expected, provision.derived_values("github-test", dict(SERVER, MW_PROFILES=profiles, **more))[key])
         report = provision.build_environment("github-test", {}, provision.derived_values("github-test", SERVER))[1]
@@ -304,6 +307,77 @@ class MonitoringTests(unittest.TestCase):
         for host in ("linux", "nas"):
             sample = (OPS / "compose/middleware/hosts" / (host + ".env.example")).read_text(encoding="utf-8")
             self.assertIn("\nMW_ACTUATOR_TOKEN= # generate:password\n", sample)
+
+
+class EngineTests(unittest.TestCase):
+    """开了分组 engine，rag 连哪个引擎、引擎自己要的地址与密钥，都由这台机器给，不再由人填。"""
+
+    OPEN = {**SERVER, **GATEWAY, **ENGINE, "MW_PROFILES": "vector,graph,ai,engine"}
+    CLOSED = {**OPEN, "MW_PROFILES": "vector,graph,ai"}
+    TYPED_BY_HAND = {"GITHUB_RAG_ENGINE_URL": "https://192.0.2.10:18091", "GITHUB_RAG_HYBRID_WRITE_ENABLED": "true"}
+    ITS_OWN = {"GITHUB_NEO4J_URL": "bolt://192.0.2.10:17687", "GITHUB_NEO4J_PASSWORD": "neo4j-secret",
+               "GITHUB_RAG_ENGINE_MODEL_KEY": "sk-engine-secret"}
+    SCRAPE = "GITHUB_KEYCLOAK_PROMETHEUS_CLIENT_SECRET"
+
+    def build(self, server, existing=None, **settings):
+        existing = provision.without_closed_groups(existing or {}, server)[0]
+        return provision.build_environment("github-test", existing, provision.derived_values("github-test", server), settings, "0")
+
+    def test_it_reads_from_three_other_groups(self):
+        """向量库、图库、模型网关少一个，引擎起得来却什么都查不出：写分组的时候就说。"""
+        self.assertEqual(["vector", "graph", "ai", "engine"], provision.chosen_groups("engine,ai,graph,vector"))
+        for given, missing in (("engine", "vector、graph、ai"), ("engine,vector,ai", "graph"), ("engine,graph", "vector、ai")):
+            with self.subTest(given=given), self.assertRaises(provision.ProvisionError) as caught:
+                provision.chosen_groups(given)
+            self.assertIn(f"engine 要和 {missing} 一起开", str(caught.exception))
+
+    def test_the_group_gives_rag_its_engine_and_the_engine_its_connections(self):
+        opened, report = self.build(self.OPEN)
+        expected = {**self.TYPED_BY_HAND, **self.ITS_OWN, self.SCRAPE: "scrape-secret"}
+        self.assertEqual(expected, {key: opened[key] for key in expected})
+        self.assertEqual(set(), set(expected) & {*report.needed, *report.blank, *report.generated})
+        # 引擎与 OCR 之间的密钥两头都在这里，随机生成一次，开关分组都不变。
+        self.assertRegex(opened["GITHUB_RAG_OCR_KEY"], r"\A[A-Za-z0-9]{32}\Z")
+        closed, report = self.build(self.CLOSED, opened)
+        self.assertEqual({"GITHUB_RAG_ENGINE_URL": "", "GITHUB_RAG_HYBRID_WRITE_ENABLED": "false"}, {key: closed[key] for key in self.TYPED_BY_HAND})
+        self.assertEqual({""}, {closed[key] for key in self.ITS_OWN})
+        self.assertEqual(set(), set(expected) & set(report.needed))
+        self.assertEqual(opened["GITHUB_RAG_OCR_KEY"], closed["GITHUB_RAG_OCR_KEY"])
+
+    def test_prometheus_and_keycloak_hold_the_same_secret(self):
+        """Prometheus 抓引擎要先向 Keycloak 取令牌。它那一份由 .env 给，Keycloak 的由这份文件给；没开分组时谁也不用，各环境自己生成。"""
+        alone, report = self.build(self.CLOSED)
+        self.assertRegex(alone[self.SCRAPE], r"\A[A-Za-z0-9]{32}\Z")
+        self.assertIn(self.SCRAPE, report.generated)
+        opened, report = self.build(self.OPEN, alone)
+        self.assertEqual("scrape-secret", opened[self.SCRAPE])
+        self.assertIn(self.SCRAPE, report.refreshed)
+        self.assertEqual("rotated", self.build({**self.OPEN, "MW_KEYCLOAK_PROMETHEUS_SECRET": "rotated"}, opened)[0][self.SCRAPE])
+        closed, report = self.build(self.CLOSED, opened)
+        self.assertNotIn(closed[self.SCRAPE], ("", "scrape-secret"))
+        self.assertIn(self.SCRAPE, report.generated)
+
+    def test_what_the_group_gives_cannot_be_set(self):
+        for key in (*self.TYPED_BY_HAND, self.SCRAPE):
+            with self.subTest(key=key), self.assertRaisesRegex(provision.ProvisionError, key) as caught:
+                self.build(self.OPEN, **{key: "typed-by-hand"})
+            self.assertNotIn("typed-by-hand", str(caught.exception))
+            self.assertEqual("typed-by-hand", self.build(self.CLOSED, **{key: "typed-by-hand"})[0][key])
+
+    def test_an_engine_of_ones_own_stays_as_long_as_the_group_is_off(self):
+        """引擎可以自己另起在别处：没开分组就不动人填的地址。关掉分组的同时填了别处的，也留着并点名。"""
+        own = {"GITHUB_RAG_ENGINE_URL": "https://engine.example.test:18091"}
+        self.assertEqual(own["GITHUB_RAG_ENGINE_URL"], self.build(self.CLOSED, {**self.build(self.CLOSED)[0], **own})[0]["GITHUB_RAG_ENGINE_URL"])
+        rest, kept = provision.without_closed_groups({**self.build(self.OPEN)[0], **own, self.SCRAPE: "own-secret"}, self.CLOSED)
+        self.assertEqual({"GITHUB_RAG_ENGINE_URL", self.SCRAPE}, set(kept))
+        self.assertEqual("own-secret", rest[self.SCRAPE])
+
+    def test_the_file_says_which_keys_the_engine_fills_in(self):
+        lines = provision.environment_text("github-test", self.build(self.CLOSED)[0]).splitlines()
+        for key in (*self.TYPED_BY_HAND, self.SCRAPE):
+            index, = [number for number, line in enumerate(lines) if line.startswith(key + "=")]
+            with self.subTest(key=key):
+                self.assertIn("分组 engine", lines[index - 1])
 
 
 class EnvironmentFileTests(unittest.TestCase):
@@ -787,6 +861,7 @@ class ServiceEnvironmentTests(unittest.TestCase):
         kept = {"GITHUB_NACOS_PASSWORD"} | {key for keys in provision.RUNTIME_KEYS.values() for key in keys}
         secret = {key for key in provision.KNOWN_KEYS if re.search(r"PASSWORD$|SECRET$|SECRET_KEY$|SIGNING_KEY$", key)} - kept
         self.assertIn("GITHUB_NACOS_ADMIN_PASSWORD", secret)
+        secret.remove("GITHUB_NEO4J_PASSWORD")  # 没开分组 engine，它是空的；开了只进引擎那一份，另有用例看着
         for build in (provision.compose_service_files, provision.k8s_service_files):
             text = "\n".join(build("github-test", self.values, self.bundle, self.extra).values())
             self.assertNotIn("GITHUB_NACOS_ADMIN", text)
@@ -905,6 +980,50 @@ class ServiceEnvironmentTests(unittest.TestCase):
             for read in (urllib.parse.unquote, urllib.parse.unquote_plus):
                 with self.subTest(form=form, read=read.__name__):
                     self.assertEqual(("Authorization", "Bearer " + token), (name, read(value)))
+
+    def open_everything(self, **changes):
+        """分组全开的一台机器上，这个环境的参数文件。"""
+        server = {**SERVER, **GATEWAY, **MONITORING, **ENGINE, "MW_RUSTFS_PORT": "18900", "MW_PROFILES": "all", **changes}
+        return provision.build_environment("github-test", {}, provision.derived_values("github-test", server), {}, "0")[0]
+
+    def test_the_engine_its_ocr_and_its_agent_get_a_file_each(self):
+        """三份各只有自己要的：OCR 不联网，只该拿到那一把密钥；证书代理一把都不用。别的服务的文件里没有引擎的密钥。"""
+        values = self.open_everything(MW_PROFILES="vector,graph,ai,engine")
+        files = provision.compose_service_files("github-test", values, self.bundle)
+        engine = {
+            "RAG_ENGINE_KEYCLOAK_ISSUER": "https://192.0.2.10:8443/realms/github-test",
+            "RAG_ENGINE_JWKS_URL": "https://192.0.2.10:8443/realms/github-test/protocol/openid-connect/certs",
+            "RAG_ENGINE_QDRANT_URL": "http://192.0.2.10:6333", "RAG_ENGINE_COLLECTION": "github_test_rag",
+            "RAG_ENGINE_QWEN_BASE_URL": "http://192.0.2.10:14000/v1", "RAG_ENGINE_QWEN_API_KEY": "sk-engine-secret",
+            "RAG_ENGINE_RERANK_ENDPOINT": "http://192.0.2.10:14000/v1/rerank",
+            "RAG_ENGINE_NEO4J_URL": "bolt://192.0.2.10:17687", "RAG_ENGINE_NEO4J_PASSWORD": "neo4j-secret",
+            "RAG_ENGINE_OCR_API_KEY": values["GITHUB_RAG_OCR_KEY"], "RAG_ENGINE_OBSERVABILITY_ENVIRONMENT": "github-test"}
+        self.assertEqual(engine, compose_values(files["rag-engine.env"]))
+        self.assertEqual({"RAG_OCR_API_KEY": values["GITHUB_RAG_OCR_KEY"]}, compose_values(files["rag-ocr.env"]))
+        self.assertEqual({"BAO_ADDR": "https://192.0.2.10:8200", "BAO_TLS_SERVER_NAME": "openbao.github-test.internal",
+                          "RAG_ENGINE_TRUST_DOMAIN": "github-test"}, compose_values(files["rag-engine-agent.env"]))
+        others = "".join(text for name, text in files.items() if name not in ("rag-engine.env", "rag-ocr.env"))
+        for secret in ("engine-secret", "neo4j-secret", "scrape-secret", values["GITHUB_RAG_OCR_KEY"]):
+            self.assertNotIn(secret, others)
+        # 开了监控，引擎的链路也报给采集器。
+        traced = compose_values(provision.compose_service_files("github-test", self.open_everything(), self.bundle)["rag-engine.env"])
+        self.assertEqual({**engine, "RAG_ENGINE_OCR_API_KEY": traced["RAG_ENGINE_OCR_API_KEY"], "RAG_ENGINE_OBSERVABILITY_ENABLED": "true",
+                          "RAG_ENGINE_OTLP_TRACES_ENDPOINT": "http://192.0.2.10:14318/v1/traces",
+                          "OTEL_EXPORTER_OTLP_HEADERS": "Authorization=Bearer%20otlp-secret"}, traced)
+
+    def test_the_table_names_every_file_that_belongs_to_a_group(self):
+        """关掉分组以后照这张表删留下的文件：漏一个，叠加文件就会读着旧的那份起来。"""
+        always = {"common.env", *(service + ".env" for service in provision.SERVICES)}
+        for profiles, groups in (("all", {"monitoring", "engine"}), ("monitoring", {"monitoring"}), ("vector,graph,ai,engine", {"engine"}), ("", set())):
+            files = provision.compose_service_files("github-test", self.open_everything(MW_PROFILES=profiles), self.bundle)
+            with self.subTest(profiles=profiles):
+                self.assertEqual({name for group in groups for name in provision.GROUP_FILES[group]}, set(files) - always)
+        self.assertEqual({"monitoring", "engine"}, set(provision.GROUP_FILES))
+
+    def test_an_engine_elsewhere_needs_no_files_here(self):
+        """引擎的地址是人填的：它不在这台机器上，只有 rag 要知道。"""
+        values = dict(self.values, GITHUB_RAG_ENGINE_URL="https://engine.example.test:18091")
+        self.assertNotIn("rag-engine.env", provision.compose_service_files("github-test", values, self.bundle))
 
     def test_special_characters_survive_compose_or_are_refused(self):
         values = dict(self.values, GITHUB_GOOGLE_API_KEY="a$b #c")

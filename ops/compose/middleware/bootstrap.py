@@ -32,7 +32,8 @@ import tarfile
 import time
 
 from fleet_provision import (
-    EXTERNAL_KEYS, GROUPS, MAX_CLOCK_OFFSET_SECONDS, OWN_KEYS, ProvisionError, build_environment, check_taken_over,
+    EXTERNAL_KEYS, GROUP_PLATFORMS, GROUPS, MAX_CLOCK_OFFSET_SECONDS, OWN_KEYS, SERVICE_GROUPS, ProvisionError,
+    build_environment, check_taken_over,
     chosen_groups, derived_names, derived_values, environment_names, environment_text, masker, parse_environment, parse_settings, postgres_sql,
     provision_nacos, random_value, read_environment, report_lines, rocketmq_lines, rocketmq_state, without_closed_groups,
     write_private)
@@ -187,6 +188,7 @@ GROUP_KEYS = {
     "ai": ("MW_LITELLM_DB_PASSWORD", "MW_LITELLM_MASTER_SECRET", "MW_LITELLM_SALT_SECRET", "MW_LITELLM_UI_PASSWORD",
            "MW_LITELLM_AGENT_SECRET", "MW_LITELLM_RAG_VECTOR_SECRET", "MW_LITELLM_RAG_ENGINE_SECRET",
            "MW_LITELLM_CATALOG_SECRET", "MW_LITELLM_METRICS_SECRET"),
+    "engine": ("MW_KEYCLOAK_PROMETHEUS_SECRET",),
 }
 
 # 可选分组 -> 要人填的私有键。空着也起得来，所以 up 只提醒：到用的时候才发现少了什么，就晚了。
@@ -201,6 +203,7 @@ GROUP_PORTS = {
     "monitoring": ("MW_ELASTICSEARCH_PORT", "MW_OTLP_PORT", "MW_GRAFANA_PORT", "MW_JAEGER_PORT"),
     "kibana": ("MW_KIBANA_PORT",),
     "ai": ("MW_LITELLM_PORT",),
+    "engine": ("MW_RAG_ENGINE_PORT",),
 }
 
 # 要证书代理的服务自成一组：(compose.yaml 里的分组, 代理的名字, 跟着哪个可选分组，空串是一直跟着)。不由人写，登记过代理才
@@ -211,6 +214,7 @@ IDENTITY_GROUPS = (("identity", "openbao", ""), ("monitoring-identity", "prometh
 WITHOUT_AGENT = {
     "openbao": "OpenBao 的监听证书只在跑 bootstrap.py up 时续签，每周至少跑一次",
     "prometheus": "Prometheus 没有起，指标没有人抓，告警规则也不会响",
+    "rag-engine": "RAG 引擎对外的证书没有人签，rag 连不上它",
 }
 
 # 镜像里没有外壳、自己做不了健康检查的服务 -> (替它问的服务, 就绪端点)。替它问的那一个在同一个分组里，镜像带 wget。
@@ -230,18 +234,25 @@ def enrolled(values, agent):
     return True
 
 
-def unregistered(values):
-    """这台机器该有、却还没登记的证书代理，各说一句少了什么。"""
+def expected_agents(values):
+    """这台机器上该有的证书代理：中间件自己的，加上容器在服务目录里的那些分组的。"""
     chosen = chosen_groups(values.get("MW_PROFILES", ""))
+    return [agent for _, agent, follows in IDENTITY_GROUPS if not follows or follows in chosen] + [
+        SERVICE_GROUPS[group] for group in chosen if group in SERVICE_GROUPS]
+
+
+def unregistered(values):
+    """该有、却还没登记的证书代理，各说一句少了什么。"""
     return ["证书代理 {} 还没有登记：{}。怎么登记见 README.identity.md".format(agent, WITHOUT_AGENT[agent])
-            for _, agent, follows in IDENTITY_GROUPS if (not follows or follows in chosen) and not enrolled(values, agent)]
+            for agent in expected_agents(values) if not enrolled(values, agent)]
 
 
 def enabled_groups(values, identity=True):
-    """这台机器要带上的分组：人选的，加上登记过代理的；identity 为假时不带后一种。"""
+    """这台机器要交给 Compose 的分组：人选的，加上登记过代理的；identity 为假时不带后一种。容器在服务目录里的不算。"""
     chosen = chosen_groups(values.get("MW_PROFILES", ""))
-    return chosen + [group for group, agent, follows in IDENTITY_GROUPS
-                     if identity and (not follows or follows in chosen) and enrolled(values, agent)]
+    return [group for group in chosen if group not in SERVICE_GROUPS] + [
+        group for group, agent, follows in IDENTITY_GROUPS
+        if identity and (not follows or follows in chosen) and enrolled(values, agent)]
 
 
 def check_server(values):
@@ -540,7 +551,12 @@ def command_up(args, directory):
     timeout = args.timeout or start_timeout(values)
     check_offline(directory)
     docker = Docker(directory, values, identity=not args.skip_identity)
-    offset = docker.preflight()[1]
+    platform, offset = docker.preflight()
+    chosen = chosen_groups(values.get("MW_PROFILES", ""))
+    unsupported = [group for group in chosen if GROUP_PLATFORMS.get(group, platform) != platform]
+    if unsupported:
+        raise ProvisionError("这台机器是 {}，可选分组 {} 只有 {} 的镜像：.env 的 MW_PROFILES 不要写它，写了 all 的改成逐个写".format(
+            platform, "、".join(unsupported), GROUP_PLATFORMS[unsupported[0]]), 3)
     if abs(offset) >= MAX_CLOCK_OFFSET_SECONDS:
         raise ProvisionError("Docker 主机与本机的时钟差了 {} 秒，先校时：证书与令牌都按时间核对".format(int(abs(offset))), 3)
     services = docker.services()
@@ -570,8 +586,7 @@ def command_up(args, directory):
                 say("  " + _describe(row))
         if attempt.code == 0 and all(row.good for row in rows):
             say("全部就绪")
-            blank = [key for group in chosen_groups(values.get("MW_PROFILES", "")) for key in GROUP_INPUTS.get(group, ())
-                     if not values.get(key)]
+            blank = [key for group in chosen for key in GROUP_INPUTS.get(group, ()) if not values.get(key)]
             if blank:
                 say("这几家上游的密钥空着，它们的模型还用不了（以前登记过的照用）：{}。填进 .env 再 up 一次".format("、".join(blank)))
             if not args.skip_identity:

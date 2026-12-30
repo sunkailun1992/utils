@@ -33,7 +33,9 @@ RENDERED = {
     "grafana/provisioning/datasources/fleet.yaml": "472:0", "grafana/provisioning/dashboards/fleet.yaml": "472:0",
     "grafana/provisioning/alerting/fleet.yaml": "472:0", "grafana/dashboards/fleet.json": "472:0",
 }
-GATEWAY_TOKEN = "prometheus/secrets/litellm_metrics_token"  # 开了分组 ai 才有
+# 开了另一个分组才有的两份：前一份跟着 ai，后一份跟着 engine。
+GATEWAY_TOKEN = "prometheus/secrets/litellm_metrics_token"
+ENGINE_SECRET = "prometheus/secrets/prometheus_client_secret"
 
 
 def merged(first, second):
@@ -82,9 +84,10 @@ class RenderedMonitoringTests(PrepareCase):
         """没开监控的机器上没有这些文件，.env 里也可以没有它们要的值。"""
         for profiles, expected in (("", set()), ("vector,ai", set()), ("monitoring", set(RENDERED)),
                                    ("storage, monitoring", set(RENDERED)), ("ai,monitoring", {*RENDERED, GATEWAY_TOKEN}),
-                                   ("all", {*RENDERED, GATEWAY_TOKEN})):
+                                   ("vector,graph,ai,engine", set()), ("all", {*RENDERED, GATEWAY_TOKEN, ENGINE_SECRET})):
             with self.subTest(profiles=profiles):
-                empty = {} if expected else dict.fromkeys(("MW_OTLP_TOKEN", "MW_ACTUATOR_TOKEN", "MW_GRAFANA_PASSWORD"), "")
+                empty = {} if expected else dict.fromkeys(
+                    ("MW_OTLP_TOKEN", "MW_ACTUATOR_TOKEN", "MW_GRAFANA_PASSWORD", "MW_KEYCLOAK_PROMETHEUS_SECRET"), "")
                 files = self.files(profiles, **empty)
                 self.assertEqual(expected, {name for name in files if name.split("/")[0] in {path.split("/")[0] for path in RENDERED}})
                 for name in expected:
@@ -100,7 +103,7 @@ class RenderedMonitoringTests(PrepareCase):
                 with self.subTest(file=path.name):
                     self.assertEqual([True, False] * (len(marks) // 2), [mark.startswith("if ") for mark in marks])
                     self.assertEqual(set(), set(marks[1::2]) - {"end"})
-        self.assertEqual({"storage", "ai"}, found)
+        self.assertEqual({"storage", "ai", "engine"}, found)
         self.assertLessEqual(found, set(bootstrap.GROUPS))
 
     def test_a_closed_group_takes_away_only_its_own_lines(self):
@@ -118,7 +121,7 @@ class RenderedMonitoringTests(PrepareCase):
     def test_files_belong_to_the_user_that_reads_them(self):
         self.files()
         changed = {call[-1]: call[-2] for call in self.calls("chown")}
-        for name, owner in {**RENDERED, GATEWAY_TOKEN: "65534:1000"}.items():
+        for name, owner in {**RENDERED, GATEWAY_TOKEN: "65534:1000", ENGINE_SECRET: "65534:1000"}.items():
             path = self.data / name
             with self.subTest(file=name):
                 self.assertEqual((0o400, owner), (stat.S_IMODE(path.stat().st_mode), changed[str(path) + ".new"]))
@@ -127,14 +130,15 @@ class RenderedMonitoringTests(PrepareCase):
         files = self.files()
         self.assertEqual({"collector/secrets/otlp_token": self.variables["MW_OTLP_TOKEN"],
                           "prometheus/secrets/actuator_token": self.variables["MW_ACTUATOR_TOKEN"],
-                          GATEWAY_TOKEN: "sk-" + self.variables["MW_LITELLM_METRICS_SECRET"]},
+                          GATEWAY_TOKEN: "sk-" + self.variables["MW_LITELLM_METRICS_SECRET"],
+                          ENGINE_SECRET: self.variables["MW_KEYCLOAK_PROMETHEUS_SECRET"]},
                          {name: text.strip() for name, text in files.items() if "/secrets/" in name})
 
     def test_prometheus_finds_its_tokens_and_rules_before_its_configuration(self):
         """它看见配置变了就重读，那时令牌与规则要已经放好。"""
         lines = self.prepare().stdout.splitlines()
         written = [line.split()[0] for line in lines if line.startswith(("prometheus/config/", "prometheus/secrets/"))]
-        self.assertEqual((4, "prometheus/config/prometheus.yml"), (len(written), written[-1]))
+        self.assertEqual((5, "prometheus/config/prometheus.yml"), (len(written), written[-1]))
 
     def test_logs_go_to_the_stream_the_log_store_was_given(self):
         """日志流由 init/elasticsearch/init.sh 建，名字是环境名换成下划线。"""
@@ -146,15 +150,17 @@ class RenderedMonitoringTests(PrepareCase):
         self.assertIn("""tr - _)_runtime_log\"""", (INIT / "elasticsearch/init.sh").read_text(encoding="utf-8"))
 
     def test_prometheus_scrapes_the_services_the_way_the_existing_one_does(self):
-        """与 ops/observability/render.py 渲染给现网的逐项相同，只是目标换成编排里的服务名。引擎还没有放进来。"""
+        """与 ops/observability/render.py 渲染给现网的逐项相同，只是目标换成编排里的名字。这里的 Keycloak 用引导 CA 签的证书，所以取
+        令牌的那条连接多写一项信哪个 CA。"""
         config = yaml_json(self.files(environment="github-dev")["prometheus/config/prometheus.yml"])
         wanted = existing.render({
-            "environment": "github-dev", "engine": "rag-engine:8443", "http_mtls": True,
-            "keycloak_token_url": "https://keycloak.invalid/realms/github-dev/protocol/openid-connect/token",
+            "environment": "github-dev", "engine": "rag-engine-envoy:8443", "http_mtls": True,
+            "keycloak_token_url": "https://keycloak:8443/realms/github-dev/protocol/openid-connect/token",
             "services": {name: f"{name}:{port}" for name, port in HEALTH_PORTS.items()}})
         jobs = {job["job_name"]: job for job in config["scrape_configs"]}
         self.assertEqual(len(jobs), len(config["scrape_configs"]))
-        self.assertEqual({job["job_name"]: job for job in wanted["scrape_configs"] if job["job_name"] != "fleet-rag-engine"},
+        self.assertEqual({"ca_file": "/public/bootstrap-ca.pem"}, jobs["fleet-rag-engine"]["oauth2"].pop("tls_config"))
+        self.assertEqual({job["job_name"]: job for job in wanted["scrape_configs"]},
                          {name: job for name, job in jobs.items() if name != "fleet-litellm"})
         self.assertEqual(wanted["global"], config["global"])
 
@@ -167,6 +173,17 @@ class RenderedMonitoringTests(PrepareCase):
             jobs = yaml_json(self.files(profiles)["prometheus/config/prometheus.yml"])["scrape_configs"]
             with self.subTest(profiles=profiles):
                 self.assertEqual(expected, [job for job in jobs if job["job_name"] == "fleet-litellm"])
+
+    def test_the_engine_is_scraped_when_it_is_there(self):
+        """引擎的容器在服务目录里，带上监控时它的入口也在这个网络里。没开分组 engine 就没有这个任务。"""
+        for profiles, expected in (("all", 1), ("ai,monitoring", 0)):
+            jobs = [job for job in yaml_json(self.files(profiles)["prometheus/config/prometheus.yml"])["scrape_configs"]
+                    if job["job_name"] == "fleet-rag-engine"]
+            with self.subTest(profiles=profiles):
+                self.assertEqual(expected, len(jobs))
+                for job in jobs:
+                    self.assertEqual(("rag-engine.demo-a.internal", "https://keycloak:8443/realms/demo-a/protocol/openid-connect/token", "demo-a"),
+                                     (job["tls_config"]["server_name"], job["oauth2"]["token_url"], job["static_configs"][0]["labels"]["environment"]))
 
     def test_alerts_only_differ_about_the_certificates(self):
         theirs = {rule["alert"]: rule for rule in yaml_json((THERE / "alerts.yaml").read_text(encoding="utf-8"))["groups"][0]["rules"]}
@@ -253,12 +270,16 @@ class MonitoringComposeTests(unittest.TestCase):
         prometheus = yaml_json(self.template("prometheus.yml"))
         reads["collector"].append(yaml_json(self.template("collector.yaml"))["extensions"]["bearertokenauth/inbound"]["filename"])
         reads["prometheus"] += [*prometheus["rule_files"], *prometheus["scrape_configs"][0]["http_headers"]["actuatorReq"]["files"],
-                                *(job["authorization"]["credentials_file"] for job in prometheus["scrape_configs"] if "authorization" in job)]
+                                *(job["authorization"]["credentials_file"] for job in prometheus["scrape_configs"] if "authorization" in job),
+                                *(job["oauth2"]["client_secret_file"] for job in prometheus["scrape_configs"] if "oauth2" in job)]
         folder = self.services["grafana"]["environment"]["GF_PATHS_PROVISIONING"]
         boards = yaml_json(self.template("grafana/dashboards.yaml"))["providers"][0]["options"]["path"]
         reads["grafana"] += [*(f"{folder}/{kind}/fleet.yaml" for kind in ("datasources", "dashboards", "alerting")), boards + "/fleet.json"]
-        self.assertEqual({*RENDERED, GATEWAY_TOKEN},
+        self.assertEqual({*RENDERED, GATEWAY_TOKEN, ENGINE_SECRET},
                          {self.located(service, path) or f"{service} 里没有 {path}" for service, paths in reads.items() for path in paths})
+        # 这一份不是 prepare 放的，是 init/tls/init.sh 签证书时放的公开材料。
+        self.assertEqual({"public/bootstrap-ca.pem"}, {self.located("prometheus", job["oauth2"]["tls_config"]["ca_file"])
+                                                      for job in prometheus["scrape_configs"] if "oauth2" in job})
 
     def test_containers_can_write_only_what_they_keep(self):
         for service, kept in {"collector": set(), "log-agent": {"log-agent/state"}, "jaeger": {"jaeger/data"}, "grafana": {"grafana/data"},
@@ -430,7 +451,7 @@ class CheckScriptTests(InitScriptTests):
     SECRETS = {"ELASTIC_PASSWORD": "elastic-password", "LOG_READER_PASSWORD": "reader-password", "OTLP_TOKEN": "otlp-token",
                "GRAFANA_PASSWORD": "grafana-password"}
     METRICS = {'up{job="collector"}': "1", "count(tlscheck_time_left_seconds)": "3", 'up{job="fleet-litellm"}': "1",
-               'sum(up{job=~"fleet-.+",job!="fleet-litellm"})': "2"}
+               'up{job="fleet-rag-engine"}': "1", 'sum(up{job=~"fleet-.+",job!~"fleet-(litellm|rag-engine)"})': "2"}
 
     def setUp(self):
         super().setUp()
@@ -526,21 +547,31 @@ class CheckScriptTests(InitScriptTests):
         self.assertIn("3 张证书", last)
 
     def test_only_what_this_machine_has_is_asked_for(self):
-        """没开对象存储就少一张证书；没开模型网关就不问它的指标。"""
+        """没开对象存储就少一张证书；没开模型网关、没开引擎就不提它们的指标。"""
         metrics = {**self.METRICS, "count(tlscheck_time_left_seconds)": "2"}
-        del metrics['up{job="fleet-litellm"}']
+        del metrics['up{job="fleet-litellm"}'], metrics['up{job="fleet-rag-engine"}']
         result = self.check("monitoring", metrics=metrics)
         self.assertEqual(0, result.returncode, result.stderr)
+        self.assertNotIn("引擎", result.stdout)
         self.assertNotEqual(0, self.check("monitoring,storage", metrics=metrics).returncode)
 
     def test_no_service_running_yet_is_not_a_failure(self):
         """中间件先装好，服务后起。"""
         for value in ("0", None):
-            metrics = {**self.METRICS, 'sum(up{job=~"fleet-.+",job!="fleet-litellm"})': value}
+            metrics = {**self.METRICS, 'sum(up{job=~"fleet-.+",job!~"fleet-(litellm|rag-engine)"})': value}
             result = self.check(metrics=metrics)
             with self.subTest(value=value):
                 self.assertEqual(0, result.returncode, result.stderr)
                 self.assertIn("抓得到指标的有 0 个", result.stdout)
+
+    def test_the_engine_is_reported_and_may_come_later(self):
+        """它和 9 个服务一样在服务目录里，可以晚起；但不算在那 9 个里。"""
+        for value, expected in (("1", "RAG 引擎的指标抓得到"), ("0", "RAG 引擎的指标还抓不到"), (None, "RAG 引擎的指标还抓不到")):
+            result = self.check(metrics={**self.METRICS, 'up{job="fleet-rag-engine"}': value})
+            with self.subTest(value=value):
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertIn(expected, result.stdout.splitlines()[-1])
+                self.assertIn("9 个服务里抓得到指标的有 2 个", result.stdout.splitlines()[-1])
 
     def test_services_whose_logs_do_not_arrive_are_hinted_at(self):
         """上面那条探针直接报给采集器，不经过“服务写文件、log-agent 去读”那一段。换了数据根、FLEET_LOG_DIR 没跟着改，只有这里看得

@@ -57,6 +57,7 @@ services:
       MW_GRAFANA_PASSWORD: ${MW_GRAFANA_PASSWORD:-}
       MW_OTLP_TOKEN: ${MW_OTLP_TOKEN:-}
       MW_ACTUATOR_TOKEN: ${MW_ACTUATOR_TOKEN:-}
+      MW_KEYCLOAK_PROMETHEUS_SECRET: ${MW_KEYCLOAK_PROMETHEUS_SECRET:-}
       # 监控的配置按开着的分组取舍，里面写着环境名，还有从看板点过去的 Jaeger 地址。
       MW_PROFILES: ${MW_PROFILES:-}
       MW_HOME_ENV: ${MW_HOME_ENV:?先运行 bootstrap.py init}
@@ -1000,6 +1001,8 @@ services:
       - ${MW_DATA_ROOT}/prometheus/config:/etc/prometheus/config:ro
       - ${MW_DATA_ROOT}/prometheus/certs:/etc/prometheus/certs:ro
       - ${MW_DATA_ROOT}/prometheus/secrets:/run/secrets:ro
+      # 抓 RAG 引擎之前要向 Keycloak 取令牌，拿这里的引导 CA 核对它的证书。
+      - ${MW_DATA_ROOT}/public:/public:ro
       - ${MW_DATA_ROOT}/prometheus/data:/prometheus
     depends_on:
       prepare:
