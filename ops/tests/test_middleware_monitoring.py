@@ -103,6 +103,18 @@ class RenderedMonitoringTests(PrepareCase):
         self.assertEqual({"storage", "ai"}, found)
         self.assertLessEqual(found, set(bootstrap.GROUPS))
 
+    def test_a_closed_group_takes_away_only_its_own_lines(self):
+        """模板一行渲染成一行。没开的分组只少它自己那几行，“#@end”后面的都还在：不然它后面的抓取任务会跟着不见。"""
+        templates = {path.name: path.read_text(encoding="utf-8") for path in HERE.iterdir() if path.is_file()}
+        self.assertEqual(3, sum("#@end" in text for text in templates.values()))
+        for profiles, gone in (("monitoring", r"(?ms)^ *#@if .*?^ *#@end\n"), ("all", r"(?m)^ *#@.*\n")):
+            files = self.files(profiles)
+            for name in RENDERED:
+                template = templates.get(Path(name).name)
+                if template is not None:
+                    with self.subTest(profiles=profiles, file=name):
+                        self.assertEqual(len(re.sub(gone, "", template).splitlines()), len(files[name].splitlines()))
+
     def test_files_belong_to_the_user_that_reads_them(self):
         self.files()
         changed = {call[-1]: call[-2] for call in self.calls("chown")}
