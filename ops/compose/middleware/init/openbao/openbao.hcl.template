@@ -1,5 +1,6 @@
-# OpenBao 服务端配置，内容同 ops/openbao/config，监听合在一份里。init/tls/init.sh 首次执行时把 __ENV__（主环境名）与
-# __SEAL_KEY_ID__（封印密钥编号）换掉，写到数据根的 openbao/config/openbao.hcl；之后不再覆盖。本文件不含任何私有值。
+# OpenBao 服务端配置，内容同 ops/openbao/config，监听合在一份里，另外不锁定 AppRole。init/tls/init.sh 首次执行时把
+# __ENV__（主环境名）与 __SEAL_KEY_ID__（封印密钥编号）换掉，写到数据根的 openbao/config/openbao.hcl；之后不再覆盖。
+# 本文件不含任何私有值。
 
 # 存储：同一份编排里的 PostgreSQL，库与属主角色都叫 openbao，缺表时 OpenBao 自动建表。
 # 连接串由环境变量 BAO_PG_CONNECTION_URL 给，口令由 PGPASSWORD 给，这里不写。单节点，不开 HA。
@@ -32,6 +33,12 @@ listener "tcp" {
   tls_cert_file   = "/openbao/tls/server.pem"
   tls_key_file    = "/openbao/tls/server.key"
   tls_min_version = "tls12"
+}
+
+# 缺省连着登录失败 5 次就把这个身份锁 15 分钟。凭据失效的代理或服务会一直重试，锁着的时候连重新登记都做不成：登记要拿新凭据
+# 登录核对一次。secret_id 是随机生成的 UUID，猜不出来，用不着靠锁定来防。
+user_lockout "approle" {
+  disable_lockout = "true"
 }
 
 ui = true

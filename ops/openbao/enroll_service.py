@@ -104,6 +104,7 @@ class Workload:
             write_file(directory / file, text, 0o600, self.owner)
         if directory != self.directory:
             directory.rename(self.directory)
+            persist(self.directory.parent)
 
     def settle(self, credentials):
         """内容不动，把属主与权限校正回来。"""
@@ -208,8 +209,17 @@ def make_root(path):
         path.chmod(0o755)
 
 
+def persist(directory):
+    """目录里的改名也落盘。旧凭据马上要作废，新的这份得经得起断电。"""
+    descriptor = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def write_file(path, text, mode, owner):
-    """先写同目录的临时文件再改名：正在读它的进程不会读到半份。"""
+    """先写同目录的临时文件、落盘，再改名：正在读它的进程不会读到半份，断电以后也不会剩一个空文件。"""
     descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
         with open(descriptor, "w", encoding="utf-8") as file:
@@ -217,10 +227,13 @@ def write_file(path, text, mode, owner):
             os.fchmod(file.fileno(), mode)
             if owner:
                 os.fchown(file.fileno(), *owner)
+            file.flush()
+            os.fsync(file.fileno())
         os.replace(temporary, path)
     except BaseException:
         os.unlink(temporary)
         raise
+    persist(path.parent)
 
 
 def single_certificate(path):

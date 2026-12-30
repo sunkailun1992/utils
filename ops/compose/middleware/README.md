@@ -148,7 +148,7 @@ docker compose logs <服务名>
 
 ## 各中间件怎么配
 
-共同的约定：常驻服务都有健康检查、内存上限和 `restart: unless-stopped`，机器重启后由 Docker 自己拉起来，不用再跑 `up`。一次性任务失败就停下来，不自动重启；每次 `up` 都会重跑，已经就绪时不改任何东西。`prepare` 排在最前面，核对参数、建数据目录并改成各镜像运行用户的属主、渲染 Redis 与 RocketMQ 的配置，其余服务等它成功才启动（[启动顺序](https://docs.docker.com/compose/how-tos/startup-order/)）。数据都在 `${MW_DATA_ROOT}/<服务名>/` 下。
+共同的约定：常驻服务都有健康检查、内存上限和 `restart: unless-stopped`，机器重启后由 Docker 自己拉起来，不用再跑 `up`；停机 3 天以上的例外，见 [TLS 与身份](README.identity.md)的“出了问题”。一次性任务失败就停下来，不自动重启；每次 `up` 都会重跑，已经就绪时不改任何东西。`prepare` 排在最前面，核对参数、建数据目录并改成各镜像运行用户的属主、渲染 Redis 与 RocketMQ 的配置，其余服务等它成功才启动（[启动顺序](https://docs.docker.com/compose/how-tos/startup-order/)）。数据都在 `${MW_DATA_ROOT}/<服务名>/` 下。
 
 ### PostgreSQL 18.7（`postgres`、`postgres-init`）
 

@@ -183,7 +183,7 @@ if [ ! -e "$IDENTITY/intermediate.key" ]; then
   if ! use_token "$STATE/renew-token" "$OPERATOR/root-token"; then
     # 有代理的主机上几个月没跑 up，续签令牌就失效了。证书过期过的话，tls-init 刚放回引导证书，代理又连得上了，等它换好
     if has_agent && wait_until "$WAIT_SECONDS" on_identity_certificate; then
-      say "监听证书由 openbao-agent 续签"
+      say "这里没有可用的令牌，监听证书留给 openbao-agent 续签"
       exit 0
     fi
     die "监听证书要续签，却没有可用的令牌：" \

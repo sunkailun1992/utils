@@ -472,7 +472,7 @@ services:
       openbao-init:
         condition: service_completed_successfully
     healthcheck:
-      # 有缓存就是签到过证书；之后续不上时它会退出、由 Docker 反复拉起。
+      # 有缓存就是签到过证书；之后登录不上、续不了，它都会退出，由 Docker 反复拉起。
       test: ["CMD", "test", "-s", "/openbao/tls/agent-cache.pem"]
       interval: 10s
       timeout: 5s

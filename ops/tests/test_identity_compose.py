@@ -137,6 +137,18 @@ class IdentityComposeTests(unittest.TestCase):
         script = (MIDDLEWARE / "init/openbao/init.sh").read_text(encoding="utf-8")
         self.assertEqual(re.findall(r" ttl=(\d+h)", script), [agent["environment"]["LISTENER_TTL"]])
 
+    def test_an_agent_that_cannot_do_its_work_exits(self):
+        """登录不上、签不了都要退出，由 Docker 反复拉起，status 才看得出来。缺省是自己一直重试：容器照样健康，要到监听证书过期那天
+        才会发现。"""
+        config = (MIDDLEWARE / "init/openbao/agent.hcl").read_text(encoding="utf-8")
+        for name in ("exit_on_err", "exit_on_retry_failure"):
+            self.assertRegex(config, rf"(?m)^\s*{name}\s*=\s*true$")
+
+    def test_failing_logins_do_not_lock_an_approle_out(self):
+        """OpenBao 缺省连错 5 次就锁 15 分钟：凭据失效的代理一直在重试，重新登记时核对新凭据的那次登录也会跟着被拒。"""
+        template = (MIDDLEWARE / "init/openbao/openbao.hcl.template").read_text(encoding="utf-8")
+        self.assertRegex(template, r'(?m)^user_lockout "approle" \{\n\s+disable_lockout = "true"\n\}$')
+
     def test_the_agent_can_only_write_the_listener_certificate(self):
         agent = self.services["openbao-agent"]
         self.assertEqual([volume for volume in agent["volumes"] if not volume.endswith(":ro")],

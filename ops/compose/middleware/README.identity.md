@@ -34,7 +34,7 @@ Keycloak 每小时重读一次证书文件，重签后不用重启它。
 | `tls/keycloak/`、`tls/openbao/` | 引导 CA 签的两张证书 | 1000:0 与 root，0700 |
 | `tls/identity/` | 中间 CA 与身份根的证书、主环境名 | root，0700 |
 | `openbao/config/openbao.hcl` | 服务端配置，第一次由 `init/openbao/openbao.hcl.template` 生成，之后不覆盖 | 0:1000，0750 |
-| `openbao/run/` | OpenBao 的启动脚本与 `openbao-agent` 的配置，每次 `up` 照 `init/openbao/` 更新 | 0:1000，0750 |
+| `openbao/run/` | OpenBao 的启动脚本与 `openbao-agent` 的配置，每次 `up` 照 `init/openbao/` 更新，两个容器重启以后才用上新的 | 0:1000，0750 |
 | `openbao/seal/<主环境>-1.key` | 封印密钥 | 100:1000，0700 |
 | `openbao/tls/` | 正在用的监听证书，与核对它用的 CA | 100:1000，0750 |
 | `openbao/audit/audit.log` | 审计日志 | 100:1000，0700 |
@@ -51,7 +51,7 @@ Keycloak 每小时重读一次证书文件，重签后不用重启它。
 |---|---|---|
 | `openbao/operator/identity-root.key` | 身份根的私钥，5 年内给中间 CA 续期时才用 | 挪到离线的地方，服务器上删掉 |
 | `openbao/operator/init.json` | 5 份恢复密钥，凑够 3 份能生成新的 root token | 挪走，分开保管，服务器上删掉 |
-| `openbao/operator/root-token` | 跑 Terraform、登记身份 | 两样都做完、维护者登录也通了之后，吊销并删掉 |
+| `openbao/operator/root-token` | 跑 Terraform、登记身份，每次重跑 `fresh_environment.py` 都要用 | 留在原处，只有操作者读得到。封印密钥也在这台机器上，拿到它就能解开整个库，所以留着令牌不多给出什么。要更严就吊销并删掉（两样都做，文件还在就一直用它），以后重跑时用环境变量 `BAO_TOKEN` 给一个管理员令牌 |
 | `openbao/seal/<主环境>-1.key` | 封印密钥，OpenBao 每次启动都要读 | 留在原处，另存一份。丢了它，库里的数据就解不开，恢复密钥也不行 |
 | `tls/bootstrap-ca.key` | 引导 CA 的私钥，重签证书时用 | 留在原处，另存一份 |
 
@@ -109,14 +109,14 @@ sudo python3 ops/openbao/enroll_service.py --trust-domain "<主环境>" \
 
 它写出 `<身份根目录>/<主环境>/bundle.pem` 与 `<身份根目录>/<主环境>/<服务>/approle.json`。`--owner` 是服务镜像里的用户。之后怎么起服务见 [`ops/compose/services`](../services/README.md)。
 
-再跑一次时，还登录得上的凭据原样留着，只校正属主与权限；没有的、OpenBao 明确说无效的才换。加 `--rotate` 是不管能不能用都换。换的时候，旧的在新文件写好之后才作废，已签出的证书不受影响。管理员令牌也可以不给文件，放在环境变量 `BAO_TOKEN` 里。
+再跑一次时，还登录得上的凭据原样留着，只校正属主与权限；没有的、OpenBao 明确说无效的才换。加 `--rotate` 是不管能不能用都换。换的时候，旧的在新文件写好之后才作废，已签出的证书不受影响。管理员令牌也可以不给文件，放在环境变量 `BAO_TOKEN` 里；`sudo` 会清掉环境变量，这时先 `sudo -s`，在里面放好变量再跑。
 
-服务跑在 Kubernetes 里时不用登记服务，凭投射的 ServiceAccount 令牌取证；证书代理照样登记。要准备什么、`openbao/apply_env.py` 多给哪几个参数，见 [chart 说明](../../k8s/fleet/README.md)的“OpenBao 的 Kubernetes 认证”。开过之后每次跑都要带同样的参数，不带等于关掉；`fresh_environment.py` 也一样。
+服务跑在 Kubernetes 里时不用登记服务，凭投射的 ServiceAccount 令牌取证；证书代理照样登记。要准备什么、`openbao/apply_env.py` 多给哪几个参数，见 [chart 说明](../../k8s/fleet/README.md)的“OpenBao 的 Kubernetes 认证”。开过之后每次跑都要带同样的参数，要关掉就写 `--no-kubernetes-auth`，都没写会停下来说明；`fresh_environment.py` 也一样。
 
 ## 平时要做的事
 
 - OpenBao 的监听证书只有 30 天。它过期以后各服务续不了自己的证书，而服务证书只有 24 小时，一天之内服务之间的调用会全断。
-  - 登记过证书代理的主机：`openbao-agent` 自己续签，平时不用管。它挑的时点带随机，多数在剩 3 天左右，约三分之一会等到剩 7 到 12 小时。看它在不在：`python3 bootstrap.py status`。
+  - 登记过证书代理的主机：`openbao-agent` 自己续签，平时不用管。正常在剩 76 到 80 小时的时候换；剩不到 72 小时还没换，就是它没在续了。它登录不上或续不了都会退出、反复重启，`python3 bootstrap.py status` 看得出来。
   - 没登记的主机：只在跑 `up` 时续签（剩不到 10 天就换），**每周至少跑一次 `python3 bootstrap.py up`**，建议放进定时任务。`up` 不会重启没有变化的容器。
 - 看监听证书什么时候到期。容器的健康检查不看证书，过期了也显示健康：
 
@@ -204,9 +204,9 @@ python3 bootstrap.py up
 | 情况 | 怎么办 |
 |---|---|
 | 第一次初始化中途断了 | 再跑一次 `up`，会接着做 |
-| 停机超过 30 天，监听证书过期 | 直接跑 `up`：先放回引导证书，再换成 PKI 签的 |
-| `openbao-init` 说续签令牌失效，或没有可用的令牌（没登记证书代理的主机停机超过 32 天会这样） | 把一个管理员令牌写进 `openbao/operator/root-token`（0600），跑一次 `up`，它会建新的续签令牌；然后删掉这个文件 |
-| `openbao-agent` 反复重启 | 看它的日志。登录被拒就是凭据失效了，照登记时的命令再跑一次 `enroll_service.py` |
+| 停机以后监听证书过期了（登记过证书代理的主机停 3 天以上就可能）：`openbao-agent` 反复重启，日志里是证书过期，各服务取不到证书 | 跑一次 `up`：先放回引导证书，再换成 PKI 签的 |
+| `openbao-init` 说续签令牌失效，或没有可用的令牌（隔了 32 天以上没跑 `up`，或者从更早的备份恢复，都会这样） | 把一个管理员令牌写进 `openbao/operator/root-token`（0600），跑一次 `up`，它会建新的续签令牌；然后删掉这个文件 |
+| `openbao-agent` 反复重启，日志里是登录被拒 | 凭据失效了：照登记时的命令再跑一次 `enroll_service.py`，或者重跑一次 `fresh_environment.py` |
 | 手上没有管理员令牌 | 维护者登录通的话，`bao login -method=oidc` 就能拿到；监听证书已经过期时，`up` 放回的是引导证书，登录要把 `BAO_CACERT` 换成 `public/bootstrap-ca.pem`。登录不通就用恢复密钥生成 root token，见下 |
 | 引导 CA 的私钥丢了 | 从备份放回。没有备份就删掉 `tls/bootstrap-ca.pem` 再跑 `up`，会建新的引导 CA；之后重跑 Terraform、重新裁出服务的环境变量、重启服务 |
 | 封印密钥丢了且没有备份，或初始化产出丢了还没做完初始化 | 只能重建 OpenBao，见下 |

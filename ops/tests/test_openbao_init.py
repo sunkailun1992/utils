@@ -327,7 +327,7 @@ class OpenBaoInitTests(unittest.TestCase):
     def test_a_listener_kept_fresh_by_the_agent_needs_no_token_at_all(self):
         """代理要到剩两三天才续签：这之前跑 up，证书原样留给它换，也不催人去换用不着的续签令牌。"""
         self.succeed()
-        for days, expected in ((25, "监听证书不用换"), (5, "由 openbao-agent 续签")):
+        for days, expected in ((25, "监听证书不用换"), (5, "留给 openbao-agent 续签")):
             with self.subTest(days=days):
                 certificate = self.leave_it_to_the_agent(days)
                 output = self.up()
@@ -352,7 +352,7 @@ class OpenBaoInitTests(unittest.TestCase):
 
         with ThreadPoolExecutor() as background:
             renewal = background.submit(agent)
-            self.assertIn("由 openbao-agent 续签", self.succeed())
+            self.assertIn("留给 openbao-agent 续签", self.succeed())
             renewal.result()
         self.assertTrue(self.serves_identity_certificate())
 

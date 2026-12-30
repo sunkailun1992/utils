@@ -242,6 +242,37 @@ class EnrollServiceTests(unittest.TestCase):
         self.assertEqual(seen, [(old["secret_id"], self.written("user")["secret_id"])])
         self.assertNotEqual(old, self.written("user"))
 
+    def test_new_credentials_survive_a_power_cut_before_the_old_ones_are_destroyed(self):
+        """只写在缓存里的文件，断电后可能是空的，改名也可能丢掉；旧的那份这时已经作废，就一份能用的都没有了。"""
+        self.succeed("user", agents=["openbao"])
+        synced, at_destroy, fsync = [], [], os.fsync
+        self.server.on_destroy = lambda accessor: at_destroy.append(list(synced))
+
+        def recorded(descriptor):
+            synced.append(os.fstat(descriptor).st_ino)
+            fsync(descriptor)
+        with mock.patch.object(os, "fsync", recorded):
+            self.succeed("user", agents=["openbao"], rotate=True)
+        for directory, names, done in ((self.identity / "prod-a/user", ["approle.json"], at_destroy[0]),
+                                       (self.agents / "openbao", ["role_id", "secret_id"], at_destroy[1])):
+            for name in names:
+                self.assertIn((directory / name).stat().st_ino, done)
+            self.assertEqual(directory.stat().st_ino, done[-1])
+
+    def test_a_directory_is_renamed_into_place_only_after_its_files_are_on_disk(self):
+        """起不起代理只看这个目录在不在：断电后目录在、文件却是空的，代理就一直起不来。"""
+        synced, renamed, fsync, rename = [], [], os.fsync, Path.rename
+
+        def recorded(descriptor):
+            synced.append(os.fstat(descriptor).st_ino)
+            fsync(descriptor)
+        with mock.patch.object(os, "fsync", recorded), \
+                mock.patch.object(Path, "rename", lambda path, target: renamed.append(list(synced)) or rename(path, target)):
+            self.succeed(agents=["openbao"])
+        for name in ("role_id", "secret_id"):
+            self.assertIn((self.agents / "openbao" / name).stat().st_ino, renamed[0])
+        self.assertIn(self.agents.stat().st_ino, synced[len(renamed[0]):])
+
     def agent_credentials(self, name):
         return {key: (self.agents / name / key).read_text() for key in ("role_id", "secret_id")}
 

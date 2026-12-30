@@ -5,7 +5,9 @@
 
 auto_auth {
   method "approle" {
-    mount_path = "auth/approle"
+    mount_path  = "auth/approle"
+    # 登录不上就退出。缺省是自己一直重试：容器看着还是健康的，要到监听证书过期那天才会发现
+    exit_on_err = true
     config = {
       role_id_file_path                   = "/openbao/agent/role_id"
       secret_id_file_path                 = "/openbao/agent/secret_id"
@@ -14,7 +16,7 @@ auto_auth {
   }
 }
 
-# 续签重试用尽就退出，由编排的 restart: unless-stopped 拉起，失败留在容器日志里
+# 续签重试用尽也退出。两种都由编排的 restart: unless-stopped 反复拉起，bootstrap.py status 看得出来，原因在容器日志里
 template_config {
   exit_on_retry_failure = true
 }
