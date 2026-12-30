@@ -1,0 +1,8 @@
+# Terraform 只从镜像里备好的目录取插件，取不到就报错，不去联网；也不去查有没有新版本。
+disable_checkpoint = true
+
+provider_installation {
+  filesystem_mirror {
+    path = "/opt/terraform/providers"
+  }
+}

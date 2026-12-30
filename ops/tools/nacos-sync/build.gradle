@@ -11,3 +11,9 @@ tasks.register('printNacosClasspath') {
     def classpath = configurations.runtimeClasspath
     doLast { println 'NACOS_CLASSPATH=' + classpath.asPath }
 }
+
+tasks.register('copyNacosSdk', Sync) {
+    description = '把运行类路径里的 jar 收进 build/nacos-sdk，做安装镜像时用。'
+    from configurations.runtimeClasspath
+    into layout.buildDirectory.dir('nacos-sdk')
+}

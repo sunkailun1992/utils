@@ -282,6 +282,8 @@ def main(arguments=None):
         work = check_arguments(args)
         check_tools()
         work.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if not any(work.iterdir()):
+            work.chmod(0o700)  # 挂进安装镜像的目录不存在时，Docker 会先建好它，权限是 0755
         environment = FreshEnvironment(args, work)
         for number, (title, step) in enumerate(STEPS, 1):
             label = f"[{number}/{len(STEPS)}] {title}"

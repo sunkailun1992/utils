@@ -57,5 +57,21 @@ class GradleMirrorTests(unittest.TestCase):
         self.assertIn('ci.yml:build-test-security', checked)
 
 
+class TimeoutTests(unittest.TestCase):
+    """整个任务超时算取消，后面收集日志的步骤就不会跑了：任务的上限要比各步的上限加起来大。"""
+
+    def test_a_job_outlasts_its_steps(self):
+        checked = []
+        for path in sorted(WORKFLOWS.glob('*.yml')):
+            for name, job in yaml_json(path.read_text(encoding='utf-8'))['jobs'].items():
+                limits = [step['timeout-minutes'] for step in job.get('steps') or [] if 'timeout-minutes' in step]
+                if not limits:
+                    continue
+                checked.append(f'{path.name}:{name}')
+                with self.subTest(job=checked[-1]):
+                    self.assertGreater(job.get('timeout-minutes', 360), sum(limits))
+        self.assertIn('middleware-rehearsal.yml:rehearsal', checked)
+
+
 if __name__ == '__main__':
     unittest.main()

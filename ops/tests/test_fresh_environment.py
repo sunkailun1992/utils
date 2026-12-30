@@ -118,6 +118,15 @@ class FreshEnvironmentTests(unittest.TestCase):
             self.assertEqual(0, self.run_command(*given)[0])
             self.assertEqual(self.expected(previous=True, given=("--env", "github-ci", *given[2:])), self.commands)
 
+    def test_an_empty_work_directory_is_made_private(self):
+        """挂载点不存在时 Docker 会先建好它，权限是 0755。已经有东西的目录不动：可能是给错了，也可能别人在用。"""
+        self.work.mkdir(mode=0o755)
+        self.assertEqual(0, self.run_command(*FIRST_TIME)[0])
+        self.assertEqual(0o700, self.work.stat().st_mode & 0o777)
+        self.work.chmod(0o755)
+        self.assertEqual(0, self.run_command()[0])
+        self.assertEqual(0o755, self.work.stat().st_mode & 0o777)
+
     def test_the_first_run_names_every_argument_it_misses(self):
         for given, missing in (((), "--env、--host-type、--advertise-host"), (("--env", "github-ci"), "--host-type、--advertise-host")):
             with self.subTest(missing=missing):

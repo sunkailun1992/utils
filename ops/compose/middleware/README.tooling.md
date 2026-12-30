@@ -1,10 +1,11 @@
 # 命令行工具与参数文件
 
-五条命令，都可以重复执行：已经做好的不动，只补差的。除了明说要交给管道的两处，输出只有名字、状态、键名与路径，没有口令。
+六条命令，都可以重复执行：已经做好的不动，只补差的。除了明说要交给管道的两处，输出只有名字、状态、键名与路径，没有口令。
 
 | 命令 | 在哪里跑 | 做什么 |
 |---|---|---|
 | `bootstrap.py` | 服务器上，拷过来的这个目录里 | 生成参数文件，起停与核对中间件，给每个环境建库、建消息账号、建 Nacos 命名空间。只要 Python 3.8 以上与 Docker（带 Compose 插件，2.3.0 以上） |
+| [安装镜像](../../installer/README.md) `fleet-installer` | 只装了 Docker 的服务器上 | 与下一行做的事一样，要用的工具都在镜像里 |
 | `ops/scripts/fresh_environment.py` | 服务器上的仓库检出里，用 root | 从空机器到“Nacos 里有这个环境的全部配置、各服务的环境变量与身份都备好”，把下面各步串成一条 |
 | `ops/scripts/provision_env.py` | 仓库检出里 | 只置备一个环境，中间件可以是任意一套；也负责裁出各服务进程的环境变量 |
 | `ops/openbao/enroll_service.py` | 仓库检出里，用 root | 给 OpenBao 的证书代理、直接跑在服务器上的服务登记身份，写好它们登录用的凭据。服务跑在集群里时只登记代理 |
@@ -12,7 +13,9 @@
 
 ## 第一次装
 
-服务器上有仓库检出时，一条命令做完。要有 Docker、Java 17 以上、ruby、terraform 1.14 以上。工作目录在仓库外：
+只装了 Docker 的服务器用[安装镜像](../../installer/README.md)，一条命令做完，参数与下面的相同。
+
+服务器上有仓库检出时也是一条命令。要有 Docker、Java 17 以上、ruby、terraform 1.14 以上。工作目录在仓库外：
 
 ```bash
 sudo python3 ops/scripts/fresh_environment.py --env "<环境名>" --host-type linux \
@@ -203,7 +206,7 @@ python3 bootstrap.py images load --from "<目录>"
 - 导入后多一份 `compose.images.yaml`，让 Compose 按版本标签用已导入的镜像、不去拉取；`images/loaded.json` 记下导入后的镜像 ID，`status` 靠它核对。
 - 两种镜像存储之间可以互相导入。`.github/workflows/middleware-rehearsal.yml` 的 `offline-images` 任务每次用真的 Docker 把四种组合各走一遍：存包、清掉本机镜像、导入、`up`、`status`。
 - 升级了镜像版本要重新存、重新导入，没做的话 `up` 与 `status` 都以 3 退出。要改回在线拉取，删掉 `compose.images.yaml`。
-- 只包含中间件。`fresh_environment.py` 第一次跑还要下载 Gradle、Nacos SDK 与 Terraform 的 provider，完全不能上网的话，要先备好带过来：SDK 的 jar 用环境变量 `FLEET_NACOS_CLASSPATH` 指过去（可以写 `<目录>/*`），就用不到 Gradle；provider 用 `TF_CLI_CONFIG_FILE` 指到本地的镜像目录。
+- 只包含中间件。[安装镜像](../../installer/README.md)自己不联网取东西；在仓库检出里直接跑 `fresh_environment.py` 的，第一次还要下载 Gradle、Nacos SDK 与 Terraform 的 provider，完全不能上网的话要先备好带过来：SDK 的 jar 用环境变量 `FLEET_NACOS_CLASSPATH` 指过去（可以写 `<目录>/*`），就用不到 Gradle；provider 用 `TF_CLI_CONFIG_FILE` 指到本地的镜像目录。
 
 ## 换地址或端口
 

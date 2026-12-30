@@ -1,6 +1,6 @@
 # 中间件（一台主机一套）
 
-核心中间件的 Compose 部署文件：PostgreSQL、Redis、Nacos、RocketMQ、Seata、Keycloak、OpenBao，外加两个可选分组（Qdrant、RocketMQ 控制台）。NAS 与普通 Linux 共用一份 `compose.yaml`，差别只在每台机器自己的 `.env`。把这个目录拷到新机器上，`init` 生成参数，`up` 起来并等到全部健康；换 IP、换端口只改 `.env`。这个目录里没有地址、环境名和口令。9 个服务自己的编排在 [ops/compose/services](../services/README.md)。
+核心中间件的 Compose 部署文件：PostgreSQL、Redis、Nacos、RocketMQ、Seata、Keycloak、OpenBao，外加两个可选分组（Qdrant、RocketMQ 控制台）。NAS 与普通 Linux 共用一份 `compose.yaml`，差别只在每台机器自己的 `.env`。把这个目录拷到新机器上，`init` 生成参数，`up` 起来并等到全部健康；换 IP、换端口只改 `.env`。这个目录里没有地址、环境名和口令。9 个服务自己的编排在 [ops/compose/services](../services/README.md)。要从空机器一条命令装到 Nacos 配置都发布好，用[安装镜像](../../installer/README.md)。
 
 NAS 上现在跑的那一套（容器名 `orb-*`）不归这份编排管，不要在那台机器上用它重建。两边差在哪，见「与 NAS 现网对照」。
 
@@ -356,7 +356,7 @@ Keycloak 与 OpenBao 要赶在新机器第一次 `up` 之前搬，已经 `up` �
 
 ## 可选分组登记表
 
-核心服务由 `.github/workflows/middleware-rehearsal.yml` 在全新的机器上从零跑一遍，再跑一遍核对没有变更。下面这些都**没有从零实跑过**，用的时候当成还没验证过的东西。
+核心服务与本目录的两个分组，由 `.github/workflows/middleware-rehearsal.yml` 在全新的机器上从零跑一遍，再跑一遍核对没有变更。下面别处的那些都**没有从零实跑过**，用的时候当成还没验证过的东西。
 
 | 分组 | 在哪里 | 怎么起 | 要先准备什么 |
 |---|---|---|---|

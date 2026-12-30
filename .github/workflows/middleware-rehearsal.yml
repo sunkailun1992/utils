@@ -2,6 +2,9 @@
 # 无变更；然后用应用账号逐份读回。它证明“换一台 Linux 服务器直接初始化”这条路，不起业务服务，也不带集群
 # （那两条在 kellen-workspace 的 e2e.yml）。
 #
+# 装法有两种，各演练一遍：用仓库检出直接跑脚本（rehearsal，普通用户）；只用 Docker 与安装镜像（installer，root）。
+# 全部通过以后，主干上的这一次把安装镜像发布到 GHCR。
+#
 # 不用任何仓库密文：口令与密钥都在执行器上随机生成，跟着机器一起销毁。
 name: Middleware rehearsal
 
@@ -12,8 +15,11 @@ on:
       - '**'
     paths:
       - .github/workflows/middleware-rehearsal.yml
+      - gradle/wrapper/**
+      - gradlew
       - ops/ci/**
       - ops/compose/**
+      - ops/installer/**
       - ops/keycloak/**
       - ops/nacos/**
       - ops/openbao/**
@@ -193,3 +199,203 @@ jobs:
         run: |
           python3 ops/tests/offline_images_rehearsal.py store "$IMAGE_STORE"
           python3 ops/tests/offline_images_rehearsal.py load --work-dir "$WORK_DIR" --advertise-host "$ADVERTISE_HOST" --env github-ci
+
+  # 一键安装的真机演练，照 ops/installer/README.md 的命令做：装的时候只调安装镜像，执行器上的 Python 只用来核对结果。
+  installer:
+    name: Install with nothing but Docker (${{ matrix.architecture }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 110
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - architecture: amd64
+            runner: ubuntu-26.04
+          - architecture: arm64
+            runner: ubuntu-26.04-arm
+    env:
+      FLEET_ENVIRONMENT: github-ci
+      WORK_DIR: /srv/fleet
+      INSTALLER: >-
+        docker run --rm --network host -v /var/run/docker.sock:/var/run/docker.sock -v /srv/fleet:/srv/fleet
+        fleet-installer:rehearsal
+
+    steps:
+      - name: Check out this commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Build the installer image
+        timeout-minutes: 20
+        env:
+          MAVEN_CENTRAL_MIRROR: ${{ vars.MAVEN_CENTRAL_MIRROR }}
+        run: |
+          docker build --file ops/installer/Dockerfile --build-arg MAVEN_CENTRAL_MIRROR --tag fleet-installer:rehearsal .
+          docker image ls fleet-installer
+
+      # 工具与依赖都在镜像里：断着网也备得好 Terraform 的插件。
+      - name: Confirm that the image downloads nothing
+        run: |
+          docker run --rm --network none --entrypoint sh fleet-installer:rehearsal -euc '
+            docker --version
+            docker compose version
+            java -version
+            python3 --version
+            ruby --version
+            terraform version
+            for module in keycloak openbao; do
+              terraform -chdir="/opt/fleet/ops/$module/terraform" init -backend=false -input=false -no-color
+            done'
+
+      - name: Look up the address of this runner
+        run: |
+          address="$(ip -4 route get 192.0.2.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')"
+          test -n "$address"
+          echo "ADVERTISE_HOST=$address" >> "$GITHUB_ENV"
+
+      # 忘了挂工作目录，装好的东西会跟着容器消失：动手之前就要停下，机器上什么都还没有。
+      - name: Refuse to start without the work directory mounted
+        run: |
+          code=0
+          docker run --rm --network host -v /var/run/docker.sock:/var/run/docker.sock fleet-installer:rehearsal \
+            --work-dir "$WORK_DIR" --env "$FLEET_ENVIRONMENT" --host-type linux --advertise-host "$ADVERTISE_HOST" || code=$?
+          test "$code" = 3
+          test -z "$(docker ps --all --quiet)"
+
+      - name: Install with the installer image
+        timeout-minutes: 30
+        run: |
+          $INSTALLER --work-dir "$WORK_DIR" --env "$FLEET_ENVIRONMENT" --host-type linux --advertise-host "$ADVERTISE_HOST" \
+            --profiles all --set GITHUB_GATEWAY_PUBLIC_URL=https://gateway.invalid \
+            --set GITHUB_ADMIN_WEB_ORIGINS=https://admin.invalid
+
+      - name: Take a snapshot of the installation
+        run: |
+          sudo python3 ops/tests/rehearsal_checks.py snapshot --env "$FLEET_ENVIRONMENT" --work-dir "$WORK_DIR" \
+            --output "$RUNNER_TEMP/first-pass.json"
+
+      - name: Run the installer image again
+        timeout-minutes: 20
+        run: $INSTALLER --work-dir "$WORK_DIR"
+
+      - name: Compare the installation with the snapshot
+        run: |
+          sudo python3 ops/tests/rehearsal_checks.py compare --env "$FLEET_ENVIRONMENT" --work-dir "$WORK_DIR" \
+            --before "$RUNNER_TEMP/first-pass.json"
+          sudo python3 ops/tests/rehearsal_checks.py verify --env "$FLEET_ENVIRONMENT" --work-dir "$WORK_DIR"
+          $INSTALLER middleware --work-dir "$WORK_DIR" status
+
+      - name: Watch the OpenBao certificate renew itself
+        timeout-minutes: 15
+        run: sudo python3 ops/tests/rehearsal_checks.py renewal --env "$FLEET_ENVIRONMENT" --work-dir "$WORK_DIR"
+
+      # 服务器重启以后没有人去敲命令：整套中间件连同证书代理要自己回来。
+      - name: Restart Docker and wait for everything to come back
+        timeout-minutes: 10
+        run: |
+          sudo systemctl restart docker
+          until $INSTALLER middleware --work-dir "$WORK_DIR" status > "$RUNNER_TEMP/status.txt" 2>&1; do sleep 10; done
+          cat "$RUNNER_TEMP/status.txt"
+
+      - name: Collect redacted diagnostics of the installation
+        if: failure()
+        run: |
+          df -h /
+          sudo python3 ops/tests/rehearsal_checks.py collect --env "$FLEET_ENVIRONMENT" --work-dir "$WORK_DIR" \
+            --output "$RUNNER_TEMP/diagnostics"
+          sudo chown -R "$(id -u)" "$RUNNER_TEMP/diagnostics"
+
+      - name: Upload redacted diagnostics of the installation
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installer-diagnostics-${{ matrix.architecture }}
+          path: ${{ runner.temp }}/diagnostics
+          retention-days: 7
+
+  # 只有这个任务能写软件包。仓库里的脚本只在构建镜像的容器里跑，拿不到它的令牌。
+  publish-installer:
+    name: Publish the installer image
+    needs: [rehearsal, offline-images, installer]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Check out the published commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # 只有装系统软件包那一层要在 arm64 上跑，其余都是拷贝。
+      - name: Set up arm64 emulation
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          image: tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          platforms: arm64
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Login to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      # 镜像名必须全小写，属主名可能带大写。
+      - name: Resolve image name and version
+        id: image
+        run: |
+          echo "name=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/fleet-installer" >> "$GITHUB_OUTPUT"
+          echo "version=$(cat ops/installer/VERSION)" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push both platforms
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ops/installer/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            MAVEN_CENTRAL_MIRROR=${{ vars.MAVEN_CENTRAL_MIRROR }}
+          tags: |
+            ${{ steps.image.outputs.name }}:${{ steps.image.outputs.version }}
+            ${{ steps.image.outputs.name }}:sha-${{ github.sha }}
+          # 不写的话会沿用基础镜像的标签，版本显示成 Ubuntu 的版本号。
+          labels: |
+            org.opencontainers.image.title=fleet-installer
+            org.opencontainers.image.version=${{ steps.image.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          sbom: true
+          provenance: mode=max
+
+      - name: Attest provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.image.outputs.name }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+          # 存储记录只有组织名下的仓库能建，还要多一项权限，这里不用。
+          create-storage-record: false
+
+      # 照使用者的办法读一遍：两个架构都在，各带一份附加清单（物料清单与构建记录），来源证明的签名者是这个工作流。
+      - name: Read back the published image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ steps.image.outputs.name }}@${{ steps.build.outputs.digest }}
+          VERSION: ${{ steps.image.outputs.version }}
+        run: |
+          printf '### fleet-installer %s\n\n`%s`\n' "$VERSION" "$IMAGE" >> "$GITHUB_STEP_SUMMARY"
+          docker buildx imagetools inspect --raw "$IMAGE" > index.json
+          jq --exit-status '[.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64", "arm64"]' index.json
+          jq --exit-status '[.manifests[] | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest")] | length == 2' index.json
+          gh attestation verify "oci://$IMAGE" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY_OWNER/utils/.github/workflows/middleware-rehearsal.yml"
