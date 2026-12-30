@@ -2,7 +2,8 @@
 """把 terraform/ 里的 OpenBao 配置应用到这台机器的主环境：签发角色、策略、证书认证、AppRole、维护者登录，按需加 Kubernetes 认证。
 
 连接信息取自中间件部署目录的 .env 与它导出的信任包，管理令牌取自初始化产出 openbao/operator/root-token；产出已经挪走时，
-用环境变量 BAO_TOKEN 给一个管理员令牌。Kubernetes 认证开过之后，每次都要带同样的参数，不带等于关掉。
+用环境变量 BAO_TOKEN 给一个管理员令牌。Kubernetes 认证开过之后，每次都要带同样的参数，要关掉就写 --no-kubernetes-auth；
+都没写会停下，不会悄悄关掉。
 可重复执行；退出码：0 成功或没有变更，1 terraform 失败，2 参数或参数文件有问题，3 --plan-only 时有变更。
 """
 import argparse
@@ -11,8 +12,8 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from terraform_env import (environment_settings, public_file, required, run_terraform, server_settings, service_url,
-                           terraform_command, terraform_environment)
+from terraform_env import (environment_settings, kubernetes_choice, public_file, required, run_terraform, server_settings,
+                           service_url, terraform_command, terraform_environment)
 
 MODULE = Path(__file__).resolve().parent / "terraform"
 OIDC_CLIENT_SECRET = "GITHUB_KEYCLOAK_OPENBAO_CLIENT_SECRET"
@@ -48,7 +49,7 @@ def kubernetes_login(args):
     """集群里的服务用投射令牌首次取证。OpenBao 在集群外，三样都要给：API 地址、API 的 CA、能调 TokenReview 的令牌。"""
     options = {"--kubernetes-host": args.kubernetes_host, "--kubernetes-ca-file": args.kubernetes_ca_file,
                "--token-reviewer-jwt-file": args.token_reviewer_jwt_file, "--kubernetes-namespace": args.kubernetes_namespace}
-    if not args.kubernetes_auth:
+    if not kubernetes_choice(args.kubernetes_auth, args.state_dir):
         given = [name for name, value in options.items() if value]
         if given:
             raise ValueError("、".join(given) + " 要和 --kubernetes-auth 一起给")
@@ -80,7 +81,8 @@ def main(arguments=None):
     parser.add_argument("--state-dir", required=True, type=Path, help="Terraform 状态目录，在仓库外，要保留")
     parser.add_argument("--plan-only", action="store_true", help="只看有没有变更，有就以 3 退出")
     cluster = parser.add_argument_group("Kubernetes 认证")
-    cluster.add_argument("--kubernetes-auth", action="store_true", help="开启；下面四项都要给")
+    cluster.add_argument("--kubernetes-auth", action=argparse.BooleanOptionalAction,
+                         help="开启，下面四项都要给；--no-kubernetes-auth 是关掉。已经开着时必须写明其中一个")
     cluster.add_argument("--kubernetes-host", metavar="URL", help="集群 API 地址，从 OpenBao 容器连得上，且在 API 证书的名字里")
     cluster.add_argument("--kubernetes-ca-file", type=Path, metavar="文件", help="集群 API 的 CA（PEM）")
     cluster.add_argument("--token-reviewer-jwt-file", type=Path, metavar="文件",

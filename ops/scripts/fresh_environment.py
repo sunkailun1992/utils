@@ -15,8 +15,9 @@
     identity/<环境>/<服务>/      各服务向 OpenBao 取证用的凭据
 
 每一步都可重复执行，整条再跑一遍不改变任何东西。哪一步失败就停在哪一步，修好后重跑；重跑只要 --work-dir，别的参数以
-middleware/.env 为准。只打印步骤名与状态，以及子工具自己的输出（名字、键名与路径，不含值）。
-退出码：0 全部完成；2 参数有问题；3 缺工具；其余沿用失败的那条子命令的退出码。
+middleware/.env 为准（开着 Kubernetes 认证的，那几个参数还要给，漏了会说）。只打印步骤名与状态，以及子工具自己的输出（名字、键名
+与路径，不含值）。
+退出码：0 全部完成；2 参数有问题；3 缺工具；130 被 Ctrl-C 中断；其余沿用失败的那条子命令的退出码。
 """
 import argparse
 import os
@@ -28,7 +29,7 @@ import time
 
 from nacos_groups import GROUPS
 from provision_env import ProvisionError, derived_names, outside_git, write_private
-from terraform_env import server_settings, service_url
+from terraform_env import interrupts_deferred, kubernetes_choice, server_settings, service_url
 # 这两个在 compose/middleware 里，路径由 provision_env 加好
 from bootstrap import IDENTITY_GROUPS, chosen_groups, enrolled
 from fleet_provision import SERVICES
@@ -135,11 +136,20 @@ class FreshEnvironment:
                         "--kubernetes-ca-file", str(self.args.kubernetes_ca_file),
                         "--token-reviewer-jwt-file", str(self.args.token_reviewer_jwt_file),
                         "--kubernetes-namespace", self.args.kubernetes_namespace]
+        elif self.args.kubernetes_auth is False:
+            command.append("--no-kubernetes-auth")
         return [command]
 
     def render(self):
-        return [self.script("scripts/render_nacos.py", "--group", group, "--output", str(self.directory("rendered", group)))
-                for group in GROUPS]
+        commands = []
+        for group in GROUPS:
+            output = self.directory("rendered", group)
+            # 换了新版、有模板退役时，上一版渲染出来的那份先拿掉：render_nacos.py 见到不认识的文件就停
+            for file in output.glob("*"):
+                if not (REPOSITORY / "ops" / "nacos" / group / file.name).exists():
+                    file.unlink()
+            commands.append(self.script("scripts/render_nacos.py", "--group", group, "--output", str(output)))
+        return commands
 
     def publish(self):
         commands = []
@@ -193,8 +203,9 @@ class FreshEnvironment:
 STEPS = (
     ("拷出部署目录", FreshEnvironment.copy),
     ("生成服务器参数文件", FreshEnvironment.init),
-    ("起中间件", FreshEnvironment.up),
+    # 排在起中间件之前：那一步要拉镜像，最容易停，第一次给的 --set 这时已经记下，重跑不用再给
     ("生成环境参数文件", FreshEnvironment.environment_file),
+    ("起中间件", FreshEnvironment.up),
     ("建库、消息账号与 Nacos 命名空间", FreshEnvironment.provision),
     ("配置 Keycloak", FreshEnvironment.keycloak),
     ("配置 OpenBao", FreshEnvironment.openbao),
@@ -209,8 +220,11 @@ STEPS = (
 
 
 def run(command):
-    """子工具的输出直接给操作者看。返回退出码；被信号结束算 1。"""
-    code = subprocess.run(command, cwd=REPOSITORY, stdin=subprocess.DEVNULL, check=False).returncode
+    """子工具的输出直接给操作者看。返回退出码；被信号结束算 1。按了 Ctrl-C 也等它收完尾再停。"""
+    with interrupts_deferred() as received:
+        code = subprocess.run(command, cwd=REPOSITORY, stdin=subprocess.DEVNULL, check=False).returncode
+    if received:
+        raise KeyboardInterrupt
     return code if 0 <= code <= 255 else 1
 
 
@@ -249,6 +263,7 @@ def check_arguments(args):
         raise ProvisionError("--kubernetes-auth 还要给 " + "、".join(missing))
     if not args.kubernetes_auth and len(missing) < len(cluster):
         raise ProvisionError("、".join(name for name in cluster if name not in missing) + " 要和 --kubernetes-auth 一起给")
+    kubernetes_choice(args.kubernetes_auth, work / "tf" / "openbao")
     for name in ("kubernetes_ca_file", "token_reviewer_jwt_file"):
         if getattr(args, name):
             setattr(args, name, getattr(args, name).resolve())  # 子命令的工作目录是仓库根，相对路径要先换成绝对的
@@ -266,8 +281,8 @@ def build_parser():
     first.add_argument("--advertise-host", metavar="主机",
                        help="服务与别的机器访问这台机器用的主机名或 IPv4 地址；容器里也要连得上")
     first.add_argument("--profiles", metavar="分组", help="启用的可选分组，写法同 bootstrap.py init")
-    cluster = parser.add_argument_group("Kubernetes 认证（原样交给 ops/openbao/apply_env.py；开过之后每次都要带，不带等于关掉）")
-    cluster.add_argument("--kubernetes-auth", action="store_true")
+    cluster = parser.add_argument_group("Kubernetes 认证（原样交给 ops/openbao/apply_env.py；开过之后每次都要写明是接着开还是关掉）")
+    cluster.add_argument("--kubernetes-auth", action=argparse.BooleanOptionalAction)
     cluster.add_argument("--kubernetes-host", metavar="URL")
     cluster.add_argument("--kubernetes-ca-file", type=Path, metavar="文件")
     cluster.add_argument("--token-reviewer-jwt-file", type=Path, metavar="文件")
@@ -297,6 +312,9 @@ def main(arguments=None):
                         print(f"发布与核对的日志：{environment.env_file.parent / 'last-nacos-sync.log'}", file=sys.stderr, flush=True)
                     return code
             print(f"{label}：完成，{time.monotonic() - started:.0f} 秒", flush=True)
+    except KeyboardInterrupt:
+        print(f"{title or '还没有开始'}：中断，停在这一步。接着装就只带 --work-dir 重跑", file=sys.stderr)
+        return 130
     except ValueError as error:  # ProvisionError 也是它，自带退出码
         print(f"fresh_environment.py：{title + '：' if title else ''}{error}", file=sys.stderr)
         return getattr(error, "code", 2)

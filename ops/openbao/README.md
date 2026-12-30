@@ -99,7 +99,7 @@ NAS 上的免密 sudo 只放行 docker，文件操作用临时容器做。从 Ma
 python3 ops/openbao/apply_env.py --env <主环境> --env-file <环境参数文件> --middleware-dir <编排目录> --state-dir <仓库外的状态目录>
 ```
 
-服务跑在 Kubernetes 里时再加 `--kubernetes-auth --kubernetes-host <API 地址> --kubernetes-ca-file <CA> --token-reviewer-jwt-file <令牌> --kubernetes-namespace <命名空间>`。开过之后每次都要带，不带等于关掉。
+服务跑在 Kubernetes 里时再加 `--kubernetes-auth --kubernetes-host <API 地址> --kubernetes-ca-file <CA> --token-reviewer-jwt-file <令牌> --kubernetes-namespace <命名空间>`。开过之后每次都要带，要关掉就写 `--no-kubernetes-auth`；两样都没写会以 2 停下，不会悄悄关掉。
 
 开发环境（NAS）用本机私有工具 `~/.config/kellen-github/tools/bao_terraform.py`。它从私有 env 组装 `VAULT_ADDR`（`https://<NAS>:18200`）、`VAULT_CACERT`（离线根）、`VAULT_TLS_SERVER_NAME=openbao.github-dev.internal` 与 `TF_VAR_*`，只对本进程把 `NO_PROXY` 设为 NAS 主机，状态放在 `~/.config/kellen-github/phase1/openbao-terraform/`（0700）。
 

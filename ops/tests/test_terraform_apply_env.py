@@ -199,6 +199,24 @@ class ApplyEnvTests(unittest.TestCase):
         self.refuse("openbao", "https://主机:端口", "--kubernetes-auth",
                     *self.kubernetes_options(kubernetes_host="http://192.0.2.20:6443"))
 
+    def test_a_cluster_login_in_use_is_only_switched_off_when_told_so(self):
+        """terraform 照参数收敛：漏带这几个参数，集群里全部服务的登录方式就被删掉，还以 0 退出。"""
+        def state(kind="vault_auth_backend", name="kubernetes", instances=({"index_key": 0},)):
+            self.write("state/terraform.tfstate", json.dumps(
+                {"version": 4, "resources": [{"mode": "managed", "type": kind, "name": name, "instances": instances}]}))
+
+        state()
+        self.refuse("openbao", "--no-kubernetes-auth")
+        self.refuse("openbao", "--no-kubernetes-auth", "--plan-only")
+        self.assertNotIn("TF_VAR_enable_kubernetes_auth", self.given("openbao", "--no-kubernetes-auth"))
+        state()
+        given = self.given("openbao", "--kubernetes-auth", *self.kubernetes_options())
+        self.assertEqual(given["TF_VAR_enable_kubernetes_auth"], "true")
+        for changes in ({"name": "approle"}, {"kind": "vault_policy"}, {"instances": ()}):
+            with self.subTest(changes=changes):
+                state(**changes)
+                self.given("openbao")
+
     def test_mismatched_or_incomplete_files_stop_before_terraform(self):
         def changed(target, **changes):
             return mock.patch.dict(target, changes)

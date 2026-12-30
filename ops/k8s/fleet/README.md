@@ -70,7 +70,7 @@ python3 ops/openbao/apply_env.py --env <环境> --env-file <环境参数文件> 
   --token-reviewer-jwt-file <令牌文件> --kubernetes-namespace <命名空间>
 ```
 
-集群 API 的地址要从 OpenBao 那边连得上，并且在 API 证书的名字里。跑完以后每个服务有一个同名角色，只认这个命名空间里的同名 ServiceAccount，受众是 `openbao`。以后每次跑这个脚本都要带上这几个参数，不带等于关掉。
+集群 API 的地址要从 OpenBao 那边连得上，并且在 API 证书的名字里。跑完以后每个服务有一个同名角色，只认这个命名空间里的同名 ServiceAccount，受众是 `openbao`。以后每次跑这个脚本都要带上这几个参数，要关掉就写 `--no-kubernetes-auth`。
 
 ### 镜像
 

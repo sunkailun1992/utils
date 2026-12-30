@@ -1,13 +1,16 @@
 """ops/keycloak/apply_env.py 与 ops/openbao/apply_env.py 共用：读两份参数文件，跑 terraform init 与 plan 或 apply。
+fresh_environment.py 也用其中几个。
 
 变量与凭据只经子进程的环境变量交给 terraform，不进命令行。状态、插件目录与完整日志放调用方给的状态目录（0700），
 标准输出只有资源名与动作、数量、出错摘要；细节看状态目录里的 terraform.log。
 """
+import contextlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 
 from fleet_environment import check_private_environment, environment_names
@@ -67,6 +70,39 @@ def public_file(server, name):
     return path
 
 
+def kubernetes_choice(given, state_dir):
+    """--kubernetes-auth 说的是开还是关。没说就是不开；可是状态里正开着时要人说清楚：照“不开”跑下去，terraform 会把它连同各服务的
+    登录角色一起删掉。"""
+    if given is None and _applied(state_dir, "vault_auth_backend", "kubernetes"):
+        raise ValueError("这个环境开着 OpenBao 的 Kubernetes 认证。接着用就带上 --kubernetes-auth 与它的四个参数，"
+                         "真要关掉就写 --no-kubernetes-auth")
+    return bool(given)
+
+
+def _applied(state_dir, kind, name):
+    """状态里有没有这个资源。只看类型与名字，状态里的值不碰。"""
+    try:
+        state = json.loads((Path(state_dir) / "terraform.tfstate").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return False
+    return any(resource.get("type") == kind and resource.get("name") == name and resource.get("instances")
+               for resource in state.get("resources") or [])
+
+
+@contextlib.contextmanager
+def interrupts_deferred():
+    """等子进程自己退出再理会 Ctrl-C；给出的列表不空，就是期间收到过。
+
+    终端把 Ctrl-C 发给前台的全部进程。terraform 收到后会建完手上的资源、写好状态才退；这边抢先退出会把它一起带走，建好却没记进
+    状态的资源，下次再跑就成了“已经存在”。这里换成一个函数而不是忽略：忽略会传给子进程，它就收不到了。"""
+    received = []
+    previous = signal.signal(signal.SIGINT, lambda *_: received.append(True))
+    try:
+        yield received
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
 def terraform_command():
     """terraform 可执行文件；FLEET_TERRAFORM 可以换成别的路径。"""
     command = shutil.which(os.environ.get("FLEET_TERRAFORM") or "terraform")
@@ -119,7 +155,7 @@ def run_terraform(title, module, state_dir, command, environment, plan_only):
     log_path = state_dir / "terraform.log"
     base = [command, f"-chdir={Path(module).resolve()}"]
     action = ["plan", "-detailed-exitcode"] if plan_only else ["apply", "-auto-approve"]
-    with open(os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as log:
+    with open(os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as log, interrupts_deferred():
         code = subprocess.run([*base, "init", "-input=false", "-no-color", "-reconfigure",
                                f"-backend-config=path={state_dir / 'terraform.tfstate'}"],
                               env=environment, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,

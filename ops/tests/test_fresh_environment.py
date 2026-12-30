@@ -1,10 +1,13 @@
 """从零搭环境的编排：依次调哪些命令、带什么参数、失败停在哪一步。子命令一律换成假的，不需要 Docker 与 terraform。"""
 import contextlib
 import io
+import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -88,8 +91,8 @@ class FreshEnvironmentTests(unittest.TestCase):
                    "W/data/public/trust-bundle.pem", "--extra-ca", "W/data/public/bootstrap-ca.pem"]
         return [
             [BOOTSTRAP, "init", *given, "--data-root", "W/data"],
-            [BOOTSTRAP, "up", "--skip-identity"],
             [BOOTSTRAP, "env-file", "--env", "github-ci", "--out", "W/env/github-ci.env", *settings],
+            [BOOTSTRAP, "up", "--skip-identity"],
             [BOOTSTRAP, "provision", *ENVIRONMENT],
             ["R/ops/keycloak/apply_env.py", *ENVIRONMENT, "--middleware-dir", "W/middleware", "--state-dir", "W/tf/keycloak"],
             ["R/ops/openbao/apply_env.py", *ENVIRONMENT, "--middleware-dir", "W/middleware", "--state-dir", "W/tf/openbao"],
@@ -147,13 +150,20 @@ class FreshEnvironmentTests(unittest.TestCase):
         self.assertNotIn("第一次", output)
 
     def test_a_run_that_broke_off_early_is_finished_without_arguments(self):
-        """第一次停在起中间件：环境参数文件还没有，网关地址要按记下的对外地址补。"""
-        self.codes = {"up": 4}
-        self.assertEqual(4, self.run_command(*FIRST_TIME, "--profiles", "all")[0])
-        self.assertEqual([BOOTSTRAP, "init", *FIRST_TIME, "--data-root", "W/data", "--profiles", "all"], self.commands[0])
+        """第一次多半停在起中间件（镜像没拉完）：那时给的设置已经记进环境参数文件，重跑不用再给。"""
+        self.codes, given = {"up": 4}, "GITHUB_NACOS_PASSWORD=given-only-once"
+        self.assertEqual(4, self.run_command(*FIRST_TIME, "--profiles", "all", "--set", given)[0])
+        self.assertEqual([[BOOTSTRAP, "init", *FIRST_TIME, "--data-root", "W/data", "--profiles", "all"],
+                          [BOOTSTRAP, "env-file", "--env", "github-ci", "--out", "W/env/github-ci.env",
+                           *(part for item in (*DEFAULTS, given) for part in ("--set", item))]], self.commands[:2])
         self.commands, self.codes = [], {}
         self.assertEqual(0, self.run_command()[0])
-        self.assertEqual(self.expected(DEFAULTS, given=("--env", "github-ci")), self.commands)
+        self.assertEqual(self.expected(given=("--env", "github-ci")), self.commands)
+        # 停得更早，环境参数文件还没有：网关地址按记下的对外地址补。
+        (self.work / "env" / "github-ci.env").unlink()
+        self.commands.clear()
+        self.assertEqual(0, self.run_command()[0])
+        self.assertEqual(self.expected(DEFAULTS, given=("--env", "github-ci"), previous=True), self.commands)
 
     def test_what_the_operator_gives_wins_over_the_first_time_defaults(self):
         given = ["GITHUB_GATEWAY_PUBLIC_URL=https://gateway.example.test", "GITHUB_REDIS_DATABASE=3"]
@@ -170,7 +180,7 @@ class FreshEnvironmentTests(unittest.TestCase):
         code, output = self.run_command(*FIRST_TIME)
         self.assertEqual(4, code)
         self.assertIn("起中间件：失败，停在这一步（bootstrap.py 退出码 4）", output)
-        self.assertEqual(["init", "up"], [words[1] for words in self.commands])
+        self.assertEqual(["init", "env-file", "up"], [words[1] for words in self.commands])
         self.codes = {"up": -9}  # 被信号结束
         self.assertEqual(1, self.run_command(*FIRST_TIME)[0])
 
@@ -223,6 +233,38 @@ class FreshEnvironmentTests(unittest.TestCase):
         # 服务在集群里凭 ServiceAccount 取证，服务器上不留它们的凭据；证书代理照样登记。
         self.assertEqual(self.expected(enrolled=())[-2:], self.commands[-2:])
 
+    def test_a_rerun_that_would_switch_the_cluster_login_off_has_to_say_so(self):
+        """只带 --work-dir 重跑，不能把集群里全部服务的登录方式悄悄删掉。"""
+        self.server()
+        state = self.work / "tf" / "openbao" / "terraform.tfstate"
+        state.parent.mkdir(parents=True)
+        state.write_text(json.dumps({"resources": [{"type": "vault_auth_backend", "name": "kubernetes", "instances": [{}]}]}))
+        code, output = self.run_command()
+        self.assertEqual((2, []), (code, self.commands))
+        self.assertIn(" --kubernetes-auth", output)
+        self.assertIn(" --no-kubernetes-auth", output)
+        self.assertEqual(0, self.run_command("--no-kubernetes-auth")[0])
+        carried, = [words for words in self.commands if words[0] == "R/ops/openbao/apply_env.py"]
+        self.assertEqual("--no-kubernetes-auth", carried[-1])
+
+    def test_a_template_retired_by_a_newer_version_does_not_block_the_rerun(self):
+        """上一版渲染过、这一版没有的那份要先拿掉：render_nacos.py 见到不认识的文件就停。"""
+        self.assertEqual(0, self.run_command(*FIRST_TIME)[0])
+        retired = self.work / "rendered" / "github-ci" / GROUPS[0] / "retired.yaml"
+        retired.write_text("retired: 1\n")
+        seen, run = [], self.fake_run
+        with mock.patch.object(subprocess, "run", lambda command, **options: seen.append(retired.exists()) or run(command, **options)):
+            self.assertEqual(0, self.run_command()[0])
+        rendering = [words[0].endswith("render_nacos.py") for words in self.commands[-len(seen):]].index(True)
+        self.assertEqual((True, False), (seen[0], seen[rendering]))
+
+    def test_an_interrupt_is_reported_with_the_step_it_stopped_at(self):
+        with mock.patch.object(fresh_environment, "run", side_effect=KeyboardInterrupt):
+            code, output = self.run_command(*FIRST_TIME)
+        self.assertEqual(130, code)
+        self.assertIn("生成服务器参数文件", output)
+        self.assertIn("--work-dir", output)
+
     def test_problems_that_show_beforehand_stop_it_before_the_first_step(self):
         (self.root / ".git").mkdir()
         code, output = self.run_command(*FIRST_TIME)
@@ -236,6 +278,67 @@ class FreshEnvironmentTests(unittest.TestCase):
         self.assertEqual((3, []), (code, self.commands))
         self.assertIn("/opt/terraform", output)
         self.assertFalse(self.work.exists())
+
+
+# terraform 的替身：正在建资源时收到 Ctrl-C，做完手上的、再写好状态才退出。
+SLOW_TERRAFORM = """
+import signal
+import sys
+import time
+from pathlib import Path
+
+home = Path(__file__).resolve().parent
+
+
+def finish(*_):
+    time.sleep(1)
+    print('{"type": "log"}', flush=True)
+    (home / "saved").touch()
+    raise SystemExit(1)
+
+
+if sys.argv[2] == "apply":
+    signal.signal(signal.SIGINT, finish)
+    (home / "applying").touch()
+    while True:
+        signal.pause()
+"""
+
+
+class InterruptTests(unittest.TestCase):
+    def test_terraform_finishes_what_it_is_doing_before_anything_exits(self):
+        """Ctrl-C 发给前台的全部进程。上面的抢先退出，terraform 就被一起带走，建好却没记进状态的资源下次成了“已经存在”。"""
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        home = Path(temporary.name).resolve()
+        terraform = home / "terraform"
+        terraform.write_text(f"#!{sys.executable}\n{SLOW_TERRAFORM}")
+        terraform.chmod(0o700)
+        middle, top = home / "middle.py", home / "top.py"
+        middle.write_text(f"""
+import os, sys
+sys.path.insert(0, {str(OPS / "scripts")!r})
+from terraform_env import run_terraform
+raise SystemExit(run_terraform("测试", {str(home)!r}, {str(home / "state")!r}, {str(terraform)!r}, dict(os.environ), False))
+""")
+        top.write_text(f"""
+import sys
+sys.path.insert(0, {str(OPS / "scripts")!r})
+import fresh_environment
+fresh_environment.run([sys.executable, {str(middle)!r}])
+print("接着做下一步")
+""")
+        process = subprocess.Popen([sys.executable, str(top)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        deadline = time.monotonic() + 30
+        while not (home / "applying").exists():
+            self.assertLess(time.monotonic(), deadline)
+            self.assertIsNone(process.poll())
+            time.sleep(0.05)
+        os.killpg(process.pid, signal.SIGINT)
+        output, _ = process.communicate(timeout=30)
+        self.assertTrue((home / "saved").exists())
+        self.assertNotEqual(0, process.returncode)
+        self.assertNotIn("接着做下一步", output)
 
 
 class CopyTests(unittest.TestCase):

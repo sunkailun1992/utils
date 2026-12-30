@@ -24,7 +24,7 @@ sudo python3 ops/scripts/fresh_environment.py --env "<环境名>" --host-type li
 
 用 root 是为了登记身份：凭据要归容器里的用户。不用 root 也能跑，先建好工作目录并归自己所有（`sudo install -d -m 0700 -o "$(id -un)" /srv/fleet-work`）；登记那步会跳过，之后按 [TLS 与身份](README.identity.md) 的“Terraform 与身份登记”单独做。第一次用哪个用户跑，以后也用哪个：工作目录里的文件归它。
 
-`--advertise-host` 是服务和别的机器访问这台服务器用的主机名或 IPv4 地址，容器里也要连得上，所以不收 `localhost`。服务引导配置里已经写着这个环境的 Nacos 口令时，再加 `--set GITHUB_NACOS_PASSWORD=<那个口令>`（它随仓库公开，写在命令行里没关系），原因见“两份参数文件”。要开可选分组就加 `--profiles`，写法同下面的 `init`。哪一步失败就停在哪一步，修好后重跑；重跑只要 `--work-dir`，别的参数以 `middleware/.env` 为准，给了又不同会停下。
+`--advertise-host` 是服务和别的机器访问这台服务器用的主机名或 IPv4 地址，容器里也要连得上，所以不收 `localhost`。服务引导配置里已经写着这个环境的 Nacos 口令时，再加 `--set GITHUB_NACOS_PASSWORD=<那个口令>`（它随仓库公开，写在命令行里没关系），原因见“两份参数文件”。要开可选分组就加 `--profiles`，写法同下面的 `init`。哪一步失败就停在哪一步，修好后重跑；重跑只要 `--work-dir`，别的参数以 `middleware/.env` 为准，给了又不同会停下。开着 OpenBao 的 Kubernetes 认证时，那几个参数每次还要给，漏了也会停下来说明。
 
 跑完以后工作目录里有这些：
 
