@@ -18,6 +18,7 @@ sys.path.insert(0, str(OPS / 'scripts'))
 from render_nacos import yaml_json
 
 COMPOSE = OPS / 'compose' / 'services' / 'compose.yaml'
+OVERLAY = OPS / 'compose' / 'services' / 'compose.monitoring.yaml'
 
 # 服务名 → 健康检查打的端口。gateway 的主端口是明文的浏览器入口，打独立的管理端口；其余打主端口。
 HEALTH_PORTS = {
@@ -197,6 +198,65 @@ class ServicesComposeTests(unittest.TestCase):
         self.assertEqual(set(needs['gateway']), set(HEALTH_PORTS) - {'gateway'})
 
 
+class MonitoringOverlayTests(unittest.TestCase):
+    """compose.monitoring.yaml：带上它，服务才把日志、链路与指标交给同一台机器上的监控。"""
+
+    @classmethod
+    def setUpClass(cls):
+        text = OVERLAY.read_text(encoding='utf-8')
+        cls.code = '\n'.join(line for line in text.splitlines() if not line.lstrip().startswith('#'))
+        cls.overlay = yaml_json(text)
+        cls.services = cls.overlay['services']
+
+    def options(self, name):
+        return self.services[name]['environment']['JDK_JAVA_OPTIONS'].split()
+
+    def test_every_instance_is_covered_and_nothing_is_replaced(self):
+        plain = compose_services()
+        self.assertEqual(set(self.services), set(plain))
+        for name, service in self.services.items():
+            self.assertEqual(set(service), {'environment', 'env_file', 'volumes'}, name)
+            self.assertEqual(set(service['environment']) & set(plain[name]['environment']), set(), name)
+
+    def test_the_tracing_options_are_those_of_the_chart(self):
+        """图表里写着随环境变的三项（服务名、资源属性、地址）从环境变量来，其余同一套；网关另有成对的两项。"""
+        helpers = (OPS / 'k8s/fleet/templates/_helpers.tpl').read_text(encoding='utf-8')
+        body = helpers.partition('{{- define "fleet.otelOptions" -}}')[2].partition('{{- define')[0]
+        common, gateway = (re.findall(r'"(-[^"%]+)"', part) for part in body.split('{{- if eq .name "gateway" -}}'))
+        self.assertEqual((12, 2), (len(common), len(gateway)))
+        for name in self.services:
+            tracing = [option for option in self.options(name) if not option.startswith('-Dlogging.')]
+            self.assertEqual(tracing, common + (gateway if name == 'gateway' else []), name)
+            self.assertEqual(self.services[name]['environment']['OTEL_SERVICE_NAME'], service_of(name))
+
+    def test_every_instance_logs_to_a_file_of_its_own_that_the_agent_reads(self):
+        """两个进程写同一个文件，滚动时会互相盖掉。"""
+        agent = yaml_json((OPS / 'observability/collector-agent.yaml').read_text(encoding='utf-8'))
+        self.assertIn('${env:FLEET_LOG_DIR}/*.json', agent['receivers']['filelog/runtime']['include'])
+        for name, service in self.services.items():
+            self.assertEqual(service['environment']['LOGGING_FILE_NAME'], '/logs/%s.json' % name)
+            self.assertEqual([option for option in self.options(name) if option.startswith('-Dlogging.')], [
+                '-Dlogging.structured.format.file=ecs', '-Dlogging.logback.rollingpolicy.max-file-size=10MB',
+                '-Dlogging.logback.rollingpolicy.max-history=3', '-Dlogging.logback.rollingpolicy.total-size-cap=40MB'], name)
+            mount, = service['volumes']
+            self.assertEqual((mount['type'], mount['target'], mount['bind']), ('bind', '/logs', {'create_host_path': False}), name)
+            self.assertRegex(mount['source'], r'^\$\{FLEET_LOG_DIR:\?[^{}]+\}$')
+
+    def test_the_address_and_the_token_only_come_from_service_env(self):
+        for name, service in self.services.items():
+            self.assertEqual([re.sub(r'^\$\{FLEET_SERVICE_ENV_DIR:\?[^{}]+\}/', '', path) for path in service['env_file']], ['monitoring.env'])
+            self.assertEqual(set(service['environment']), {'JDK_JAVA_OPTIONS', 'OTEL_SERVICE_NAME', 'LOGGING_FILE_NAME'}, name)
+        self.assertNotRegex(self.code, r'\b\d{1,3}(?:\.\d{1,3}){3}\b|github-[a-z]|https?://')
+
+    def test_services_join_the_network_of_the_middleware(self):
+        """管理端口不发布，Prometheus 在同一个网络里才抓得到。缺省的网络名就是 ../middleware 建的那个。"""
+        middleware = yaml_json((OPS / 'compose/middleware/compose.yaml').read_text(encoding='utf-8'))
+        project = re.fullmatch(r'\$\{MW_PROJECT:-([a-z-]+)\}', middleware['name']).group(1)
+        self.assertEqual(self.overlay['networks'],
+                         {'default': {'name': '${FLEET_MIDDLEWARE_NETWORK:-%s_default}' % project, 'external': True}})
+        self.assertEqual(set(middleware['services']) & set(self.services), set(), '同一个网络里两个服务重名，就不知道问到的是谁')
+
+
 class StartGuardTests(unittest.TestCase):
     """容器入口的守卫：把 Compose 的转义还原，启动命令换成 echo，用 sh 真跑。"""
 
@@ -243,12 +303,13 @@ class ComposeInterpolationTests(unittest.TestCase):
         'FLEET_IDENTITY_ROOT': '/srv/fleet/identity', 'FLEET_EXTRA_CA_FILE': '/srv/fleet/ca.pem',
     }
 
-    def config(self, *options, **changes):
+    def config(self, *options, files=(COMPOSE,), **changes):
         with tempfile.TemporaryDirectory() as directory:
             # service-env 的值要用单引号写：Compose 会对不加引号和双引号的值再做一次 $ 替换，还把 # 当注释。
             # 以前生成的文件里还有 APP_ENV，编排里写明的要压过它。
             Path(directory, 'common.env').write_text(
                 "APP_ENV='test'\nGITHUB_NACOS_PASSWORD='a$b #c'\n", encoding='utf-8')
+            Path(directory, 'monitoring.env').write_text('OTEL_EXPORTER_OTLP_ENDPOINT=http://collector.invalid:4318\n', encoding='utf-8')
             for name in HEALTH_PORTS:
                 Path(directory, name + '.env').write_text("OWN_FILE='%s'\n" % name, encoding='utf-8')
             settings = {**self.SETTINGS, 'FLEET_SERVICE_ENV_DIR': directory, **changes}
@@ -256,7 +317,8 @@ class ComposeInterpolationTests(unittest.TestCase):
             environment.update(PATH=os.environ['PATH'], HOME=os.environ.get('HOME', directory))
             # --env-file 指到空文件，免得读到开发者放在编排旁边的 .env。
             return subprocess.run(
-                ['docker', 'compose', '--env-file', os.devnull, '--file', str(COMPOSE), *options, 'config', '--format', 'json'],
+                ['docker', 'compose', '--env-file', os.devnull, *(word for file in files for word in ('--file', str(file))),
+                 *options, 'config', '--format', 'json'],
                 env=environment, capture_output=True, encoding='utf-8')
 
     def test_complete_settings_resolve(self):
@@ -283,6 +345,20 @@ class ComposeInterpolationTests(unittest.TestCase):
         for name in CANARIES:
             self.assertEqual(services[name]['environment']['APP_ENV'], 'prod,canary')
             self.assertEqual(services[name]['environment']['OWN_FILE'], service_of(name))
+
+    def test_the_monitoring_overlay_adds_to_the_same_services(self):
+        result = self.config('--profile', 'canary', files=(COMPOSE, OVERLAY), FLEET_LOG_DIR='/srv/fleet/data/service-logs')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        document = json.loads(result.stdout)
+        self.assertEqual(document['networks'], {'default': {'name': 'fleet-mw_default', 'external': True}})
+        for name, service in document['services'].items():
+            self.assertEqual([service['environment'][key] for key in ('OWN_FILE', 'OTEL_EXPORTER_OTLP_ENDPOINT', 'LOGGING_FILE_NAME')],
+                             [service_of(name), 'http://collector.invalid:4318', '/logs/%s.json' % name])
+            self.assertIn('-Duser.home=/tmp', service['environment']['JAVA_TOOL_OPTIONS'])
+            self.assertEqual({mount['target'] for mount in service['volumes']}, {'/identity', '/certificates/fleet-extra-ca.crt', '/logs'})
+        missing = self.config(files=(COMPOSE, OVERLAY))
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn('FLEET_LOG_DIR', missing.stderr)
 
     def test_each_required_setting_is_named_when_missing(self):
         for name in REQUIRED_SETTINGS:

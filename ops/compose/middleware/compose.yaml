@@ -15,7 +15,7 @@ x-rocketmq-admin: &rocketmq-admin fleet-admin
 x-rustfs-root: &rustfs-root fleet-root
 
 services:
-  # 一次性任务：核对参数，建数据目录并改属主，放好 Redis、RocketMQ、Kibana 与模型网关的配置。其余服务都等它成功。
+  # 一次性任务：核对参数，建数据目录并改属主，放好 Redis、RocketMQ、Kibana、模型网关与监控的配置。其余服务都等它成功。
   prepare:
     image: postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
     restart: "no"
@@ -26,7 +26,7 @@ services:
       MW_ADVERTISE_HOST: ${MW_ADVERTISE_HOST:?先运行 bootstrap.py init}
       MW_ROCKETMQ_BROKER_PORT: ${MW_ROCKETMQ_BROKER_PORT:-10911}
       ROCKETMQ_ADMIN_USERNAME: *rocketmq-admin
-      # 只有 Redis 与 RocketMQ 的口令会写进配置，其余在这里只核对字符与长度，免得服务起来之后才发现口令用不了。
+      # Redis、RocketMQ 的口令与监控的令牌会写进文件，其余在这里只核对字符与长度，免得服务起来之后才发现口令用不了。
       MW_POSTGRES_SUPERUSER_PASSWORD: ${MW_POSTGRES_SUPERUSER_PASSWORD:?先运行 bootstrap.py init}
       MW_REDIS_PASSWORD: ${MW_REDIS_PASSWORD:?先运行 bootstrap.py init}
       MW_NACOS_AUTH_TOKEN: ${MW_NACOS_AUTH_TOKEN:?先运行 bootstrap.py init}
@@ -54,6 +54,13 @@ services:
       MW_LITELLM_RAG_ENGINE_SECRET: ${MW_LITELLM_RAG_ENGINE_SECRET:-}
       MW_LITELLM_CATALOG_SECRET: ${MW_LITELLM_CATALOG_SECRET:-}
       MW_LITELLM_METRICS_SECRET: ${MW_LITELLM_METRICS_SECRET:-}
+      MW_GRAFANA_PASSWORD: ${MW_GRAFANA_PASSWORD:-}
+      MW_OTLP_TOKEN: ${MW_OTLP_TOKEN:-}
+      MW_ACTUATOR_TOKEN: ${MW_ACTUATOR_TOKEN:-}
+      # 监控的配置按开着的分组取舍，里面写着环境名，还有从看板点过去的 Jaeger 地址。
+      MW_PROFILES: ${MW_PROFILES:-}
+      MW_HOME_ENV: ${MW_HOME_ENV:?先运行 bootstrap.py init}
+      MW_JAEGER_PORT: ${MW_JAEGER_PORT:-16686}
     volumes:
       - ${MW_DATA_ROOT:?先运行 bootstrap.py init}:/fleet-data
       - ./init/prepare:/fleet-init/prepare:ro
@@ -61,6 +68,7 @@ services:
       - ./init/rocketmq:/fleet-init/rocketmq:ro
       - ./init/kibana:/fleet-init/kibana:ro
       - ./init/litellm:/fleet-init/litellm:ro
+      - ./init/observability:/fleet-init/observability:ro
       # postgres 镜像声明了数据卷；占住这个挂载点，免得每次重建容器都留下一个匿名卷。
       - type: tmpfs
         target: /var/lib/postgresql
@@ -738,7 +746,7 @@ services:
     logging: *logging
 
   # 一次性任务：建主环境运行日志的索引模板与数据流、一个只写一个只读的日志账号，设 Kibana 内置账号的口令。
-  # bootstrap.py check 也用它，带参数 check。
+  # bootstrap.py check 也用它：带参数 check 核对日志库，换成 init/observability/check.sh 核对整套监控，后三个变量给那个脚本。
   elasticsearch-init:
     profiles: ["monitoring"]
     image: elastic/elasticsearch:9.5.6@sha256:79b4f1de4c15e6eca824723086a51e5934406d614d410cc11be77748cafac537
@@ -754,14 +762,255 @@ services:
       LOG_READER_PASSWORD: ${MW_ELASTICSEARCH_READER_PASSWORD:-}
       KIBANA_SYSTEM_PASSWORD: ${MW_KIBANA_PASSWORD:-}
       LOG_RETENTION_DAYS: ${MW_LOG_RETENTION_DAYS:-30}
+      MW_PROFILES: ${MW_PROFILES:-}
+      OTLP_TOKEN: ${MW_OTLP_TOKEN:-}
+      GRAFANA_PASSWORD: ${MW_GRAFANA_PASSWORD:-}
     volumes:
       - ./init/elasticsearch:/fleet-init/elasticsearch:ro
+      - ./init/observability:/fleet-init/observability:ro
       # 给 curl 的登录文件里有口令，只放内存盘。
       - type: tmpfs
         target: /run/init
     depends_on:
       elasticsearch:
         condition: service_healthy
+    logging: *logging
+
+  # 同一组的采集器：服务把链路报到这里，日志由下面的 log-agent 送来。它去掉名单外的字段，日志存进 Elasticsearch，链路交给 Jaeger；
+  # 另外每分钟量一次几张证书还剩多久。上报要带令牌。
+  # 它和 log-agent 的镜像里只有程序自己，没有外壳，做不了健康检查，由 bootstrap.py 借 jaeger 容器来问（PROBES）；
+  # Compose 看不出它们好没好，所以别的服务不能等它们。
+  # FLEET_CONFIG_REVISION 是它读的那几个 init/observability 文件的指纹：这些配置只在启动时读，Compose 又看不出挂进去的文件换了
+  # 内容，指纹跟着变，升级后的 up 才会重建它。下面几个也一样，改了配置，用例会说新的指纹是什么。
+  collector:
+    profiles: ["monitoring"]
+    image: otel/opentelemetry-collector-contrib:0.165.0@sha256:e40d61f10c9a617cca1ffd1be4d7e2b3a4b0f0001798ff07e58cabe82e618cea
+    restart: unless-stopped
+    mem_limit: ${MW_COLLECTOR_MEMORY:-384m}
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    command:
+      - --config=/etc/otelcol/collector.yaml
+      - --config=/etc/otelcol/collector.local.yaml
+    environment:
+      TZ: ${MW_TZ:-Asia/Singapore}
+      GITHUB_ES_URL: http://elasticsearch:9200
+      LOG_WRITER: ${MW_HOME_ENV}-log-writer
+      LOG_WRITER_PASSWORD: ${MW_ELASTICSEARCH_WRITER_PASSWORD:-}
+      # 量证书只做 TLS 握手。没开 storage 时不量 RustFS 那一张。
+      CERT_OPENBAO_ADDR: openbao:8200
+      CERT_KEYCLOAK_ADDR: keycloak:8443
+      CERT_RUSTFS_ADDR: rustfs:9000
+      # 这两项它不读，理由同 FLEET_CONFIG_REVISION：换了令牌、多开一个分组，配置文件跟着变。
+      MW_PROFILES: ${MW_PROFILES:-}
+      FLEET_OTLP_TOKEN: ${MW_OTLP_TOKEN:-}
+      FLEET_CONFIG_REVISION: "5852185977fd095b"
+    ports:
+      - "${MW_BIND_ADDRESS:-0.0.0.0}:${MW_OTLP_PORT:-4318}:4318"
+    volumes:
+      - ${MW_DATA_ROOT}/collector/config:/etc/otelcol:ro
+      - ${MW_DATA_ROOT}/collector/secrets:/run/secrets:ro
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
+      elasticsearch-init:
+        condition: service_completed_successfully
+      jaeger:
+        condition: service_healthy
+    logging: *logging
+
+  # 日志采集：读服务写在 <数据根>/service-logs 的日志，交给上面的采集器。服务那一边见 ../services/compose.monitoring.yaml。
+  log-agent:
+    profiles: ["monitoring"]
+    image: otel/opentelemetry-collector-contrib:0.165.0@sha256:e40d61f10c9a617cca1ffd1be4d7e2b3a4b0f0001798ff07e58cabe82e618cea
+    restart: unless-stopped
+    mem_limit: ${MW_LOG_AGENT_MEMORY:-192m}
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    command:
+      - --config=/etc/otelcol/collector-agent.yaml
+      - --config=/etc/otelcol/collector-agent.local.yaml
+    environment:
+      TZ: ${MW_TZ:-Asia/Singapore}
+      FLEET_LOG_DIR: /logs
+      FLEET_LOG_STATE_DIR: /state
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://collector:4318
+      FLEET_OTLP_TOKEN: ${MW_OTLP_TOKEN:-}
+      FLEET_CONFIG_REVISION: "9120160d491a6fb0"
+    volumes:
+      - ${MW_DATA_ROOT}/log-agent/config:/etc/otelcol:ro
+      # 读到哪里记在这里，重建容器也接着读。
+      - ${MW_DATA_ROOT}/log-agent/state:/state
+      - ${MW_DATA_ROOT}/service-logs:/logs:ro
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
+      # 替它探活的是这一个。
+      jaeger:
+        condition: service_healthy
+    logging: *logging
+
+  # 链路，只留 24 小时。它的界面没有登录，看得到每次调用经过哪些服务、花了多久，只给内网。
+  jaeger:
+    profiles: ["monitoring"]
+    image: jaegertracing/jaeger:2.23.0@sha256:3823829974ccfc2485d2e48b165579091f32295022ae80ca49704e2f4834116e
+    restart: unless-stopped
+    mem_limit: ${MW_JAEGER_MEMORY:-1536m}
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    command: ["--config=/etc/jaeger/config/jaeger.yaml"]
+    environment:
+      TZ: ${MW_TZ:-Asia/Singapore}
+      GOMEMLIMIT: 768MiB
+      FLEET_CONFIG_REVISION: "70271f4ebd18f947"
+    ports:
+      - "${MW_BIND_ADDRESS:-0.0.0.0}:${MW_JAEGER_PORT:-16686}:16686"
+    volumes:
+      - ${MW_DATA_ROOT}/jaeger/config:/etc/jaeger/config:ro
+      # 链路存在 /tmp/jaeger，jaeger.yaml 里写的就是它。
+      - ${MW_DATA_ROOT}/jaeger/data:/tmp
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-T", "5", "-O", "/dev/null", "http://127.0.0.1:16686/api/v3/services"]
+      interval: 10s
+      timeout: 10s
+      retries: 6
+      start_period: 60s
+    logging: *logging
+
+  # 看板：日志、链路、指标都从这里看，用 admin 登录，走 HTTP，只给内网。口令只在第一次建它自己的库时写进去，之后改 .env 不会改它。
+  grafana:
+    profiles: ["monitoring"]
+    image: grafana/grafana:13.3.1@sha256:0615ec4fbd4072004b7d86b46ded63013a74b7d6eb1119273dd89e8fa25c13cf
+    restart: unless-stopped
+    mem_limit: ${MW_GRAFANA_MEMORY:-512m}
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      TZ: ${MW_TZ:-Asia/Singapore}
+      GF_PATHS_PROVISIONING: /etc/fleet/provisioning
+      GF_SERVER_ROOT_URL: http://${MW_ADVERTISE_HOST}:${MW_GRAFANA_PORT:-3000}/
+      GF_SECURITY_ADMIN_PASSWORD: ${MW_GRAFANA_PASSWORD:-}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      # 不上报使用统计，不查更新，也不在后台从网上装插件：用得到的都在镜像里，断网的机器一样能用。
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      # Jaeger 2 去掉了旧的查询接口，打开这个开关，看板才用新的。
+      GF_FEATURE_TOGGLES_ENABLE: jaegerEnableGrpcEndpoint
+      GITHUB_ES_URL: http://elasticsearch:9200
+      LOG_READER: ${MW_HOME_ENV}-log-reader
+      LOG_READER_PASSWORD: ${MW_ELASTICSEARCH_READER_PASSWORD:-}
+      FLEET_CONFIG_REVISION: "94c7e58a656a8030"
+    ports:
+      - "${MW_BIND_ADDRESS:-0.0.0.0}:${MW_GRAFANA_PORT:-3000}:3000"
+    volumes:
+      - ${MW_DATA_ROOT}/grafana/provisioning:/etc/fleet/provisioning:ro
+      - ${MW_DATA_ROOT}/grafana/dashboards:/etc/fleet/dashboards:ro
+      - ${MW_DATA_ROOT}/grafana/data:/var/lib/grafana
+      - type: tmpfs
+        target: /tmp
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
+      elasticsearch-init:
+        condition: service_completed_successfully
+      jaeger:
+        condition: service_healthy
+    healthcheck:
+      # 连不上自己的库时回 503。
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:3000/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 120s
+    logging: *logging
+
+  # 内部分组 monitoring-identity，不用人填：开着 monitoring，又用 enroll_service.py --agent prometheus 登记过，bootstrap.py 就带上。
+  # 服务的管理端点要核对来抓指标的是谁，这一个给 Prometheus 签客户端证书并续签，写法与 openbao-agent 相同。
+  prometheus-agent:
+    profiles: ["monitoring-identity"]
+    image: openbao/openbao:2.7.4@sha256:6e7c059d654591ae0bc342e9d86d7f8e8c63ecc3353d1b7ea9087da302969908
+    restart: unless-stopped
+    mem_limit: ${MW_PROMETHEUS_AGENT_MEMORY:-128m}
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    command: ["agent", "-config=/openbao/run/agent.hcl"]
+    environment:
+      TZ: ${MW_TZ:-Asia/Singapore}
+      SKIP_CHOWN: "true"
+      BAO_ADDR: https://openbao:8200
+      BAO_CACERT: /public/trust-bundle.pem
+      BAO_TLS_SERVER_NAME: openbao.${MW_HOME_ENV}.internal
+      MW_HOME_ENV: ${MW_HOME_ENV}
+      FLEET_CONFIG_REVISION: "5273775c474c354c"
+    volumes:
+      - ${MW_DATA_ROOT}/prometheus/agent:/openbao/run:ro
+      - ${MW_DATA_ROOT}/prometheus/certs:/etc/prometheus/certs
+      - ${MW_DATA_ROOT}/agents/prometheus:/openbao/agent:ro
+      - ${MW_DATA_ROOT}/public:/public:ro
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
+      openbao:
+        condition: service_healthy
+      openbao-init:
+        condition: service_completed_successfully
+    healthcheck:
+      # 三个文件都写好了，Prometheus 才起得来：它启动时先核对一遍。
+      test:
+        - CMD-SHELL
+        - test -s /etc/prometheus/certs/cert.pem && test -s /etc/prometheus/certs/key.pem && test -s /etc/prometheus/certs/ca.pem
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 120s
+    logging: *logging
+
+  # 指标与告警规则，留 7 天、最多 2 GB。它没有登录，所以不发布端口，在 Grafana 里看。告警只在 Grafana 里看得到，不会通知谁。
+  prometheus:
+    profiles: ["monitoring-identity"]
+    image: prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
+    restart: unless-stopped
+    mem_limit: ${MW_PROMETHEUS_MEMORY:-768m}
+    # 主组与证书代理的相同，才读得到私钥；有些 NAS 上附加组对绑进来的目录不管用。
+    user: "65534:1000"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    command:
+      - --config.file=/etc/prometheus/config/prometheus.yml
+      # 配置与规则换了内容，它自己重读，不用重建容器。令牌与证书是每次用时现读的。
+      - --config.auto-reload
+      - --config.auto-reload-interval=30s
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+      - --storage.tsdb.retention.size=2GB
+    environment:
+      TZ: ${MW_TZ:-Asia/Singapore}
+    volumes:
+      - ${MW_DATA_ROOT}/prometheus/config:/etc/prometheus/config:ro
+      - ${MW_DATA_ROOT}/prometheus/certs:/etc/prometheus/certs:ro
+      - ${MW_DATA_ROOT}/prometheus/secrets:/run/secrets:ro
+      - ${MW_DATA_ROOT}/prometheus/data:/prometheus
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
+      prometheus-agent:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-T", "5", "-O", "/dev/null", "http://127.0.0.1:9090/-/ready"]
+      interval: 10s
+      timeout: 10s
+      retries: 6
+      start_period: 120s
     logging: *logging
 
   # 可选分组 kibana：日志库的网页界面，要和 monitoring 一起开；走 HTTP，只给内网，用 elastic 登录。

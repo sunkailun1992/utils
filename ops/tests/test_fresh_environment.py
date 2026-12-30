@@ -83,9 +83,9 @@ class FreshEnvironmentTests(unittest.TestCase):
             code = fresh_environment.main(["--work-dir", str(self.work), *map(str, arguments)])
         return code, out.getvalue() + error.getvalue()
 
-    def expected(self, settings=(), previous=False, given=FIRST_TIME, enrolled=("--service", *SERVICES, "--identity-root", "W/identity",
+    def expected(self, settings=(), previous=False, given=FIRST_TIME, agents=("openbao",), enrolled=("--service", *SERVICES, "--identity-root", "W/identity",
                                                                             "--owner", "10001:10001")):
-        """整条从头到尾的命令。given 是交给 init 的参数，enrolled 是登记哪些服务。"""
+        """整条从头到尾的命令。given 是交给 init 的参数，agents 是登记哪些证书代理，enrolled 是登记哪些服务。"""
         settings = [part for item in settings for part in ("--set", item)]
         service = ["R/ops/scripts/provision_env.py", "service-env", *ENVIRONMENT, "--trust-bundle",
                    "W/data/public/trust-bundle.pem", "--extra-ca", "W/data/public/bootstrap-ca.pem"]
@@ -102,7 +102,7 @@ class FreshEnvironmentTests(unittest.TestCase):
             *([SYNC, *ENVIRONMENT, "--group", group, "--directory", rendered(group)] for group in GROUPS),
             *([*service, "--format", kind, "--out", "W/service-env/" + kind] for kind in ("compose", "k8s")),
             [ENROLL, "--trust-domain", "github-ci", "--addr", "https://192.0.2.10:18200", "--ca-file", "W/data/public/trust-bundle.pem",
-             "--agent", "openbao", "--agent-root", "W/data/agents", "--agent-owner", "100:1000", *enrolled],
+             "--agent", *agents, "--agent-root", "W/data/agents", "--agent-owner", "100:1000", *enrolled],
             [BOOTSTRAP, "up"],
         ]
 
@@ -159,12 +159,20 @@ class FreshEnvironmentTests(unittest.TestCase):
                            *(part for item in (*DEFAULTS, given) for part in ("--set", item))]], self.commands[:2])
         self.commands, self.codes = [], {}
         self.assertEqual(0, self.run_command()[0])
-        self.assertEqual(self.expected(given=("--env", "github-ci")), self.commands)
+        agents = ("openbao", "prometheus")  # 记下的分组是 all，监控要的那个代理也登记
+        self.assertEqual(self.expected(given=("--env", "github-ci"), agents=agents), self.commands)
         # 停得更早，环境参数文件还没有：网关地址按记下的对外地址补。
         (self.work / "env" / "github-ci.env").unlink()
         self.commands.clear()
         self.assertEqual(0, self.run_command()[0])
-        self.assertEqual(self.expected(DEFAULTS, given=("--env", "github-ci"), previous=True), self.commands)
+        self.assertEqual(self.expected(DEFAULTS, given=("--env", "github-ci"), previous=True, agents=agents), self.commands)
+
+    def test_monitoring_opened_later_gets_its_agent_on_the_next_run(self):
+        self.assertEqual(0, self.run_command(*FIRST_TIME)[0])
+        self.server(MW_PROFILES="monitoring")
+        self.commands.clear()
+        self.assertEqual(0, self.run_command()[0])
+        self.assertEqual(self.expected(given=("--env", "github-ci"), previous=True, agents=("openbao", "prometheus")), self.commands)
 
     def test_what_the_operator_gives_wins_over_the_first_time_defaults(self):
         given = ["GITHUB_GATEWAY_PUBLIC_URL=https://gateway.example.test", "GITHUB_REDIS_DATABASE=3"]

@@ -217,6 +217,19 @@ class ServiceEnvironmentTests(CommandCase):
         self.assertIn("GITHUB_RAG_QWEN_API_KEY", output)
         self.assertIn("没有给全 mybatis-mate 的授权", output)
 
+    def test_a_closed_monitoring_group_leaves_no_old_collector_behind(self):
+        """分组关了还留着 monitoring.env，带着叠加文件的服务会照旧往没在跑的采集器报；删掉以后它们当场报缺文件。"""
+        file = self.root / "out" / "compose" / "monitoring.env"
+        opened = dict(self.values, GITHUB_OTLP_URL="http://192.0.2.10:4318", GITHUB_OTLP_TOKEN="otlp-secret")
+        for values, present in ((opened, True), (self.values, False), (self.values, False)):
+            provision.write_private(self.path, provision.environment_text("github-test", values))
+            before = file.exists()
+            code, output = self.service_env("compose")
+            with self.subTest(before=before, present=present):
+                self.assertEqual((0, present), (code, file.exists()), output)
+                self.assertEqual(before and not present, "删掉了上次留下的 monitoring.env" in output)
+                self.assertNotIn("otlp-secret", output)
+
     def test_a_form_has_exactly_one_way_to_get_its_identity(self):
         for kind, own, other in (("compose", "approle", "kubernetes"), ("k8s", "kubernetes", "approle")):
             with self.subTest(kind=kind):

@@ -1,5 +1,5 @@
 #!/bin/sh
-# 一次性任务：核对参数，建各中间件的数据与配置目录并改属主，把 Redis、RocketMQ、Kibana 与模型网关的配置放进配置目录。
+# 一次性任务：核对参数，建各中间件的数据与配置目录并改属主，把 Redis、RocketMQ、Kibana、模型网关与监控的配置放进配置目录。
 # 每次 up 都会重跑：属主与内容都没变就不动，所以第二次不改变任何东西。输出只有相对路径、键名与状态，没有值。
 set -eu
 LC_ALL=C
@@ -37,7 +37,8 @@ for key in \
     MW_KIBANA_PASSWORD MW_KIBANA_ENCRYPTION_SECRET \
     MW_LITELLM_DB_PASSWORD MW_LITELLM_MASTER_SECRET MW_LITELLM_SALT_SECRET MW_LITELLM_UI_PASSWORD \
     MW_LITELLM_AGENT_SECRET MW_LITELLM_RAG_VECTOR_SECRET MW_LITELLM_RAG_ENGINE_SECRET \
-    MW_LITELLM_CATALOG_SECRET MW_LITELLM_METRICS_SECRET; do
+    MW_LITELLM_CATALOG_SECRET MW_LITELLM_METRICS_SECRET \
+    MW_GRAFANA_PASSWORD MW_OTLP_TOKEN MW_ACTUATOR_TOKEN; do
     plain "$key"
 done
 # 这几样太短，组件自己不收，起来之后才在它的日志里说。
@@ -83,7 +84,20 @@ esac
 unreadable=$(find "$init_root/rocketmq" \( -type f ! -perm -004 \) -o \( -type d ! -perm -005 \))
 [ -z "$unreadable" ] || fail "init/rocketmq 有其他用户读不到的文件，在编排目录执行 chmod -R a+rX init 后再起"
 
-own_dir() {
+# 开着的可选分组，两头都带逗号，好按“,名字,”找。写法对不对，bootstrap.py 已经核对过。
+FLEET_GROUPS=",$(printf '%s' "${MW_PROFILES:-}" | tr -d ' \t'),"
+# 运行日志的数据流，写法与 init/elasticsearch/init.sh 的相同。
+FLEET_LOG_STREAM="$(printf '%s' "${MW_HOME_ENV:-}" | tr - _)_runtime_log"
+export FLEET_GROUPS FLEET_LOG_STREAM
+
+opened() { # 这个可选分组开着没有
+    case "$FLEET_GROUPS" in
+        *",$1,"* | *,all,*) return 0 ;;
+    esac
+    return 1
+}
+
+own_dir() { # 数据根里的目录 属主 权限（缺省只有属主进得去）
     directory="$data_root/$1"
     owner="$2"
     mkdir -p "$directory"
@@ -95,11 +109,16 @@ own_dir() {
         chown -R "$owner" "$directory"
         echo "$1 已改属主"
     fi
-    chmod 0700 "$directory"
+    chmod "${3:-0700}" "$directory"
 }
 
 # 模板里写 @键名@，值从环境变量来；有一个键没有值就整份失败。
+# “#@if 分组”到“#@end”之间的行，开着那个分组才留下，标记自己不留；两个标记各占一行，不能套。
 substitute='
+BEGIN { keep = 1 }
+/^ *#@if [a-z-]+$/ { keep = index(ENVIRON["FLEET_GROUPS"], "," $2 ",") || index(ENVIRON["FLEET_GROUPS"], ",all,"); next }
+/^ *#@end$/ { keep = 1; next }
+!keep { next }
 {
     rest = $0
     line = ""
@@ -145,7 +164,8 @@ render() {
 }
 
 # 属主是各镜像自己的运行用户：postgres 与 redis 都是 999，rocketmq 是 3000，neo4j 是 7474，rustfs 是 10001，
-# elasticsearch 与 kibana 是 1000，litellm 是 65534，其余以 root 运行。
+# elasticsearch 与 kibana 是 1000，litellm 是 65534，两个采集器与 jaeger 是 10001（9 个服务也是，service-logs 由它们写），
+# grafana 是 472，证书代理是 100、组 1000，其余以 root 运行。prometheus 是 65534，主组用证书代理的。
 own_dir postgres/data 999:999
 own_dir redis/config 999:999
 own_dir redis/data 999:999
@@ -165,9 +185,51 @@ own_dir kibana/data 1000:0
 own_dir kibana/config 1000:0
 own_dir litellm/config 65534:65534
 own_dir litellm/init 0:0
+own_dir collector/config 10001:10001
+own_dir collector/secrets 10001:10001
+own_dir log-agent/config 10001:10001
+own_dir log-agent/state 10001:10001
+own_dir service-logs 10001:10001
+own_dir jaeger/config 10001:10001
+own_dir jaeger/data 10001:10001
+own_dir prometheus/config 65534:1000
+own_dir prometheus/secrets 65534:1000
+own_dir prometheus/data 65534:1000
+own_dir prometheus/agent 100:1000
+# 证书代理往这里写，Prometheus 靠组读。
+own_dir prometheus/certs 100:1000 0750
+own_dir grafana/data 472:0
+# 父目录也要单独列：不列，它就是 root 的，Grafana 进不去。
+own_dir grafana/provisioning 472:0
+own_dir grafana/provisioning/datasources 472:0
+own_dir grafana/provisioning/dashboards 472:0
+own_dir grafana/provisioning/alerting 472:0
+own_dir grafana/dashboards 472:0
 
 render redis/redis.conf.template redis/config/redis.conf 999:999
 render rocketmq/broker.conf.template rocketmq-broker/config/broker.conf 3000:3000
 render kibana/kibana.yml kibana/config/kibana.yml 1000:0
 render litellm/config.yaml litellm/config/config.yaml 65534:65534
 render litellm/fleet_safe_logger.py litellm/config/fleet_safe_logger.py 65534:65534
+
+# 监控的配置里有令牌，也要按开着的分组取舍，所以没开就不放。
+if opened monitoring; then
+    render observability/otlp_token collector/secrets/otlp_token 10001:10001
+    render observability/collector.yaml collector/config/collector.yaml 10001:10001
+    render observability/collector.local.yaml collector/config/collector.local.yaml 10001:10001
+    render observability/collector-agent.yaml log-agent/config/collector-agent.yaml 10001:10001
+    render observability/collector-agent.local.yaml log-agent/config/collector-agent.local.yaml 10001:10001
+    render observability/jaeger.yaml jaeger/config/jaeger.yaml 10001:10001
+    # 令牌与规则在前：Prometheus 看见配置变了就重读，那时它们要已经在了。
+    render observability/actuator_token prometheus/secrets/actuator_token 65534:1000
+    if opened ai; then
+        render observability/litellm_metrics_token prometheus/secrets/litellm_metrics_token 65534:1000
+    fi
+    render observability/alerts.yaml prometheus/config/alerts.yaml 65534:1000
+    render observability/prometheus.yml prometheus/config/prometheus.yml 65534:1000
+    render observability/prometheus-agent.hcl prometheus/agent/agent.hcl 100:1000
+    render observability/grafana/datasources.yaml grafana/provisioning/datasources/fleet.yaml 472:0
+    render observability/grafana/dashboards.yaml grafana/provisioning/dashboards/fleet.yaml 472:0
+    render observability/grafana/alerting.yaml grafana/provisioning/alerting/fleet.yaml 472:0
+    render observability/grafana/fleet.json grafana/dashboards/fleet.json 472:0
+fi

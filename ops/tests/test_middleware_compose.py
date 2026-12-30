@@ -15,7 +15,9 @@ from render_nacos import yaml_json
 LONG_RUNNING = {"postgres", "redis", "nacos", "rocketmq-namesrv", "rocketmq-broker", "seata", "keycloak", "openbao"}
 ONE_SHOT = {"prepare", "tls-init", "postgres-init", "nacos-init", "rocketmq-init", "openbao-init"}
 OPTIONAL = {"openbao-agent": "identity", "qdrant": "vector", "rocketmq-dashboard": "console", "neo4j": "graph",
-            "rustfs": "storage", "elasticsearch": "monitoring", "kibana": "kibana", "litellm": "ai"}
+            "rustfs": "storage", "elasticsearch": "monitoring", "collector": "monitoring", "log-agent": "monitoring",
+            "jaeger": "monitoring", "grafana": "monitoring", "prometheus": "monitoring-identity",
+            "prometheus-agent": "monitoring-identity", "kibana": "kibana", "litellm": "ai"}
 OPTIONAL_ONE_SHOT = {"rustfs-init": "storage", "elasticsearch-init": "monitoring", "litellm-init": "ai"}
 GROUP_OF = {**OPTIONAL, **OPTIONAL_ONE_SHOT}
 
@@ -23,9 +25,10 @@ GROUP_OF = {**OPTIONAL, **OPTIONAL_ONE_SHOT}
 KEYS_FOR_BOOTSTRAP = {
     "MW_HOST_TYPE": "只作记录",
     "MW_DOCKER": "bootstrap.py 调 Docker 的命令",
-    "MW_PROFILES": "bootstrap.py 转成要启用的分组",
     "MW_START_TIMEOUT_SECONDS": "bootstrap.py up 的等待上限",
 }
+# 不进这个分组任何容器的环境变量、由 prepare 写成文件给服务读的私有值。
+THROUGH_FILES = {"monitoring": {"MW_ACTUATOR_TOKEN"}}
 GENERATED = {"password", "base64-32", "hex-32"}
 PRIVATE_KEY = re.compile(r"(?:PASSWORD|SECRET|TOKEN|IDENTITY_KEY|IDENTITY_VALUE)$")
 # 由人填的私有值：init 不替它生成，样例里空着。
@@ -133,7 +136,7 @@ class MiddlewareComposeTests(unittest.TestCase):
             text = json.dumps([self.services[name] for name in GROUP_OF if GROUP_OF[name] == group])
             private = {key for key, _, _ in INTERPOLATION.findall(text) if PRIVATE_KEY.search(key)}
             with self.subTest(group=group):
-                self.assertEqual(private - required, set(bootstrap.GROUP_KEYS.get(group, ())))
+                self.assertEqual((private - required) | THROUGH_FILES.get(group, set()), set(bootstrap.GROUP_KEYS.get(group, ())))
 
     def test_every_port_of_a_group_is_known_to_bootstrap(self):
         """没开的分组不占端口，bootstrap.py 照 GROUP_PORTS 略过它们；漏一个，没起的服务也会被报端口冲突。"""
@@ -170,7 +173,8 @@ class MiddlewareComposeTests(unittest.TestCase):
             with self.subTest(service=name):
                 self.assertEqual(service["restart"], "unless-stopped")
                 self.assertRegex(str(service.get("mem_limit")), r"^\$\{MW_[A-Z0-9_]+_MEMORY:-\d+m\}$")
-                self.assertTrue(service.get("healthcheck", {}).get("test"))
+                # PROBES 里的镜像没有外壳，自己做不了，由 bootstrap.py 借旁边的容器问。
+                self.assertEqual(name not in bootstrap.PROBES, bool(service.get("healthcheck", {}).get("test")))
                 self.assertEqual(environment(service).get("TZ"), "${MW_TZ:-Asia/Singapore}")
 
     def test_one_shot_tasks_never_restart(self):
@@ -248,12 +252,14 @@ class MiddlewareComposeTests(unittest.TestCase):
 
     def test_every_group_check_runs_a_script_its_service_carries(self):
         """bootstrap.py check 找的服务属于那个分组，脚本也真的挂在里面。"""
-        for group, _, command in bootstrap.CHECKS:
-            service = command[command.index("--no-deps" if command[0] == "run" else "-T") + 1]
-            words = self.services[service]["entrypoint"] if command[0] == "run" else command
-            script, = [word for word in words if word.startswith("/fleet-init/")]
+        for group, title, command in bootstrap.CHECKS:
+            service, = [word for word in command if word in self.services]
+            given = [word for word in command if word.startswith("/fleet-init/")]
+            script, = given or [word for word in self.services[service]["entrypoint"] if word.startswith("/fleet-init/")]
             mounted = {target: source for source, target, _ in binds(self.services[service], self.host())}
-            with self.subTest(group=group):
+            with self.subTest(check=title):
+                if given and command[0] == "run":  # 不换掉入口，这个路径就成了服务自己那个脚本的参数
+                    self.assertEqual("sh", command[command.index("--entrypoint") + 1])
                 self.assertEqual(GROUP_OF[service], group)
                 self.assertTrue((MIDDLEWARE / mounted[script.rpartition("/")[0]] / script.rpartition("/")[2]).is_file())
 
@@ -313,14 +319,16 @@ class MiddlewareComposeTests(unittest.TestCase):
         """漏传一个变量，任务一起来就失败：prepare 逐个核对的、模板里 @键@ 的、脚本写成 ${键:?} 的都要在编排里。"""
         required, placeholder = r"(?<=\$\{)[A-Z0-9_]+(?=:\?\})", r"(?<=@)[A-Z][A-Z0-9_]*(?=@)"
         needed = {"prepare": self.names(r"\bMW_[A-Z0-9_]+", "prepare/prepare.sh")
-                  | self.names(placeholder, "redis/redis.conf.template", "rocketmq/broker.conf.template"),
+                  | self.names(placeholder, "redis/redis.conf.template", "rocketmq/broker.conf.template",
+                               *(path.relative_to(MIDDLEWARE / "init") for path in (MIDDLEWARE / "init/observability").rglob("*")
+                                 if path.is_file())) - {"FLEET_LOG_STREAM"},  # 这一个由 prepare.sh 自己算
                   "postgres-init": self.names(required, "postgres/init.sh") | {"LITELLM_DB_PASSWORD"},
                   "nacos-init": self.names(required, "nacos/init.sh"),
                   "rocketmq-init": self.names(required, "rocketmq/lib.sh", "rocketmq/init.sh"),
                   "rocketmq-broker": self.names(required, "rocketmq/lib.sh"),
                   "neo4j": self.names(required, "neo4j/check.sh"),
                   "rustfs-init": self.names(required, "rustfs/init.sh"),
-                  "elasticsearch-init": self.names(required, "elasticsearch/init.sh"),
+                  "elasticsearch-init": self.names(required, "elasticsearch/init.sh", "observability/check.sh"),
                   "litellm-init": self.names(r"\bMW_[A-Z0-9_]+", "litellm/init.py")}
         for name, variables in needed.items():
             with self.subTest(service=name):
@@ -426,6 +434,9 @@ class MiddlewareComposeTests(unittest.TestCase):
                 "neo4j": {7474: 7474, 7687: 7687},
                 "rustfs": {18900: 9000},
                 "elasticsearch": {9200: 9200},
+                "collector": {14318: 4318},
+                "jaeger": {16686: 16686},
+                "grafana": {13000: 3000},
                 "kibana": {5601: 5601},
                 "litellm": {14000: 4000}}.items():
             with self.subTest(service=name):
@@ -437,6 +448,7 @@ class MiddlewareComposeTests(unittest.TestCase):
         否则装满之前先被系统杀掉。"""
         seata_direct = megabytes(environment(self.services["seata"])["JVM_MaxDirectMemorySize"])
         kibana_heap = int(re.search(r"--max-old-space-size=(\d+)$", environment(self.services["kibana"])["NODE_OPTIONS"]).group(1))
+        jaeger_heap = int(re.fullmatch(r"(\d+)MiB", environment(self.services["jaeger"])["GOMEMLIMIT"]).group(1))
         for kind in self.samples:
             size = {key: megabytes(value) for key, value in self.host(kind).items()
                     if re.search(r"_(?:MEMORY|HEAP|MAXMEMORY|PAGECACHE)$", key)}
@@ -451,7 +463,8 @@ class MiddlewareComposeTests(unittest.TestCase):
                     ("MW_NEO4J_MEMORY", size["MW_NEO4J_HEAP"] + size["MW_NEO4J_PAGECACHE"]),
                     # Elasticsearch 自己把直接内存的上限定成堆的一半。
                     ("MW_ELASTICSEARCH_MEMORY", size["MW_ELASTICSEARCH_HEAP"] * 3 // 2),
-                    ("MW_KIBANA_MEMORY", kibana_heap)):
+                    ("MW_KIBANA_MEMORY", kibana_heap),
+                    ("MW_JAEGER_MEMORY", jaeger_heap)):
                 with self.subTest(sample=kind, limit=limit):
                     self.assertLessEqual(inside + 200, size[limit])
 

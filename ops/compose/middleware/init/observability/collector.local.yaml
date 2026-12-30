@@ -1,0 +1,25 @@
+# 叠在 collector.yaml 后面，只写这里与现网不同的几项。那一份与 ops/observability/collector.yaml 是同一个内容，要改在那边改。
+# 映射按键合并，列表整个换掉。#@if 与 #@end 之间的，开了那个可选分组才留下，由 prepare.sh 处理。
+extensions:
+  # 镜像里没有外壳，健康与否由 bootstrap.py 借 jaeger 容器来问，所以听在所有网卡上；这个端口没有发布。
+  health_check:
+    endpoint: 0.0.0.0:13133
+receivers:
+  # 量这台机器上真有的那几张证书；多写一张，它就一直是量不到。
+  tls_check:
+    targets:
+      - endpoint: ${env:CERT_OPENBAO_ADDR}
+      - endpoint: ${env:CERT_KEYCLOAK_ADDR}
+      #@if storage
+      - endpoint: ${env:CERT_RUSTFS_ADDR}
+      #@end
+exporters:
+  elasticsearch/runtime:
+    api_key: ""
+    user: ${env:LOG_WRITER}
+    password: ${env:LOG_WRITER_PASSWORD}
+    # 只写账号查不了版本，也用不着查。
+    version_detection:
+      enabled: false
+service:
+  extensions: [health_check, bearertokenauth/inbound]

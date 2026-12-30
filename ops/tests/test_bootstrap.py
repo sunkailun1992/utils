@@ -48,6 +48,7 @@ MW_KEYCLOAK_PORT=8443
 MW_OPENBAO_PORT=8200
 MW_QDRANT_PORT=6333
 MW_LITELLM_PORT=4000
+MW_OTLP_PORT=4318
 
 # 上游模型的密钥，由人填。
 MW_QWEN_API_KEY=
@@ -81,13 +82,16 @@ MW_LITELLM_RAG_VECTOR_SECRET= # generate:password
 MW_LITELLM_RAG_ENGINE_SECRET= # generate:password
 MW_LITELLM_CATALOG_SECRET= # generate:password
 MW_LITELLM_METRICS_SECRET= # generate:password
+MW_GRAFANA_PASSWORD= # generate:password
+MW_OTLP_TOKEN= # generate:password
+MW_ACTUATOR_TOKEN= # generate:password
 """
 GENERATED = ("MW_POSTGRES_SUPERUSER_PASSWORD", "MW_REDIS_PASSWORD", "MW_NACOS_AUTH_TOKEN", "MW_NACOS_IDENTITY_KEY",
              "MW_NACOS_ADMIN_PASSWORD", "MW_NEO4J_PASSWORD", "MW_RUSTFS_ROOT_PASSWORD", "MW_RUSTFS_APP_PASSWORD",
              "MW_ELASTICSEARCH_PASSWORD", "MW_ELASTICSEARCH_WRITER_PASSWORD", "MW_ELASTICSEARCH_READER_PASSWORD",
              "MW_KIBANA_PASSWORD", "MW_KIBANA_ENCRYPTION_SECRET", "MW_LITELLM_DB_PASSWORD", "MW_LITELLM_MASTER_SECRET", "MW_LITELLM_SALT_SECRET", "MW_LITELLM_UI_PASSWORD",
              "MW_LITELLM_AGENT_SECRET", "MW_LITELLM_RAG_VECTOR_SECRET", "MW_LITELLM_RAG_ENGINE_SECRET",
-             "MW_LITELLM_CATALOG_SECRET", "MW_LITELLM_METRICS_SECRET")
+             "MW_LITELLM_CATALOG_SECRET", "MW_LITELLM_METRICS_SECRET", "MW_GRAFANA_PASSWORD", "MW_OTLP_TOKEN", "MW_ACTUATOR_TOKEN")
 SECRET = re.compile(r"(?:PASSWORD|SECRET|TOKEN|SECRET_KEY|SIGNING_KEY|IDENTITY_KEY|IDENTITY_VALUE)$")
 
 
@@ -202,7 +206,7 @@ if "exec" in WORDS:
     answer("applied to " + service + " with " + STATE["secret"] + "\n", "complained about " + STATE["secret"] + "\n",
            STATE["exec"].get(service, 0))
 if has(WORDS, "run", "--rm"):
-    service = WORDS[WORDS.index("--no-deps") + 1]
+    service = WORDS[WORDS.index("--no-deps") + (3 if "--entrypoint" in WORDS else 1)]
     answer("checked " + service + " with " + STATE["secret"] + "\n", "complained about " + STATE["secret"] + "\n",
            STATE["exec"].get(service, 0))
 if "save" in WORDS:
@@ -620,6 +624,22 @@ class UpTests(DockerCase):
         self.assertEqual(4, code)
         self.assertIn("postgres：没有健康检查", output)
 
+    def test_a_service_without_a_shell_is_asked_through_its_neighbour(self):
+        """Collector 的镜像里没有外壳，做不了健康检查，借旁边的容器问它。没有应答是还没好，不是失败，要接着等。"""
+        rows = dict(HEALTHY, jaeger=container(), collector=container(health=""))
+        self.docker(rows, exec={"jaeger": 1})
+        code, output = self.run_command("up", "--timeout", "1")
+        self.assertEqual(4, code)
+        self.assertIn("collector：running，没有应答", output)
+        self.docker(rows)
+        self.assertEqual(0, self.run_command("up")[0])
+        words, = [call["words"][call["words"].index("exec"):] for call in self.calls("exec")]
+        self.assertEqual(["exec", "-T", "jaeger", "wget", "-q", "-T", "5", "-O", "/dev/null", "http://collector:13133/"], words)
+        # 没在跑的不用问，照它自己的状态报。
+        self.docker(dict(rows, collector=container(state="restarting", health="")))
+        self.assertIn("collector：restarting", self.run_command("up", "--timeout", "1")[1])
+        self.assertEqual([], self.calls("exec"))
+
     def test_it_gives_up_when_the_time_is_over(self):
         self.docker(dict(HEALTHY, keycloak=container(KEYCLOAK, health="starting")))
         code, output = self.run_command("up", "--timeout", "1")
@@ -758,6 +778,16 @@ class DockerCommandTests(DockerCase):
             with self.subTest(command=command):
                 self.assertEqual(("vector", "identity"), self.groups(command))
 
+    def test_prometheus_comes_along_with_an_agent_of_its_own(self):
+        """它抓服务要带客户端证书，由自己的代理签。没登记不带它；没开监控，登记过也不带。"""
+        (self.root / "data" / "agents" / "openbao").mkdir(parents=True)
+        self.edit(MW_PROFILES="monitoring")
+        self.assertEqual(("monitoring", "identity"), self.groups())
+        (self.root / "data" / "agents" / "prometheus").mkdir()
+        self.assertEqual(("monitoring", "identity", "monitoring-identity"), self.groups())
+        self.edit(MW_PROFILES="vector")
+        self.assertEqual(("vector", "identity"), self.groups())
+
     def test_up_can_leave_the_certificate_agents_out(self):
         """登记之前的那次 up 不带它们：凭据失效时它们起不来，不能挡住后面重新登记的那一步。"""
         self.edit(MW_PROFILES="vector")
@@ -803,6 +833,7 @@ class CheckTests(DockerCase):
     COMMANDS = [["exec", "--user", "0:0", "-T", "neo4j", "sh", "/fleet-init/neo4j/check.sh"],
                 ["run", "--rm", "-T", "--no-deps", "rustfs-init", "check"],
                 ["run", "--rm", "-T", "--no-deps", "elasticsearch-init", "check"],
+                ["run", "--rm", "-T", "--no-deps", "--entrypoint", "sh", "elasticsearch-init", "/fleet-init/observability/check.sh"],
                 ["run", "--rm", "-T", "--no-deps", "litellm-init", "check"]]
 
     def check(self, groups, **state):
@@ -829,11 +860,11 @@ class CheckTests(DockerCase):
     def test_one_failure_does_not_hide_the_others(self):
         code, output, commands = self.check("all", exec={"neo4j": 1, "elasticsearch-init": 1})
         self.assertEqual((1, self.COMMANDS), (code, commands))
-        for word in ("图库：没有通过，complained about ***", "对象存储：checked", "日志库：没有通过"):
+        for word in ("图库：没有通过，complained about ***", "对象存储：checked", "日志库：没有通过", "监控：没有通过"):
             self.assertIn(word, output)
         log = self.directory / "last-check-failure.log"
         self.assertEqual(0o600, log.stat().st_mode & 0o777)
-        self.assertEqual(2, log.read_text(encoding="utf-8").count("complained about ***"))
+        self.assertEqual(3, log.read_text(encoding="utf-8").count("complained about ***"))
 
 
 class StatusTests(DockerCase):

@@ -32,6 +32,8 @@ SERVER = {
 # 开了分组 ai 才要的。
 GATEWAY = {"MW_LITELLM_PORT": "14000", "MW_LITELLM_AGENT_SECRET": "agent-secret", "MW_LITELLM_RAG_VECTOR_SECRET": "vector-secret",
            "MW_LITELLM_CATALOG_SECRET": "catalog-secret"}
+# 开了分组 monitoring 才要的。
+MONITORING = {"MW_OTLP_PORT": "14318", "MW_OTLP_TOKEN": "otlp-secret", "MW_ACTUATOR_TOKEN": "actuator-secret"}
 PLACEHOLDER = re.compile(r"\$\{(GITHUB_[A-Z0-9_]+)(?::([^{}]*))?\}")
 TEMPLATES = {file.name: file.read_text(encoding="utf-8")
              for group in GROUPS for file in sorted((OPS / "nacos" / group).iterdir())}
@@ -134,7 +136,7 @@ class KeyTableTests(unittest.TestCase):
         """没开对象存储就没有它的地址：键留空，也不提醒去填。老的 .env 里还没有那个端口键，不能因此报错。"""
         key, address = "GITHUB_RUSTFS_URL", "https://192.0.2.10:18900"
         for profiles, more, expected in (("", {}, ""), ("vector,graph", {}, ""), ("storage", {"MW_RUSTFS_PORT": "18900"}, address),
-                                         ("all", {"MW_RUSTFS_PORT": "18900", **GATEWAY}, address)):
+                                         ("all", {"MW_RUSTFS_PORT": "18900", **GATEWAY, **MONITORING}, address)):
             with self.subTest(profiles=profiles):
                 self.assertEqual(expected, provision.derived_values("github-test", dict(SERVER, MW_PROFILES=profiles, **more))[key])
         report = provision.build_environment("github-test", {}, provision.derived_values("github-test", SERVER))[1]
@@ -250,11 +252,12 @@ class ModelGatewayTests(unittest.TestCase):
 
     def test_everything_taken_over_has_a_place_to_copy_it_to(self):
         """两边的缺省也要一样：不然没动过的人开了分组，请求就换了一个入口。"""
-        self.assertEqual({key for key in self.TYPED_BY_HAND if not key.endswith("_MODEL")}, set(provision.TAKEN_OVER))
+        taken = {key: provision.TAKEN_OVER[key] for key, _ in provision.SUPPLIED["ai"] if key in provision.TAKEN_OVER}
+        self.assertEqual({key for key in self.TYPED_BY_HAND if not key.endswith("_MODEL")}, set(taken))
         first = {key: value for key, value, _, _ in provision.EXTERNAL}
         for host in ("linux", "nas"):
             sample = (OPS / "compose/middleware/hosts" / (host + ".env.example")).read_text(encoding="utf-8")
-            for key, target in provision.TAKEN_OVER.items():
+            for key, target in taken.items():
                 with self.subTest(host=host, key=key):
                     self.assertIn("\n{}={}\n".format(target, first[key]), sample)
 
@@ -270,6 +273,37 @@ class ModelGatewayTests(unittest.TestCase):
             index, = [number for number, line in enumerate(lines) if line.startswith(key + "=")]
             with self.subTest(key=key):
                 self.assertIn("分组 ai", lines[index - 1])
+
+
+class MonitoringTests(unittest.TestCase):
+    """开了分组 monitoring，服务把链路报到哪里、管理端点的运维令牌是什么，都由它给。"""
+
+    OPEN, CLOSED = {**SERVER, **MONITORING, "MW_PROFILES": "monitoring"}, {**SERVER, **MONITORING, "MW_PROFILES": ""}
+    GIVEN = {"GITHUB_OTLP_URL": "http://192.0.2.10:14318", "GITHUB_OTLP_TOKEN": "otlp-secret", "GITHUB_ACTUATOR_TOKEN": "actuator-secret"}
+
+    def build(self, server, existing=None):
+        existing = provision.without_closed_groups(existing or {}, server)[0]
+        return provision.build_environment("github-test", existing, provision.derived_values("github-test", server), {}, "0")
+
+    def test_the_group_gives_the_collector_and_the_token_of_the_management_endpoints(self):
+        """运维令牌两头要一样：服务从 Nacos 的 actuator.yaml 拿它核对，Prometheus 拿它去抓。"""
+        opened = self.build(self.OPEN)[0]
+        self.assertEqual(self.GIVEN, {key: opened[key] for key in self.GIVEN})
+        closed, report = self.build(self.CLOSED, opened)
+        self.assertEqual({""}, {closed[key] for key in self.GIVEN})
+        self.assertEqual(set(), set(self.GIVEN) & set(report.needed))
+
+    def test_a_token_typed_before_is_not_replaced_silently(self):
+        """换掉它，拿着旧令牌的脚本就进不去了。抄到 .env 就接着用同一个。"""
+        typed = {**self.build(self.CLOSED)[0], "GITHUB_ACTUATOR_TOKEN": "typed-by-hand"}
+        with self.assertRaises(provision.ProvisionError) as caught:
+            provision.check_taken_over(typed, self.OPEN)
+        self.assertIn("GITHUB_ACTUATOR_TOKEN（MW_ACTUATOR_TOKEN）", str(caught.exception))
+        self.assertNotIn("typed-by-hand", str(caught.exception))
+        provision.check_taken_over(typed, {**self.OPEN, "MW_ACTUATOR_TOKEN": "typed-by-hand"})
+        for host in ("linux", "nas"):
+            sample = (OPS / "compose/middleware/hosts" / (host + ".env.example")).read_text(encoding="utf-8")
+            self.assertIn("\nMW_ACTUATOR_TOKEN= # generate:password\n", sample)
 
 
 class EnvironmentFileTests(unittest.TestCase):
@@ -841,6 +875,24 @@ class ServiceEnvironmentTests(unittest.TestCase):
             with self.subTest(given=bool(expected)):
                 self.assertEqual(expected, {name: value for name, value in self.both_forms("ai", given).items()
                                             if name.startswith("AI_MODELCONTROLPLANE_")})
+
+    def test_monitoring_gets_its_own_file_and_the_cluster_a_secret(self):
+        """采集器的地址与令牌单独放一份，带上监控的叠加文件才读。没有采集器的环境没有它，集群里也不打开链路代理。"""
+        values = dict(self.values, GITHUB_OTLP_URL="http://192.0.2.10:14318", GITHUB_OTLP_TOKEN="otlp-secret")
+        files = provision.compose_service_files("github-test", values, self.bundle)
+        self.assertEqual({"OTEL_EXPORTER_OTLP_ENDPOINT": "http://192.0.2.10:14318",
+                          "OTEL_EXPORTER_OTLP_HEADERS": "Authorization=Bearer%20otlp-secret",
+                          "OTEL_RESOURCE_ATTRIBUTES": "deployment.environment.name=github-test"}, compose_values(files["monitoring.env"]))
+        self.assertEqual({"common.env", "monitoring.env", *(service + ".env" for service in provision.SERVICES)}, set(files))
+        cluster = provision.k8s_service_files("github-test", values, self.bundle)
+        secrets = {document["metadata"]["name"]: document["stringData"] for document in yaml_documents(cluster["secrets.yaml"])}
+        self.assertEqual({"OTEL_EXPORTER_OTLP_HEADERS": "Authorization=Bearer%20otlp-secret"}, secrets["fleet-otel"])
+        self.assertEqual({"otel": {"enabled": True, "endpoint": "http://192.0.2.10:14318", "existingSecret": "fleet-otel"}},
+                         yaml_documents(cluster["values.yaml"])[0]["defaults"])
+        self.assertNotIn("otlp-secret", cluster["values.yaml"])
+        closed = provision.k8s_service_files("github-test", self.values, self.bundle)
+        self.assertNotIn("defaults", yaml_documents(closed["values.yaml"])[0])
+        self.assertNotIn("fleet-otel", closed["secrets.yaml"])
 
     def test_special_characters_survive_compose_or_are_refused(self):
         values = dict(self.values, GITHUB_GOOGLE_API_KEY="a$b #c")

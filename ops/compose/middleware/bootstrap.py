@@ -182,7 +182,7 @@ GROUP_KEYS = {
     "graph": ("MW_NEO4J_PASSWORD",),
     "storage": ("MW_RUSTFS_ROOT_PASSWORD", "MW_RUSTFS_APP_PASSWORD"),
     "monitoring": ("MW_ELASTICSEARCH_PASSWORD", "MW_ELASTICSEARCH_WRITER_PASSWORD", "MW_ELASTICSEARCH_READER_PASSWORD",
-                   "MW_KIBANA_PASSWORD"),
+                   "MW_KIBANA_PASSWORD", "MW_GRAFANA_PASSWORD", "MW_OTLP_TOKEN", "MW_ACTUATOR_TOKEN"),
     "kibana": ("MW_KIBANA_PASSWORD", "MW_KIBANA_ENCRYPTION_SECRET"),
     "ai": ("MW_LITELLM_DB_PASSWORD", "MW_LITELLM_MASTER_SECRET", "MW_LITELLM_SALT_SECRET", "MW_LITELLM_UI_PASSWORD",
            "MW_LITELLM_AGENT_SECRET", "MW_LITELLM_RAG_VECTOR_SECRET", "MW_LITELLM_RAG_ENGINE_SECRET",
@@ -198,14 +198,17 @@ GROUP_PORTS = {
     "console": ("MW_ROCKETMQ_DASHBOARD_PORT",),
     "graph": ("MW_NEO4J_HTTP_PORT", "MW_NEO4J_BOLT_PORT"),
     "storage": ("MW_RUSTFS_PORT",),
-    "monitoring": ("MW_ELASTICSEARCH_PORT",),
+    "monitoring": ("MW_ELASTICSEARCH_PORT", "MW_OTLP_PORT", "MW_GRAFANA_PORT", "MW_JAEGER_PORT"),
     "kibana": ("MW_KIBANA_PORT",),
     "ai": ("MW_LITELLM_PORT",),
 }
 
 # 要证书代理的服务自成一组：(compose.yaml 里的分组, 代理的名字, 跟着哪个可选分组，空串是一直跟着)。不由人写，登记过代理才
 # 带上：没有凭据它们起不来，整套 up 会跟着失败。
-IDENTITY_GROUPS = (("identity", "openbao", ""),)
+IDENTITY_GROUPS = (("identity", "openbao", ""), ("monitoring-identity", "prometheus", "monitoring"))
+
+# 镜像里没有外壳、自己做不了健康检查的服务 -> (替它问的服务, 就绪端点)。替它问的那一个在同一个分组里，镜像带 wget。
+PROBES = {"collector": ("jaeger", "http://collector:13133/"), "log-agent": ("jaeger", "http://log-agent:13133/")}
 
 
 def enrolled(values, agent):
@@ -459,6 +462,11 @@ class Docker:
                 container = json.loads(line) if line.strip() else {"oneoff": "True"}
                 if container["oneoff"] != "True":  # docker compose run 起的临时容器不算
                     containers[container["service"]] = container
+        for service, (helper, address) in PROBES.items():
+            container = containers.get(service)
+            if container and container["state"] == "running" and not container["health"]:
+                answer = self.run(self.compose + ["exec", "-T", helper, "wget", "-q", "-T", "5", "-O", "/dev/null", address], timeout=30)
+                container["health"] = "healthy" if answer.code == 0 else "没有应答"
         return [judge(service, containers.get(service)) for service in services]
 
 
@@ -697,6 +705,9 @@ CHECKS = (
     ("graph", "图库", ("exec", "--user", "0:0", "-T", "neo4j", "sh", "/fleet-init/neo4j/check.sh")),
     ("storage", "对象存储", ("run", "--rm", "-T", "--no-deps", "rustfs-init", "check")),
     ("monitoring", "日志库", ("run", "--rm", "-T", "--no-deps", "elasticsearch-init", "check")),
+    # 借它的镜像里的 curl，换掉入口跑另一个脚本。
+    ("monitoring", "监控", ("run", "--rm", "-T", "--no-deps", "--entrypoint", "sh", "elasticsearch-init",
+                            "/fleet-init/observability/check.sh")),
     ("ai", "模型网关", ("run", "--rm", "-T", "--no-deps", "litellm-init", "check")),
 )
 

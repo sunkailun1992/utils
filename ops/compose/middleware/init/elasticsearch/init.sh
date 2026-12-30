@@ -64,8 +64,10 @@ must() { # 在做什么 用谁登录 方法 路径 [正文文件]
 flat() { tr -d ' \n' <answer; }
 field() { flat | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"; }
 
-role() { # 名字 权限
-    printf '{"indices":[{"names":["%s"],"privileges":[%s]}]}' "$stream" "$2" >role.json
+role() { # 名字 对日志流的权限 [对集群的权限]
+    cluster=""
+    [ -z "${3:-}" ] || cluster="\"cluster\":[$3],"
+    printf '{%s"indices":[{"names":["%s"],"privileges":[%s]}]}' "$cluster" "$stream" "$2" >role.json
     must "写角色 $1" elastic PUT "/_security/role/$1" role.json
 }
 
@@ -117,7 +119,8 @@ initialize() {
     esac
 
     role "$writer" '"create_doc"'
-    role "$reader" '"read","view_index_metadata"'
+    # 后两项是看版本、看集群是不是正常：Grafana 核对数据源时要。
+    role "$reader" '"read","view_index_metadata"' '"cluster:monitor/main","cluster:monitor/health"'
     account writer "$writer" "$LOG_WRITER_PASSWORD"
     account reader "$reader" "$LOG_READER_PASSWORD"
     # Kibana 用的内置账号，只有口令归这里管。

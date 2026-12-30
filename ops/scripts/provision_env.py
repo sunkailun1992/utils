@@ -105,6 +105,11 @@ def command_service_env(args):
     files = build(args.env, values, bundle, extra_ca)
     out.mkdir(parents=True, exist_ok=True, mode=0o700)
     changed = [name for name, text in files.items() if write_private(out / name, text)]
+    stale = out / "monitoring.env"
+    if args.format == "compose" and stale.name not in files and stale.exists():
+        # 关掉分组 monitoring 以后留着它，带着叠加文件的服务会照旧往没在跑的采集器报。
+        stale.unlink()
+        print(f"没开分组 monitoring，删掉了上次留下的 {stale.name}")
     print(f"{out}：{'写了 ' + '、'.join(changed) if changed else '没有变化'}")
     empty = [key for keys in RUNTIME_KEYS.values() for key in keys if not values.get(key)]
     if empty:

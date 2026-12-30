@@ -78,6 +78,32 @@
         }
       }
     },
+    "grafana/grafana:13.3.1": {
+      "index": "sha256:0615ec4fbd4072004b7d86b46ded63013a74b7d6eb1119273dd89e8fa25c13cf",
+      "platforms": {
+        "linux/amd64": {
+          "config": "sha256:bc5ca66188ced0ed137172d30a53944c7f13e183c099cae842da777103feedaa",
+          "manifest": "sha256:1c88285f1dd391a62232c010e6c224846e6a73bdc583b3365be2eba614b7919e"
+        },
+        "linux/arm64": {
+          "config": "sha256:01a62113624ef5d045cb5fc272a86ce5813d38c56ece2aaee3f242002945b010",
+          "manifest": "sha256:dd3f1c1880a26ef8871476613b919864065a51c842f3cd85d280193e6e25c241"
+        }
+      }
+    },
+    "jaegertracing/jaeger:2.23.0": {
+      "index": "sha256:3823829974ccfc2485d2e48b165579091f32295022ae80ca49704e2f4834116e",
+      "platforms": {
+        "linux/amd64": {
+          "config": "sha256:d8dac2a2526477f12f21f193e656347afb88ea58ff76a95f9b1c7fbb8966dbf1",
+          "manifest": "sha256:1d157a0fa25fb0e1588427522031bce7aad80152800df62772511b8b4916140e"
+        },
+        "linux/arm64": {
+          "config": "sha256:b524babbc0d8a9b18b1e3bdd2326de04ce9dae6a13fdadd0372276f85f833e8d",
+          "manifest": "sha256:c8c9a90a7cd02710a9ba7406ebab7126017da76a7b77724b2725184eab418455"
+        }
+      }
+    },
     "nacos/nacos-server:v3.3.0": {
       "index": "sha256:bf18e41d09efd4e72edc46b010d42dca49f776421413cb2637be1fff0d6ef90f",
       "platforms": {
@@ -117,6 +143,19 @@
         }
       }
     },
+    "otel/opentelemetry-collector-contrib:0.165.0": {
+      "index": "sha256:e40d61f10c9a617cca1ffd1be4d7e2b3a4b0f0001798ff07e58cabe82e618cea",
+      "platforms": {
+        "linux/amd64": {
+          "config": "sha256:1080afcdde7624998314ebd6cc707c401436f00dfbd778eb9d0466f7a2501c40",
+          "manifest": "sha256:bda8c1d727effc2f937d2a3470ea3f9ee189b8dd96d2385a2475b0b6f16ec3f8"
+        },
+        "linux/arm64": {
+          "config": "sha256:aa4d14f5e191ba226d50675d629c803eea1f3147a1c001ee68fc4ebfb735912f",
+          "manifest": "sha256:19b524dc61144cb50e9dccc9469605706db48e3302ddccda404a0aaf0a99a73f"
+        }
+      }
+    },
     "postgres:18.7": {
       "index": "sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328",
       "platforms": {
@@ -127,6 +166,19 @@
         "linux/arm64": {
           "config": "sha256:69e7693b7e20729cd21cdb936b66c8128533cfc143759aa5a8e450d575981d1c",
           "manifest": "sha256:a86f3436d25922261becd750696f3d8212ee14164b87793f408c85011cad3b5a"
+        }
+      }
+    },
+    "prom/prometheus:v3.16.0": {
+      "index": "sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+      "platforms": {
+        "linux/amd64": {
+          "config": "sha256:9bd9cbec4bd4f33bb6ccedf8c25a5132f8e7b2fb158c9a223a54485e4332e962",
+          "manifest": "sha256:89c1a644817e9ad70fa2af76c84898e327c1de7063735f962e8313b1e28672c3"
+        },
+        "linux/arm64": {
+          "config": "sha256:7f85376d84dfaa45cefabdd37f9fc76ed8498301252223ff393f030e8e48a873",
+          "manifest": "sha256:c523006440e714e0e53405b77e9f6ee668871d9855fc1c853fd43f5b990c34d2"
         }
       }
     },

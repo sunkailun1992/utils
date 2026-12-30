@@ -51,7 +51,7 @@ class InitScriptTests(unittest.TestCase):
     def shell_environment(self, variables):
         inherited = {key: value for key, value in os.environ.items()
                      if not key.startswith(("MW_", "PG", "NACOS_", "ROCKETMQ_", "FLEET_", "SEATA_", "NEO4J_", "RUSTFS_", "ELASTIC",
-                                            "KIBANA_", "LOG_", "LITELLM_"))}
+                                            "KIBANA_", "LOG_", "LITELLM_", "OTLP_", "GRAFANA_"))}
         return {**inherited, "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
                 "STUB_CALLS": str(self.calls_file), "STUB_STATE": str(self.state_file), **variables}
 
@@ -86,7 +86,8 @@ class ShellSyntaxTests(unittest.TestCase):
 
     def test_scripts_parse_as_posix_sh(self):
         """容器里都用 sh 执行，有的镜像里它是 dash，不认 bash 的写法。"""
-        scripts = [script for name in ("prepare", "postgres", "nacos", "rocketmq", "seata", "neo4j", "rustfs", "elasticsearch")
+        scripts = [script for name in ("prepare", "postgres", "nacos", "rocketmq", "seata", "neo4j", "rustfs", "elasticsearch",
+                                     "observability")
                    for script in sorted((INIT / name).glob("*.sh"))]
         self.assertGreaterEqual(len(scripts), 10)
         for script in scripts:
@@ -95,7 +96,8 @@ class ShellSyntaxTests(unittest.TestCase):
                 self.assertEqual(checked.returncode, 0, checked.stderr)
 
 
-class PrepareTests(InitScriptTests):
+class PrepareCase(InitScriptTests):
+    """在拷出来的一份 init/ 上跑真的 prepare.sh；test_middleware_monitoring.py 也用它。"""
 
     PRIVATE = ("MW_POSTGRES_SUPERUSER_PASSWORD", "MW_REDIS_PASSWORD", "MW_NACOS_AUTH_TOKEN", "MW_NACOS_IDENTITY_KEY",
                "MW_NACOS_IDENTITY_VALUE", "MW_NACOS_ADMIN_PASSWORD", "MW_ROCKETMQ_ADMIN_PASSWORD",
@@ -104,14 +106,22 @@ class PrepareTests(InitScriptTests):
                 "MW_ELASTICSEARCH_WRITER_PASSWORD", "MW_ELASTICSEARCH_READER_PASSWORD", "MW_KIBANA_PASSWORD",
                 "MW_KIBANA_ENCRYPTION_SECRET", "MW_LITELLM_DB_PASSWORD", "MW_LITELLM_MASTER_SECRET",
                 "MW_LITELLM_SALT_SECRET", "MW_LITELLM_UI_PASSWORD", "MW_LITELLM_AGENT_SECRET", "MW_LITELLM_RAG_VECTOR_SECRET", "MW_LITELLM_RAG_ENGINE_SECRET",
-                "MW_LITELLM_CATALOG_SECRET", "MW_LITELLM_METRICS_SECRET")
+                "MW_LITELLM_CATALOG_SECRET", "MW_LITELLM_METRICS_SECRET", "MW_GRAFANA_PASSWORD", "MW_OTLP_TOKEN",
+                "MW_ACTUATOR_TOKEN")
     OWNERS = {"postgres/data": "999:999", "redis/config": "999:999", "redis/data": "999:999", "nacos/data": "0:0",
               "rocketmq-namesrv/logs": "3000:3000", "rocketmq-broker/config": "3000:3000",
               "rocketmq-broker/logs": "3000:3000", "rocketmq-broker/store": "3000:3000",
               "rocketmq-dashboard/data": "0:0", "seata/sessionStore": "0:0", "qdrant/storage": "0:0",
               "neo4j/data": "7474:7474", "neo4j/logs": "7474:7474", "rustfs/data": "10001:10001",
               "elasticsearch/data": "1000:0", "kibana/data": "1000:0", "kibana/config": "1000:0",
-              "litellm/config": "65534:65534", "litellm/init": "0:0"}
+              "litellm/config": "65534:65534", "litellm/init": "0:0",
+              "collector/config": "10001:10001", "collector/secrets": "10001:10001", "log-agent/config": "10001:10001",
+              "log-agent/state": "10001:10001", "service-logs": "10001:10001", "jaeger/config": "10001:10001",
+              "jaeger/data": "10001:10001", "prometheus/config": "65534:1000", "prometheus/secrets": "65534:1000",
+              "prometheus/data": "65534:1000", "prometheus/certs": "100:1000", "prometheus/agent": "100:1000",
+              "grafana/data": "472:0", "grafana/provisioning": "472:0", "grafana/provisioning/datasources": "472:0",
+              "grafana/provisioning/dashboards": "472:0", "grafana/provisioning/alerting": "472:0", "grafana/dashboards": "472:0"}
+    SHARED = {"prometheus/certs": 0o750}  # 证书代理写、Prometheus 读，两边只有主组相同
 
     def setUp(self):
         super().setUp()
@@ -143,11 +153,15 @@ class PrepareTests(InitScriptTests):
         self.data.mkdir()
         self.variables = {"FLEET_DATA_ROOT": str(self.data), "FLEET_INIT_ROOT": str(self.init),
                           "MW_ADVERTISE_HOST": "mw.example", "MW_ROCKETMQ_BROKER_PORT": "10911",
-                          "ROCKETMQ_ADMIN_USERNAME": "fleet-admin",
+                          "ROCKETMQ_ADMIN_USERNAME": "fleet-admin", "MW_PROFILES": "all", "MW_HOME_ENV": "demo",
+                          "MW_JAEGER_PORT": "16686",
                           **{key: key.lower().replace("_", "-") + "-" + "0123456789" * 4 for key in self.PRIVATE + self.OPTIONAL}}
 
     def prepare(self, **changes):
         return self.run_script("prepare/prepare.sh", {**self.variables, **changes}, init=self.init)
+
+
+class PrepareTests(PrepareCase):
 
     def test_first_run_creates_directories_and_renders_the_configs(self):
         """目录都建好、只有自己的运行用户进得去；几份配置只对运行用户可读，值都代进去了。"""
@@ -157,7 +171,7 @@ class PrepareTests(InitScriptTests):
         for directory, owner in self.OWNERS.items():
             path = self.data / directory
             with self.subTest(directory=directory):
-                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), self.SHARED.get(directory, 0o700))
                 self.assertEqual(changed.get(str(path), "0:0"), owner)
         redis, broker = self.data / "redis/config/redis.conf", self.data / "rocketmq-broker/config/broker.conf"
         kibana = self.data / "kibana/config/kibana.yml"
@@ -188,8 +202,8 @@ class PrepareTests(InitScriptTests):
     def test_second_run_changes_nothing(self):
         """up 每次都会重跑 prepare：第二次不改属主、不重写配置，正在用的服务不受影响。"""
         self.assertEqual(self.prepare().returncode, 0)
-        configs = sorted(self.data.glob("*/config/*"))
-        self.assertEqual(len(configs), 5)
+        configs = sorted(path for path in self.data.rglob("*") if path.is_file())
+        self.assertGreaterEqual(len(configs), 20)
         before = [(path.stat().st_ino, path.stat().st_mtime_ns) for path in configs]
         self.forget_calls()
         result = self.prepare()
@@ -235,6 +249,7 @@ class PrepareTests(InitScriptTests):
                            ("MW_LITELLM_DB_PASSWORD", "slash/inside"),
                            ("MW_LITELLM_SALT_SECRET", "# generate:password"),
                            ("MW_LITELLM_AGENT_SECRET", "twelve-chars"),
+                           ("MW_OTLP_TOKEN", "# generate:password"),
                            ("MW_ADVERTISE_HOST", ""),
                            ("MW_ADVERTISE_HOST", "0.0.0.0"),
                            ("MW_ADVERTISE_HOST", "http://mw.example"),
@@ -261,7 +276,7 @@ class PrepareTests(InitScriptTests):
 
     def test_groups_that_are_not_used_need_no_private_values(self):
         """.env 是旧版本生成的，还没有可选分组的键：核心服务照常起。"""
-        result = self.prepare(**{key: "" for key in self.OPTIONAL})
+        result = self.prepare(MW_PROFILES="", **{key: "" for key in self.OPTIONAL})
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_loopback_address_only_warns(self):

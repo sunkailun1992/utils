@@ -138,10 +138,13 @@ DERIVED = (
      "读模型目录的访问密钥，别的都做不了；只进 ai 的进程环境"),
     ("GITHUB_AI_MODEL_CONSOLE_URL", "http://{MW_ADVERTISE_HOST}:{MW_LITELLM_PORT}/ui", "",
      "模型网关网页界面的地址，后台的模型目录里点得过去"),
+    ("GITHUB_OTLP_URL", "http://{MW_ADVERTISE_HOST}:{MW_OTLP_PORT}", "",
+     "采集器的地址，服务把链路报到这里；没开分组 monitoring 就是空的"),
+    ("GITHUB_OTLP_TOKEN", "{MW_OTLP_TOKEN}", "", "往采集器报链路时带的令牌；只进服务的进程环境"),
 )
 # 跟着可选分组走的派生键：没开那个分组就是空的，也不提醒去填。
 DERIVED_GROUPS = {"GITHUB_RUSTFS_URL": "storage", "GITHUB_AI_MODEL_CATALOG_URL": "ai", "GITHUB_AI_MODEL_CATALOG_KEY": "ai",
-                  "GITHUB_AI_MODEL_CONSOLE_URL": "ai"}
+                  "GITHUB_AI_MODEL_CONSOLE_URL": "ai", "GITHUB_OTLP_URL": "monitoring", "GITHUB_OTLP_TOKEN": "monitoring"}
 
 # 可选分组 -> 开了它就由它给、不再由人填的外部输入：(键, 怎么拼出来)。关掉以后还是由人填。
 # {MW_*} 是服务器参数文件里的键，{GITHUB_*} 是跟着这个分组走的派生键。访问密钥与模型名要和 init/litellm/init.py 登记的对得上。
@@ -154,11 +157,15 @@ SUPPLIED = {"ai": (
     ("GITHUB_QWEN_CHAT_MODEL", "qwen-plus"),
     ("GITHUB_RAG_QWEN_API_KEY", "sk-{MW_LITELLM_RAG_VECTOR_SECRET}"),
     ("GITHUB_RAG_QWEN_BASE_URL", "{GITHUB_AI_MODEL_CATALOG_URL}/v1"),
+), "monitoring": (
+    # 两头要一样：服务从 Nacos 的 actuator.yaml 拿到它来核对，Prometheus 抓指标时带着它。
+    ("GITHUB_ACTUATOR_TOKEN", "{MW_ACTUATOR_TOKEN}"),
 )}
 # 其中人填过就不能丢的 -> 开了分组以后，改填到服务器参数文件的哪个键。
 TAKEN_OVER = {"GITHUB_DEEPSEEK_API_KEY": "MW_DEEPSEEK_API_KEY", "GITHUB_DEEPSEEK_BASE_URL": "MW_DEEPSEEK_BASE_URL",
               "GITHUB_QWEN_API_KEY": "MW_QWEN_API_KEY", "GITHUB_QWEN_BASE_URL": "MW_QWEN_BASE_URL",
-              "GITHUB_RAG_QWEN_API_KEY": "MW_QWEN_API_KEY", "GITHUB_RAG_QWEN_BASE_URL": "MW_QWEN_BASE_URL"}
+              "GITHUB_RAG_QWEN_API_KEY": "MW_QWEN_API_KEY", "GITHUB_RAG_QWEN_BASE_URL": "MW_QWEN_BASE_URL",
+              "GITHUB_ACTUATOR_TOKEN": "MW_ACTUATOR_TOKEN"}
 
 # (键, 怎么来, 说明)。name:<写法> 是账号名，{E} 环境名、{U} 下划线写法；random:<种类> 见 random_value。
 OWN = (
@@ -217,7 +224,7 @@ EXTERNAL = (
     ("GITHUB_RAG_HYBRID_WRITE_ENABLED", "false", False, "双写稠密与稀疏向量"),
     ("GITHUB_AI_STORAGE_ALLOWED_ORIGINS", "", False,
      "存储控制台另外许填的 S3 兼容存储地址，写全协议、主机、端口，多个用逗号分隔；本套 RustFS 的不用写，会自己加上"),
-    ("GITHUB_ACTUATOR_TOKEN", "", False, "管理端点的运维令牌；空值关闭令牌入口"),
+    ("GITHUB_ACTUATOR_TOKEN", "", False, "管理端点的运维令牌；空值关闭令牌入口。开了分组 monitoring 由它给"),
     ("GITHUB_SWAGGER_ENABLED", "false", False, "接口文档开关"),
     ("GITHUB_FLEET_HTTP_ANONYMOUS_PROBES", "false", False,
      "存活、就绪探针不带客户端证书也放行；9 个服务跑在容器里（Compose 或 Kubernetes）的环境要设 true"),
@@ -459,7 +466,7 @@ def without_closed_groups(existing, server):
 
 
 def check_taken_over(existing, server):
-    """分组刚打开时，手填的上游密钥与接口地址会换成它给的。和服务器参数文件里的不一样就停下：直接换掉，手填的就没了。"""
+    """分组刚打开时，手填的上游密钥、接口地址与运维令牌会换成它给的。和服务器参数文件里的不一样就停下：直接换掉，手填的就没了。"""
     for group in chosen_groups(server.get("MW_PROFILES", "")):
         if _was_open(group, existing):  # 文件里的已经是它给的
             continue
@@ -906,8 +913,14 @@ def service_variables(service, values):
     return [(key, values.get(key) or fallback.get(key, "")) for key in RUNTIME_KEYS.get(service, ())] + [row for row in own if row[1]]
 
 
+def _otlp_headers(values):
+    """往采集器报链路时带的认证头，变量名是 OTel 定的，写成“键=值”，值里的空格要写成 %20。"""
+    return "OTEL_EXPORTER_OTLP_HEADERS", "Authorization=Bearer%20" + required(values, "GITHUB_OTLP_TOKEN")
+
+
 def compose_service_files(name, values, bundle, extra_ca=None):
     """服务器上的 Compose 用：common.env 加 9 个 <服务>.env，返回 {文件名: 正文}。管理员账号不在里面。
+    开着分组 monitoring 时另有 monitoring.env，叠加文件 compose.monitoring.yaml 才读它。
 
     OpenBao 的地址不写进来：服务从 Nacos 的地址表取，换地址时只改一处。"""
     address, namespace, username, password = _nacos_bootstrap(name, values)
@@ -934,6 +947,10 @@ def compose_service_files(name, values, bundle, extra_ca=None):
     for service in SERVICES:
         files[service + ".env"] = header + "".join(
             _compose_line(key, value) + "\n" for key, value in service_variables(service, values))
+    if values.get("GITHUB_OTLP_URL"):
+        files["monitoring.env"] = header + "".join(_compose_line(key, value) + "\n" for key, value in (
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", values["GITHUB_OTLP_URL"]), _otlp_headers(values),
+            ("OTEL_RESOURCE_ATTRIBUTES", "deployment.environment.name=" + name)))
     return files
 
 
@@ -947,6 +964,9 @@ def k8s_service_files(name, values, bundle, extra_ca=None):
     contents["fleet-nacos"] = [("username", username), ("password", password)]
     for service in RUNTIME_KEYS:
         contents["fleet-" + service] = service_variables(service, values)
+    collector = values.get("GITHUB_OTLP_URL")
+    if collector:
+        contents["fleet-otel"] = [_otlp_headers(values)]
     documents = ["apiVersion: v1\nkind: Secret\nmetadata:\n  name: {}\ntype: Opaque\nstringData:\n".format(secret)
                  + "".join("  {}: {}\n".format(key, _yaml_text(value)) for key, value in rows)
                  for secret, rows in contents.items()]
@@ -972,6 +992,9 @@ def k8s_service_files(name, values, bundle, extra_ca=None):
     excluded = excluded_autoconfigurations(values)
     if excluded:
         chart.append("autoconfigureExclude: " + _yaml_text(excluded))
+    if collector:
+        chart += ["defaults:", "  otel:", "    enabled: true", "    endpoint: " + _yaml_text(collector),
+                  "    existingSecret: " + _yaml_text("fleet-otel")]
     chart.append("services:")
     for service in RUNTIME_KEYS:
         chart += ["  {}:".format(service), "    existingSecret: " + _yaml_text("fleet-" + service)]

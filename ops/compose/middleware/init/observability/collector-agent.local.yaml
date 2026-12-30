@@ -1,0 +1,11 @@
+# 叠在 collector-agent.yaml 后面，只写这里与现网不同的几项。那一份与 ops/observability/collector-agent.yaml 是同一个内容。
+extensions:
+  # 理由同 collector.local.yaml。
+  health_check:
+    endpoint: 0.0.0.0:13133
+receivers:
+  # 目录是新建的，没有要跳过的历史；服务比它先起来时，从头读才不丢启动那一段。读到哪里记在 /state，重启接着读。
+  filelog/runtime:
+    start_at: beginning
+service:
+  extensions: [health_check, file_storage/offsets]

@@ -1,0 +1,120 @@
+# 带上监控：叠在 compose.yaml 后面，服务才把日志、链路与指标交给中间件那边的监控（可选分组 monitoring）。
+#   docker compose -f compose.yaml -f compose.monitoring.yaml up -d
+# 或者在 .env 里写 COMPOSE_FILE=compose.yaml:compose.monitoring.yaml，以后的命令都带上它。
+# 只多要一个变量 FLEET_LOG_DIR；采集器的地址与令牌在 FLEET_SERVICE_ENV_DIR 的 monitoring.env 里，开着分组 monitoring 时
+# service-env 才写出它，所以没有监控的环境误带了这一份，会当场报缺文件。说明见 README.md“带上监控”。
+
+# 与 ops/k8s/fleet/templates/_helpers.tpl 的 fleet.otelOptions 同一套，理由写在那边。随环境变的三项从环境变量来：服务名在下面，
+# 资源属性与采集器的地址在 monitoring.env。放在 JDK_JAVA_OPTIONS 里，入口脚本并入 CA 时跑的 keytool 才不会也带上链路代理。
+# 最后四项让服务另写一份 JSON 日志给采集容器读：单个文件最大 10MB，留三天，每个实例最多占 40MB。
+x-options: &options >-
+  -javaagent:/opt/otel/opentelemetry-javaagent.jar
+  -Dotel.javaagent.extensions=/opt/otel/fleet-privacy-extension.jar
+  -Dotel.exporter.otlp.protocol=http/protobuf
+  -Dotel.exporter.otlp.timeout=1000
+  -Dotel.traces.exporter=otlp
+  -Dotel.metrics.exporter=none
+  -Dotel.logs.exporter=none
+  -Dotel.propagators=tracecontext
+  -Dotel.span.event.count.limit=0
+  -Dotel.bsp.max.queue.size=256
+  -Dotel.bsp.max.export.batch.size=32
+  -Dfleet.observability.enabled=true
+  -Dlogging.structured.format.file=ecs
+  -Dlogging.logback.rollingpolicy.max-file-size=10MB
+  -Dlogging.logback.rollingpolicy.max-history=3
+  -Dlogging.logback.rollingpolicy.total-size-cap=40MB
+
+# 网关多两项，必须成对：链路代理自带的客户端采集在流式响应取消时会丢 span，关掉它，换成网关自己的。
+x-gateway-options: &gateway-options >-
+  -javaagent:/opt/otel/opentelemetry-javaagent.jar
+  -Dotel.javaagent.extensions=/opt/otel/fleet-privacy-extension.jar
+  -Dotel.exporter.otlp.protocol=http/protobuf
+  -Dotel.exporter.otlp.timeout=1000
+  -Dotel.traces.exporter=otlp
+  -Dotel.metrics.exporter=none
+  -Dotel.logs.exporter=none
+  -Dotel.propagators=tracecontext
+  -Dotel.span.event.count.limit=0
+  -Dotel.bsp.max.queue.size=256
+  -Dotel.bsp.max.export.batch.size=32
+  -Dfleet.observability.enabled=true
+  -Dotel.instrumentation.reactor-netty-1.0.enabled=false
+  -Dgateway.observability.client-span-enabled=true
+  -Dlogging.structured.format.file=ecs
+  -Dlogging.logback.rollingpolicy.max-file-size=10MB
+  -Dlogging.logback.rollingpolicy.max-history=3
+  -Dlogging.logback.rollingpolicy.total-size-cap=40MB
+
+x-service: &service
+  env_file:
+    - "${FLEET_SERVICE_ENV_DIR:?service-env 产物目录的绝对路径}/monitoring.env"
+  volumes:
+    # 中间件那边建好的目录，属主 10001，采集容器从那里读。每个实例写自己的文件：两个进程写同一个，滚动时会互相盖掉。
+    - type: bind
+      source: "${FLEET_LOG_DIR:?中间件数据根下 service-logs 目录的绝对路径}"
+      target: /logs
+      bind:
+        create_host_path: false
+
+# 换掉缺省的网络，接进中间件的那一个，Prometheus 才抓得到没有发布的管理端口。不是再加一个：容器有两个地址时，服务登记到
+# Nacos 的可能是别人连不到的那个。它由 ../middleware 建，所以中间件要在同一台机器上；MW_PROJECT 改过就改 FLEET_MIDDLEWARE_NETWORK。
+networks:
+  default:
+    name: "${FLEET_MIDDLEWARE_NETWORK:-fleet-mw_default}"
+    external: true
+
+services:
+  user:
+    <<: *service
+    environment: {JDK_JAVA_OPTIONS: *options, OTEL_SERVICE_NAME: user, LOGGING_FILE_NAME: /logs/user.json}
+  message:
+    <<: *service
+    environment: {JDK_JAVA_OPTIONS: *options, OTEL_SERVICE_NAME: message, LOGGING_FILE_NAME: /logs/message.json}
+  report:
+    <<: *service
+    environment: {JDK_JAVA_OPTIONS: *options, OTEL_SERVICE_NAME: report, LOGGING_FILE_NAME: /logs/report.json}
+  mcp:
+    <<: *service
+    environment: {JDK_JAVA_OPTIONS: *options, OTEL_SERVICE_NAME: mcp, LOGGING_FILE_NAME: /logs/mcp.json}
+  ai-memory:
+    <<: *service
+    environment: {JDK_JAVA_OPTIONS: *options, OTEL_SERVICE_NAME: ai-memory, LOGGING_FILE_NAME: /logs/ai-memory.json}
+  rag:
+    <<: *service
+    environment: {JDK_JAVA_OPTIONS: *options, OTEL_SERVICE_NAME: rag, LOGGING_FILE_NAME: /logs/rag.json}
+  ai-agent:
+    <<: *service
+    environment: {JDK_JAVA_OPTIONS: *options, OTEL_SERVICE_NAME: ai-agent, LOGGING_FILE_NAME: /logs/ai-agent.json}
+  ai:
+    <<: *service
+    environment: {JDK_JAVA_OPTIONS: *options, OTEL_SERVICE_NAME: ai, LOGGING_FILE_NAME: /logs/ai.json}
+  gateway:
+    <<: *service
+    environment: {JDK_JAVA_OPTIONS: *gateway-options, OTEL_SERVICE_NAME: gateway, LOGGING_FILE_NAME: /logs/gateway.json}
+
+  # 灰度实例与正常实例是同一个服务名，日志各写各的。它们的指标还没有抓。
+  user-canary:
+    <<: *service
+    environment: {JDK_JAVA_OPTIONS: *options, OTEL_SERVICE_NAME: user, LOGGING_FILE_NAME: /logs/user-canary.json}
+  message-canary:
+    <<: *service
+    environment: {JDK_JAVA_OPTIONS: *options, OTEL_SERVICE_NAME: message, LOGGING_FILE_NAME: /logs/message-canary.json}
+  report-canary:
+    <<: *service
+    environment: {JDK_JAVA_OPTIONS: *options, OTEL_SERVICE_NAME: report, LOGGING_FILE_NAME: /logs/report-canary.json}
+  mcp-canary:
+    <<: *service
+    environment: {JDK_JAVA_OPTIONS: *options, OTEL_SERVICE_NAME: mcp, LOGGING_FILE_NAME: /logs/mcp-canary.json}
+  ai-memory-canary:
+    <<: *service
+    environment: {JDK_JAVA_OPTIONS: *options, OTEL_SERVICE_NAME: ai-memory, LOGGING_FILE_NAME: /logs/ai-memory-canary.json}
+  rag-canary:
+    <<: *service
+    environment: {JDK_JAVA_OPTIONS: *options, OTEL_SERVICE_NAME: rag, LOGGING_FILE_NAME: /logs/rag-canary.json}
+  ai-agent-canary:
+    <<: *service
+    environment: {JDK_JAVA_OPTIONS: *options, OTEL_SERVICE_NAME: ai-agent, LOGGING_FILE_NAME: /logs/ai-agent-canary.json}
+  ai-canary:
+    <<: *service
+    environment: {JDK_JAVA_OPTIONS: *options, OTEL_SERVICE_NAME: ai, LOGGING_FILE_NAME: /logs/ai-canary.json}

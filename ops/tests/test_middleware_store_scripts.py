@@ -392,7 +392,9 @@ class ElasticsearchInitTests(InitScriptTests):
         self.assertIn("data_stream", template)
         self.assertEqual(state["roles"], {
             "demo-a-log-writer": {"indices": [{"names": ["demo_a_runtime_log"], "privileges": ["create_doc"]}]},
-            "demo-a-log-reader": {"indices": [{"names": ["demo_a_runtime_log"], "privileges": ["read", "view_index_metadata"]}]}})
+            # 两项集群权限是 Grafana 核对数据源时要的：看版本，看集群是不是正常。
+            "demo-a-log-reader": {"cluster": ["cluster:monitor/main", "cluster:monitor/health"],
+                                  "indices": [{"names": ["demo_a_runtime_log"], "privileges": ["read", "view_index_metadata"]}]}})
         self.assertEqual({name: (item["password"], item["roles"]) for name, item in state["users"].items()}, {
             "elastic": ("elastic-password", ["superuser"]), "kibana_system": ("kibana-password", ["kibana_system"]),
             "demo-a-log-writer": ("writer-password", ["demo-a-log-writer"]),

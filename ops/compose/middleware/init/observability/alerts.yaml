@@ -1,0 +1,114 @@
+# 与 ops/observability/alerts.yaml 只差证书的两条：这里没有 OpenBao 的界面端口，RustFS 可以不开。#@if 的写法见 collector.local.yaml。
+groups:
+  - name: "@MW_HOME_ENV@-availability"
+    rules:
+      - alert: FleetTargetDown
+        expr: up{job=~"fleet-.*"} == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "个人服务采集目标不可达"
+      - alert: FleetHighHttpErrorRate
+        expr: sum by (application) (rate(http_server_requests_seconds_count{status=~"5.."}[5m])) / clamp_min(sum by (application) (rate(http_server_requests_seconds_count[5m])), 0.001) > 0.05 and on(application) sum by(application) (increase(http_server_requests_seconds_count[5m])) >= 20
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "HTTP错误率持续超过5%，且已有至少20次样本"
+      - alert: CollectorDroppedSpans
+        expr: sum(rate(otelcol_exporter_send_failed_spans{job="collector"}[5m])) > 0 or sum(rate({__name__="otelcol.elasticsearch.docs.processed",job="collector",outcome!="success"}[5m])) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Collector链路上报或ES逐文档写入持续失败"
+      - alert: FleetJvmHeapPressure
+        expr: sum by(application)(jvm_memory_used_bytes{area="heap"}) / clamp_min(sum by(application)(jvm_memory_max_bytes{area="heap"}), 1) > 0.85
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "JVM堆占用持续超过85%"
+      - alert: RagRetrievalDegraded
+        expr: sum(increase(rag_engine_retrievals_total{result="degraded"}[5m])) / clamp_min(sum(increase(rag_engine_retrievals_total[5m])), 1) > 0.05 and sum(increase(rag_engine_retrievals_total[5m])) >= 20
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "RAG检索降级超过5%，至少20次样本"
+      - alert: RagGraphBuildFailed
+        expr: sum(increase(rag_engine_graph_builds_total{result=~"failed|timeout"}[5m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "图谱构建失败或超时，取消不计故障"
+      - alert: RagGraphExpansionBudget
+        expr: histogram_quantile(0.95, sum by(le)(rate(rag_engine_stage_duration_seconds_bucket{stage="graph_expand"}[5m]))) > 0.4 and sum(increase(rag_engine_stage_duration_seconds_count{stage="graph_expand"}[5m])) >= 20
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "图扩展P95超过0.4秒预算"
+      - alert: FleetTransitSignFailures
+        expr: increase(fleet_identity_transit_sign_seconds_count{result="failure"}[5m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "user签事务令牌时OpenBao Transit签名失败，外部请求取不到事务令牌"
+      - alert: FleetTxnTokenIssuanceUnavailable
+        expr: sum by (reason) (increase(fleet_tts_tokens_total{result="unavailable"}[5m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "user的令牌端点签不出事务令牌（OpenBao Transit读钥或签名失败、签发方公钥取不到），外部请求失败；故障持续期间一直触发"
+      - alert: FleetCircuitBreakerOpened
+        expr: sum by(application,target,lane) (increase(fleet_resilience_transitions_total{state="open"}[5m])) > 0 or sum by(application,target,lane) (fleet_resilience_transitions_total{state="open"} unless fleet_resilience_transitions_total{state="open"} offset 5m) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "服务间调用的熔断打开过：到该目标（target、lane）的调用直接失败，打开时长到后自动试探；按次数看，打开只有10秒也不会漏"
+      - alert: FleetProviderConcurrencyLimited
+        expr: sum by(application,mode) (increase(fleet_resilience_rejections_total{reason="provider_limit"}[5m])) > 0 or sum by(application,mode) (fleet_resilience_rejections_total{reason="provider_limit"} unless fleet_resilience_rejections_total{reason="provider_limit"} offset 5m) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Dubbo提供方同时处理的请求超过上限：enforce档多出的请求回RESOURCE_EXHAUSTED，observe档只记不拒"
+      - alert: FleetGatewayRedisUnavailable
+        expr: sum by(source) (increase(fleet_gateway_redis_unavailable_total[5m])) > 0 or sum by(source) (fleet_gateway_redis_unavailable_total unless fleet_gateway_redis_unavailable_total offset 5m) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "网关因Redis出错或超时拒绝了请求（限流或会话，见source），浏览器收到503"
+      - alert: OpenBaoServerCertificateExpiring
+        expr: tlscheck_time_left_seconds{server="openbao"} < 72 * 3600
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "OpenBao服务端口的证书剩不到72小时还没换（正常剩76小时以前会自动换）：到期后签不出事务令牌，9个服务也续不了证书"
+      - alert: MiddlewareCertificateExpiring
+        expr: tlscheck_time_left_seconds{server=~"keycloak|rustfs"} < 30 * 86400
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "引导CA签的证书剩不到30天（哪一张见server）：跑一次 bootstrap.py up 就会重签"
+      - alert: MiddlewareCertificateUnmeasured
+        expr: >-
+          absent(tlscheck_time_left_seconds{server="openbao"}) or absent(tlscheck_time_left_seconds{server="keycloak"})
+          #@if storage
+          or absent(tlscheck_time_left_seconds{server="rustfs"})
+          #@end
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "读不到证书还剩多久（哪一张见server）：端口连不上，或采集器没在跑；这期间证书快到期也不会告警"
+      - alert: FleetServiceCertificateNotRenewed
+        expr: fleet_identity_certificate_remaining_seconds < 6 * 3600
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "服务自己的证书剩不到6小时还没换（正常剩8小时以前就开始换）：到期后服务之间互相调用会失败"
