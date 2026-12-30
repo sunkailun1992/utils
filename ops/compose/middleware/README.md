@@ -57,7 +57,7 @@ NAS 上现在跑的那一套（容器名 `orb-*`）不归这份编排管，不�
    python3 bootstrap.py status
    ```
 
-   开了图库、对象存储、监控或模型网关的，再跑一次 `python3 bootstrap.py check`：健康检查只说明容器活着，`check` 给图库、对象存储与日志库各做一次真实的写、读、删，像服务那样报一条日志与一条链路再查回来，把模型网关里登记了的模型各真调一次，并确认越权的、口令不对的都被拒绝。
+   开了图库、对象存储、监控或模型网关的，再跑一次 `python3 bootstrap.py check`：健康检查只说明容器活着，`check` 给图库、对象存储与日志库各做一次真实的写、读、删，给采集器报一条日志与一条链路再查回来，数一数几个服务的指标与日志真的进来了，把模型网关里登记了的模型各真调一次，并确认越权的、口令不对的都被拒绝。
 
    这台机器拉不到镜像时，先在拉得到的机器上运行 `python3 bootstrap.py images save --out <目录>`，把目录拷过来，运行 `python3 bootstrap.py images load --from <目录>`，再 `up`。
 
@@ -141,8 +141,8 @@ docker compose logs <服务名>
 | `MW_*_MEMORY`、`MW_*_HEAP`、`MW_NEO4J_PAGECACHE`、`MW_REDIS_MAXMEMORY`、`MW_POSTGRES_MAX_CONNECTIONS`、`MW_LOG_RETENTION_DAYS`、`MW_BIND_ADDRESS`、`MW_TZ`、`MW_KEYCLOAK_IMAGE` | `up`，只重建改到的容器，期间那个中间件短暂不可用 |
 | `MW_PROFILES` 加一个分组 | `up`；名字写错会停下来报错。服务那边要不要跟着动，见[装好以后要调整什么](README.adjust.md)的“加一个可选分组” |
 | `MW_PROFILES` 去掉一个分组 | 先 `down`，再改，再 `up`。先改的话 Compose 看不见那个分组，它的容器会留着继续跑 |
-| `MW_DATA_ROOT` | 先 `down`，把整个目录连同属主、权限搬过去，再改，再 `up` |
-| `MW_PROJECT` | 先 `down`，再改，再 `up`；先改的话旧容器还占着端口 |
+| `MW_DATA_ROOT` | 先 `down`，把整个目录连同属主、权限搬过去，再改，再 `up`。服务的 `.env` 里 `FLEET_EXTRA_CA_FILE`、`FLEET_LOG_DIR` 指着旧目录的也跟着改，重建服务；后一个漏了，服务照常跑，日志却进不了日志库 |
+| `MW_PROJECT` | 先 `down`，再改，再 `up`；先改的话旧容器还占着端口。带上监控的服务，`.env` 里的 `FLEET_MIDDLEWARE_NETWORK` 也改成 `<MW_PROJECT>_default`，重建服务 |
 | `MW_HOME_ENV` | 不能改：OpenBao 的信任域与首套 PKI 在第一次 `up` 时就按它定了 |
 | `init/` 下的模板或脚本 | `down` 再 `up`：Compose 看不出绑进来的文件内容变了，不会重建容器 |
 
@@ -431,7 +431,7 @@ Keycloak 与 OpenBao 要赶在新机器第一次 `up` 之前搬，已经 `up` �
 | `collector`（`orb-otel-collector`） | 一致：`otel/opentelemetry-collector-contrib:0.165.0` | 14318→4318 一致。现网还有一个口收 Conductor 的日志 | 一致：384m。现网另限 CPU，这里没有 | 现网没有 |
 | `jaeger`（`orb-jaeger`） | 一致：`jaegertracing/jaeger:2.23.0` | 一致：16686→16686 | 一致：1536m。现网另限 CPU，这里没有 | 现网没有 |
 | `prometheus`（`orb-prometheus`） | 一致：`prom/prometheus:v3.16.0` | 一致：都不发布 | 一致：768m。现网另限 CPU，这里没有 | 现网没有 |
-| `grafana`（`orb-grafana`） | 一致：`grafana/grafana:13.3.1` | 一致：13000→3000 | 一致：512m。现网另限 CPU，这里没有 | 现网没有 |
+| `grafana`（`orb-grafana`） | 一致：`grafana/grafana:13.3.1` | 一致：13000→3000 | 现网 512m，这里 768m：演练里刚装好、还没人看，就用到 353–487 MiB。现网另限 CPU，这里没有 | 现网没有 |
 | `kibana`（`orb-kibana`，平时停着） | 版本一致：9.5.6 | 一致：5601→5601 | 一致：2048m | 现网没有 |
 | `litellm`（`orb-litellm`） | 一致：`ghcr.io/berriai/litellm-non_root:v1.108.4` | 一致：14000→4000 | 一致：1536m。现网另限 CPU，这里没有 | 两边都有 |
 
@@ -453,7 +453,7 @@ Keycloak 与 OpenBao 要赶在新机器第一次 `up` 之前搬，已经 `up` �
 | `collector` | 不同：现网的配置在 `/etc/fleet`（只读），另挂 Conductor 的日志；这里是 `/etc/otelcol` 与 `/run/secrets`（都只读） | 只在这里：`GITHUB_ES_URL`、`LOG_WRITER`、`LOG_WRITER_PASSWORD`、三个 `CERT_*_ADDR`、`MW_PROFILES`、`FLEET_OTLP_TOKEN`、`FLEET_CONFIG_REVISION`、`TZ` |
 | `jaeger` | `/tmp` 一致，链路存在里面。配置在现网是 `/etc/fleet`，这里是 `/etc/jaeger/config`（都只读） | 两边都有 `GOMEMLIMIT`。只在这里：`FLEET_CONFIG_REVISION`、`TZ` |
 | `prometheus` | `/prometheus`、`/etc/prometheus/certs`（只读）一致。配置在现网是 `/etc/fleet`，这里是 `/etc/prometheus/config` 与 `/run/secrets`（都只读） | 只在这里：`TZ` |
-| `grafana` | `/var/lib/grafana` 与内存盘 `/tmp` 一致。配置在现网是 `/etc/fleet`，这里是 `/etc/fleet/provisioning` 与 `/etc/fleet/dashboards`（都只读） | 两边都有 `GF_PATHS_PROVISIONING`、`GF_SECURITY_ADMIN_PASSWORD`、`GF_USERS_ALLOW_SIGN_UP`、`GF_AUTH_ANONYMOUS_ENABLED`、两个 `GF_ANALYTICS_*`、`GF_FEATURE_TOGGLES_ENABLE`。只在这里：`GF_SERVER_ROOT_URL`、`GF_PLUGINS_PREINSTALL_DISABLED`、`GITHUB_ES_URL`、`LOG_READER`、`LOG_READER_PASSWORD`、`FLEET_CONFIG_REVISION`、`TZ` |
+| `grafana` | `/var/lib/grafana` 与内存盘 `/tmp` 一致。配置在现网是 `/etc/fleet`，这里是 `/etc/fleet/provisioning` 与 `/etc/fleet/dashboards`（都只读） | 两边都有 `GF_PATHS_PROVISIONING`、`GF_SECURITY_ADMIN_PASSWORD`、`GF_USERS_ALLOW_SIGN_UP`、`GF_AUTH_ANONYMOUS_ENABLED`、两个 `GF_ANALYTICS_*`、`GF_FEATURE_TOGGLES_ENABLE`。只在这里：`GF_SERVER_ROOT_URL`、`GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES`、`GF_PLUGINS_PREINSTALL_DISABLED`、`GITHUB_ES_URL`、`LOG_READER`、`LOG_READER_PASSWORD`、`FLEET_CONFIG_REVISION`、`TZ` |
 | `kibana` | `/usr/share/kibana/data` 一致。这里多 `/fleet-config`（只读，渲染好的配置） | 两边都有 `ELASTICSEARCH_HOSTS`、`ELASTICSEARCH_USERNAME`、`NODE_OPTIONS`、`SERVER_HOST`。只在现网：`ELASTICSEARCH_PASSWORD`、`I18N_LOCALE`。只在这里：两个 `FLEET_KIBANA_*`、`I18N_DEFAULTLOCALE`、`SERVER_PUBLICBASEURL`、`SERVER_SHUTDOWNTIMEOUT`、`TELEMETRY_OPTIN`、`NEWSFEED_ENABLED`、`TZ` |
 | `litellm` | 不同：现网没有挂目录；这里挂 `/etc/litellm`（只读，`prepare` 放好的配置与日志器） | 两边都有 `DATABASE_URL`、`LITELLM_MASTER_KEY`、`LITELLM_SALT_KEY`、`UI_USERNAME`、`UI_PASSWORD`、`LITELLM_MODE`、`LITELLM_LOG`、`LITELLM_LOCAL_MODEL_COST_MAP`、`LITELLM_TELEMETRY_DISABLED`、`CHECKPOINT_DISABLE`、三个 `LITELLM_OTEL_*`、`OTEL_SERVICE_NAME`、`OTEL_ENVIRONMENT_NAME`、`OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`。只在现网：`OTEL_EXPORTER`、`OTEL_PROPAGATORS` 等。只在这里：`TZ` |
 
@@ -479,11 +479,13 @@ Keycloak 与 OpenBao 要赶在新机器第一次 `up` 之前搬，已经 `up` �
 | `console` | RocketMQ 的网页控制台 | 0.75 GB |
 | `graph` | Neo4j，RAG 的图库 | 2 GB |
 | `storage` | RustFS，对象存储 | 0.5 GB |
-| `monitoring` | 整套监控：日志库 Elasticsearch、采集器、Jaeger、Prometheus、Grafana | 5.4 GB |
+| `monitoring` | 整套监控：日志库 Elasticsearch、采集器、Jaeger、Prometheus、Grafana | 5.7 GB |
 | `kibana` | Elasticsearch 的网页界面，要和 `monitoring` 一起开 | 2 GB |
 | `ai` | LiteLLM，模型网关，千问与 DeepSeek 都经过它 | 1.5 GB |
 
-核心服务与这七个分组，由 `.github/workflows/middleware-rehearsal.yml` 在全新的机器上从零跑一遍，再跑一遍核对没有变更，图库、对象存储与日志库还各做一次真实读写；监控除了自己报一条日志与一条链路，还真起了一个服务（user），把它的链路、日志与指标都查回来。模型网关在那里接的是一个假的上游：登记、转发、各把访问密钥的权限都是真的走过的，真的千问与 DeepSeek 没有在流水线里调过，填好密钥以后跑一次 `check` 才知道。下面这个在别处，**没有从零实跑过**，用的时候当成还没验证过的东西：
+上限不是预留。核心服务加上全部分组，再起一个 user，在流水线那两台 16 GB 的机器上，刚装好时整台机器用到 10.5–11 GB。
+
+核心服务与这七个分组，由 `.github/workflows/middleware-rehearsal.yml` 在全新的机器上从零跑一遍，再跑一遍核对没有变更，图库、对象存储与日志库还各做一次真实读写；监控除了自己报一条日志与一条链路，还真起了一个服务（user），把它的链路、日志与指标都查回来，再停掉日志库一会儿，看这时写的日志事后一条不少地补进去。模型网关在那里接的是一个假的上游：登记、转发、各把访问密钥的权限都是真的走过的，真的千问与 DeepSeek 没有在流水线里调过，填好密钥以后跑一次 `check` 才知道。下面这个在别处，**没有从零实跑过**，用的时候当成还没验证过的东西：
 
 | 是什么 | 在哪里 | 怎么起 | 要先准备什么 |
 |---|---|---|---|
@@ -498,6 +500,7 @@ Keycloak 与 OpenBao 要赶在新机器第一次 `up` 之前搬，已经 `up` �
 - **共用实例上的第二个环境还用不了 OpenBao。** 监听证书由主环境的 PKI 签，别的环境的服务只信自己的身份根，验不过这张证书。这一轮没有解决。
 - **桶、日志流和它们的账号只给主环境建，监控也只看主环境。** 同一台机器上的第二个环境要用对象存储或日志库，得自己另建。
 - **监控还看不到这些。** 跑在集群里的服务，只有链路报得进来，日志与指标收不到；灰度实例的指标没有抓；用 Compose 起的服务，链路里没有写版本（日志里有）。
+- **日志库停得久了，会缺一段日志。** 它停着的时候服务照常写，采集器攒着、隔几秒再试：五分钟以内回来的，会自己补齐；更久的可能缺一段，原样还在各服务自己的 JSON 日志里（`<数据根>/service-logs/`，留三天）。链路最多再试 15 秒，Jaeger 停着的那一段补不回来。
 - **对外地址只支持主机名与 IPv4。** 主机名要在容器里也解析得到，只写在宿主机 hosts 文件里的不行。同一台机器上的容器也用这个地址连中间件，宿主防火墙拦了从容器网桥来的连接就会失败。
 - **没有加 SELinux 标签。** 开着强制模式的发行版要自己给数据根与 `init/` 打容器可读写的标签。没有在 rootless Docker 与 Podman 上试过。
 - **RocketMQ 收不到停止信号。** 官方启动脚本不把信号转给 Java，`down` 时等 10 秒后被强制结束，下次启动会走一遍恢复。

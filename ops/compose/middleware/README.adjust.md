@@ -164,7 +164,7 @@ SQL
 
 - 分组 `monitoring` 从一个日志库变成整套监控：多了采集器、Jaeger、Prometheus 与 Grafana，9 个服务的日志、链路与指标都能在 Grafana 里看。没开这个分组的不用管。
 - 自动补上的键：服务器参数文件里 `MW_OTLP_PORT`、`MW_GRAFANA_PORT`、`MW_JAEGER_PORT` 三个端口，它们的内存，还有 `MW_GRAFANA_PASSWORD`、`MW_OTLP_TOKEN`、`MW_ACTUATOR_TOKEN`；环境参数文件里的 `GITHUB_OTLP_URL`、`GITHUB_OTLP_TOKEN`。
-- 要你做的：没开 `monitoring` 的，不用做什么。`MW_PROFILES` 写着 `monitoring` 或 `all` 的，重跑就会多起六个容器，内存上限多约 3.4 GB，多占端口 4318、3000、16686（NAS 是 14318、13000、16686）；不想要的，先照上文“关 `monitoring`”去掉它，写的是 `all` 的换成现在用的几个分组。要用的，照上文“开 `monitoring`”做：手填过 `GITHUB_ACTUATOR_TOKEN` 的先处理，再给服务叠上 `compose.monitoring.yaml`。
+- 要你做的：没开 `monitoring` 的，不用做什么。`MW_PROFILES` 写着 `monitoring` 或 `all` 的，重跑就会多起六个容器，内存上限多约 3.7 GB，多占端口 4318、3000、16686（NAS 是 14318、13000、16686）；不想要的，先照上文“关 `monitoring`”去掉它，写的是 `all` 的换成现在用的几个分组。要用的，照上文“开 `monitoring`”做：手填过 `GITHUB_ACTUATOR_TOKEN` 的先处理，再给服务叠上 `compose.monitoring.yaml`。不能上网的机器，开着这一组的先重新 `images save`、`images load`：多了几个镜像，没导入的 `up` 会停下来点名。
 - 要重启的：叠上 `compose.monitoring.yaml` 时 9 个服务会重建一次。没叠的不用重启，运维令牌发布以后就生效。
 
 ### 1.2.0（2026-12-30）：模型网关

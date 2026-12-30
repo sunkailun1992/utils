@@ -197,7 +197,7 @@ python3 bootstrap.py up
 
 再从 [README.tooling.md](README.tooling.md)“换地址或端口”的第 3 步接着做，做完把这三份文件删掉，里面有私钥。信任包没有变，服务的身份目录照样能用。
 
-新机器已经 `up` 过的，先停掉这两个服务，删掉这两个库和数据根的 `tls/`、`openbao/`、`agents/`，再照上面导入。从 NAS 现网那一套搬过来不能照做：库名、封印密钥编号、监听配置与管理客户端都不同。
+新机器已经 `up` 过的，先停掉这两个服务（开着监控的，连同 `prometheus` 与 `prometheus-agent`），删掉这两个库和数据根的 `tls/`、`openbao/`、`agents/`、`prometheus/certs/`，再照上面导入。从 NAS 现网那一套搬过来不能照做：库名、封印密钥编号、监听配置与管理客户端都不同。
 
 这一节照两边的脚本与官方文档写成，没有实跑过。
 
@@ -228,9 +228,11 @@ python3 bootstrap.py up
 所有服务身份与续签凭据都作废，事务令牌的签名钥也会换。审计日志也在要删的目录里，要留就先拷走。
 
 ```bash
-docker compose --profile identity rm --stop --force openbao openbao-agent
+docker compose --profile identity --profile monitoring-identity rm --stop --force \
+  openbao openbao-agent prometheus prometheus-agent
 docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -c 'DROP DATABASE openbao'
-sudo rm -rf "${DATA:?}/tls/identity" "${DATA:?}/openbao" "${DATA:?}/agents" "${DATA:?}"/public/trust-bundle.*
+sudo rm -rf "${DATA:?}/tls/identity" "${DATA:?}/openbao" "${DATA:?}/agents" "${DATA:?}/prometheus/certs" \
+  "${DATA:?}"/public/trust-bundle.*
 python3 bootstrap.py up
 ```
 

@@ -1,7 +1,8 @@
 #!/bin/sh
 # 监控的核对：bootstrap.py check 在 elasticsearch-init 的容器里跑它，用镜像自带的 curl。
-# 像服务那样报一条日志、一条链路，再从日志库与 Jaeger 查回来，看名单外的字段有没有留下；没带令牌、令牌不对的上报要被拒绝；
+# 直接给采集器报一条日志、一条链路，再从日志库与 Jaeger 查回来，看名单外的字段有没有留下；没带令牌、令牌不对的上报要被拒绝；
 # Prometheus 要抓得到采集器与模型网关，几张证书都量得到；Grafana 的三个数据源都要通。
+# 9 个服务里几个抓得到指标、几个的日志进了库，只数出来，不算没通过：服务可以比中间件晚起。
 # 探针日志当场删掉，删不掉就算没通过；链路 Jaeger 只留一天，不用删。
 # 口令与令牌只写在内存盘上，不进命令行；出错只给状态码，因为响应体里可能带着口令。
 set -eu
@@ -174,6 +175,21 @@ for source in fleet-prometheus fleet-jaeger fleet-elasticsearch; do
     esac
 done
 
-# 服务可以比中间件晚起，所以一个都没有也不算没通过。
+# ---- 服务
+
 ask 'sum(up{job=~"fleet-.+",job!="fleet-litellm"})'
-echo "日志与链路都查得回来，名单外的字段没有留下，没带令牌的收不进来；量着 $certificates 张证书，Grafana 的三个数据源都通；9 个服务里抓得到指标的有 ${number:-0} 个"
+scraped="${number:-0}"
+# 上面的探针直接报给采集器，服务的日志走的是另一段：服务写进文件，log-agent 去读。这一段通不通，只能看服务自己的日志。
+{
+    printf '{"size":0,"query":{"bool":{"filter":[{"range":{"@timestamp":{"gte":"now-1h"}}},'
+    printf '{"terms":{"Resource.service.name":["gateway","user","message","report","ai","ai-agent","ai-memory","rag","mcp"]}}]}},'
+    printf '"aggs":{"services":{"cardinality":{"field":"Resource.service.name"}}}}'
+} >recent.json
+post reader "$logs/_search" recent.json
+[ "$status" = 200 ] || fail "数不出最近一小时有几个服务的日志进了库（$(said)）"
+writing=$(flat | sed -n 's/.*"services":{"value":\([0-9]*\)}.*/\1/p')
+hint=""
+if [ "${writing:-0}" -lt "$scraped" ]; then
+    hint="（先看服务 .env 的 FLEET_LOG_DIR 是不是 <数据根>/service-logs；一小时里没写过日志的也会这样）"
+fi
+echo "日志与链路都查得回来，名单外的字段没有留下，没带令牌的收不进来；量着 $certificates 张证书，Grafana 的三个数据源都通；9 个服务里抓得到指标的有 $scraped 个，最近一小时有日志进库的有 ${writing:-0} 个${hint}"

@@ -805,7 +805,7 @@ services:
       # 这两项它不读，理由同 FLEET_CONFIG_REVISION：换了令牌、多开一个分组，配置文件跟着变。
       MW_PROFILES: ${MW_PROFILES:-}
       FLEET_OTLP_TOKEN: ${MW_OTLP_TOKEN:-}
-      FLEET_CONFIG_REVISION: "5852185977fd095b"
+      FLEET_CONFIG_REVISION: "85ae3f566bef11bc"
     ports:
       - "${MW_BIND_ADDRESS:-0.0.0.0}:${MW_OTLP_PORT:-4318}:4318"
     volumes:
@@ -838,7 +838,7 @@ services:
       FLEET_LOG_STATE_DIR: /state
       OTEL_EXPORTER_OTLP_ENDPOINT: http://collector:4318
       FLEET_OTLP_TOKEN: ${MW_OTLP_TOKEN:-}
-      FLEET_CONFIG_REVISION: "9120160d491a6fb0"
+      FLEET_CONFIG_REVISION: "b2337456dc0370e0"
     volumes:
       - ${MW_DATA_ROOT}/log-agent/config:/etc/otelcol:ro
       # 读到哪里记在这里，重建容器也接着读。
@@ -888,7 +888,7 @@ services:
     profiles: ["monitoring"]
     image: grafana/grafana:13.3.1@sha256:0615ec4fbd4072004b7d86b46ded63013a74b7d6eb1119273dd89e8fa25c13cf
     restart: unless-stopped
-    mem_limit: ${MW_GRAFANA_MEMORY:-512m}
+    mem_limit: ${MW_GRAFANA_MEMORY:-768m}
     read_only: true
     cap_drop: ["ALL"]
     security_opt: ["no-new-privileges:true"]
@@ -902,6 +902,7 @@ services:
       # 不上报使用统计，不查更新，也不在后台从网上装插件：用得到的都在镜像里，断网的机器一样能用。
       GF_ANALYTICS_REPORTING_ENABLED: "false"
       GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
       GF_PLUGINS_PREINSTALL_DISABLED: "true"
       # Jaeger 2 去掉了旧的查询接口，打开这个开关，看板才用新的。
       GF_FEATURE_TOGGLES_ENABLE: jaegerEnableGrpcEndpoint

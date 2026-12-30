@@ -894,6 +894,18 @@ class ServiceEnvironmentTests(unittest.TestCase):
         self.assertNotIn("defaults", yaml_documents(closed["values.yaml"])[0])
         self.assertNotIn("fleet-otel", closed["secrets.yaml"])
 
+    def test_a_token_with_reserved_characters_reaches_the_collector_unchanged(self):
+        """这个变量按约定要 URL 编码。Java 的导出器读的时候还把 + 当成空格，没编码的话链路全报不进去，别处又看不出原因。"""
+        token = "abc+/=._~-def"
+        values = dict(self.values, GITHUB_OTLP_URL="http://192.0.2.10:14318", GITHUB_OTLP_TOKEN=token)
+        secrets = yaml_documents(provision.k8s_service_files("github-test", values, self.bundle)["secrets.yaml"])
+        for form, found in (("compose", compose_values(provision.compose_service_files("github-test", values, self.bundle)["monitoring.env"])),
+                            ("k8s", next(secret["stringData"] for secret in secrets if secret["metadata"]["name"] == "fleet-otel"))):
+            name, _, value = found["OTEL_EXPORTER_OTLP_HEADERS"].partition("=")
+            for read in (urllib.parse.unquote, urllib.parse.unquote_plus):
+                with self.subTest(form=form, read=read.__name__):
+                    self.assertEqual(("Authorization", "Bearer " + token), (name, read(value)))
+
     def test_special_characters_survive_compose_or_are_refused(self):
         values = dict(self.values, GITHUB_GOOGLE_API_KEY="a$b #c")
         files = provision.compose_service_files("github-test", values, self.bundle)

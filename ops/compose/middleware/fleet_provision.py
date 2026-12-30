@@ -914,8 +914,8 @@ def service_variables(service, values):
 
 
 def _otlp_headers(values):
-    """往采集器报链路时带的认证头，变量名是 OTel 定的，写成“键=值”，值里的空格要写成 %20。"""
-    return "OTEL_EXPORTER_OTLP_HEADERS", "Authorization=Bearer%20" + required(values, "GITHUB_OTLP_TOKEN")
+    """往采集器报链路时带的认证头，变量名是 OTel 定的，写成“键=值”。值要按 URL 编码写：Java 的导出器读的时候把 + 当成空格。"""
+    return "OTEL_EXPORTER_OTLP_HEADERS", "Authorization=" + urllib.parse.quote("Bearer " + required(values, "GITHUB_OTLP_TOKEN"), safe="")
 
 
 def compose_service_files(name, values, bundle, extra_ca=None):

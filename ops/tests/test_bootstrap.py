@@ -788,6 +788,30 @@ class DockerCommandTests(DockerCase):
         self.edit(MW_PROFILES="vector")
         self.assertEqual(("vector", "identity"), self.groups())
 
+    def test_agents_that_are_not_enrolled_are_named(self):
+        """没登记的代理和要它的 Prometheus 都不在这一套里，别的容器又都健康：不说，就以为监控已经看着了。只提醒，不算没起来。"""
+        agents = self.root / "data" / "agents"
+        for groups, enrolled, missing in (("", None, ["openbao"]), ("monitoring", None, ["openbao", "prometheus"]),
+                                          ("monitoring", "openbao", ["prometheus"]), ("vector", None, []), ("all", "prometheus", [])):
+            if enrolled:
+                (agents / enrolled).mkdir(parents=True)
+            self.edit(MW_PROFILES=groups)
+            for command in ("up", "status"):
+                self.docker()
+                code, output = self.run_command(command)
+                with self.subTest(groups=groups, enrolled=enrolled, command=command):
+                    self.assertEqual(0, code, output)
+                    self.assertEqual(missing, re.findall(r"证书代理 (\w+) 还没有登记", output))
+                    self.assertEqual(bool(missing), "README.identity.md" in output)
+            self.docker()
+            with self.subTest(groups=groups, enrolled=enrolled, command="up --skip-identity"):
+                self.assertNotIn("还没有登记", self.run_command("up", "--skip-identity")[1])
+            self.docker()
+            document = json.loads(self.run_command("status", "--json")[1])
+            with self.subTest(groups=groups, enrolled=enrolled, command="status --json"):
+                self.assertEqual((True, [], len(missing)), (document["ok"], document["problems"], len(document.get("notes", ()))))
+        self.assertEqual({agent for _, agent, _ in bootstrap.IDENTITY_GROUPS}, set(bootstrap.WITHOUT_AGENT))
+
     def test_up_can_leave_the_certificate_agents_out(self):
         """登记之前的那次 up 不带它们：凭据失效时它们起不来，不能挡住后面重新登记的那一步。"""
         self.edit(MW_PROFILES="vector")
@@ -1427,6 +1451,30 @@ class OfflineImageTests(DockerCase):
                     self.assertIn("里 " + stale + " 的镜像版本", output)
                     self.assertIn("images load", output)
             self.assertEqual([], self.calls())
+
+    def test_a_service_that_came_with_a_newer_version_has_to_be_imported_too(self):
+        """新版多了服务，导入的那一批里没有它的镜像：up 会悄悄去网上拉，断网的机器要等很久才报连不上。"""
+        self.run_command("images", "load", "--from", self.save()[2])
+        newer = COMPOSE + "  redis:\n    image: ${{MW_REDIS_IMAGE:-redis:8@{}}}\n".format(digest("index of redis"))
+        (self.directory / "compose.yaml").write_text(newer, encoding="utf-8")
+        for command in ("up", "status"):
+            self.docker(dict(HEALTHY, redis=container()))
+            with self.subTest(command=command):
+                code, output = self.run_command(command)
+                self.assertEqual(3, code, output)
+                self.assertIn("compose.images.yaml 里没有 redis 的镜像", output)
+                self.assertIn("images save", output)
+                self.assertEqual([], self.calls("up"))
+        self.docker()  # 它那个分组没有开
+        self.assertEqual(0, self.run_command("up")[0])
+
+    def test_an_image_the_operator_chose_does_not_have_to_be_imported(self):
+        self.edit(MW_KEYCLOAK_IMAGE="registry.example.test/keycloak:own")
+        self.run_command("images", "load", "--from", self.save()[2])
+        self.assertNotIn("keycloak", (self.directory / "compose.images.yaml").read_text(encoding="utf-8"))
+        self.docker()
+        code, output = self.run_command("up")
+        self.assertEqual(0, code, output)
 
 
 class DeliveredFileTests(HostCase):

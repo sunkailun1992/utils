@@ -207,6 +207,12 @@ GROUP_PORTS = {
 # 带上：没有凭据它们起不来，整套 up 会跟着失败。
 IDENTITY_GROUPS = (("identity", "openbao", ""), ("monitoring-identity", "prometheus", "monitoring"))
 
+# 代理没登记时少了什么。别的容器都健康，看不出来，所以 up 与 status 各说一遍。
+WITHOUT_AGENT = {
+    "openbao": "OpenBao 的监听证书只在跑 bootstrap.py up 时续签，每周至少跑一次",
+    "prometheus": "Prometheus 没有起，指标没有人抓，告警规则也不会响",
+}
+
 # 镜像里没有外壳、自己做不了健康检查的服务 -> (替它问的服务, 就绪端点)。替它问的那一个在同一个分组里，镜像带 wget。
 PROBES = {"collector": ("jaeger", "http://collector:13133/"), "log-agent": ("jaeger", "http://log-agent:13133/")}
 
@@ -222,6 +228,13 @@ def enrolled(values, agent):
     except (FileNotFoundError, NotADirectoryError):
         return False
     return True
+
+
+def unregistered(values):
+    """这台机器该有、却还没登记的证书代理，各说一句少了什么。"""
+    chosen = chosen_groups(values.get("MW_PROFILES", ""))
+    return ["证书代理 {} 还没有登记：{}。怎么登记见 README.identity.md".format(agent, WITHOUT_AGENT[agent])
+            for _, agent, follows in IDENTITY_GROUPS if (not follows or follows in chosen) and not enrolled(values, agent)]
 
 
 def enabled_groups(values, identity=True):
@@ -497,6 +510,20 @@ def check_offline(directory):
             OFFLINE, "、".join(stale)), 3)
 
 
+def check_imported(directory, values, services):
+    """新版多了服务，导入的那一批里就没有它的镜像：不拦住，up 会悄悄去网上拉，断网的机器要等很久才报连不上。"""
+    path = directory / OFFLINE
+    if not path.is_file():
+        return
+    imported = compose_images(path.read_text(encoding="utf-8"))
+    current = compose_images((directory / "compose.yaml").read_text(encoding="utf-8"))
+    missing = [service for service in services if service not in imported
+               and not (current[service].variable and values.get(current[service].variable))]  # 换成自己的镜像的不用导入
+    if missing:
+        raise ProvisionError("{} 里没有 {} 的镜像：在能上网的机器上重新 images save，拷过来再 images load；或删掉它改回在线拉取".format(
+            OFFLINE, "、".join(missing)), 3)
+
+
 def start_timeout(values):
     text = values.get("MW_START_TIMEOUT_SECONDS") or ("1200" if values.get("MW_HOST_TYPE") == "nas" else "600")
     if not re.fullmatch(r"[1-9][0-9]{0,5}", text):
@@ -517,6 +544,7 @@ def command_up(args, directory):
     if abs(offset) >= MAX_CLOCK_OFFSET_SECONDS:
         raise ProvisionError("Docker 主机与本机的时钟差了 {} 秒，先校时：证书与令牌都按时间核对".format(int(abs(offset))), 3)
     services = docker.services()
+    check_imported(directory, values, services)
     try:
         # 数据根由谁建就归谁，初始化产出也归他（init/tls/init.sh）；这里没权限建，就由 Docker 以 root 建。
         Path(values["MW_DATA_ROOT"]).mkdir(parents=True, exist_ok=True)
@@ -546,6 +574,9 @@ def command_up(args, directory):
                      if not values.get(key)]
             if blank:
                 say("这几家上游的密钥空着，它们的模型还用不了（以前登记过的照用）：{}。填进 .env 再 up 一次".format("、".join(blank)))
+            if not args.skip_identity:
+                for note in unregistered(values):
+                    say(note)
             return 0
         if any(row.failed for row in rows):
             return _not_up(docker, "有服务失败", attempt, rows)
@@ -578,7 +609,9 @@ def command_status(args, directory):
     check_offline(directory)
     docker = Docker(directory, values)
     platform, offset = docker.preflight()
-    rows = docker.rows(docker.services())
+    enabled = docker.services()
+    check_imported(directory, values, enabled)
+    rows = docker.rows(enabled)
     images = compose_images((directory / "compose.yaml").read_text(encoding="utf-8"))
     locked, loaded = read_lock(directory / "images.lock"), _loaded(directory)
     problems, services = [], []
@@ -602,16 +635,19 @@ def command_status(args, directory):
         problems.append("Docker 主机与本机的时钟差了 {} 秒".format(int(abs(offset))))
     code = (4 if any(not row.good for row in rows) else 3 if skewed
             else 5 if any(service["image_locked"] is False for service in services) else 0)
+    notes = unregistered(values)  # 只提醒，不算问题
     if args.json:
         say(json.dumps(collections.OrderedDict((
             ("ok", code == 0), ("platform", platform), ("clock_offset_seconds", round(offset, 1)), ("services", services),
-            ("problems", problems))), ensure_ascii=False, indent=2))
+            ("problems", problems), ("notes", notes))), ensure_ascii=False, indent=2))
         return code
     for row in rows:
         say(_describe(row))
     say("时钟差：{} 秒".format(round(offset, 1)))
     for problem in problems:
         say("问题：" + problem)
+    for note in notes:
+        say("提醒：" + note)
     say("正常" if code == 0 else "有 {} 处问题".format(len(problems)))
     return code
 

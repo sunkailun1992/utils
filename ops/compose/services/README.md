@@ -85,7 +85,7 @@ FLEET_LOG_DIR=<中间件数据根>/service-logs
 
 - 有 `compose.override.yaml` 的，把它接在 `COMPOSE_FILE` 最后：写了这一行，Compose 就不再自动叠它。
 - 服务改接进中间件的网络，Prometheus 才抓得到没有发布的管理端口。所以中间件要在同一台机器上，先于服务起来；它的 `MW_PROJECT` 改过的，把 `FLEET_MIDDLEWARE_NETWORK` 写成 `<MW_PROJECT>_default`。
-- 每个容器另写一份给采集容器读的 JSON 日志，只有时间、级别、链路号这些，没有正文，每个最多占 40 MB。正文照旧用 `docker compose logs` 看。
+- 每个容器另写一份给采集容器读的 JSON 日志，每个最多占约 50 MB。进得了日志库的有时间、级别、链路号、一句写法固定的摘要，以及请求与响应里筛过的内容：只留分页、结果码这类公共字段，别的都删掉，规则见 [fleet-observability](../../../fleet-observability/README.md) 的“HTTP合同”；调模型只记用了哪个提示词、多少字，不记内容。它们留 30 天多一点，拿着 Grafana 口令的人都看得到。日志原文不在里面，照旧用 `docker compose logs` 看。
 - 在哪里看、告警怎么通知到人，见[中间件说明](../middleware/README.md)的 Grafana 一节。
 
 ## 对外提供服务
@@ -179,7 +179,7 @@ docker compose --profile canary restart <服务>-canary
 | `FLEET_<服务>_IMAGE` | 无 | 某个服务的完整镜像引用，见上文 |
 | `FLEET_<服务>_CANARY_IMAGE` | 无 | 某个服务灰度实例的完整镜像引用，见“灰度”；不会退回正常实例的那一版 |
 | `FLEET_GATEWAY_PUBLISH` | `7100` | 网关在宿主机上的发布口，可以写成“绑定地址:端口” |
-| `FLEET_SERVICE_MEMORY` | `1536m` | 每个容器的内存上限，rag 以外的 8 个服务和它们的灰度实例都按它算。堆占一半，另一半要装得下元空间、代码缓存、线程栈与直接内存，估算共 702 MiB，所以不要低于 `1408m`。上限不是预留：端到端里起来几分钟、跑完一遍灰度，六套部署里各服务最多用到 472–754 MiB，只有 message 有一次到 879 MiB，之后随用量涨 |
+| `FLEET_SERVICE_MEMORY` | `1536m` | 每个容器的内存上限，rag 以外的 8 个服务和它们的灰度实例都按它算。堆占一半，另一半要装得下元空间、代码缓存、线程栈与直接内存，估算共 702 MiB，所以不要低于 `1408m`。上限不是预留：端到端里起来几分钟、跑完一遍灰度，六套部署里各服务最多用到 472–754 MiB，只有 message 有一次到 879 MiB，之后随用量涨。带上监控时每个容器多一个链路代理，只量过 user：起来几分钟后用到 636–704 MiB；带着它就别低于缺省的 `1536m` |
 | `FLEET_TMP_SIZE` | `256m` | `/tmp` 内存盘的大小，用掉的部分算在内存上限里 |
 | `FLEET_RAG_MEMORY`、`FLEET_RAG_TMP_SIZE` | `1536m`、`256m` | rag 和它的灰度实例单独的两项，内存的下限同上。它收上传文件，临时副本写在 `/tmp`，单个文件最大 1 GiB，要收大文件时两个一起调大 |
 | `FLEET_EXTRA_HOST` | 无 | 把一个域名指到指定地址，写成“域名:地址”。容器里解析不了 Keycloak 等组件的域名，或要让它指到内网入口时用 |

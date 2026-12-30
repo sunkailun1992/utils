@@ -50,9 +50,9 @@ python3 bootstrap.py provision --env "<环境名>"
 | 子命令 | 说明 |
 |---|---|
 | `init --host-type {linux,nas} --advertise-host <主机> --env <主环境> [--data-root <目录>] [--profiles <分组,…>]` | 从 `hosts/<类型>.env.example` 生成 `.env`，私有值随机生成。文件已经在时，参数都可以省，只补样例里新增的键和被清空的私有值；给了参数又与已有的值不同就拒绝，不改。不需要 Docker |
-| `up [--timeout 秒] [--skip-identity]` | 启动，等到常驻服务全部通过健康检查、一次性任务全部以 0 退出。下载镜像不算在时限里。改了 `.env` 以后也是跑它，配置变了的容器会重建。没登记证书代理的主机，OpenBao 的监听证书只在这时续签，每周至少跑一次。登记过的代理缺省都带上；它们的凭据失效、要重新登记时，先加 `--skip-identity` 把别的起来 |
-| `status [--json]` | 每个服务的状态、实际镜像与 `images.lock` 是否一致、与 Docker 主机的时钟差。只读 |
-| `check` | 开了图库、对象存储、日志库的，给它们各做一次真实的写、读、删，用过的探针当场删掉；开了监控的，再像服务那样报一条日志与一条链路、查回来，并看 Prometheus 与 Grafana 的三个数据源通不通；开了模型网关的，把登记了的模型各真调一次，会花很少的一点上游费用，还没填密钥的只列出来，不算没过。再确认越权的、口令不对的都被拒绝。一个都没开就说没有要核对的。要先 `up` |
+| `up [--timeout 秒] [--skip-identity]` | 启动，等到常驻服务全部通过健康检查、一次性任务全部以 0 退出。下载镜像不算在时限里。改了 `.env` 以后也是跑它，配置变了的容器会重建。该登记还没登记的证书代理，最后会点名并说少了什么：没有 `openbao` 的，OpenBao 的监听证书只在这时续签，每周至少跑一次；没有 `prometheus` 的，Prometheus 不会起。登记过的代理缺省都带上；它们的凭据失效、要重新登记时，先加 `--skip-identity` 把别的起来 |
+| `status [--json]` | 每个服务的状态、实际镜像与 `images.lock` 是否一致、与 Docker 主机的时钟差；还没登记的证书代理也点名，只提醒，不算问题。只读 |
+| `check` | 开了图库、对象存储、日志库的，给它们各做一次真实的写、读、删，用过的探针当场删掉；开了监控的，再给采集器报一条日志与一条链路、查回来，看 Prometheus 与 Grafana 的三个数据源通不通，最后说 9 个服务里几个抓得到指标、几个最近一小时有日志进库（只数出来，不算没过）；开了模型网关的，把登记了的模型各真调一次，会花很少的一点上游费用，还没填密钥的只列出来，不算没过。再确认越权的、口令不对的都被拒绝。一个都没开就说没有要核对的。要先 `up` |
 | `env-file --env <环境> [--out <文件>] [--set 键=值]` | 生成或刷新一个环境的参数文件，缺省 `env/<环境>.env`。不需要 Docker |
 | `provision --env <环境> [--env-file <文件>] [--dry-run]` | 建库与角色、RocketMQ 主题与账号、Nacos 命名空间与应用账号。已有的不动，口令改成参数文件里的 |
 | `images list`、`images save`、`images load` | 离线镜像，见下文 |
@@ -195,7 +195,7 @@ python3 bootstrap.py images load --from "<目录>"
 - 导入后再读一次标签下的镜像：各层的摘要、平台，以及入口、命令、环境变量、用户、工作目录、健康检查这些定下“跑什么”的配置，要与包里核对过的那份一样。对不上就以 1 退出，并撤掉 `compose.images.yaml` 与 `images/loaded.json`，`up` 不会按标签用它；这时先 `docker image rm <镜像>`，重新存一份包再导入。
 - 导入后多一份 `compose.images.yaml`，让 Compose 按版本标签用已导入的镜像、不去拉取；`images/loaded.json` 记下导入后的镜像 ID，`status` 靠它核对。
 - 两种镜像存储之间可以互相导入。`.github/workflows/middleware-rehearsal.yml` 的 `offline-images` 任务每次用真的 Docker 把四种组合各走一遍：存包、清掉本机镜像、导入、`up`、`status`。
-- 升级了镜像版本要重新存、重新导入，没做的话 `up` 与 `status` 都以 3 退出。要改回在线拉取，删掉 `compose.images.yaml`。
+- 升级了镜像版本，或者新版多了服务，都要重新存、重新导入；没做的话 `up` 与 `status` 都以 3 退出，不会悄悄去网上拉。要改回在线拉取，删掉 `compose.images.yaml`。
 - 只包含中间件。[安装镜像](../../installer/README.md)自己不联网取东西；在仓库检出里直接跑 `fresh_environment.py` 的，第一次还要下载 Gradle、Nacos SDK 与 Terraform 的 provider，完全不能上网的话要先备好带过来：SDK 的 jar 用环境变量 `FLEET_NACOS_CLASSPATH` 指过去（可以写 `<目录>/*`），就用不到 Gradle；provider 用 `TF_CLI_CONFIG_FILE` 指到本地的镜像目录。
 
 ## 换地址或端口
@@ -244,7 +244,7 @@ python3 bootstrap.py images load --from "<目录>"
 | `GITHUB_ROCKETMQ_USER_SECRET_KEY`、`GITHUB_ROCKETMQ_MESSAGE_SECRET_KEY` | 同上 | user 或 message，也要连着做 |
 | `GITHUB_KEYCLOAK_{GATEWAY,AI,RAG,USER_ADMIN}_CLIENT_SECRET` | Keycloak 的 `apply_env.py`、`service-env` | 依次是 gateway、ai、rag、user |
 | `GITHUB_KEYCLOAK_OPENBAO_CLIENT_SECRET` | Keycloak 与 OpenBao 的 `apply_env.py` | 不用 |
-| `GITHUB_KEYCLOAK_PROMETHEUS_CLIENT_SECRET` | Keycloak 的 `apply_env.py`，再同步给 Prometheus | 不用 |
+| `GITHUB_KEYCLOAK_PROMETHEUS_CLIENT_SECRET` | Keycloak 的 `apply_env.py` | 不用 |
 | `GITHUB_PERSONAL_CANARY_SIGNING_KEY` | 渲染并发布 `DEFAULT_GROUP`，立刻换上；那一刻还在路上的灰度请求会被拒一次 | 不用 |
 | `GITHUB_AI_STORAGE_ENCRYPTION_KEY` | `service-env`。之后在后台“文件存储”里把每个存储的凭据重新输一遍；没有泄露就别换 | ai |
 | 模型密钥 | 直接改文件，再 `service-env`。开了分组 `ai` 的，除了 Google 的都不在这里改，见下一张表 | ai-agent；`GITHUB_RAG_QWEN_API_KEY` 是 rag；`GITHUB_GOOGLE_API_KEY` 是 ai-agent 与 ai |

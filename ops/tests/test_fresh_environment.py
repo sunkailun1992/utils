@@ -217,6 +217,17 @@ class FreshEnvironmentTests(unittest.TestCase):
         self.assertNotIn(ENROLL, [words[0] for words in self.commands])
         self.assertNotIn("每周", output)
 
+    def test_without_root_a_prometheus_that_does_not_run_is_named(self):
+        """监控开着、它的代理没登记：别的容器都健康，看不出指标没有人抓。"""
+        self.user = 1000
+        for enrolled, said in ((None, True), ("openbao", True), ("prometheus", False)):
+            if enrolled:
+                (self.work / "data" / "agents" / enrolled).mkdir(parents=True)
+            code, output = self.run_command(*FIRST_TIME, "--profiles", "monitoring")
+            with self.subTest(enrolled=enrolled):
+                self.assertEqual(0, code, output)
+                self.assertEqual(said, "Prometheus 没有起" in output)
+
     def test_the_management_token_comes_from_the_file_when_it_is_there(self):
         """初始化产出已经挪走时不给文件，登记脚本改用环境变量 BAO_TOKEN。"""
         token = self.work / "data" / "openbao" / "operator" / "root-token"

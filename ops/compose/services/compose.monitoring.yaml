@@ -6,7 +6,7 @@
 
 # 与 ops/k8s/fleet/templates/_helpers.tpl 的 fleet.otelOptions 同一套，理由写在那边。随环境变的三项从环境变量来：服务名在下面，
 # 资源属性与采集器的地址在 monitoring.env。放在 JDK_JAVA_OPTIONS 里，入口脚本并入 CA 时跑的 keytool 才不会也带上链路代理。
-# 最后四项让服务另写一份 JSON 日志给采集容器读：单个文件最大 10MB，留三天，每个实例最多占 40MB。
+# 最后四项让服务另写一份 JSON 日志给采集容器读：单个文件最大 10MB，留三天，换下来的合计不超过 40MB，所以每个实例最多占约 50MB。
 x-options: &options >-
   -javaagent:/opt/otel/opentelemetry-javaagent.jar
   -Dotel.javaagent.extensions=/opt/otel/fleet-privacy-extension.jar

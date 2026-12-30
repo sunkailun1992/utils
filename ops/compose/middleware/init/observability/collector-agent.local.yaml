@@ -7,5 +7,13 @@ receivers:
   # 目录是新建的，没有要跳过的历史；服务比它先起来时，从头读才不丢启动那一段。读到哪里记在 /state，重启接着读。
   filelog/runtime:
     start_at: beginning
+exporters:
+  # 采集器停着，或者积得太多不肯收的时候，一直重试。队列满了就先不往下读：没读的都还在文件里，比堆在内存里稳。
+  otlp_http/central:
+    sending_queue:
+      queue_size: 16
+      block_on_overflow: true
+    retry_on_failure:
+      max_elapsed_time: 0s
 service:
   extensions: [health_check, file_storage/offsets]

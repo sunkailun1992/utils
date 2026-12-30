@@ -31,7 +31,7 @@ from nacos_groups import GROUPS
 from provision_env import ProvisionError, derived_names, outside_git, write_private
 from terraform_env import interrupts_deferred, kubernetes_choice, server_settings, service_url
 # 这两个在 compose/middleware 里，路径由 provision_env 加好
-from bootstrap import IDENTITY_GROUPS, chosen_groups, enrolled
+from bootstrap import IDENTITY_GROUPS, chosen_groups, enrolled, unregistered
 from fleet_provision import SERVICES
 
 REPOSITORY = Path(__file__).resolve().parents[2]
@@ -183,8 +183,8 @@ class FreshEnvironment:
         if os.geteuid() != 0:
             print("不是 root，跳过：凭据要归容器里的用户。用 root 跑 ops/openbao/enroll_service.py 登记，命令见 "
                   "ops/compose/middleware/README.identity.md", flush=True)
-            if not all(enrolled(server, agent) for agent in agents):
-                print("证书代理登记好之前，OpenBao 的监听证书只在跑 bootstrap.py up 时续签，每周至少跑一次", flush=True)
+            for note in unregistered(server):
+                print(note, flush=True)
             return []
         token = self.data / "openbao" / "operator" / "root-token"
         command = [sys.executable, str(REPOSITORY / "ops/openbao/enroll_service.py"), "--trust-domain", self.args.env,

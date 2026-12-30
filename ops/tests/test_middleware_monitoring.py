@@ -15,6 +15,7 @@ sys.path[:0] = [str(OPS / "scripts"), str(OPS / "openbao"), str(MIDDLEWARE), str
 import bootstrap
 import render as existing
 from enroll_service import _CREDENTIALS as CREDENTIAL_FILES
+from fleet_provision import SERVICES as FLEET_SERVICES
 from render_nacos import yaml_json
 from test_middleware_init_scripts import INIT, InitScriptTests, PrepareCase
 from test_services_compose import HEALTH_PORTS
@@ -116,6 +117,12 @@ class RenderedMonitoringTests(PrepareCase):
                           "prometheus/secrets/actuator_token": self.variables["MW_ACTUATOR_TOKEN"],
                           GATEWAY_TOKEN: "sk-" + self.variables["MW_LITELLM_METRICS_SECRET"]},
                          {name: text.strip() for name, text in files.items() if "/secrets/" in name})
+
+    def test_prometheus_finds_its_tokens_and_rules_before_its_configuration(self):
+        """它看见配置变了就重读，那时令牌与规则要已经放好。"""
+        lines = self.prepare().stdout.splitlines()
+        written = [line.split()[0] for line in lines if line.startswith(("prometheus/config/", "prometheus/secrets/"))]
+        self.assertEqual((4, "prometheus/config/prometheus.yml"), (len(written), written[-1]))
 
     def test_logs_go_to_the_stream_the_log_store_was_given(self):
         """日志流由 init/elasticsearch/init.sh 建，名字是环境名换成下划线。"""
@@ -303,6 +310,34 @@ class MonitoringComposeTests(unittest.TestCase):
         self.assertEqual((("service-logs", True), ("log-agent/state", False)), (mounts[given["FLEET_LOG_DIR"]], mounts[given["FLEET_LOG_STATE_DIR"]]))
         self.assertEqual("http://collector:4318", given["OTEL_EXPORTER_OTLP_ENDPOINT"])
 
+    @staticmethod
+    def seconds(text):
+        """Collector 的时长写法（30s、5m）换成秒。"""
+        return int(text[:-1]) * {"s": 1, "m": 60}[text[-1]]
+
+    def test_logs_outlive_a_short_absence_of_the_log_store(self):
+        """日志库自己停五分钟以内（升级、重启它）不丢日志。按每次都等得最短来算：等待时间一半是定的，一半是随机的。"""
+        config = self.collectors()["collector"]
+        exporter, batch = config["exporters"]["elasticsearch/runtime"], config["processors"]["batch"]
+        retry, longest = exporter["retry"], self.seconds(exporter["retry"]["max_interval"])
+        self.assertIs(True, retry["enabled"])
+        self.assertGreaterEqual(sum(min(self.seconds(retry["initial_interval"]) * 2 ** turn, longest) / 2
+                                    for turn in range(retry["max_retries"])), 300)
+        self.assertGreaterEqual(exporter["sending_queue"]["queue_size"] * self.seconds(batch["timeout"]), 300)
+        # 刚起来、账号的索引还没就绪时，对的口令也会得到 401。
+        self.assertEqual({401, 429, 502, 503, 504}, set(retry.get("retry_on_status", ())))
+        # 它最多等主分片一分钟，再回 503。连上以后才超时的那一批不会重试，所以这边要等得比它久。
+        self.assertGreater(self.seconds(exporter["timeout"]), 60)
+
+    def test_the_log_agent_waits_instead_of_dropping(self):
+        """采集器停着、不肯收的时候一直重试；队列满了就先不往下读，没读的都还在文件里。"""
+        config = self.collectors()["log-agent"]
+        exporter = config["exporters"]["otlp_http/central"]
+        self.assertEqual((True, "0s"), (exporter["retry_on_failure"]["enabled"], exporter["retry_on_failure"]["max_elapsed_time"]))
+        self.assertIs(True, exporter["sending_queue"]["block_on_overflow"])
+        # 开了它，一条下游不收的坏日志会让整个文件一直卡在那里。
+        self.assertNotIn("retry_on_failure", config["receivers"]["filelog/runtime"])
+
     # 只在启动时读一次的配置。Compose 只看编排变没变，看不出挂进去的文件换了内容。Prometheus 自己会重读，不在里面。
     READ_ONCE = {
         "collector": ("collector.yaml", "collector.local.yaml"), "log-agent": ("collector-agent.yaml", "collector-agent.local.yaml"),
@@ -362,11 +397,16 @@ class MonitoringComposeTests(unittest.TestCase):
         self.assertEqual("65534:1000", self.services["prometheus"]["user"])
         self.assertIn('"/etc/prometheus/certs/key.pem" "" "" "0640"', self.template("prometheus-agent.hcl"))
 
+    def test_grafana_never_starts_with_the_password_everyone_knows(self):
+        """不给它，admin 的口令就是 admin。"""
+        self.assertEqual("${MW_GRAFANA_PASSWORD:-}", self.services["grafana"]["environment"]["GF_SECURITY_ADMIN_PASSWORD"])
+
     def test_grafana_needs_nothing_from_the_internet(self):
         given = self.services["grafana"]["environment"]
         self.assertEqual({"true"}, {given[key] for key in ("GF_PLUGINS_PREINSTALL_DISABLED",)})
-        self.assertEqual({"false"}, {given[key] for key in ("GF_AUTH_ANONYMOUS_ENABLED", "GF_USERS_ALLOW_SIGN_UP",
-                                                            "GF_ANALYTICS_REPORTING_ENABLED", "GF_ANALYTICS_CHECK_FOR_UPDATES")})
+        self.assertEqual({"false"}, {given.get(key) for key in (
+            "GF_AUTH_ANONYMOUS_ENABLED", "GF_USERS_ALLOW_SIGN_UP", "GF_ANALYTICS_REPORTING_ENABLED",
+            "GF_ANALYTICS_CHECK_FOR_UPDATES", "GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES")})
         used = set(re.findall(r"(?<!\$)\$([A-Z][A-Z0-9_]*)", self.template("grafana/datasources.yaml")))
         self.assertEqual({"GITHUB_ES_URL", "LOG_READER", "LOG_READER_PASSWORD"}, used)
         self.assertLessEqual(used, set(given))
@@ -410,7 +450,8 @@ class CheckScriptTests(InitScriptTests):
                 sys.stdout.write("000")
                 sys.exit(6)
             if target.hostname == "collector":
-                if login != 'header = "Authorization: Bearer %s"\n' % state["token"] and state["refuses"]:
+                wrong = login != 'header = "Authorization: Bearer %s"\n' % state["token"]
+                if {"wrong": wrong, "blank": not login, "none": False}[state["refuses"]]:
                     reply(401)
                 body = json.loads(Path(values["--data-binary"][1:]).read_text())
                 kind = target.path.rpartition("/")[2]
@@ -423,6 +464,10 @@ class CheckScriptTests(InitScriptTests):
                                 state[kind].append(dict(kept, trace=item.get("traceId", "")))
                 reply(200, {"partialSuccess": {}})
             if target.hostname == "elasticsearch":
+                if "--data-binary" in values and target.path == "/demo_a_runtime_log/_search" and signed_in("demo-a-log-reader", "reader-password"):
+                    asked = json.loads(Path(values["--data-binary"][1:]).read_text())
+                    state["asked"] = {key: value for item in asked["query"]["bool"]["filter"] for kind in item.values() for key, value in kind.items()}
+                    reply(state["counts"], {"hits": {"hits": []}, "aggregations": {"services": {"value": state["writing"]}}})
                 wanted = parse_qs(target.query).get("q", [":"])[0].partition(":")[2].strip('"')
                 hits = [item for item in state["logs"] if item["event"] == wanted]
                 if target.path == "/demo_a_runtime_log/_search" and signed_in("demo-a-log-reader", "reader-password"):
@@ -440,15 +485,16 @@ class CheckScriptTests(InitScriptTests):
                 if not signed_in("admin", state["grafana"]):
                     reply(401)
                 uid = re.fullmatch("/api/datasources/uid/([a-z-]+)/health", target.path).group(1)
-                reply(400, {"status": "ERROR"}) if uid == state["broken"] else reply(200, {"message": "ok", "status": "OK"})
+                reply(state["answers"], {"status": "ERROR"}) if uid == state["broken"] else reply(200, {"message": "ok", "status": "OK"})
             if target.hostname == "prometheus" and target.path == "/api/v1/query":
                 value = state["metrics"].get(values["--data-urlencode"].partition("=")[2])
                 result = [{"metric": {}, "value": [1798636800.123, value]}] if value is not None else []
                 reply(200, {"status": "success", "data": {"resultType": "vector", "result": result}})
             reply(405)
             """)
-        self.healthy = {"token": self.SECRETS["OTLP_TOKEN"], "refuses": True, "leaks": "", "loses": "", "logs": [], "traces": [],
-                        "deletes": True, "grafana": self.SECRETS["GRAFANA_PASSWORD"], "broken": "", "missing": [], "metrics": self.METRICS}
+        self.healthy = {"token": self.SECRETS["OTLP_TOKEN"], "refuses": "wrong", "leaks": "", "loses": "", "logs": [], "traces": [],
+                        "deletes": True, "grafana": self.SECRETS["GRAFANA_PASSWORD"], "broken": "", "answers": 400, "missing": [],
+                        "metrics": self.METRICS, "writing": 2, "counts": 200}
 
     def check(self, profiles="all", **state):
         self.state = {**json.loads(json.dumps(self.healthy)), **state}
@@ -484,9 +530,23 @@ class CheckScriptTests(InitScriptTests):
                 self.assertEqual(0, result.returncode, result.stderr)
                 self.assertIn("抓得到指标的有 0 个", result.stdout)
 
+    def test_services_whose_logs_do_not_arrive_are_hinted_at(self):
+        """上面那条探针直接报给采集器，不经过“服务写文件、log-agent 去读”那一段。换了数据根、FLEET_LOG_DIR 没跟着改，只有这里看得
+        出来。一小时里没写过日志的服务也是这样，所以只提醒，不算没通过。"""
+        for writing in (3, 2, 1, 0):
+            result = self.check(writing=writing)
+            with self.subTest(writing=writing):
+                self.assertEqual(0, result.returncode, result.stderr)
+                last = result.stdout.splitlines()[-1]
+                self.assertIn(f"9 个服务里抓得到指标的有 2 个，最近一小时有日志进库的有 {writing} 个", last)
+                self.assertEqual(writing < 2, "FLEET_LOG_DIR" in last)
+        self.assertEqual({"gte": "now-1h"}, self.state["asked"]["@timestamp"])
+        self.assertEqual(sorted(FLEET_SERVICES), sorted(self.state["asked"]["Resource.service.name"]))
+
     def test_each_broken_piece_is_named(self):
         for change, reason in (
-                ({"refuses": False}, "没有带令牌"),
+                ({"refuses": "none"}, "没有带令牌"),
+                ({"refuses": "blank"}, "令牌不对"),  # 只看带没带，不看对不对
                 ({"token": "another-token"}, "采集器没有收下"),
                 ({"loses": "logs"}, "日志库里查不到"),
                 ({"leaks": "logs"}, "不在名单里的字段"),
@@ -499,6 +559,8 @@ class CheckScriptTests(InitScriptTests):
                 ({"grafana": "changed-in-the-browser"}, "MW_GRAFANA_PASSWORD"),
                 ({"broken": "fleet-prometheus"}, "fleet-prometheus"), ({"broken": "fleet-jaeger"}, "fleet-jaeger"),
                 ({"broken": "fleet-elasticsearch"}, "fleet-elasticsearch"),
+                ({"broken": "fleet-jaeger", "answers": 200}, "fleet-jaeger 不正常"),
+                ({"counts": 403}, "数不出"),
                 ({"deletes": False}, "删")):
             result = self.check(**change)
             with self.subTest(reason=reason, change=change):
