@@ -32,9 +32,10 @@ import tarfile
 import time
 
 from fleet_provision import (
-    EXTERNAL_KEYS, GROUPS, MAX_CLOCK_OFFSET_SECONDS, OWN_KEYS, ProvisionError, build_environment, chosen_groups, derived_names,
-    derived_values, environment_names, environment_text, masker, parse_environment, parse_settings, postgres_sql,
-    provision_nacos, random_value, read_environment, report_lines, rocketmq_lines, rocketmq_state, write_private)
+    EXTERNAL_KEYS, GROUPS, MAX_CLOCK_OFFSET_SECONDS, OWN_KEYS, ProvisionError, build_environment, check_taken_over,
+    chosen_groups, derived_names, derived_values, environment_names, environment_text, masker, parse_environment, parse_settings, postgres_sql,
+    provision_nacos, random_value, read_environment, report_lines, rocketmq_lines, rocketmq_state, without_closed_groups,
+    write_private)
 from lock_images import PLACEHOLDER, compose_images, image_ids, read_lock
 
 DIRECTORY = Path(__file__).resolve().parent
@@ -183,7 +184,13 @@ GROUP_KEYS = {
     "monitoring": ("MW_ELASTICSEARCH_PASSWORD", "MW_ELASTICSEARCH_WRITER_PASSWORD", "MW_ELASTICSEARCH_READER_PASSWORD",
                    "MW_KIBANA_PASSWORD"),
     "kibana": ("MW_KIBANA_PASSWORD", "MW_KIBANA_ENCRYPTION_SECRET"),
+    "ai": ("MW_LITELLM_DB_PASSWORD", "MW_LITELLM_MASTER_SECRET", "MW_LITELLM_SALT_SECRET", "MW_LITELLM_UI_PASSWORD",
+           "MW_LITELLM_AGENT_SECRET", "MW_LITELLM_RAG_VECTOR_SECRET", "MW_LITELLM_RAG_ENGINE_SECRET",
+           "MW_LITELLM_CATALOG_SECRET", "MW_LITELLM_METRICS_SECRET"),
 }
+
+# 可选分组 -> 要人填的私有键。空着也起得来，所以 up 只提醒：到用的时候才发现少了什么，就晚了。
+GROUP_INPUTS = {"ai": ("MW_QWEN_API_KEY", "MW_DEEPSEEK_API_KEY")}
 
 # 可选分组 -> 它发布的端口。没开的分组不占端口，查重复时略过。
 GROUP_PORTS = {
@@ -193,6 +200,7 @@ GROUP_PORTS = {
     "storage": ("MW_RUSTFS_PORT",),
     "monitoring": ("MW_ELASTICSEARCH_PORT",),
     "kibana": ("MW_KIBANA_PORT",),
+    "ai": ("MW_LITELLM_PORT",),
 }
 
 # 要证书代理的服务自成一组：(compose.yaml 里的分组, 代理的名字, 跟着哪个可选分组，空串是一直跟着)。不由人写，登记过代理才
@@ -526,6 +534,10 @@ def command_up(args, directory):
                 say("  " + _describe(row))
         if attempt.code == 0 and all(row.good for row in rows):
             say("全部就绪")
+            blank = [key for group in chosen_groups(values.get("MW_PROFILES", "")) for key in GROUP_INPUTS.get(group, ())
+                     if not values.get(key)]
+            if blank:
+                say("模型网关还没有这几家上游的密钥，它们的模型先没有登记：{}。填进 .env 再 up 一次".format("、".join(blank)))
             return 0
         if any(row.failed for row in rows):
             return _not_up(docker, "有服务失败", attempt, rows)
@@ -624,7 +636,8 @@ def command_env_file(args, directory):
     server = load_server(directory)
     path = Path(args.out) if args.out else directory / "env" / (args.env + ".env")
     text = private_text(path) if path.exists() or path.is_symlink() else None
-    existing = parse_environment(text, path.name) if text else {}
+    existing = without_closed_groups(args.env, parse_environment(text, path.name), server) if text else {}
+    check_taken_over(existing, server)
     settings = parse_settings(args.set, OWN_KEYS + EXTERNAL_KEYS)
     home = args.env == server["MW_HOME_ENV"]
     if not home and not (settings.get("GITHUB_REDIS_DATABASE") or existing.get("GITHUB_REDIS_DATABASE")):
@@ -684,11 +697,13 @@ CHECKS = (
     ("graph", "图库", ("exec", "--user", "0:0", "-T", "neo4j", "sh", "/fleet-init/neo4j/check.sh")),
     ("storage", "对象存储", ("run", "--rm", "-T", "--no-deps", "rustfs-init", "check")),
     ("monitoring", "日志库", ("run", "--rm", "-T", "--no-deps", "elasticsearch-init", "check")),
+    ("ai", "模型网关", ("run", "--rm", "-T", "--no-deps", "litellm-init", "check")),
 )
 
 
 def command_check(args, directory):
-    """容器健康只说明它活着。这里给开了的分组各做一次真实读写，再确认越权的、没登录的都被拒绝；一项没过不挡后面的。"""
+    """容器健康只说明它活着。这里给开了的分组各做一次真实读写，模型网关是把登记了的模型各真调一次，再确认越权的、没登录的
+    都被拒绝；一项没过不挡后面的。"""
     values = load_server(directory)
     check_offline(directory)
     chosen = chosen_groups(values.get("MW_PROFILES", ""))
@@ -1027,7 +1042,7 @@ def build_parser():
     status.add_argument("--json", action="store_true")
     status.set_defaults(run=command_status)
 
-    commands.add_parser("check", help="给开了的可选分组各做一次真实读写，再确认越权的都被拒绝；要先 up").set_defaults(
+    commands.add_parser("check", help="给开了的可选分组各做一次真实读写（模型网关是真的调一次模型），再确认越权的都被拒绝；要先 up").set_defaults(
         run=command_check)
 
     env_file = commands.add_parser("env-file", help="生成或刷新一个环境的参数文件")

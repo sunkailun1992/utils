@@ -82,4 +82,4 @@ OSS 版本的部分高级管理参数不开放，已实际确认 `allowed_passth
 
 每次 NAS 修改以 fresh canonical 内容摘要为 CAS，只 `up --no-deps` 当前目标服务；其他容器配置/生命周期摘要保持。业务切流前失败仅停新增服务；切流后先按 CAS 恢复该业务之前的连接并验证，再停新增服务。保留 LiteLLM DB/salt/备份，不自动 drop 或降级 schema。存储旧 Nacos 快照保留为私有回滚材料，活动服务不再导入；公开旧模板归档，不列入自动删除清单。
 
-当前阶段性进度及公开示例见 [运维说明](../../../ops/github-dev/ai-gateway/README.md)。Git、CI、Maven 制品、配置发布、容器运行和真实业务验收分别取证；未执行项保留未完成状态。该 ops/文档边界不进入 SDK JAR，不重复发布同版 Maven；业务代码按所属项目升版验证。
+当前阶段性进度及公开示例见 [运维说明](../../../ops/ai-gateway/README.md)。Git、CI、Maven 制品、配置发布、容器运行和真实业务验收分别取证；未执行项保留未完成状态。该 ops/文档边界不进入 SDK JAR，不重复发布同版 Maven；业务代码按所属项目升版验证。

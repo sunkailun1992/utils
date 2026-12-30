@@ -1,4 +1,3 @@
-import ast
 import asyncio
 import concurrent.futures
 import contextlib
@@ -6,28 +5,30 @@ import importlib.util
 import io
 import json
 import logging
+import os
 from pathlib import Path
-import shutil
+import re
 import sys
-import tempfile
 import types
 import unittest
-from typing import Final
+from unittest import mock
 
-ROOT = Path(__file__).resolve().parent
+MIDDLEWARE = Path(__file__).resolve().parents[1] / "compose/middleware"
 CANARY = "synthetic-safe-logger-private-body"
 CALL = "12345678-1234-4234-8234-123456789012"
+NAMES = {"OTEL_SERVICE_NAME": "gateway-under-test", "OTEL_ENVIRONMENT_NAME": "demo"}
 
 
-def load_callback():
+def load_callback(environment=NAMES):
     # Offline unit boundary only; the pinned-image probe separately checks the real SDK.
     module = types.ModuleType("litellm.integrations.custom_logger")
     class CustomLogger:
         def __init__(self, **kwargs): self.turn_off_message_logging = kwargs["turn_off_message_logging"]
     module.CustomLogger = CustomLogger
     sys.modules["litellm.integrations.custom_logger"] = module
-    spec = importlib.util.spec_from_file_location("fleet_safe_logger_fixture", ROOT / "fleet_safe_logger.py")
-    result = importlib.util.module_from_spec(spec); spec.loader.exec_module(result)
+    spec = importlib.util.spec_from_file_location("fleet_safe_logger_fixture", MIDDLEWARE / "init/litellm/fleet_safe_logger.py")
+    result = importlib.util.module_from_spec(spec)
+    with mock.patch.dict(os.environ, environment, clear=True): spec.loader.exec_module(result)
     return result
 
 
@@ -57,6 +58,22 @@ class SafeLogging(unittest.TestCase):
         self.assertEqual(row["error_type"], "ProviderError"); self.assertEqual(row["outcome"], "failed")
         self.assertEqual(row["duration_ms"], 500)
         self.assertNotIn(CANARY, self.output.getvalue()); self.assertNotIn(CALL, self.output.getvalue())
+
+    def test_records_carry_the_names_given_to_the_container(self):
+        self.callback.log_failure_event(self.kwargs, None, 1.0, 1.5)
+        row = self.rows()[0]
+        self.assertEqual((row["service.name"], row["deployment.environment.name"]), ("gateway-under-test", "demo"))
+
+    def test_a_container_without_its_names_does_not_start(self):
+        """Central logging drops records whose names it does not know, so a missing name must not go unnoticed."""
+        for missing in NAMES:
+            with self.subTest(missing=missing), self.assertRaises(KeyError):
+                load_callback({name: value for name, value in NAMES.items() if name != missing})
+
+    def test_the_reported_version_is_the_version_of_the_image(self):
+        self.callback.log_failure_event(self.kwargs, None, 1.0, 1.5)
+        images = re.findall(r"litellm-non_root:v([0-9.]+)@", (MIDDLEWARE / "compose.yaml").read_text(encoding="utf-8"))
+        self.assertEqual({self.rows()[0]["service.version"]}, set(images))
 
     def test_sync_async_and_proxy_failure_hooks_emit_one_terminal(self):
         self.callback.log_failure_event(self.kwargs, None, 1.0, 1.5)
@@ -121,8 +138,6 @@ class SafeLogging(unittest.TestCase):
         finally: root.setLevel(old)
         self.assertEqual([row["level"] for row in self.rows()], ["INFO", "ERROR"])
         self.assertFalse(self.callback.logger.propagate)
-
-
 
 
 if __name__ == "__main__": unittest.main()

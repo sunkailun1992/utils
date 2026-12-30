@@ -29,6 +29,9 @@ SERVER = {
     "MW_ROCKETMQ_NAMESRV_PORT": "9876", "MW_SEATA_PORT": "7091", "MW_KEYCLOAK_PORT": "8443", "MW_OPENBAO_PORT": "8200",
     "MW_QDRANT_PORT": "6333", "MW_REDIS_PASSWORD": "redis-secret", "MW_NACOS_ADMIN_PASSWORD": "nacos-admin-secret",
 }
+# 开了分组 ai 才要的。
+GATEWAY = {"MW_LITELLM_PORT": "14000", "MW_LITELLM_AGENT_SECRET": "agent-secret", "MW_LITELLM_RAG_VECTOR_SECRET": "vector-secret",
+           "MW_LITELLM_CATALOG_SECRET": "catalog-secret"}
 PLACEHOLDER = re.compile(r"\$\{(GITHUB_[A-Z0-9_]+)(?::([^{}]*))?\}")
 TEMPLATES = {file.name: file.read_text(encoding="utf-8")
              for group in GROUPS for file in sorted((OPS / "nacos" / group).iterdir())}
@@ -131,7 +134,7 @@ class KeyTableTests(unittest.TestCase):
         """没开对象存储就没有它的地址：键留空，也不提醒去填。老的 .env 里还没有那个端口键，不能因此报错。"""
         key, address = "GITHUB_RUSTFS_URL", "https://192.0.2.10:18900"
         for profiles, more, expected in (("", {}, ""), ("vector,graph", {}, ""), ("storage", {"MW_RUSTFS_PORT": "18900"}, address),
-                                         ("all", {"MW_RUSTFS_PORT": "18900"}, address)):
+                                         ("all", {"MW_RUSTFS_PORT": "18900", **GATEWAY}, address)):
             with self.subTest(profiles=profiles):
                 self.assertEqual(expected, provision.derived_values("github-test", dict(SERVER, MW_PROFILES=profiles, **more))[key])
         report = provision.build_environment("github-test", {}, provision.derived_values("github-test", SERVER))[1]
@@ -139,6 +142,92 @@ class KeyTableTests(unittest.TestCase):
         self.assertIn(key, report.blank)
         with self.assertRaisesRegex(provision.ProvisionError, "MW_RUSTFS_PORT"):
             provision.derived_values("github-test", dict(SERVER, MW_PROFILES="storage"))
+
+
+class ModelGatewayTests(unittest.TestCase):
+    """开了分组 ai，服务用的模型地址、密钥与模型名都由本套的模型网关给，不再由人填。"""
+
+    OPEN, CLOSED = {**SERVER, **GATEWAY, "MW_PROFILES": "ai"}, {**SERVER, **GATEWAY, "MW_PROFILES": "vector", "MW_QDRANT_PORT": "6333"}
+    ADDRESS = "http://192.0.2.10:14000"
+    TYPED_BY_HAND = {
+        "GITHUB_DEEPSEEK_API_KEY": "sk-agent-secret", "GITHUB_DEEPSEEK_BASE_URL": ADDRESS + "/v1", "GITHUB_DEEPSEEK_MODEL": "deepseek-v4-flash",
+        "GITHUB_QWEN_API_KEY": "sk-agent-secret", "GITHUB_QWEN_BASE_URL": ADDRESS + "/v1", "GITHUB_QWEN_CHAT_MODEL": "qwen-plus",
+        "GITHUB_RAG_QWEN_API_KEY": "sk-vector-secret", "GITHUB_RAG_QWEN_BASE_URL": ADDRESS + "/v1"}
+    CATALOG = {"GITHUB_AI_MODEL_CATALOG_URL": ADDRESS, "GITHUB_AI_MODEL_CATALOG_KEY": "sk-catalog-secret",
+               "GITHUB_AI_MODEL_CONSOLE_URL": ADDRESS + "/ui"}
+
+    def build(self, server, existing=None, **settings):
+        existing = provision.without_closed_groups("github-test", existing or {}, server)
+        return provision.build_environment("github-test", existing, provision.derived_values("github-test", server), settings, "0")
+
+    def test_the_gateway_gives_everything_but_the_google_key(self):
+        values, report = self.build(self.OPEN)
+        self.assertEqual({**self.TYPED_BY_HAND, **self.CATALOG}, {key: values[key] for key in (*self.TYPED_BY_HAND, *self.CATALOG)})
+        self.assertEqual(["GITHUB_GOOGLE_API_KEY"], [key for key in report.needed if key.endswith("_API_KEY")])
+
+    def test_without_the_group_they_are_filled_in_by_hand(self):
+        values, report = self.build(self.CLOSED)
+        self.assertEqual({""}, {values[key] for key in self.CATALOG})
+        self.assertLessEqual({"GITHUB_DEEPSEEK_API_KEY", "GITHUB_QWEN_API_KEY", "GITHUB_RAG_QWEN_API_KEY"}, set(report.needed))
+        self.assertEqual(set(), set(self.CATALOG) & set(report.needed))
+
+    def test_they_follow_the_server_file_and_cannot_be_set(self):
+        values = self.build(self.OPEN)[0]
+        moved, report = self.build({**self.OPEN, "MW_LITELLM_PORT": "4000"}, values)
+        self.assertEqual("http://192.0.2.10:4000/v1", moved["GITHUB_QWEN_BASE_URL"])
+        self.assertEqual({"GITHUB_DEEPSEEK_BASE_URL", "GITHUB_QWEN_BASE_URL", "GITHUB_RAG_QWEN_BASE_URL", "GITHUB_AI_MODEL_CATALOG_URL",
+                          "GITHUB_AI_MODEL_CONSOLE_URL"}, set(report.refreshed))
+        self.assertEqual("typed-by-hand", self.build(self.CLOSED, GITHUB_QWEN_API_KEY="typed-by-hand")[0]["GITHUB_QWEN_API_KEY"])
+        for key in self.TYPED_BY_HAND:
+            with self.subTest(key=key), self.assertRaisesRegex(provision.ProvisionError, key) as caught:
+                self.build(self.OPEN, **{key: "typed-by-hand"})
+            self.assertNotIn("typed-by-hand", str(caught.exception))
+
+    def test_closing_the_group_gives_the_keys_back(self):
+        self.assertEqual(self.build(self.CLOSED)[0]["GITHUB_DEEPSEEK_MODEL"], "deepseek-chat")
+        opened = self.build(self.OPEN)[0]
+        closed, fresh = self.build(self.CLOSED, opened)[0], self.build(self.CLOSED)[0]
+        self.assertEqual({key: fresh[key] for key in self.TYPED_BY_HAND}, {key: closed[key] for key in self.TYPED_BY_HAND})
+        self.assertEqual(opened["GITHUB_NACOS_PASSWORD"], closed["GITHUB_NACOS_PASSWORD"])
+
+    def test_values_typed_by_hand_are_never_taken_for_the_gateways(self):
+        """整组都还是网关给的才退回：关掉以后自己填过一项的，和从没开过、只是模型名碰巧一样的，都不动。"""
+        for changes in ({"GITHUB_QWEN_BASE_URL": "https://own.example/v1"}, {"GITHUB_RAG_QWEN_API_KEY": "own-key"}):
+            existing = {**self.build(self.OPEN)[0], **changes}
+            with self.subTest(changes=changes):
+                closed = self.build(self.CLOSED, existing)[0]
+                self.assertEqual({key: existing[key] for key in self.TYPED_BY_HAND}, {key: closed[key] for key in self.TYPED_BY_HAND})
+        existing = {**self.build(self.CLOSED)[0], "GITHUB_DEEPSEEK_MODEL": "deepseek-v4-flash"}
+        self.assertEqual("deepseek-v4-flash", self.build(self.CLOSED, existing)[0]["GITHUB_DEEPSEEK_MODEL"])
+
+    def test_a_key_typed_by_hand_is_not_lost_when_the_group_opens(self):
+        """手填的上游密钥会被网关的访问密钥换掉：还没抄到服务器参数文件里就停下，点名往哪儿抄，不带出密钥。"""
+        typed = {**self.build(self.CLOSED)[0], "GITHUB_QWEN_API_KEY": "own-qwen-key", "GITHUB_DEEPSEEK_API_KEY": "own-deepseek-key"}
+        with self.assertRaises(provision.ProvisionError) as caught:
+            provision.check_taken_over(typed, {**self.OPEN, "MW_QWEN_API_KEY": "own-qwen-key"})
+        message = str(caught.exception)
+        self.assertEqual({"GITHUB_DEEPSEEK_API_KEY", "MW_DEEPSEEK_API_KEY"}, set(re.findall(r"[A-Z]+_[A-Z_]*API_KEY", message)))
+        self.assertNotIn("own-", message)
+        for title, existing, server in (
+                ("抄过了", typed, {**self.OPEN, "MW_QWEN_API_KEY": "one", "MW_DEEPSEEK_API_KEY": "two"}),
+                ("没开分组", typed, self.CLOSED),
+                ("上次就开着，文件里的是网关给的", self.build(self.OPEN)[0], {**self.OPEN, "MW_LITELLM_AGENT_SECRET": "rotated"}),
+                ("第一次装", {}, self.OPEN)):
+            with self.subTest(title):
+                provision.check_taken_over(existing, server)
+
+    def test_a_server_file_from_before_the_group_existed_is_fine(self):
+        values = filled()
+        self.assertEqual(values, provision.without_closed_groups("github-test", values, SERVER))
+        with self.assertRaisesRegex(provision.ProvisionError, "MW_LITELLM_PORT"):
+            provision.derived_values("github-test", dict(SERVER, MW_PROFILES="ai"))
+
+    def test_the_file_says_which_keys_the_gateway_fills_in(self):
+        lines = provision.environment_text("github-test", self.build(self.CLOSED)[0]).splitlines()
+        for key in self.TYPED_BY_HAND:
+            index, = [number for number, line in enumerate(lines) if line.startswith(key + "=")]
+            with self.subTest(key=key):
+                self.assertIn("分组 ai", lines[index - 1])
 
 
 class EnvironmentFileTests(unittest.TestCase):
@@ -680,6 +769,36 @@ class ServiceEnvironmentTests(unittest.TestCase):
             with self.subTest(build=build.__name__), \
                     self.assertRaisesRegex(provision.ProvisionError, "GITHUB_AI_STORAGE_ALLOWED_ORIGINS"):
                 build("github-test", values, self.bundle)
+
+    def both_forms(self, service, values):
+        """这个服务在 Compose 与集群里各拿到哪些变量；两种产物要一样。"""
+        compose = compose_values(provision.compose_service_files("github-test", values, self.bundle)[service + ".env"])
+        secrets = yaml_documents(provision.k8s_service_files("github-test", values, self.bundle)["secrets.yaml"])
+        self.assertEqual(compose, next(secret["stringData"] for secret in secrets if secret["metadata"]["name"] == "fleet-" + service))
+        return compose
+
+    def test_without_a_google_key_chat_starts_and_begins_with_qwen(self):
+        """ai-agent 没有 Google 密钥启动即抛错：给它一个用不了的占位值；ai 第一次定缺省供应商时选千问，免得新装好的一对话就失败。"""
+        for google, qwen, provider in (("", "sk-agent", "qwen"), ("google-key", "sk-agent", None), ("", "", None)):
+            values = dict(self.values, GITHUB_GOOGLE_API_KEY=google, GITHUB_QWEN_API_KEY=qwen)
+            with self.subTest(google=bool(google), qwen=bool(qwen)):
+                agent = self.both_forms("ai-agent", values)
+                self.assertNotIn("AI_AGENTCLIENT_DEFAULTPROVIDER", agent)
+                given = agent["GITHUB_GOOGLE_API_KEY"]
+                self.assertTrue(given)
+                self.assertEqual(bool(google), given == "google-key")
+                self.assertEqual(provider, self.both_forms("ai", values).get("AI_AGENTCLIENT_DEFAULTPROVIDER"))
+
+    def test_the_model_catalog_of_ai_is_all_there_or_not_at_all(self):
+        """三个变量只给一部分，ai 启动时会拒绝。"""
+        address = "http://192.0.2.10:14000"
+        values = dict(self.values, GITHUB_AI_MODEL_CATALOG_URL=address, GITHUB_AI_MODEL_CATALOG_KEY="sk-catalog",
+                      GITHUB_AI_MODEL_CONSOLE_URL=address + "/ui")
+        for given, expected in ((values, {"AI_MODELCONTROLPLANE_APIBASEURL": address, "AI_MODELCONTROLPLANE_APIKEY": "sk-catalog",
+                                          "AI_MODELCONTROLPLANE_CONSOLEBASEURL": address + "/ui"}), (self.values, {})):
+            with self.subTest(given=bool(expected)):
+                self.assertEqual(expected, {name: value for name, value in self.both_forms("ai", given).items()
+                                            if name.startswith("AI_MODELCONTROLPLANE_")})
 
     def test_special_characters_survive_compose_or_are_refused(self):
         values = dict(self.values, GITHUB_GOOGLE_API_KEY="a$b #c")

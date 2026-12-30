@@ -15,7 +15,7 @@ x-rocketmq-admin: &rocketmq-admin fleet-admin
 x-rustfs-root: &rustfs-root fleet-root
 
 services:
-  # 一次性任务：核对参数，建数据目录并改属主，渲染 Redis、RocketMQ 与 Kibana 的配置。其余服务都等它成功。
+  # 一次性任务：核对参数，建数据目录并改属主，放好 Redis、RocketMQ、Kibana 与模型网关的配置。其余服务都等它成功。
   prepare:
     image: postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
     restart: "no"
@@ -45,12 +45,22 @@ services:
       MW_ELASTICSEARCH_READER_PASSWORD: ${MW_ELASTICSEARCH_READER_PASSWORD:-}
       MW_KIBANA_PASSWORD: ${MW_KIBANA_PASSWORD:-}
       MW_KIBANA_ENCRYPTION_SECRET: ${MW_KIBANA_ENCRYPTION_SECRET:-}
+      MW_LITELLM_DB_PASSWORD: ${MW_LITELLM_DB_PASSWORD:-}
+      MW_LITELLM_MASTER_SECRET: ${MW_LITELLM_MASTER_SECRET:-}
+      MW_LITELLM_SALT_SECRET: ${MW_LITELLM_SALT_SECRET:-}
+      MW_LITELLM_UI_PASSWORD: ${MW_LITELLM_UI_PASSWORD:-}
+      MW_LITELLM_AGENT_SECRET: ${MW_LITELLM_AGENT_SECRET:-}
+      MW_LITELLM_RAG_VECTOR_SECRET: ${MW_LITELLM_RAG_VECTOR_SECRET:-}
+      MW_LITELLM_RAG_ENGINE_SECRET: ${MW_LITELLM_RAG_ENGINE_SECRET:-}
+      MW_LITELLM_CATALOG_SECRET: ${MW_LITELLM_CATALOG_SECRET:-}
+      MW_LITELLM_METRICS_SECRET: ${MW_LITELLM_METRICS_SECRET:-}
     volumes:
       - ${MW_DATA_ROOT:?先运行 bootstrap.py init}:/fleet-data
       - ./init/prepare:/fleet-init/prepare:ro
       - ./init/redis:/fleet-init/redis:ro
       - ./init/rocketmq:/fleet-init/rocketmq:ro
       - ./init/kibana:/fleet-init/kibana:ro
+      - ./init/litellm:/fleet-init/litellm:ro
       # postgres 镜像声明了数据卷；占住这个挂载点，免得每次重建容器都留下一个匿名卷。
       - type: tmpfs
         target: /var/lib/postgresql
@@ -88,7 +98,7 @@ services:
       start_period: 120s
     logging: *logging
 
-  # 一次性任务：Keycloak 与 OpenBao 自己的角色和库。业务库按环境建，在 bootstrap.py provision 里。
+  # 一次性任务：Keycloak、OpenBao 与模型网关各自的角色和库。业务库按环境建，在 bootstrap.py provision 里。
   postgres-init:
     image: postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
     restart: "no"
@@ -103,6 +113,8 @@ services:
       PGPASSWORD: ${MW_POSTGRES_SUPERUSER_PASSWORD:?先运行 bootstrap.py init}
       KEYCLOAK_DB_PASSWORD: ${MW_KEYCLOAK_DB_PASSWORD:?先运行 bootstrap.py init}
       OPENBAO_DB_PASSWORD: ${MW_OPENBAO_DB_PASSWORD:?先运行 bootstrap.py init}
+      # 可选分组 ai 的，.env 里还没有就先不建。
+      LITELLM_DB_PASSWORD: ${MW_LITELLM_DB_PASSWORD:-}
     volumes:
       - ./init/postgres:/fleet-init/postgres:ro
       - type: tmpfs
@@ -788,4 +800,96 @@ services:
       timeout: 10s
       retries: 6
       start_period: 300s
+    logging: *logging
+
+  # 可选分组 ai：模型网关 LiteLLM，走 HTTP，只给内网。服务与 RAG 引擎调模型都经过它，各用各的访问密钥；上游的密钥只有它有，
+  # 加密存在它自己的库里。
+  litellm:
+    profiles: ["ai"]
+    image: ghcr.io/berriai/litellm-non_root:v1.108.4@sha256:f14a4cd90546d56a673a3a4240199da54f1912138444c3b7ab9705e01df17cdf
+    restart: unless-stopped
+    mem_limit: ${MW_LITELLM_MEMORY:-1536m}
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    # 只开一个工作进程：访问密钥每分钟的次数是各进程自己数的，多开几个就按几倍放行。
+    command: ["--config", "/etc/litellm/config.yaml", "--port", "4000", "--num_workers", "1"]
+    environment:
+      TZ: ${MW_TZ:-Asia/Singapore}
+      LITELLM_MODE: PRODUCTION
+      # 它自己的报错会带上游返回的原文，所以不打；每次调用的结果由 init/litellm/fleet_safe_logger.py 另记一行，不带内容。
+      LITELLM_LOG: CRITICAL
+      # 价目表用镜像里的，不去网上取。
+      LITELLM_LOCAL_MODEL_COST_MAP: "true"
+      # 不向厂商上报使用统计。
+      LITELLM_TELEMETRY_DISABLED: "true"
+      CHECKPOINT_DISABLE: "1"
+      # 不发链路：它记下的异常里有请求与回答的内容。
+      LITELLM_OTEL_V2: "false"
+      LITELLM_OTEL_INTEGRATION_ENABLE_EVENTS: "false"
+      LITELLM_OTEL_INTEGRATION_ENABLE_METRICS: "false"
+      OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT: NO_CONTENT
+      DATABASE_URL: postgresql://litellm:${MW_LITELLM_DB_PASSWORD:-}@postgres:5432/litellm
+      LITELLM_MASTER_KEY: sk-${MW_LITELLM_MASTER_SECRET:-}
+      # 存进库里的上游密钥用它加密。换掉它，存过的就解不开了。
+      LITELLM_SALT_KEY: ${MW_LITELLM_SALT_SECRET:-}
+      # 网页界面的登录账号。
+      UI_USERNAME: admin
+      UI_PASSWORD: ${MW_LITELLM_UI_PASSWORD:-}
+      # 每次调用的那一行日志里写的服务名与环境名。
+      OTEL_SERVICE_NAME: litellm
+      OTEL_ENVIRONMENT_NAME: ${MW_HOME_ENV}
+    ports:
+      - "${MW_BIND_ADDRESS:-0.0.0.0}:${MW_LITELLM_PORT:-4000}:4000"
+    volumes:
+      - ${MW_DATA_ROOT}/litellm/config:/etc/litellm:ro
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      postgres-init:
+        condition: service_completed_successfully
+    healthcheck:
+      # 连不上自己的库时回 503。不看上游的模型：它们出了问题，重启网关也没有用。镜像里没有 curl。
+      test:
+        - CMD
+        - python
+        - "-c"
+        - import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/health/readiness', timeout=5)
+      interval: 15s
+      timeout: 10s
+      retries: 6
+      # 第一次启动要先建表。
+      start_period: 300s
+    logging: *logging
+
+  # 一次性任务：登记上游凭据、模型与各使用方的访问密钥，已有的不动。bootstrap.py check 也用它，带参数 check。
+  litellm-init:
+    profiles: ["ai"]
+    image: ghcr.io/berriai/litellm-non_root:v1.108.4@sha256:f14a4cd90546d56a673a3a4240199da54f1912138444c3b7ab9705e01df17cdf
+    restart: "no"
+    # 镜像缺省用户不是 root，在只认主组的 NAS 上读不到绑进来的脚本。
+    user: "0:0"
+    entrypoint: ["python", "/fleet-init/litellm/init.py"]
+    environment:
+      TZ: ${MW_TZ:-Asia/Singapore}
+      LITELLM_URL: http://litellm:4000
+      # 两家上游的密钥由人填，可以以后再填；没填的，那一家的模型先不登记。
+      MW_QWEN_API_KEY: ${MW_QWEN_API_KEY:-}
+      MW_QWEN_BASE_URL: ${MW_QWEN_BASE_URL:-https://dashscope.aliyuncs.com/compatible-mode/v1}
+      MW_DEEPSEEK_API_KEY: ${MW_DEEPSEEK_API_KEY:-}
+      MW_DEEPSEEK_BASE_URL: ${MW_DEEPSEEK_BASE_URL:-https://api.deepseek.com}
+      MW_LITELLM_MASTER_SECRET: ${MW_LITELLM_MASTER_SECRET:-}
+      MW_LITELLM_AGENT_SECRET: ${MW_LITELLM_AGENT_SECRET:-}
+      MW_LITELLM_RAG_VECTOR_SECRET: ${MW_LITELLM_RAG_VECTOR_SECRET:-}
+      MW_LITELLM_RAG_ENGINE_SECRET: ${MW_LITELLM_RAG_ENGINE_SECRET:-}
+      MW_LITELLM_CATALOG_SECRET: ${MW_LITELLM_CATALOG_SECRET:-}
+      MW_LITELLM_METRICS_SECRET: ${MW_LITELLM_METRICS_SECRET:-}
+    volumes:
+      - ./init/litellm:/fleet-init/litellm:ro
+      # 记着上次写进网关的是哪一把密钥（只有加盐的指纹），才分得出 .env 里的改没改过。
+      - ${MW_DATA_ROOT}/litellm/init:/fleet-state
+    depends_on:
+      litellm:
+        condition: service_healthy
     logging: *logging

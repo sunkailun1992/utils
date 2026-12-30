@@ -51,7 +51,7 @@ class InitScriptTests(unittest.TestCase):
     def shell_environment(self, variables):
         inherited = {key: value for key, value in os.environ.items()
                      if not key.startswith(("MW_", "PG", "NACOS_", "ROCKETMQ_", "FLEET_", "SEATA_", "NEO4J_", "RUSTFS_", "ELASTIC",
-                                            "KIBANA_", "LOG_"))}
+                                            "KIBANA_", "LOG_", "LITELLM_"))}
         return {**inherited, "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
                 "STUB_CALLS": str(self.calls_file), "STUB_STATE": str(self.state_file), **variables}
 
@@ -102,13 +102,16 @@ class PrepareTests(InitScriptTests):
                "MW_KEYCLOAK_DB_PASSWORD", "MW_OPENBAO_DB_PASSWORD")
     OPTIONAL = ("MW_NEO4J_PASSWORD", "MW_RUSTFS_ROOT_PASSWORD", "MW_RUSTFS_APP_PASSWORD", "MW_ELASTICSEARCH_PASSWORD",
                 "MW_ELASTICSEARCH_WRITER_PASSWORD", "MW_ELASTICSEARCH_READER_PASSWORD", "MW_KIBANA_PASSWORD",
-                "MW_KIBANA_ENCRYPTION_SECRET")
+                "MW_KIBANA_ENCRYPTION_SECRET", "MW_LITELLM_DB_PASSWORD", "MW_LITELLM_MASTER_SECRET",
+                "MW_LITELLM_SALT_SECRET", "MW_LITELLM_UI_PASSWORD", "MW_LITELLM_AGENT_SECRET", "MW_LITELLM_RAG_VECTOR_SECRET", "MW_LITELLM_RAG_ENGINE_SECRET",
+                "MW_LITELLM_CATALOG_SECRET", "MW_LITELLM_METRICS_SECRET")
     OWNERS = {"postgres/data": "999:999", "redis/config": "999:999", "redis/data": "999:999", "nacos/data": "0:0",
               "rocketmq-namesrv/logs": "3000:3000", "rocketmq-broker/config": "3000:3000",
               "rocketmq-broker/logs": "3000:3000", "rocketmq-broker/store": "3000:3000",
               "rocketmq-dashboard/data": "0:0", "seata/sessionStore": "0:0", "qdrant/storage": "0:0",
               "neo4j/data": "7474:7474", "neo4j/logs": "7474:7474", "rustfs/data": "10001:10001",
-              "elasticsearch/data": "1000:0", "kibana/data": "1000:0", "kibana/config": "1000:0"}
+              "elasticsearch/data": "1000:0", "kibana/data": "1000:0", "kibana/config": "1000:0",
+              "litellm/config": "65534:65534", "litellm/init": "0:0"}
 
     def setUp(self):
         super().setUp()
@@ -163,6 +166,12 @@ class PrepareTests(InitScriptTests):
                 self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o400)
                 self.assertEqual(changed[str(path) + ".new"], owner)
                 self.assertNotRegex(path.read_text(encoding="utf-8"), r"@[A-Z_]+@")
+        # 网关镜像不以 root 跑，读不到绑进来的 init/：配置与它要载入的日志器原样放过去。
+        for name in ("config.yaml", "fleet_safe_logger.py"):
+            path = self.data / "litellm/config" / name
+            with self.subTest(file=name):
+                self.assertEqual((stat.S_IMODE(path.stat().st_mode), changed[str(path) + ".new"]), (0o400, "65534:65534"))
+                self.assertEqual(path.read_bytes(), (INIT / "litellm" / name).read_bytes())
         self.assertIn("requirepass " + self.variables["MW_REDIS_PASSWORD"], redis.read_text(encoding="utf-8").splitlines())
         settings = dict(line.split("=", 1) for line in broker.read_text(encoding="utf-8").splitlines()
                         if not line.startswith("#"))
@@ -179,7 +188,8 @@ class PrepareTests(InitScriptTests):
     def test_second_run_changes_nothing(self):
         """up 每次都会重跑 prepare：第二次不改属主、不重写配置，正在用的服务不受影响。"""
         self.assertEqual(self.prepare().returncode, 0)
-        configs = sorted([*self.data.rglob("*.conf"), *self.data.rglob("*.yml")])
+        configs = sorted(self.data.glob("*/config/*"))
+        self.assertEqual(len(configs), 5)
         before = [(path.stat().st_ino, path.stat().st_mtime_ns) for path in configs]
         self.forget_calls()
         result = self.prepare()
@@ -222,6 +232,9 @@ class PrepareTests(InitScriptTests):
                            ("MW_RUSTFS_ROOT_PASSWORD", "seven77"),
                            ("MW_RUSTFS_APP_PASSWORD", "seven77"),
                            ("MW_KIBANA_ENCRYPTION_SECRET", "0123456789abcdef0123456789abcde"),
+                           ("MW_LITELLM_DB_PASSWORD", "slash/inside"),
+                           ("MW_LITELLM_SALT_SECRET", "# generate:password"),
+                           ("MW_LITELLM_AGENT_SECRET", "twelve-chars"),
                            ("MW_ADVERTISE_HOST", ""),
                            ("MW_ADVERTISE_HOST", "0.0.0.0"),
                            ("MW_ADVERTISE_HOST", "http://mw.example"),
@@ -236,6 +249,15 @@ class PrepareTests(InitScriptTests):
                 if key in self.PRIVATE + self.OPTIONAL and value:
                     self.assertNotIn(value, result.stdout + result.stderr)
                 self.assertEqual(list(self.data.iterdir()), [])
+
+    def test_every_private_value_is_checked_for_characters(self):
+        """私有值原样写进配置文件、SQL 与连接串；漏核对一个，要等到那个组件起不来才发现。"""
+        for key in self.PRIVATE + self.OPTIONAL:
+            with self.subTest(key=key):
+                # 够长，拦下它的只会是字符，不是长度。
+                result = self.prepare(**{key: 'quote"inside' + "-0123456789" * 4})
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(key, result.stderr)
 
     def test_groups_that_are_not_used_need_no_private_values(self):
         """.env 是旧版本生成的，还没有可选分组的键：核心服务照常起。"""
@@ -273,7 +295,7 @@ class PostgresInitTests(InitScriptTests):
                 sys.exit('psql: error: FATAL:  password authentication failed for user "%s"' % os.environ["PGUSER"])
             script = os.path.basename(sys.argv[-1])
             if script == "instance.sql":
-                for role in ("keycloak", "openbao"):
+                for role in os.environ["FLEET_DATABASES"].split():
                     if role not in passwords:
                         passwords[role] = None
                         print("CREATE ROLE")
@@ -310,6 +332,17 @@ class PostgresInitTests(InitScriptTests):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.state["passwords"]["openbao"], "rotated-password")
         self.assertEqual(self.password_changes(), 1)
+
+    def test_the_database_of_an_optional_group_waits_for_its_password(self):
+        """旧的 .env 里还没有网关的库口令：照旧只管两个。init 补上以后多建一个，原来的不动。"""
+        self.assertEqual(self.initialize(LITELLM_DB_PASSWORD="").returncode, 0)
+        self.assertEqual(set(self.state["passwords"]), {"postgres", "keycloak", "openbao"})
+        self.forget_calls()
+        result = self.initialize(LITELLM_DB_PASSWORD="gateway-password")
+        self.assertEqual((result.returncode, result.stdout.splitlines()),
+                         (0, ["CREATE ROLE", "keycloak 未变", "openbao 未变", "litellm 已设口令"]), result.stderr)
+        self.assertEqual((self.state["passwords"]["litellm"], self.password_changes()), ("gateway-password", 1))
+        self.assert_hidden(["gateway-password"], result)
 
     def test_wrong_superuser_password_is_explained_and_nothing_runs(self):
         """数据目录是以前建的、.env 是新生成的：要说清楚是口令对不上，不能只丢一句登录失败。"""

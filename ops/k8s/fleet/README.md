@@ -85,11 +85,11 @@ chart 只引用名字，不创建，也不接受口令当参数。
 | `fleet-nacos` | `username`、`password` | 全部；这个环境的 Nacos 应用账号，不是管理员 |
 | `fleet-gateway` | `GITHUB_KEYCLOAK_GATEWAY_CLIENT_SECRET` | gateway |
 | `fleet-user` | `GITHUB_KEYCLOAK_USER_ADMIN_CLIENT_SECRET` | user |
-| `fleet-ai` | `GITHUB_KEYCLOAK_AI_CLIENT_SECRET`；存储控制台的 `AI_STORAGE_KEK_B64`、`AI_STORAGE_ALLOWED_ORIGINS`；用到模型控制面时加 `AI_MODELCONTROLPLANE_APIBASEURL`、`AI_MODELCONTROLPLANE_APIKEY`、`AI_MODELCONTROLPLANE_CONSOLEBASEURL` | ai |
+| `fleet-ai` | `GITHUB_KEYCLOAK_AI_CLIENT_SECRET`；存储控制台的 `AI_STORAGE_KEK_B64`、`AI_STORAGE_ALLOWED_ORIGINS`；后台模型目录的 `AI_MODELCONTROLPLANE_APIBASEURL`、`AI_MODELCONTROLPLANE_APIKEY`、`AI_MODELCONTROLPLANE_CONSOLEBASEURL`，三个一起给；没有 Google 密钥时的 `AI_AGENTCLIENT_DEFAULTPROVIDER` | ai |
 | `fleet-ai-agent` | `GITHUB_GOOGLE_API_KEY`、`GITHUB_DEEPSEEK_API_KEY`、`GITHUB_QWEN_API_KEY` | ai-agent |
 | `fleet-rag` | `GITHUB_KEYCLOAK_RAG_CLIENT_SECRET`、`GITHUB_RAG_QWEN_API_KEY` | rag |
 
-`GITHUB_*` 的键都要在，还没有值就写空串：配置里的占位符没有缺省，少了变量，服务起不来，或者拿占位符原文去用。`AI_*` 的键用不到就整个不写。message、report、mcp、ai-memory 没有自己的私有值。
+`GITHUB_*` 的键都要在，还没有值就写空串：配置里的占位符没有缺省，少了变量，服务起不来，或者拿占位符原文去用。`GITHUB_GOOGLE_API_KEY` 例外，空串 ai-agent 也起不来，没有就写一个用不了的占位值，例如 `not-configured`。`AI_*` 的键用不到就整个不写。message、report、mcp、ai-memory 没有自己的私有值。
 
 ## 安装
 
@@ -101,7 +101,7 @@ python3 ops/scripts/provision_env.py service-env --env <环境> --env-file <环�
 kubectl -n <命名空间> apply --server-side -f <目录>/secrets.yaml
 ```
 
-它生成两份文件：`secrets.yaml` 是上面那张表里的 Nacos 账号、全部 `GITHUB_*` 键与存储控制台的 `AI_STORAGE_*`，含私有值，用完就删；用到模型控制面时，`AI_MODELCONTROLPLANE_*` 三个键要自己加进去。`values.yaml` 是环境名、地址、两份证书与 Secret 的名字，没有私有值。`--server-side` 是为了不让 kubectl 把明文再抄一份进注解。以前自己给 `fleet-ai` 加过 `AI_STORAGE_*` 的，先看[装好以后要调整什么](../../compose/middleware/README.adjust.md)的“每次升级要调整什么”，免得换掉在用的密钥。
+它生成两份文件：`secrets.yaml` 是上面那张表里的 Nacos 账号、全部 `GITHUB_*` 键与 ai 的 `AI_*` 键，含私有值，用完就删；中间件没开分组 `ai`、要用别处的模型网关时，`AI_MODELCONTROLPLANE_*` 三个键要自己加进去。`values.yaml` 是环境名、地址、两份证书与 Secret 的名字，没有私有值。`--server-side` 是为了不让 kubectl 把明文再抄一份进注解。以前自己给 `fleet-ai` 加过 `AI_STORAGE_*`、`AI_MODELCONTROLPLANE_*` 的，先看[装好以后要调整什么](../../compose/middleware/README.adjust.md)的“每次升级要调整什么”，免得换掉在用的密钥。
 
 镜像另写一份，每次发版只改它：
 

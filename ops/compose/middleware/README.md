@@ -1,6 +1,6 @@
 # 中间件（一台主机一套）
 
-核心中间件的 Compose 部署文件：PostgreSQL、Redis、Nacos、RocketMQ、Seata、Keycloak、OpenBao，外加六个可选分组（Qdrant、RocketMQ 控制台、Neo4j、RustFS、Elasticsearch、Kibana）。NAS 与普通 Linux 共用一份 `compose.yaml`，差别只在每台机器自己的 `.env`。把这个目录拷到新机器上，`init` 生成参数，`up` 起来并等到全部健康；换 IP、换端口只改 `.env`。这个目录里没有地址、环境名和口令。9 个服务自己的编排在 [ops/compose/services](../services/README.md)。要从空机器一条命令装到 Nacos 配置都发布好，用[安装镜像](../../installer/README.md)。
+核心中间件的 Compose 部署文件：PostgreSQL、Redis、Nacos、RocketMQ、Seata、Keycloak、OpenBao，外加七个可选分组（Qdrant、RocketMQ 控制台、Neo4j、RustFS、Elasticsearch、Kibana、模型网关 LiteLLM）。NAS 与普通 Linux 共用一份 `compose.yaml`，差别只在每台机器自己的 `.env`。把这个目录拷到新机器上，`init` 生成参数，`up` 起来并等到全部健康；换 IP、换端口只改 `.env`。这个目录里没有地址、环境名和口令。9 个服务自己的编排在 [ops/compose/services](../services/README.md)。要从空机器一条命令装到 Nacos 配置都发布好，用[安装镜像](../../installer/README.md)。
 
 NAS 上现在跑的那一套（容器名 `orb-*`）不归这份编排管，不要在那台机器上用它重建。两边差在哪，见「与 NAS 现网对照」。
 
@@ -57,7 +57,7 @@ NAS 上现在跑的那一套（容器名 `orb-*`）不归这份编排管，不�
    python3 bootstrap.py status
    ```
 
-   开了图库、对象存储或日志库的，再跑一次 `python3 bootstrap.py check`：健康检查只说明容器活着，`check` 给它们各做一次真实的写、读、删，并确认越权的、口令不对的都被拒绝。
+   开了图库、对象存储、日志库或模型网关的，再跑一次 `python3 bootstrap.py check`：健康检查只说明容器活着，`check` 给前三个各做一次真实的写、读、删，把模型网关里登记了的模型各真调一次，并确认越权的、口令不对的都被拒绝。
 
    这台机器拉不到镜像时，先在拉得到的机器上运行 `python3 bootstrap.py images save --out <目录>`，把目录拷过来，运行 `python3 bootstrap.py images load --from <目录>`，再 `up`。
 
@@ -123,6 +123,7 @@ docker compose logs <服务名>
 | RustFS（可选） | `MW_RUSTFS_PORT` | 9000 | 18900 | ai、浏览器 |
 | Elasticsearch（可选） | `MW_ELASTICSEARCH_PORT` | 9200 | 9200 | 写日志、查日志的组件 |
 | Kibana（可选） | `MW_KIBANA_PORT` | 5601 | 5601 | 浏览器 |
+| LiteLLM（可选） | `MW_LITELLM_PORT` | 4000 | 14000 | ai、ai-agent、rag、RAG 引擎、管理员的浏览器 |
 
 - broker 与 Seata 的宿主端口、容器端口、监听端口三者同号：它们把“对外主机:监听端口”告诉客户端，客户端照着连。
 - Nacos 客户端自己把主端口加 1000 去连 gRPC，所以 `MW_NACOS_GRPC_PORT` 固定等于 `MW_NACOS_PORT` 加 1000，由 `bootstrap.py` 算出写回，不要单独改。
@@ -148,20 +149,22 @@ docker compose logs <服务名>
 
 | 种类 | 生成什么 | 哪些键 |
 |---|---|---|
-| `password` | 32 位字母数字 | 各个 `*_PASSWORD` 与 `MW_KEYCLOAK_BOOTSTRAP_CLIENT_SECRET` |
+| `password` | 32 位字母数字 | 各个 `*_PASSWORD`、`MW_KEYCLOAK_BOOTSTRAP_CLIENT_SECRET` 与 `MW_LITELLM_*_SECRET` |
 | `base64-32` | 32 个随机字节的标准 Base64 | `MW_NACOS_AUTH_TOKEN`；Nacos 要求它是 Base64，原文至少 32 字节 |
 | `hex-32` | 32 个随机字节的十六进制 | `MW_NACOS_IDENTITY_KEY`、`MW_NACOS_IDENTITY_VALUE`、`MW_KIBANA_ENCRYPTION_SECRET` |
 
-自己改口令时只用字母、数字和 `. _ ~ + / = -`，别的字符 `prepare` 不收：口令会原样写进配置文件、SQL 与 HTTP 表单，这些字符在哪里都不用转义。`MW_NEO4J_PASSWORD` 另外不能有 `/`，镜像拿它分开账号与口令；图库与对象存储的口令至少 8 位，`MW_KIBANA_ENCRYPTION_SECRET` 至少 32 位，短了 `prepare` 也会停下来。
+自己改口令时只用字母、数字和 `. _ ~ + / = -`，别的字符 `prepare` 不收：口令会原样写进配置文件、SQL 与 HTTP 表单，这些字符在哪里都不用转义。`MW_NEO4J_PASSWORD` 与 `MW_LITELLM_DB_PASSWORD` 另外不能有 `/`：前一个被镜像拿来分开账号与口令，后一个要写进连接串。图库与对象存储的口令至少 8 位，模型网关的五把访问密钥（下文的换口令表里列着）至少 13 位，`MW_KIBANA_ENCRYPTION_SECRET` 至少 32 位，短了 `prepare` 也会停下来。
+
+上游模型的 `MW_QWEN_API_KEY`、`MW_DEEPSEEK_API_KEY` 不是随机生成的，由你填，见[装好以后要调整什么](README.adjust.md)的“服务器参数文件里”。
 
 ## 各中间件怎么配
 
-共同的约定：常驻服务都有健康检查、内存上限和 `restart: unless-stopped`，机器重启后由 Docker 自己拉起来，不用再跑 `up`；停机 3 天以上的例外，见 [TLS 与身份](README.identity.md)的“出了问题”。一次性任务失败就停下来，不自动重启；每次 `up` 都会重跑，已经就绪时不改任何东西。`prepare` 排在最前面，核对参数、建数据目录并改成各镜像运行用户的属主、渲染 Redis、RocketMQ 与 Kibana 的配置，其余服务等它成功才启动（[启动顺序](https://docs.docker.com/compose/how-tos/startup-order/)）。数据都在 `${MW_DATA_ROOT}/<服务名>/` 下。没开的分组不起容器，它要的私有值 `init` 时也先生成好。
+共同的约定：常驻服务都有健康检查、内存上限和 `restart: unless-stopped`，机器重启后由 Docker 自己拉起来，不用再跑 `up`；停机 3 天以上的例外，见 [TLS 与身份](README.identity.md)的“出了问题”。一次性任务失败就停下来，不自动重启；每次 `up` 都会重跑，已经就绪时不改任何东西。`prepare` 排在最前面，核对参数、建数据目录并改成各镜像运行用户的属主、放好 Redis、RocketMQ、Kibana 与模型网关的配置，其余服务等它成功才启动（[启动顺序](https://docs.docker.com/compose/how-tos/startup-order/)）。数据都在 `${MW_DATA_ROOT}/<服务名>/` 下。没开的分组不起容器，它要的私有值 `init` 时也先生成好。
 
 ### PostgreSQL 18.7（`postgres`、`postgres-init`）
 
 - 配置：18 起数据放在按大版本号分的子目录里，挂载点是 `/var/lib/postgresql`，不是以前的 `/var/lib/postgresql/data`。口令与初始化参数只在数据目录为空、第一次启动时生效。经网络来的连接一律要口令；容器里的本机套接字不要，`provision` 靠它执行建库 SQL。
-- 初始化：`postgres-init` 建 Keycloak 与 OpenBao 自己的角色和同名库（`keycloak`、`openbao`），库只对自己的角色开放；角色用 `.env` 里的口令登录不上时，才把口令改过来。业务库按环境建，在 `provision` 里。
+- 初始化：`postgres-init` 给把数据存在这里的组件各建一个角色和同名库（`keycloak`、`openbao`、`litellm`；没开分组 `ai` 时 `litellm` 是空的），库只对自己的角色开放；角色用 `.env` 里的口令登录不上时，才把口令改过来。业务库按环境建，在 `provision` 里。
 - 判健康：`pg_isready` 走 TCP。第一次初始化时的临时实例只开本机套接字，走 TCP 就不会提前判成健康。
 - 出处：[官方镜像说明](https://hub.docker.com/_/postgres)、[镜像源码](https://github.com/docker-library/postgres)。
 
@@ -246,6 +249,17 @@ docker compose logs <服务名>
 - 判健康：`GET /api/status`。
 - 出处：[用 Docker 安装](https://www.elastic.co/docs/deploy-manage/deploy/self-managed/install-kibana-with-docker)、[加密密钥](https://www.elastic.co/docs/deploy-manage/security/secure-saved-objects)。
 
+### LiteLLM 1.108.4（`litellm`、`litellm-init`，分组 `ai`）
+
+- 配置：模型网关，走明文 HTTP。ai-agent、rag 与 RAG 引擎调千问、DeepSeek 都经过它，各用各的访问密钥；上游的密钥只有它有，加密存在它自己的库里。Google 的模型不经过它，由 ai-agent 直连。每次调用只记一行不带内容的日志，做法见 [ops/ai-gateway](../../ai-gateway/README.md)。
+- 上游的密钥：由你填进 `.env` 的 `MW_QWEN_API_KEY`、`MW_DEEPSEEK_API_KEY`，可以装好以后再填。没填的，那一家的模型先不登记，填好再 `up` 一次就补上，服务不用重启。
+- 初始化：`litellm-init` 登记上游凭据、五个模型（`deepseek-v4-flash`、`qwen-plus`、`qwen3.7-plus-2026-05-26`、`qwen3-rerank`、`text-embedding-v4`）与五把访问密钥。已有的不动：在网页界面上换过的上游密钥、改过的模型参数与限额，重跑不会盖掉；`.env` 里的改了，才把改了的那一项写进去。
+- 网页界面：打开 `http://<主机>:<MW_LITELLM_PORT>/ui`，账号是 `admin`，口令是 `MW_LITELLM_UI_PASSWORD`。
+- `check` 真的调模型，每次会产生很少的一点上游费用。
+- 同一台机器上的第二个环境共用这一套：访问密钥相同，每分钟的次数也合在一起算。
+- 判健康：`GET /health/readiness`，连不上自己的库就不算健康；不看上游。第一次启动要先建表，慢一些。
+- 出处：[部署](https://docs.litellm.ai/docs/proxy/deploy)、[访问密钥](https://docs.litellm.ai/docs/proxy/virtual_keys)、[源码](https://github.com/BerriAI/litellm/tree/v1.108.4)。
+
 ## 日常操作
 
 ### 换 IP 或端口
@@ -267,7 +281,10 @@ OpenBao 的监听证书不用换：它由主环境的 PKI 签，名字是 `openb
 | Elasticsearch 的 `elastic` | 改 `.env`，`up`。在 Kibana 里改过它的，从那以后以改过的为准：先在 Kibana 里换，再把 `.env` 写成一样的 |
 | RustFS 的两个账号、日志库的只写与只读账号、Kibana 连日志库的账号 | 改 `.env`，`up`，由各自的初始化任务改过去。换了 `MW_RUSTFS_APP_PASSWORD`，还要在后台“文件存储”里替换凭据 |
 | `MW_KIBANA_ENCRYPTION_SECRET` | 改 `.env`，`up`。Kibana 要重新登录，存在它里面的连接凭据要重填 |
-| Keycloak、OpenBao 的库口令 | 改 `.env`，`up`；`postgres-init` 把新口令写到角色上 |
+| 模型网关的五把访问密钥：`MW_LITELLM_AGENT_SECRET`（ai-agent）、`MW_LITELLM_RAG_VECTOR_SECRET`（rag）、`MW_LITELLM_RAG_ENGINE_SECRET`（RAG 引擎）、`MW_LITELLM_CATALOG_SECRET`（ai）、`MW_LITELLM_METRICS_SECRET`（抓指标的） | 改 `.env`，`up`，旧的当场作废；接着每个环境 `env-file`、`service-env`，重启括号里用它的那个 |
+| 模型网关的 `MW_LITELLM_MASTER_SECRET`、`MW_LITELLM_UI_PASSWORD` | 改 `.env`，`up` |
+| `MW_LITELLM_SALT_SECRET` | 平时别换：存在库里的上游密钥用它加密，换了就解不开。非换不可就重来一遍：`docker compose stop litellm`，用 `docker compose exec postgres psql -U postgres` 执行 `DROP DATABASE litellm;`，再改 `.env`，`up`，由 `litellm-init` 重新登记；网页界面上改过的和用量记录都没有了 |
+| Keycloak、OpenBao、模型网关的库口令 | 改 `.env`，`up`；`postgres-init` 把新口令写到角色上 |
 | Redis 口令、Nacos 令牌与服务端身份 | 改 `.env`，`up` |
 
 RocketMQ 管理员的口令用旧凭据改。看到 `update user to … success` 才算成功，然后马上改 `.env` 并 `up`，因为 broker 内部调用用的也是这个口令：
@@ -336,6 +353,7 @@ docker compose exec rocketmq-broker bash -c '
 | Neo4j | 两边版本相同时，都停掉，把 `neo4j/data` 整个拷过去；账号也在里面，`.env` 里的口令写旧机器的。要换版本就用官方的[导出与导入](https://neo4j.com/docs/operations-manual/5/backup-restore/offline-backup/) |
 | RustFS | 都停掉，把 `rustfs/data` 整个拷过去，桶与账号都在里面。应用账号的口令会改成新机器 `.env` 里的，要在后台“文件存储”里替换凭据；想沿用旧的，就先把旧口令写进新机器的 `.env`。地址变了的，登记过的接口地址也要改，见[装好以后要调整什么](README.adjust.md)的“换 IP、端口或域名” |
 | Elasticsearch、Kibana | 不搬：里面是运行日志，过期就删 |
+| LiteLLM | 一般不搬：模型、上游凭据与访问密钥由 `litellm-init` 照新机器的 `.env` 登记。要带走用量记录和网页界面上改过的，就停掉 `litellm`，把库 `litellm` 删掉重建成空的，照 PostgreSQL 那一行还原，再 `up`；`.env` 的 `MW_LITELLM_SALT_SECRET` 写旧机器的，数据根的 `litellm/init` 也拷过来 |
 | Keycloak、OpenBao | 数据在 PostgreSQL 的 `keycloak`、`openbao` 两个库里，但新机器第一次 `up` 时已经建了表，不能直接还原。OpenBao 的库是加密的，必须连同封印密钥一起搬；登记过的证书代理凭据在数据根的 `agents/`，也跟着搬 |
 
 目录拷过来以后属主不用管，`prepare` 看到不对会整棵改过来。
@@ -348,7 +366,7 @@ Keycloak 与 OpenBao 要赶在新机器第一次 `up` 之前搬，已经 `up` �
 |---|---|---|
 | 调 Docker | `docker` | `sudo -n docker`：登录账号不在 docker 组里，免密 sudo 只放行 docker |
 | 数据根 | 缺省 `/srv/fleet-mw` | 没有缺省，各家的卷路径不同，`init` 时用 `--data-root` 给 |
-| 端口 | 组件的标准端口 | Nacos 控制台、Keycloak、OpenBao、RocketMQ 控制台、RustFS 挪到 18000 段，免得和 NAS 自己的界面撞；与现网相同 |
+| 端口 | 组件的标准端口 | Nacos 控制台、Keycloak、OpenBao、RocketMQ 控制台、RustFS 挪到 18000 段，LiteLLM 挪到 14000，免得和 NAS 自己的界面撞；与现网相同 |
 | 内存 | 较宽 | 较紧，参考现网 |
 | `up` 的等待上限 | 600 秒 | 1200 秒：机械盘上几个 JVM 一起启动很慢 |
 | 镜像 | 直接拉 | 可能连不上镜像仓库，用 `images save`、`images load` |
@@ -358,7 +376,7 @@ Keycloak 与 OpenBao 要赶在新机器第一次 `up` 之前搬，已经 `up` �
 
 ## 与 NAS 现网对照
 
-按 2026-12-25 对现网的一次只读盘点写（后四个是 2026-12-30 盘点的），“这里”指用 nas 样例起的这份编排。盘点只看结构与键名，没有看值；镜像自带的环境变量不列。
+按 2026-12-25 对现网的一次只读盘点写（后五个是 2026-12-30 盘点的），“这里”指用 nas 样例起的这份编排。盘点只看结构与键名，没有看值；镜像自带的环境变量不列。
 
 | 服务（现网容器） | 镜像 | 宿主端口→容器端口 | 内存上限 | 健康检查 |
 |---|---|---|---|---|
@@ -376,6 +394,7 @@ Keycloak 与 OpenBao 要赶在新机器第一次 `up` 之前搬，已经 `up` �
 | `rustfs`（`orb-rustfs`） | 一致：`rustfs/rustfs:1.0.7` | 一致：18900→9000 | 一致：512m | 两边都有 |
 | `elasticsearch`（`orb-elasticsearch`） | 版本一致：9.5.6 | 9200→9200 一致。现网还发布 9300，那是集群节点之间用的，单机用不到 | 一致：2048m，堆 1 GB | 两边都有 |
 | `kibana`（`orb-kibana`，平时停着） | 版本一致：9.5.6 | 一致：5601→5601 | 一致：2048m | 现网没有 |
+| `litellm`（`orb-litellm`） | 一致：`ghcr.io/berriai/litellm-non_root:v1.108.4` | 一致：14000→4000 | 一致：1536m。现网另限 CPU，这里没有 | 两边都有 |
 
 | 服务 | 容器内挂载点 | 环境变量键 |
 |---|---|---|
@@ -393,6 +412,7 @@ Keycloak 与 OpenBao 要赶在新机器第一次 `up` 之前搬，已经 `up` �
 | `rustfs` | 一致：`/data`、`/opt/tls`（只读） | 两边都有 `RUSTFS_ACCESS_KEY`、`RUSTFS_SECRET_KEY`、`RUSTFS_TLS_PATH`、`RUSTFS_CONSOLE_ENABLE`、`RUSTFS_OBS_LOG_DIRECTORY`。只在这里：`RUSTFS_TLS_RELOAD_ENABLE`、`TZ` |
 | `elasticsearch` | 一致：`/usr/share/elasticsearch/data` | 两边都有 `discovery.type`、`node.name`、`bootstrap.memory_lock`、`node.store.allow_mmap`、四个 `xpack.security.*`、`ELASTIC_PASSWORD`、`ES_JAVA_OPTS`。只在现网：`cluster.name`。只在这里：`TZ` |
 | `kibana` | `/usr/share/kibana/data` 一致。这里多 `/fleet-config`（只读，渲染好的配置） | 两边都有 `ELASTICSEARCH_HOSTS`、`ELASTICSEARCH_USERNAME`、`NODE_OPTIONS`、`SERVER_HOST`。只在现网：`ELASTICSEARCH_PASSWORD`、`I18N_LOCALE`。只在这里：两个 `FLEET_KIBANA_*`、`I18N_DEFAULTLOCALE`、`SERVER_PUBLICBASEURL`、`SERVER_SHUTDOWNTIMEOUT`、`TELEMETRY_OPTIN`、`NEWSFEED_ENABLED`、`TZ` |
+| `litellm` | 不同：现网没有挂目录；这里挂 `/etc/litellm`（只读，`prepare` 放好的配置与日志器） | 两边都有 `DATABASE_URL`、`LITELLM_MASTER_KEY`、`LITELLM_SALT_KEY`、`UI_USERNAME`、`UI_PASSWORD`、`LITELLM_MODE`、`LITELLM_LOG`、`LITELLM_LOCAL_MODEL_COST_MAP`、`LITELLM_TELEMETRY_DISABLED`、`CHECKPOINT_DISABLE`、三个 `LITELLM_OTEL_*`、`OTEL_SERVICE_NAME`、`OTEL_ENVIRONMENT_NAME`、`OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`。只在现网：`OTEL_EXPORTER`、`OTEL_PROPAGATORS` 等。只在这里：`TZ` |
 
 其它不同：
 
@@ -403,10 +423,11 @@ Keycloak 与 OpenBao 要赶在新机器第一次 `up` 之前搬，已经 `up` �
 - 现网 OpenBao 的库名带环境名，这里固定叫 `openbao`；续签监听证书的 `orb-openbao-agent` 一直在，这里的 `openbao-agent` 登记过才起。
 - 现网的运行日志写进一个普通索引，没有保留期；这里是带保留期的数据流，另有一个只写、一个只读的账号。
 - 现网 RustFS 的证书是 mkcert 签的，桶与账号由维护者在 Mac 上跑脚本建；这里都由一次性任务做。
+- 现网模型网关里的模型与访问密钥是逐个登记的，比这里多几个模型；日志里的服务名是 `orb-litellm`，这里是 `litellm`。
 
 ## 可选分组登记表
 
-本目录的六个，写进 `.env` 的 `MW_PROFILES` 再 `up`，几个用逗号分隔，`all` 是全部，不用先准备什么。开了以后还要做什么，见[装好以后要调整什么](README.adjust.md)的“加一个可选分组”：
+本目录的七个，写进 `.env` 的 `MW_PROFILES` 再 `up`，几个用逗号分隔，`all` 是全部，不用先准备什么。开了以后还要做什么，见[装好以后要调整什么](README.adjust.md)的“加一个可选分组”：
 
 | 分组 | 是什么 | 内存上限 |
 |---|---|---|
@@ -416,13 +437,13 @@ Keycloak 与 OpenBao 要赶在新机器第一次 `up` 之前搬，已经 `up` �
 | `storage` | RustFS，对象存储 | 0.5 GB |
 | `monitoring` | Elasticsearch，运行日志库 | 2 GB |
 | `kibana` | Elasticsearch 的网页界面，要和 `monitoring` 一起开 | 2 GB |
+| `ai` | LiteLLM，模型网关，千问与 DeepSeek 都经过它 | 1.5 GB |
 
-核心服务与这六个分组，由 `.github/workflows/middleware-rehearsal.yml` 在全新的机器上从零跑一遍，再跑一遍核对没有变更，图库、对象存储与日志库还各做一次真实读写。下面别处的那些都**没有从零实跑过**，用的时候当成还没验证过的东西：
+核心服务与这七个分组，由 `.github/workflows/middleware-rehearsal.yml` 在全新的机器上从零跑一遍，再跑一遍核对没有变更，图库、对象存储与日志库还各做一次真实读写。模型网关在那里接的是一个假的上游：登记、转发、各把访问密钥的权限都是真的走过的，真的千问与 DeepSeek 没有在流水线里调过，填好密钥以后跑一次 `check` 才知道。下面别处的那些都**没有从零实跑过**，用的时候当成还没验证过的东西：
 
 | 是什么 | 在哪里 | 怎么起 | 要先准备什么 |
 |---|---|---|---|
 | 观测：Collector、Jaeger、Prometheus、Grafana | [ops/observability](../../observability/README.md) | `docker compose up -d`；用 HTTPS 抓指标时加 `--profile mtls` | Elasticsearch 端点与密钥、`.private/` 下四个密钥文件、`render.py` 生成的抓取配置。编排与 `render.py` 里写死了开发环境的名字，给别的环境用要先改 |
-| AI 网关：LiteLLM | [ops/ai-gateway](../../ai-gateway/README.md) | `compose.example.yaml` 是叠加用的示例，只加一个服务，不能单独起一套 | 已有的 Docker 网络、PostgreSQL 里的独立库、审过的配置、Git 外的环境文件 |
 | RAG 引擎与 OCR | rag 仓库的 `engine/compose.nas.yaml` | 先跑 `envoy/render.py`，再 `docker compose -f compose.nas.yaml --profile mtls up -d` | CI 构建的两个镜像、Keycloak、Qdrant、OpenBao 身份、模型接口；Neo4j 可选 |
 
 现网还有 Conductor（见 [运维说明](../../../docs/conductor-operations.md)）等几个容器，9 个服务的配置里没有连它们的键，所以不在这份编排里，也没有登记。
@@ -450,5 +471,6 @@ python3 -m unittest discover -s ops/tests
 - `test_middleware_compose.py`：编排的结构。服务齐全、有健康检查与上限、镜像带摘要、不绑单个文件、不带私有值与地址、两份样例的键与编排对得上。
 - `test_middleware_init_scripts.py`：用替身命令跑 `init/` 下的真脚本。第二次执行不改任何东西、出错时停下来说清原因、口令不进输出。SQL 与官方工具的真实行为要靠从零实跑验证。
 - `test_middleware_store_scripts.py`：图库、对象存储与日志库的初始化和核对脚本，同样用替身命令：先后的请求、该拒绝的没被拒绝时要报出来、探针用完要删掉。
+- `test_middleware_ai_gateway.py`、`test_safe_logger.py`：模型网关的登记与核对脚本，对着一个照 LiteLLM 规则办事的假网关跑，上游是演练用的假模型服务 `fake_model_api.py`；网关日志器只许输出固定的几个字段。
 - `test_adjustments.py`：加了地址、要人填的键或可选分组，或者安装镜像换了版本号，却没有写进 `README.adjust.md`，在这里报。
 - `test_identity_compose.py`、`test_tls_init.py`、`test_openbao_init.py`、`test_openbao_serve.py`：身份那五个服务的编排、初始化脚本与 OpenBao 的启动脚本。证书真用 openssl 签发和校验，`bao` 用替身。

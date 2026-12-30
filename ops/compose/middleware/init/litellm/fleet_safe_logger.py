@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 import re
 import sys
 import threading
@@ -23,6 +24,8 @@ ERROR_TYPES = frozenset({"HTTPException", "ServiceUnavailableError", "InternalSe
 OPERATIONS = {"completion": "chat", "acompletion": "chat", "text_completion": "chat",
               "embedding": "embedding", "aembedding": "embedding", "rerank": "rerank", "arerank": "rerank",
               "pass_through_endpoint": "passthrough", "pass_through": "passthrough"}
+# Given by compose.yaml. Central logging drops records whose names it does not know, so a missing name fails right here.
+SERVICE_NAME, ENVIRONMENT_NAME = os.environ["OTEL_SERVICE_NAME"], os.environ["OTEL_ENVIRONMENT_NAME"]
 UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
 
 
@@ -125,8 +128,8 @@ class SafeTerminalLogger(CustomLogger):
         outcome = "failed" if failed else "stream_closed_unverified" if unverified_stream else "response_returned"
         record = {"event": event, "summary": "Model request failed" if failed else "Model stream closed; completion unverified" if unverified_stream else "Model response returned",
                   "timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
-                  "level": "ERROR" if failed else "INFO", "service.name": "orb-litellm", "service.version": "1.108.4",
-                  "deployment.environment.name": "github-dev", "operation": operation, "outcome": outcome,
+                  "level": "ERROR" if failed else "INFO", "service.name": SERVICE_NAME, "service.version": "1.108.4",
+                  "deployment.environment.name": ENVIRONMENT_NAME, "operation": operation, "outcome": outcome,
                   "terminal": terminal, "completion_verified": False, "correlation_available": call is not None}
         if call is not None:
             record["call_id_sha256"] = call

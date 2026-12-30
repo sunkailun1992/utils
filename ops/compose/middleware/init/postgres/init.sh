@@ -1,5 +1,6 @@
 #!/bin/sh
-# 一次性任务：建 Keycloak 与 OpenBao 自己的角色和同名库。已经就绪时不改任何东西，可反复执行。
+# 一次性任务：给把数据存在 PostgreSQL 里的组件（Keycloak、OpenBao、模型网关 LiteLLM）各建一个角色和同名库。
+# 已经就绪时不改任何东西，可反复执行。
 # 业务库按环境建，不在这里，由 bootstrap.py provision 建。口令只走环境变量，不进命令行参数，也不打印。
 set -eu
 here="${0%/*}"
@@ -11,8 +12,11 @@ if ! psql -X -q -w -c "SELECT 1" >/dev/null; then
     exit 1
 fi
 
+# LiteLLM 是可选分组的，旧的 .env 里还没有它的口令，就先不建。
+databases="keycloak openbao${LITELLM_DB_PASSWORD:+ litellm}"
+
 # 真的建了东西才会打印 CREATE ROLE、CREATE DATABASE、REVOKE，都就绪时没有输出。
-psql -X -w -v ON_ERROR_STOP=1 -f "$here/instance.sql"
+FLEET_DATABASES="$databases" psql -X -w -v ON_ERROR_STOP=1 -f "$here/instance.sql"
 
 # 角色名与库名相同。能用 .env 里的口令登录就不动，登录不上才改成它。
 ensure_password() {
@@ -33,3 +37,6 @@ ensure_password() {
 
 ensure_password keycloak "${KEYCLOAK_DB_PASSWORD:?}"
 ensure_password openbao "${OPENBAO_DB_PASSWORD:?}"
+if [ -n "${LITELLM_DB_PASSWORD:-}" ]; then
+    ensure_password litellm "$LITELLM_DB_PASSWORD"
+fi

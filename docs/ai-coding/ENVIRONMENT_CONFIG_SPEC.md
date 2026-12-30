@@ -50,7 +50,7 @@
 
 地址写主机名、服务名还是 IP，由那一次部署自己定，换一台机器或换一个机房不用改代码、不用重新打包。Nacos 里的地址也只有一处（共享地址表 `reuse-configuration.yaml`），换服务器、换 IP 或端口的步骤见 [运维说明](../../ops/README.md)；用 `ops/compose/middleware` 搭的环境，要你动手的几处都在[装好以后要调整什么](../../ops/compose/middleware/README.adjust.md)。
 
-这五个与 `APP_ENV` 以外，部署方还要给两类变量，都不写进 Nacos：工作负载身份的信任根（`FLEET_SECURITY_IDENTITY_DIRECTORY`、`FLEET_SECURITY_IDENTITY_BUNDLE_SHA256`，Kubernetes 上另有下文的开关）；只属于某一个服务的私有值（Keycloak 客户端密钥 `GITHUB_KEYCLOAK_*_CLIENT_SECRET`、模型虚拟 key `GITHUB_*_API_KEY`、存储控制台的主密钥 `AI_STORAGE_KEK_*`），按服务分发。其中只有 `AI_STORAGE_ALLOWED_ORIGINS` 与地址有关：它是存储控制台允许连接的对象存储来源，属于安全边界，有意只认 ai 的进程环境变量，不能让能写 Nacos 的人放宽。用 `provision_env.py service-env` 裁变量的环境里，它由环境参数文件的 `GITHUB_RUSTFS_URL` 与 `GITHUB_AI_STORAGE_ALLOWED_ORIGINS` 拼成。
+这五个与 `APP_ENV` 以外，部署方还要给两类变量，都不写进 Nacos：工作负载身份的信任根（`FLEET_SECURITY_IDENTITY_DIRECTORY`、`FLEET_SECURITY_IDENTITY_BUNDLE_SHA256`，Kubernetes 上另有下文的开关）；只属于某一个服务的私有值（Keycloak 客户端密钥 `GITHUB_KEYCLOAK_*_CLIENT_SECRET`、模型虚拟 key `GITHUB_*_API_KEY`、存储控制台的主密钥 `AI_STORAGE_KEK_*`、读模型目录的 `AI_MODELCONTROLPLANE_*`），按服务分发。其中与地址有关的有两处，都只进 ai：模型网关的地址 `AI_MODELCONTROLPLANE_APIBASEURL`、`AI_MODELCONTROLPLANE_CONSOLEBASEURL`；存储控制台允许连接的对象存储来源 `AI_STORAGE_ALLOWED_ORIGINS`，它属于安全边界，有意只认进程环境变量，不能让能写 Nacos 的人放宽。用 `provision_env.py service-env` 裁变量的环境里，前两个由环境参数文件的 `GITHUB_AI_MODEL_CATALOG_URL`、`GITHUB_AI_MODEL_CONSOLE_URL` 来，后一个由 `GITHUB_RUSTFS_URL` 与 `GITHUB_AI_STORAGE_ALLOWED_ORIGINS` 拼成。
 
 ## 引导配置里放什么
 

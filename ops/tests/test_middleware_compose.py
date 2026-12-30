@@ -15,8 +15,8 @@ from render_nacos import yaml_json
 LONG_RUNNING = {"postgres", "redis", "nacos", "rocketmq-namesrv", "rocketmq-broker", "seata", "keycloak", "openbao"}
 ONE_SHOT = {"prepare", "tls-init", "postgres-init", "nacos-init", "rocketmq-init", "openbao-init"}
 OPTIONAL = {"openbao-agent": "identity", "qdrant": "vector", "rocketmq-dashboard": "console", "neo4j": "graph",
-            "rustfs": "storage", "elasticsearch": "monitoring", "kibana": "kibana"}
-OPTIONAL_ONE_SHOT = {"rustfs-init": "storage", "elasticsearch-init": "monitoring"}
+            "rustfs": "storage", "elasticsearch": "monitoring", "kibana": "kibana", "litellm": "ai"}
+OPTIONAL_ONE_SHOT = {"rustfs-init": "storage", "elasticsearch-init": "monitoring", "litellm-init": "ai"}
 GROUP_OF = {**OPTIONAL, **OPTIONAL_ONE_SHOT}
 
 # 样例里有、compose.yaml 用不到的键，各有各的用途；别的键没人用就该删掉。
@@ -28,8 +28,10 @@ KEYS_FOR_BOOTSTRAP = {
 }
 GENERATED = {"password", "base64-32", "hex-32"}
 PRIVATE_KEY = re.compile(r"(?:PASSWORD|SECRET|TOKEN|IDENTITY_KEY|IDENTITY_VALUE)$")
+# 由人填的私有值：init 不替它生成，样例里空着。
+TYPED_KEY = re.compile(r"_API_KEY$")
 PRIVATE_VARIABLE = re.compile(
-    r"(?:PASSWORD|SECRET|SECRETKEY|SECRET_KEY|TOKEN|IDENTITY_KEY|IDENTITY_VALUE|REDISCLI_AUTH|NEO4J_AUTH)$")
+    r"(?:PASSWORD|SECRET|SECRETKEY|(?:SECRET|MASTER|SALT|API)_KEY|TOKEN|IDENTITY_KEY|IDENTITY_VALUE|REDISCLI_AUTH|NEO4J_AUTH|DATABASE_URL)$")
 INTERPOLATION = re.compile(r"\$\{(MW_[A-Z0-9_]+)(?:(:-|:\?)([^{}]*))?\}")
 IMAGE = re.compile(r"[a-z0-9./_-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}")
 # init 会写进 .env 的三项，用例里随便填一个。
@@ -177,6 +179,14 @@ class MiddlewareComposeTests(unittest.TestCase):
             with self.subTest(service=name):
                 self.assertEqual(self.services[name]["restart"], "no")
 
+    def test_one_shot_tasks_run_as_root(self):
+        """它们的脚本是从 ./init 绑进来的：有些 NAS 只认容器的主组，缺省用户不是 root 的镜像在那里读不到。"""
+        for name in sorted((ONE_SHOT | set(OPTIONAL_ONE_SHOT)) & set(self.services)):
+            service = self.services[name]
+            if not service["image"].startswith(("postgres:", "nacos/nacos-server:")):  # 这两个镜像缺省就是 root
+                with self.subTest(service=name):
+                    self.assertEqual("0:0", service.get("user"))
+
     def test_dependencies_wait_for_the_right_moment(self):
         """依赖一次性任务要等它成功退出，依赖常驻服务要等它健康；常驻服务都排在建目录的 prepare 之后。"""
         for name, service in self.services.items():
@@ -259,6 +269,29 @@ class MiddlewareComposeTests(unittest.TestCase):
         folder = {target for _, target, _ in binds(kibana, self.host())}
         self.assertIn(kibana["command"][kibana["command"].index("-c") + 1].rpartition("/")[0], folder)
 
+    def test_the_model_gateway_loads_the_files_prepare_put_in_place(self):
+        """配置与日志器由 prepare 放进数据根；网关在配置旁边找日志器，两个要在同一个目录里。"""
+        gateway = self.services["litellm"]
+        folder = gateway["command"][gateway["command"].index("--config") + 1].rpartition("/")[0]
+        self.assertIn((self.host()["MW_DATA_ROOT"] + "/litellm/config", folder, True), list(binds(gateway, self.host())))
+        config = (MIDDLEWARE / "init/litellm/config.yaml").read_text(encoding="utf-8")
+        for name in re.findall(r"\b(fleet_\w+)\.\w+", config):
+            self.assertTrue((MIDDLEWARE / "init/litellm" / (name + ".py")).is_file())
+        self.assertIn("fleet_safe_logger.safe_logger", config)
+        # 每分钟的次数是各工作进程自己数的，开几个就按几倍放行。
+        self.assertEqual("1", gateway["command"][gateway["command"].index("--num_workers") + 1])
+
+    def test_the_model_gateway_keeps_nothing_people_wrote(self):
+        """问答的正文不进它的库，也不进日志与链路；它自己的报错会带着上游返回的原文，所以也不打。"""
+        config = (MIDDLEWARE / "init/litellm/config.yaml").read_text(encoding="utf-8")
+        for line in ("store_prompts_in_spend_logs: false", "disable_error_logs: true", "turn_off_message_logging: true",
+                     "redact_messages_in_exceptions: true"):
+            with self.subTest(line=line):
+                self.assertRegex(config, "(?m)^  " + line + "$")
+        variables = environment(self.services["litellm"])
+        self.assertEqual(("CRITICAL", "false", "NO_CONTENT"), (
+            variables["LITELLM_LOG"], variables["LITELLM_OTEL_V2"], variables["OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"]))
+
     def test_started_scripts_are_mounted_into_their_container(self):
         """entrypoint 与 command 里写的 /fleet-init/… 脚本，要真的在绑进去的目录里。"""
         for name, service in self.services.items():
@@ -281,13 +314,14 @@ class MiddlewareComposeTests(unittest.TestCase):
         required, placeholder = r"(?<=\$\{)[A-Z0-9_]+(?=:\?\})", r"(?<=@)[A-Z][A-Z0-9_]*(?=@)"
         needed = {"prepare": self.names(r"\bMW_[A-Z0-9_]+", "prepare/prepare.sh")
                   | self.names(placeholder, "redis/redis.conf.template", "rocketmq/broker.conf.template"),
-                  "postgres-init": self.names(required, "postgres/init.sh"),
+                  "postgres-init": self.names(required, "postgres/init.sh") | {"LITELLM_DB_PASSWORD"},
                   "nacos-init": self.names(required, "nacos/init.sh"),
                   "rocketmq-init": self.names(required, "rocketmq/lib.sh", "rocketmq/init.sh"),
                   "rocketmq-broker": self.names(required, "rocketmq/lib.sh"),
                   "neo4j": self.names(required, "neo4j/check.sh"),
                   "rustfs-init": self.names(required, "rustfs/init.sh"),
-                  "elasticsearch-init": self.names(required, "elasticsearch/init.sh")}
+                  "elasticsearch-init": self.names(required, "elasticsearch/init.sh"),
+                  "litellm-init": self.names(r"\bMW_[A-Z0-9_]+", "litellm/init.py")}
         for name, variables in needed.items():
             with self.subTest(service=name):
                 self.assertTrue(variables)
@@ -309,7 +343,7 @@ class MiddlewareComposeTests(unittest.TestCase):
                     with self.subTest(service=name, variable=key):
                         self.assertRegex(str(value), r"\$\{MW_[A-Z0-9_]+(?::\?[^{}]+|:-)\}")
         for key, operator, argument in INTERPOLATION.findall(self.text):
-            if PRIVATE_KEY.search(key) and operator != ":?":
+            if (PRIVATE_KEY.search(key) or TYPED_KEY.search(key)) and operator != ":?":
                 with self.subTest(key=key):
                     self.assertEqual(argument, "", "私有值不许有缺省值")
 
@@ -331,7 +365,8 @@ class MiddlewareComposeTests(unittest.TestCase):
     def test_samples_share_keys_and_leave_private_values_to_init(self):
         """两份样例键与顺序相同；私有值全部留空并标生成种类，别的键不标；要人给的几项留空，不猜。"""
         self.assertEqual(list(self.samples["linux"]), list(self.samples["nas"]))
-        blank = {"linux": {"MW_ADVERTISE_HOST", "MW_HOME_ENV", "MW_PROFILES", "MW_KEYCLOAK_IMAGE"}}
+        blank = {"linux": {"MW_ADVERTISE_HOST", "MW_HOME_ENV", "MW_PROFILES", "MW_KEYCLOAK_IMAGE",
+                           "MW_QWEN_API_KEY", "MW_DEEPSEEK_API_KEY"}}
         blank["nas"] = blank["linux"] | {"MW_DATA_ROOT"}
         for kind, entries in self.samples.items():
             for key, (value, generate) in entries.items():
@@ -391,7 +426,8 @@ class MiddlewareComposeTests(unittest.TestCase):
                 "neo4j": {7474: 7474, 7687: 7687},
                 "rustfs": {18900: 9000},
                 "elasticsearch": {9200: 9200},
-                "kibana": {5601: 5601}}.items():
+                "kibana": {5601: 5601},
+                "litellm": {14000: 4000}}.items():
             with self.subTest(service=name):
                 self.assertEqual(self.ports(name, values), expected)
         self.assertEqual((values["MW_KEYCLOAK_PORT"], values["MW_OPENBAO_PORT"]), ("18443", "18200"))

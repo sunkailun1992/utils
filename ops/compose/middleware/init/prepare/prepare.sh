@@ -1,5 +1,5 @@
 #!/bin/sh
-# 一次性任务：核对参数，建各中间件的数据与配置目录并改属主，把 Redis、RocketMQ、Kibana 的配置渲染进配置目录。
+# 一次性任务：核对参数，建各中间件的数据与配置目录并改属主，把 Redis、RocketMQ、Kibana 与模型网关的配置放进配置目录。
 # 每次 up 都会重跑：属主与内容都没变就不动，所以第二次不改变任何东西。输出只有相对路径、键名与状态，没有值。
 set -eu
 LC_ALL=C
@@ -34,7 +34,10 @@ done
 for key in \
     MW_NEO4J_PASSWORD MW_RUSTFS_ROOT_PASSWORD MW_RUSTFS_APP_PASSWORD \
     MW_ELASTICSEARCH_PASSWORD MW_ELASTICSEARCH_WRITER_PASSWORD MW_ELASTICSEARCH_READER_PASSWORD \
-    MW_KIBANA_PASSWORD MW_KIBANA_ENCRYPTION_SECRET; do
+    MW_KIBANA_PASSWORD MW_KIBANA_ENCRYPTION_SECRET \
+    MW_LITELLM_DB_PASSWORD MW_LITELLM_MASTER_SECRET MW_LITELLM_SALT_SECRET MW_LITELLM_UI_PASSWORD \
+    MW_LITELLM_AGENT_SECRET MW_LITELLM_RAG_VECTOR_SECRET MW_LITELLM_RAG_ENGINE_SECRET \
+    MW_LITELLM_CATALOG_SECRET MW_LITELLM_METRICS_SECRET; do
     plain "$key"
 done
 # 这几样太短，组件自己不收，起来之后才在它的日志里说。
@@ -46,8 +49,17 @@ long_enough MW_NEO4J_PASSWORD 8
 long_enough MW_RUSTFS_ROOT_PASSWORD 8
 long_enough MW_RUSTFS_APP_PASSWORD 8
 long_enough MW_KIBANA_ENCRYPTION_SECRET 32
+# 网关要求访问密钥连同前面的 sk- 至少 16 个字符。
+for key in \
+    MW_LITELLM_AGENT_SECRET MW_LITELLM_RAG_VECTOR_SECRET MW_LITELLM_RAG_ENGINE_SECRET \
+    MW_LITELLM_CATALOG_SECRET MW_LITELLM_METRICS_SECRET; do
+    long_enough "$key" 13
+done
 case "${MW_NEO4J_PASSWORD:-}" in
     */*) fail "MW_NEO4J_PASSWORD 不能有 /：Neo4j 的镜像拿它分开账号与口令" ;;
+esac
+case "${MW_LITELLM_DB_PASSWORD:-}" in
+    */*) fail "MW_LITELLM_DB_PASSWORD 不能有 /：它要写进连接串，在那里 / 是主机名结束的地方" ;;
 esac
 [ "${#MW_NACOS_AUTH_TOKEN}" -ge 43 ] || fail "MW_NACOS_AUTH_TOKEN 太短：原文至少 32 字节，再做 Base64"
 
@@ -133,7 +145,7 @@ render() {
 }
 
 # 属主是各镜像自己的运行用户：postgres 与 redis 都是 999，rocketmq 是 3000，neo4j 是 7474，rustfs 是 10001，
-# elasticsearch 与 kibana 是 1000，其余以 root 运行。
+# elasticsearch 与 kibana 是 1000，litellm 是 65534，其余以 root 运行。
 own_dir postgres/data 999:999
 own_dir redis/config 999:999
 own_dir redis/data 999:999
@@ -151,7 +163,11 @@ own_dir rustfs/data 10001:10001
 own_dir elasticsearch/data 1000:0
 own_dir kibana/data 1000:0
 own_dir kibana/config 1000:0
+own_dir litellm/config 65534:65534
+own_dir litellm/init 0:0
 
 render redis/redis.conf.template redis/config/redis.conf 999:999
 render rocketmq/broker.conf.template rocketmq-broker/config/broker.conf 3000:3000
 render kibana/kibana.yml kibana/config/kibana.yml 1000:0
+render litellm/config.yaml litellm/config/config.yaml 65534:65534
+render litellm/fleet_safe_logger.py litellm/config/fleet_safe_logger.py 65534:65534

@@ -86,7 +86,7 @@ def derived_names(name):
 # ---------------------------------------------------------------- 中间件的可选分组
 
 # 服务器参数文件的 MW_PROFILES 里能写的，bootstrap.py 按这个顺序交给 Compose。
-GROUPS = ("vector", "console", "graph", "storage", "monitoring", "kibana")
+GROUPS = ("vector", "console", "graph", "storage", "monitoring", "kibana", "ai")
 # 分组 -> 它离不开的分组。
 GROUP_NEEDS = {"kibana": "monitoring"}
 
@@ -132,9 +132,32 @@ DERIVED = (
     ("GITHUB_OPENBAO_URI", "https://{MW_ADVERTISE_HOST}:{MW_OPENBAO_PORT}", "", "OpenBao 的 https 基址"),
     ("GITHUB_RUSTFS_URL", "https://{MW_ADVERTISE_HOST}:{MW_RUSTFS_PORT}", "",
      "对象存储 RustFS 的地址，存储控制台许填它；没开分组 storage 就是空的"),
+    ("GITHUB_AI_MODEL_CATALOG_URL", "http://{MW_ADVERTISE_HOST}:{MW_LITELLM_PORT}", "",
+     "模型网关的地址，后台的模型目录从它读；没开分组 ai 就是空的"),
+    ("GITHUB_AI_MODEL_CATALOG_KEY", "sk-{MW_LITELLM_CATALOG_SECRET}", "",
+     "读模型目录的访问密钥，别的都做不了；只进 ai 的进程环境"),
+    ("GITHUB_AI_MODEL_CONSOLE_URL", "http://{MW_ADVERTISE_HOST}:{MW_LITELLM_PORT}/ui", "",
+     "模型网关网页界面的地址，后台的模型目录里点得过去"),
 )
 # 跟着可选分组走的派生键：没开那个分组就是空的，也不提醒去填。
-DERIVED_GROUPS = {"GITHUB_RUSTFS_URL": "storage"}
+DERIVED_GROUPS = {"GITHUB_RUSTFS_URL": "storage", "GITHUB_AI_MODEL_CATALOG_URL": "ai", "GITHUB_AI_MODEL_CATALOG_KEY": "ai",
+                  "GITHUB_AI_MODEL_CONSOLE_URL": "ai"}
+
+# 可选分组 -> 开了它就由它给、不再由人填的外部输入：(键, 怎么由服务器参数文件拼出来)。关掉以后还是由人填。
+# 访问密钥与模型名要和 init/litellm/init.py 登记的对得上。
+SUPPLIED = {"ai": (
+    ("GITHUB_DEEPSEEK_API_KEY", "sk-{MW_LITELLM_AGENT_SECRET}"),
+    ("GITHUB_DEEPSEEK_BASE_URL", "http://{MW_ADVERTISE_HOST}:{MW_LITELLM_PORT}/v1"),
+    ("GITHUB_DEEPSEEK_MODEL", "deepseek-v4-flash"),
+    ("GITHUB_QWEN_API_KEY", "sk-{MW_LITELLM_AGENT_SECRET}"),
+    ("GITHUB_QWEN_BASE_URL", "http://{MW_ADVERTISE_HOST}:{MW_LITELLM_PORT}/v1"),
+    ("GITHUB_QWEN_CHAT_MODEL", "qwen-plus"),
+    ("GITHUB_RAG_QWEN_API_KEY", "sk-{MW_LITELLM_RAG_VECTOR_SECRET}"),
+    ("GITHUB_RAG_QWEN_BASE_URL", "http://{MW_ADVERTISE_HOST}:{MW_LITELLM_PORT}/v1"),
+)}
+# 人填在环境参数文件里的上游密钥 -> 开了分组 ai，改填到服务器参数文件的哪个键。
+TAKEN_OVER = {"GITHUB_DEEPSEEK_API_KEY": "MW_DEEPSEEK_API_KEY", "GITHUB_QWEN_API_KEY": "MW_QWEN_API_KEY",
+              "GITHUB_RAG_QWEN_API_KEY": "MW_QWEN_API_KEY"}
 
 # (键, 怎么来, 说明)。name:<写法> 是账号名，{E} 环境名、{U} 下划线写法；random:<种类> 见 random_value。
 OWN = (
@@ -175,19 +198,19 @@ EXTERNAL = (
     ("GITHUB_MYBATIS_GRANT", "", True,
      "mybatis-mate 授权人；与授权码没给全时 service-env 让服务排除它的自动配置，增强能力不可用"),
     ("GITHUB_MYBATIS_LICENSE", "", True, "mybatis-mate 授权码"),
-    ("GITHUB_GOOGLE_API_KEY", "", True, "Google 模型密钥；只进 ai-agent 的进程环境，不进 Nacos"),
-    ("GITHUB_DEEPSEEK_API_KEY", "", True, "DeepSeek 密钥；只进 ai-agent 的进程环境，不进 Nacos"),
-    ("GITHUB_QWEN_API_KEY", "", True, "通义千问密钥；只进 ai-agent 的进程环境，不进 Nacos"),
-    ("GITHUB_RAG_QWEN_API_KEY", "", True, "嵌入模型密钥；只进 rag 的进程环境，不进 Nacos"),
+    ("GITHUB_GOOGLE_API_KEY", "", True, "Google 模型密钥，不经过模型网关；只进 ai-agent 的进程环境，不进 Nacos"),
+    ("GITHUB_DEEPSEEK_API_KEY", "", True, "DeepSeek 密钥；只进 ai-agent 的进程环境，不进 Nacos。开了分组 ai 由它给"),
+    ("GITHUB_QWEN_API_KEY", "", True, "通义千问密钥；只进 ai-agent 的进程环境，不进 Nacos。开了分组 ai 由它给"),
+    ("GITHUB_RAG_QWEN_API_KEY", "", True, "嵌入模型密钥；只进 rag 的进程环境，不进 Nacos。开了分组 ai 由它给"),
     ("GITHUB_GOOGLE_CHAT_MODEL", "gemini-3.1-flash-lite", False, "Google 聊天模型 ID"),
-    ("GITHUB_DEEPSEEK_MODEL", "deepseek-chat", False, "DeepSeek 模型 ID"),
-    ("GITHUB_QWEN_CHAT_MODEL", "qwen-plus", False, "通义千问聊天模型 ID"),
+    ("GITHUB_DEEPSEEK_MODEL", "deepseek-chat", False, "DeepSeek 模型 ID。开了分组 ai 由它给"),
+    ("GITHUB_QWEN_CHAT_MODEL", "qwen-plus", False, "通义千问聊天模型 ID。开了分组 ai 由它给"),
     ("GITHUB_GOOGLE_BASE_URL", "", False, "Google 原生接口基址；空值用官方入口"),
-    ("GITHUB_DEEPSEEK_BASE_URL", "https://api.deepseek.com", False, "DeepSeek 接口基址；走自建模型网关时改"),
+    ("GITHUB_DEEPSEEK_BASE_URL", "https://api.deepseek.com", False, "DeepSeek 接口基址。开了分组 ai 由它给；走别的模型网关时改"),
     ("GITHUB_QWEN_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1", False,
-     "通义千问的 OpenAI 兼容接口基址；走自建模型网关时改"),
+     "通义千问的 OpenAI 兼容接口基址。开了分组 ai 由它给；走别的模型网关时改"),
     ("GITHUB_RAG_QWEN_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1", False,
-     "嵌入模型的 OpenAI 兼容接口基址；走自建模型网关时改"),
+     "嵌入模型的 OpenAI 兼容接口基址。开了分组 ai 由它给；走别的模型网关时改"),
     ("GITHUB_RAG_ENGINE_URL", "", False, "RAG 的 Python 引擎根地址；空值表示没有引擎"),
     ("GITHUB_RAG_DEFAULT_KNOWLEDGE_BASE", "general-knowledge", False, "缺省知识库编码"),
     ("GITHUB_RAG_HYBRID_WRITE_ENABLED", "false", False, "双写稠密与稀疏向量"),
@@ -219,8 +242,14 @@ RUNTIME_KEYS = collections.OrderedDict((
 # 服务不经 Nacos、自己从进程环境读的：服务 -> (变量名, 逐键表里的键，几个键的值用逗号拼起来)。空的不写，服务按没配处理。
 PROCESS_VARIABLES = {
     "ai": (("AI_STORAGE_KEK_B64", ("GITHUB_AI_STORAGE_ENCRYPTION_KEY",)),
-           ("AI_STORAGE_ALLOWED_ORIGINS", ("GITHUB_RUSTFS_URL", "GITHUB_AI_STORAGE_ALLOWED_ORIGINS"))),
+           ("AI_STORAGE_ALLOWED_ORIGINS", ("GITHUB_RUSTFS_URL", "GITHUB_AI_STORAGE_ALLOWED_ORIGINS")),
+           # 这三个 ai 要么都有、要么都没有，它们跟着同一个分组走。
+           ("AI_MODELCONTROLPLANE_APIBASEURL", ("GITHUB_AI_MODEL_CATALOG_URL",)),
+           ("AI_MODELCONTROLPLANE_APIKEY", ("GITHUB_AI_MODEL_CATALOG_KEY",)),
+           ("AI_MODELCONTROLPLANE_CONSOLEBASEURL", ("GITHUB_AI_MODEL_CONSOLE_URL",))),
 }
+# ai-agent 没有 Google 的密钥，启动就抛错。没填时给它这个用不了的，别家的模型照常用。
+NO_GOOGLE_KEY = "not-configured"
 
 # mybatis-mate 的自动配置在没有授权时启动即抛错（please purchase activation code），带 utils 的 8 个服务都起不来。
 # 授权人与授权码没给全的环境，让服务排除这个自动配置；现在没有代码用它的增强能力，排除以后行为不变。
@@ -385,18 +414,55 @@ def parse_settings(items, allowed=KNOWN_KEYS):
     return settings
 
 
-def derived_values(name, server):
-    """按服务器参数文件（MW_* 的字典）算出派生键；没开的可选分组，它的键是空的。"""
-    environment_names(name)
-    active = {None, *chosen_groups(server.get("MW_PROFILES", ""))}
-    templates = collections.OrderedDict(
-        (key, template if DERIVED_GROUPS.get(key) in active else "") for key, template, _, _ in DERIVED)
-    used = sorted(set(re.findall(r"\{(MW_[A-Z0-9_]+)\}", " ".join(templates.values()))))
-    missing = [key for key in used if not server.get(key)]
-    if missing:
-        raise ProvisionError("服务器参数文件里这些键没有值：" + "、".join(missing))
+def _missing(templates, server):
+    """拼这些键要用、服务器参数文件里却没有值的键。"""
+    return [key for key in sorted(set(re.findall(r"\{(MW_[A-Z0-9_]+)\}", " ".join(templates.values())))) if not server.get(key)]
+
+
+def _filled_in(templates, name, server):
     context = dict(server, E=name)
     return collections.OrderedDict((key, template.format_map(context)) for key, template in templates.items())
+
+
+def derived_values(name, server):
+    """按服务器参数文件（MW_* 的字典）算出派生键，连同开着的可选分组给的外部输入；没开的分组，它的派生键是空的。"""
+    environment_names(name)
+    chosen = chosen_groups(server.get("MW_PROFILES", ""))
+    templates = collections.OrderedDict(
+        (key, template if DERIVED_GROUPS.get(key) in (None, *chosen) else "") for key, template, _, _ in DERIVED)
+    for group in chosen:
+        templates.update(SUPPLIED.get(group, ()))
+    missing = _missing(templates, server)
+    if missing:
+        raise ProvisionError("服务器参数文件里这些键没有值：" + "、".join(missing))
+    return _filled_in(templates, name, server)
+
+
+def without_closed_groups(name, existing, server):
+    """分组关掉以后，把它给过的外部输入从 existing 里去掉，让它们回到缺省：不然服务还指着没在跑的组件。
+
+    整组都还是它给的值才去掉。有一项不一样，就是有人接手自己填了，一项都不动。"""
+    chosen = chosen_groups(server.get("MW_PROFILES", ""))
+    for group, rows in SUPPLIED.items():
+        templates = collections.OrderedDict(rows)
+        if group in chosen or _missing(templates, server):
+            continue
+        given = _filled_in(templates, name, server)
+        if all(existing.get(key) == value for key, value in given.items()):
+            existing = collections.OrderedDict((key, value) for key, value in existing.items() if key not in given)
+    return existing
+
+
+def check_taken_over(existing, server):
+    """分组 ai 刚打开时，手填的上游密钥会换成模型网关的访问密钥。还没抄到服务器参数文件里就停下，不然它就没了。
+
+    模型目录的地址有值，说明上次生成时分组就开着，文件里的已经是网关给的。"""
+    if "ai" not in chosen_groups(server.get("MW_PROFILES", "")) or existing.get("GITHUB_AI_MODEL_CATALOG_URL"):
+        return
+    waiting = ["{} 抄到 {}".format(key, target) for key, target in TAKEN_OVER.items() if existing.get(key) and not server.get(target)]
+    if waiting:
+        raise ProvisionError("分组 ai 刚打开，环境参数文件里手填的密钥会换成模型网关的，先抄到 .env 再重跑：{}。不要了的，在环境参数文件里清空".format(
+            "，".join(waiting)))
 
 
 def check_origins(values):
@@ -440,7 +506,7 @@ Report = collections.namedtuple("Report", "refreshed generated needed blank")
 def build_environment(name, existing, derived, settings=None, redis_database=""):
     """合出环境参数文件的全部值，返回 (值, Report)；Report 里只有键名。
 
-    existing 是原文件的值（首次为空字典）；derived 整组覆盖派生键；settings 是 --set；
+    existing 是原文件的值（首次为空字典）；derived 整组覆盖派生键，里面有外部输入时也用它的；settings 是 --set；
     redis_database 是首次写入的逻辑库号，由调用方按“这个实例是不是只有这一个环境用”决定。
     """
     names, settings = environment_names(name), settings or {}
@@ -460,14 +526,18 @@ def build_environment(name, existing, derived, settings=None, redis_database="")
                 generated.append(key)
         values[key] = value
     for key, first, _, _ in EXTERNAL:
-        values[key] = settings.get(key, existing.get(key, redis_database if key == "GITHUB_REDIS_DATABASE" else first))
+        if key in derived and key in settings:
+            raise ProvisionError("{} 由开着的可选分组给，不能用 --set 改；要自己填，就从 .env 的 MW_PROFILES 里去掉那个分组".format(key))
+        values[key] = derived.get(key, settings.get(key, existing.get(
+            key, redis_database if key == "GITHUB_REDIS_DATABASE" else first)))
     if values["GITHUB_REDIS_DATABASE"] and not re.fullmatch(r"[0-9]{1,4}", values["GITHUB_REDIS_DATABASE"]):
         raise ProvisionError("GITHUB_REDIS_DATABASE 要是整数")
     check_origins(values)
     reminded = {row[0] for row in EXTERNAL if row[2]} | set(DERIVED_KEYS) - {"GITHUB_REDIS_PASSWORD"} - set(DERIVED_GROUPS)
     empty = [key for key in KNOWN_KEYS if not values[key]]
     return values, Report(
-        refreshed=[key for key in DERIVED_KEYS if key in existing and existing[key] != values[key]],
+        refreshed=[key for key in KNOWN_KEYS
+                   if (key in DERIVED_KEYS or key in derived) and key in existing and existing[key] != values[key]],
         generated=generated,
         needed=[key for key in empty if key in reminded],
         blank=[key for key in empty if key not in reminded])
@@ -820,9 +890,14 @@ def excluded_autoconfigurations(values):
 def service_variables(service, values):
     """只给这一个服务的进程变量：[(变量名, 值)]。占位符没有值也写出来：它没有缺省，进程里缺了，服务直接起不来。"""
     check_origins(values)
+    google, qwen = values.get("GITHUB_GOOGLE_API_KEY"), values.get("GITHUB_QWEN_API_KEY")
+    fallback = {} if google else {"GITHUB_GOOGLE_API_KEY": NO_GOOGLE_KEY}
     own = [(variable, ",".join(values[key] for key in keys if values.get(key)))
            for variable, keys in PROCESS_VARIABLES.get(service, ())]
-    return [(key, values.get(key, "")) for key in RUNTIME_KEYS.get(service, ())] + [row for row in own if row[1]]
+    if service == "ai" and qwen and not google:
+        # 只在后台还没选过缺省的对话模型时用。ai 自己的缺省是 Google，新装好的环境一对话就失败。
+        own.append(("AI_AGENTCLIENT_DEFAULTPROVIDER", "qwen"))
+    return [(key, values.get(key) or fallback.get(key, "")) for key in RUNTIME_KEYS.get(service, ())] + [row for row in own if row[1]]
 
 
 def compose_service_files(name, values, bundle, extra_ca=None):

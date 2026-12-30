@@ -47,6 +47,11 @@ MW_SEATA_PORT=7091
 MW_KEYCLOAK_PORT=8443
 MW_OPENBAO_PORT=8200
 MW_QDRANT_PORT=6333
+MW_LITELLM_PORT=4000
+
+# 上游模型的密钥，由人填。
+MW_QWEN_API_KEY=
+MW_DEEPSEEK_API_KEY=
 
 # PostgreSQL 超级用户口令。
 MW_POSTGRES_SUPERUSER_PASSWORD=  # generate:password
@@ -67,11 +72,22 @@ MW_ELASTICSEARCH_WRITER_PASSWORD= # generate:password
 MW_ELASTICSEARCH_READER_PASSWORD= # generate:password
 MW_KIBANA_PASSWORD= # generate:password
 MW_KIBANA_ENCRYPTION_SECRET= # generate:hex-32
+MW_LITELLM_DB_PASSWORD= # generate:password
+MW_LITELLM_MASTER_SECRET= # generate:password
+MW_LITELLM_SALT_SECRET= # generate:password
+MW_LITELLM_UI_PASSWORD= # generate:password
+MW_LITELLM_AGENT_SECRET= # generate:password
+MW_LITELLM_RAG_VECTOR_SECRET= # generate:password
+MW_LITELLM_RAG_ENGINE_SECRET= # generate:password
+MW_LITELLM_CATALOG_SECRET= # generate:password
+MW_LITELLM_METRICS_SECRET= # generate:password
 """
 GENERATED = ("MW_POSTGRES_SUPERUSER_PASSWORD", "MW_REDIS_PASSWORD", "MW_NACOS_AUTH_TOKEN", "MW_NACOS_IDENTITY_KEY",
              "MW_NACOS_ADMIN_PASSWORD", "MW_NEO4J_PASSWORD", "MW_RUSTFS_ROOT_PASSWORD", "MW_RUSTFS_APP_PASSWORD",
              "MW_ELASTICSEARCH_PASSWORD", "MW_ELASTICSEARCH_WRITER_PASSWORD", "MW_ELASTICSEARCH_READER_PASSWORD",
-             "MW_KIBANA_PASSWORD", "MW_KIBANA_ENCRYPTION_SECRET")
+             "MW_KIBANA_PASSWORD", "MW_KIBANA_ENCRYPTION_SECRET", "MW_LITELLM_DB_PASSWORD", "MW_LITELLM_MASTER_SECRET", "MW_LITELLM_SALT_SECRET", "MW_LITELLM_UI_PASSWORD",
+             "MW_LITELLM_AGENT_SECRET", "MW_LITELLM_RAG_VECTOR_SECRET", "MW_LITELLM_RAG_ENGINE_SECRET",
+             "MW_LITELLM_CATALOG_SECRET", "MW_LITELLM_METRICS_SECRET")
 SECRET = re.compile(r"(?:PASSWORD|SECRET|TOKEN|SECRET_KEY|SIGNING_KEY|IDENTITY_KEY|IDENTITY_VALUE)$")
 
 
@@ -293,7 +309,7 @@ class HostCase(unittest.TestCase):
         for path in [self.directory / ".env", *self.directory.glob("env/*.env")]:
             for line in path.read_text(encoding="utf-8").splitlines() if path.is_file() else ():
                 key, _, value = line.partition("=")
-                if SECRET.search(key) and value:
+                if (SECRET.search(key) or key.endswith("_API_KEY")) and value:
                     found.add(value)
         return found
 
@@ -576,6 +592,17 @@ class UpTests(DockerCase):
         self.assertEqual([["up", "--no-start", "--quiet-pull"], ["up", "-d", "--quiet-pull"]], started)
         self.assertTrue((self.root / "data").is_dir())
 
+    def test_upstream_keys_still_missing_are_named_once_everything_is_up(self):
+        """没有上游密钥，模型网关照样起得来，只是一个模型都没有；这里不说，要到第一次对话才发现。"""
+        for groups, qwen, named in (("ai", "", ["MW_QWEN_API_KEY", "MW_DEEPSEEK_API_KEY"]),
+                                    ("ai", "upstream-key-0123", ["MW_DEEPSEEK_API_KEY"]), ("vector", "", [])):
+            with self.subTest(groups=groups, qwen=bool(qwen)):
+                self.edit(MW_PROFILES=groups, MW_QWEN_API_KEY=qwen)
+                self.docker()
+                code, output = self.run_command("up")
+                self.assertEqual(0, code, output)
+                self.assertEqual(named, re.findall(r"MW_[A-Z]+_API_KEY", output))
+
     def test_a_failed_task_stops_the_wait_and_leaves_a_masked_log(self):
         self.docker({"tls-init": task(code=3), "postgres": container(health="starting"), "keycloak": None})
         code, output = self.run_command("up")
@@ -775,7 +802,8 @@ class CheckTests(DockerCase):
 
     COMMANDS = [["exec", "--user", "0:0", "-T", "neo4j", "sh", "/fleet-init/neo4j/check.sh"],
                 ["run", "--rm", "-T", "--no-deps", "rustfs-init", "check"],
-                ["run", "--rm", "-T", "--no-deps", "elasticsearch-init", "check"]]
+                ["run", "--rm", "-T", "--no-deps", "elasticsearch-init", "check"],
+                ["run", "--rm", "-T", "--no-deps", "litellm-init", "check"]]
 
     def check(self, groups, **state):
         """返回 (退出码, 输出, 依次跑的核对命令)。"""
@@ -875,6 +903,42 @@ class EnvironmentFileTests(DockerCase):
         self.assertEqual({"GITHUB_POSTGRESQL_PORT"}, {key for key in after if after[key] != before[key]})
         self.assertEqual(("15432", "own-model"), (after["GITHUB_POSTGRESQL_PORT"], after["GITHUB_QWEN_CHAT_MODEL"]))
 
+    def test_the_model_gateway_gives_its_keys_and_takes_them_back(self):
+        """开了分组 ai，模型的地址、密钥与名字都由网关给；关掉以后退回缺省，不让服务指着没在跑的网关。"""
+        command = ("env-file", "--env", "github-test")
+        self.run_command(*command, "--set", "GITHUB_GOOGLE_API_KEY=own-google-key")
+        before = self.environment()
+        self.edit(MW_PROFILES="ai")
+        code, output = self.run_command(*command)
+        self.assertEqual(0, code, output)
+        opened, secret = self.environment(), self.server()["MW_LITELLM_AGENT_SECRET"]
+        self.assertEqual(("http://192.0.2.10:4000/v1", "sk-" + secret, "deepseek-v4-flash"),
+                         tuple(opened["GITHUB_DEEPSEEK_" + name] for name in ("BASE_URL", "API_KEY", "MODEL")))
+        self.assertIn("没有变化", self.run_command(*command)[1])
+        code, output = self.run_command(*command, "--set", "GITHUB_QWEN_BASE_URL=https://own.example/v1")
+        self.assertEqual(2, code)
+        self.assertIn("GITHUB_QWEN_BASE_URL", output)
+        self.assertEqual(opened, self.environment())
+        self.edit(MW_PROFILES="")
+        self.assertEqual(0, self.run_command(*command)[0])
+        self.assertEqual(before, self.environment())
+
+    def test_opening_the_model_gateway_never_drops_a_key_typed_by_hand(self):
+        """MW_PROFILES 写成 all 的老环境，升级以后一重跑就会打开它。"""
+        command = ("env-file", "--env", "github-test")
+        self.run_command(*command, "--set", "GITHUB_QWEN_API_KEY=own-upstream-key")
+        before = self.environment()
+        self.edit(MW_PROFILES="ai")
+        code, output = self.run_command(*command)
+        self.assertEqual(2, code, output)
+        self.assertIn("MW_QWEN_API_KEY", output)
+        self.assertNotIn("own-upstream-key", output)
+        self.assertEqual(before, self.environment())
+        self.edit(MW_QWEN_API_KEY="own-upstream-key")
+        code, output = self.run_command(*command)
+        self.assertEqual(0, code, output)
+        self.assertEqual("sk-" + self.server()["MW_LITELLM_AGENT_SECRET"], self.environment()["GITHUB_QWEN_API_KEY"])
+
     def test_a_second_environment_needs_a_redis_database_of_its_own(self):
         self.run_command("env-file", "--env", "github-test")
         for arguments, message in (((), "--set GITHUB_REDIS_DATABASE"), (("--set", "GITHUB_REDIS_DATABASE=0"), "github-test.env")):
@@ -956,6 +1020,13 @@ class ProvisionTests(DockerCase):
         self.assertIn("env-file --env github-test", output)
         self.assertEqual([], self.calls())
         nacos.assert_not_called()
+
+    def test_a_group_opened_since_the_file_was_written_is_noticed(self):
+        """只改了 .env 没跑 env-file：服务还指着以前的模型地址。"""
+        self.edit(MW_PROFILES="ai")
+        code, output, _ = self.provision()
+        self.assertEqual(2, code)
+        self.assertIn("GITHUB_QWEN_BASE_URL", output)
 
     def test_a_file_written_before_a_derived_key_existed_is_not_another_servers_file(self):
         """派生键以后还会加。缺的那个键现在算出来也是空的，就不算对不上。"""

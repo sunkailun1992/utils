@@ -1,6 +1,6 @@
 # LiteLLM 模型控制台与配置归属
 
-本目录维护个人 Java fleet 的 LiteLLM OSS 部署合同与公开示例。用户已选择 LiteLLM；固定 `v1.108.4` non-root 镜像，复用现有 PostgreSQL 中的独立数据库。示例不能直接覆盖现有 NAS Compose，真实配置、密码和运行证据只保存在 Git 外。
+本目录说明个人 Java fleet 怎么用 LiteLLM：配置归谁管、各把访问密钥能做什么、日志怎么记、做过哪些验收。编排、配置文件、日志器与登记脚本在 [`ops/compose/middleware`](../compose/middleware/README.md) 的可选分组 `ai` 里，固定 `v1.108.4` non-root 镜像，用同一套 PostgreSQL 里的独立数据库。NAS 现网的 `orb-litellm` 不归那份编排管，不要拿它去覆盖。真实配置、密码和运行证据只保存在 Git 外。
 
 ## 配置放在哪里
 
@@ -16,18 +16,21 @@
 
 业务生成参数还要按执行层的显式来源核对：DeepSeek/Qwen 的 `SERVICE` 保留服务参数，`DEPLOYMENT` 才省略服务覆盖并继承原生 deployment 默认；Google direct 选项保持原合同。源码支持该选择不等于所有在运行实例已完成参数迁移，也不能声称已有完整生成策略或 Prompt 管理页面。
 
-## 访问密钥的每分钟次数
+## 各把访问密钥能做什么
 
-虚拟密钥的每分钟次数（`rpm_limit`）只存在 LiteLLM 自己的库里，重建网关时要重新设。超过时网关回 429，带 `retry-after`。RAG 用两把，2026-12-29 起都是 1800：
+一个使用方一把，只给它要用的接口与模型。它们只存在 LiteLLM 自己的库里：用 `ops/compose/middleware` 新装的由 `init/litellm/init.py` 照下表建好，之后在网页界面上改过的，重跑不会盖掉；NAS 现网的是手工设的：别名前面多一段前缀，`agent` 另外许用 Google 的原生接口与 `gemini-3.1-flash-lite`，其余与下表相同。超过每分钟次数（`rpm_limit`）时网关回 429，带 `retry-after`。
 
-| 密钥别名 | 谁在用 | 每分钟次数 |
-| --- | --- | --- |
-| `rag-vector` | rag 服务：上传时的向量化，一次请求 10 片 | 1800 |
-| `rag-engine` | RAG 引擎：图谱抽取、检索时的向量化与重排 | 1800 |
+| 密钥别名 | 谁在用 | 接口 | 模型 | 每分钟次数 |
+| --- | --- | --- | --- | --- |
+| `agent` | ai-agent：对话 | 对话 | `deepseek-v4-flash`、`qwen-plus` | 60 |
+| `rag-vector` | rag 服务：上传时的向量化，一次请求 10 片 | 向量化 | `text-embedding-v4` | 1800 |
+| `rag-engine` | RAG 引擎：图谱抽取、检索时的向量化与重排 | 对话、向量化、重排 | `qwen3.7-plus-2026-05-26`、`text-embedding-v4`、`qwen3-rerank` | 1800 |
+| `model-catalog` | ai：后台的模型目录 | 只能读模型信息 | 不能调 | 60 |
+| `prometheus` | 抓指标的 | 只能读 `/metrics` | 不能调 | 60 |
 
-1800 取自上游 `text-embedding-v4` 在北京地域的每分钟次数（[阿里云限流说明](https://help.aliyun.com/zh/model-studio/rate-limit)）。图谱抽取用的 `qwen3.7-plus-2026-05-26`，上游限额是每分钟 600 次；抽取并发由引擎的 `RAG_ENGINE_GRAPH_EXTRACTION_WORKERS` 定，1 到 16，NAS 用 16，按每片约 7 秒算每分钟 140 次上下，碰不到上限。
+RAG 的两把 2026-12-29 起是 1800。1800 取自上游 `text-embedding-v4` 在北京地域的每分钟次数（[阿里云限流说明](https://help.aliyun.com/zh/model-studio/rate-limit)）。图谱抽取用的 `qwen3.7-plus-2026-05-26`，上游限额是每分钟 600 次；抽取并发由引擎的 `RAG_ENGINE_GRAPH_EXTRACTION_WORKERS` 定，1 到 16，NAS 用 16，按每片约 7 秒算每分钟 140 次上下，碰不到上限。
 
-设得太小，rag 1.8.1 起只会变慢：上传和建图都按 `retry-after` 等一等再继续。更早的版本一次 429 就让整份上传作废，原来每分钟 60 次时，一份 866 片的表传不完。其余密钥按各自用量设，不在这里列。
+设得太小，rag 1.8.1 起只会变慢：上传和建图都按 `retry-after` 等一等再继续。更早的版本一次 429 就让整份上传作废，原来每分钟 60 次时，一份 866 片的表传不完。
 
 ## 能力范围与页面状态
 
@@ -41,20 +44,19 @@
 
 ## 部署与安全日志
 
-- `compose.example.yaml`：官方 non-root digest、UID 65534、drop ALL、no-new-privileges、已有网络与 loopback 端口。只新增一个服务，不重建已有 PostgreSQL 或整套环境。
-- `config.example.yaml`：首次 bootstrap 的空模型目录示例，DB 管理，零模型重试/回退，关闭正文日志，限定 Prometheus 标签。模型和 provider 密钥经原生管理 API/控制台设置；示例中的空目录不代表当前运行目录仍为空。
-- `fleet_safe_logger.py`：通过官方 `CustomLogger` 扩展点输出固定安全字段。独立 INFO/ERROR logger 保留失败可见性，禁止输出异常原文、堆栈、正文、headers、URL 和 key。
-- `private-env.example`：私有输入名称。`LITELLM_LOG=CRITICAL` 抑制原生 provider 错误文本；安全 callback 独立记录结果。单靠 `redact_messages_in_exceptions` 或 NO_CONTENT 无法证明所有输出安全。
+前三份在 `ops/compose/middleware` 里，跟着部署目录一起拷到服务器：
+
+- `compose.yaml` 的 `litellm`、`litellm-init`：官方 non-root 镜像按摘要固定，UID 65534、drop ALL、no-new-privileges，单个工作进程。
+- `init/litellm/config.yaml`：空的模型目录，模型以数据库里的为准；零模型重试/回退，关闭正文日志，限定 Prometheus 标签。模型和 provider 密钥由 `init/litellm/init.py` 经管理 API 登记，之后也可以在控制台里改。
+- `init/litellm/fleet_safe_logger.py`：通过官方 `CustomLogger` 扩展点输出固定安全字段。独立 INFO/ERROR logger 保留失败可见性，禁止输出异常原文、堆栈、正文、headers、URL 和 key。服务名与环境名取自 `OTEL_SERVICE_NAME`、`OTEL_ENVIRONMENT_NAME`，缺了网关起不来。`LITELLM_LOG=CRITICAL` 抑制原生 provider 错误文本；安全 callback 独立记录结果。单靠 `redact_messages_in_exceptions` 或 NO_CONTENT 无法证明所有输出安全。
 - `image-evidence.public.json`：官方固定制品核查边界，不代表完整供应链、漏洞扫描或透明日志验证。
 
 配置和 callback 的目标路径使用 `/etc`。必须在实际运行中证明配置及其所有父目录不能被 UID 65534 改写、替换或 chmod；单个文件只读而父目录可写不足以保护配置。升级后重新执行真实 SDK 加载、协议与隐私验收，不能只运行本目录的 stub 单元测试。
 
-示例中的 `fleet-existing` 由 `FLEET_EXISTING_NETWORK` 引用一个已有 Docker 网络。实施前必须将实际 network name、ID、`Internal` 属性与目标服务连接逐一对应核实；一个同时支持数据库访问和 provider 出口的既有 `internal=false` bridge 可以足够，不强制双网络，也不能仅凭 Engine 连接了两个网络推断哪个具备出口。只有目标当前仅连接 internal 网络、确需外部 provider 出口时，才另行核定是否附加一个已有的非 internal 出口网络。本示例不创建网络，不修改已有网络、VPN、DNS 或主机路由；占位符和网络资格检查本身不证明实际出口可达。
-
 独立数据库连接成功、容器 health 通过和模型目录可读，只证明各自的局部状态。provider 出口须在目标容器实际 namespace 内先执行无凭据的 DNS/TLS 检查，再按每个 provider 的真实协议做受限次数的验证；native Gemini、OpenAI-compatible、Embedding 和 Rerank 不能相互代替。涉及真实请求的预算、密钥与权限、取消、隐私及费用继续分别验收。超时或未知结果不自动重放。
 
 ```bash
-python3 -m unittest discover -s ops/ai-gateway -p 'test_*.py'
+python3 -m unittest discover -s ops/tests -p 'test_safe_logger.py'
 ```
 
 该命令只验证 callback 的白名单、去重、错误与并发行为；不会访问 NAS、真实模型、数据库或运行中的 LiteLLM，也不证明实际互联网可达。固定镜像内真实 SDK/loader、完整 stdout/DB/原始 OTLP 需单独验收。

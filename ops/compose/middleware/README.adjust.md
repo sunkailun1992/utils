@@ -18,11 +18,11 @@
 
 直接改文件，真实密钥别放命令行；改完重跑，再重启最后一列的服务。装的时候会列出哪些还空着。
 
-先看这几个，装完都是空的：
+先看这几个，装完都是空的。开了分组 `ai` 的，第二到第四个由模型网关给，不用填；要填的换成[下一节](#服务器参数文件里)的 `MW_QWEN_API_KEY`、`MW_DEEPSEEK_API_KEY`：
 
 | 键 | 填什么 | 空着会怎样 | 重启 |
 |---|---|---|---|
-| `GITHUB_GOOGLE_API_KEY` | Google 的模型密钥 | **ai-agent 起不来。** 不用 Google 的模型也要随便填一个值，例如 `none` | ai-agent |
+| `GITHUB_GOOGLE_API_KEY` | Google 的模型密钥，不经过模型网关 | Google 的模型用不了，别的照常。千问有密钥的，还没在后台选过缺省模型的话先用千问 | ai-agent、ai |
 | `GITHUB_DEEPSEEK_API_KEY` | DeepSeek 的密钥 | DeepSeek 的模型用不了，别的照常 | ai-agent |
 | `GITHUB_QWEN_API_KEY` | 通义千问的密钥 | 通义千问的模型用不了，别的照常 | ai-agent |
 | `GITHUB_RAG_QWEN_API_KEY` | 嵌入模型的密钥，可以与上一个相同 | 知识库算不了向量，上传的文档进不了库，也检索不了 | rag |
@@ -37,7 +37,7 @@
 | `GITHUB_REDIS_DATABASE` | Redis 逻辑库号 | 主环境是 `0`。同一套中间件上的第二个环境必须给一个没用过的 | 9 个 |
 | `GITHUB_FLEET_HTTP_ANONYMOUS_PROBES` | 存活、就绪探针不带客户端证书也放行，`true` 或 `false` | 第一次装时写成 `true`，分步装的是 `false`。服务跑在容器里就要 `true`，不然健康检查一直不过 | 不用 |
 
-其余的有缺省值，用得到再改：
+其余的有缺省值，用得到再改。开了分组 `ai` 的，千问、DeepSeek 与嵌入模型的模型 ID 和接口基址也由模型网关给，改了会被盖掉：
 
 | 键 | 是什么 | 缺省 | 重启 |
 |---|---|---|---|
@@ -61,6 +61,8 @@
 | `MW_HOME_ENV` | 主环境的名字（`--env`） | 定了就不能改 |
 | `MW_DATA_ROOT` | 数据放在哪个目录（`--data-root`） | 用安装镜像或 `fresh_environment.py` 装的固定是 `<工作目录>/data` |
 | `MW_PROFILES` | 开哪些可选分组（`--profiles`） | 空着只装核心的，见下文“加一个可选分组” |
+| `MW_QWEN_API_KEY`、`MW_DEEPSEEK_API_KEY` | 通义千问（[阿里云百炼](https://help.aliyun.com/zh/model-studio/get-api-key)）与 [DeepSeek](https://api-docs.deepseek.com/) 的密钥，开了分组 `ai` 才用 | 空着也装得完，那一家的模型先不能用，装的时候会点名。填好重跑就补上，服务不用重启。知识库要千问的，没有它上传的文档进不了库 |
+| `MW_QWEN_BASE_URL`、`MW_DEEPSEEK_BASE_URL` | 这两家的接口基址 | 缺省是官方的，千问的是中国内地那一个。密钥是别的地域开的，要一起改 |
 | `MW_KEYCLOAK_IMAGE` | 预先构建好的 Keycloak 镜像 | 空着用官方镜像，新建容器后的第一次启动慢一些 |
 
 ## Nacos 里的地址从哪里来
@@ -80,12 +82,12 @@
 | `gateway-public-url` | 环境参数文件的 `GITHUB_GATEWAY_PUBLIC_URL` | **换了 IP 或用了域名，要自己改** |
 | `admin-web-origins` | 环境参数文件的 `GITHUB_ADMIN_WEB_ORIGINS` | **换了 IP 或用了域名，要自己改** |
 | `rag-engine-url` | 环境参数文件的 `GITHUB_RAG_ENGINE_URL` | 起了引擎才填 |
-| `rag-embedding-base-url` | 环境参数文件的 `GITHUB_RAG_QWEN_BASE_URL` | 走自己的模型网关才改 |
-| `model-deepseek-base-url` | 环境参数文件的 `GITHUB_DEEPSEEK_BASE_URL` | 走自己的模型网关才改 |
-| `model-qwen-base-url` | 环境参数文件的 `GITHUB_QWEN_BASE_URL` | 走自己的模型网关才改 |
-| `model-google-base-url` | 环境参数文件的 `GITHUB_GOOGLE_BASE_URL` | 走自己的模型网关才改 |
+| `rag-embedding-base-url` | 开了分组 `ai`：`MW_ADVERTISE_HOST`、`MW_LITELLM_PORT`；没开：环境参数文件的 `GITHUB_RAG_QWEN_BASE_URL` | 开了是自动；没开的，走别的模型网关才改 |
+| `model-deepseek-base-url` | 同上，没开时是 `GITHUB_DEEPSEEK_BASE_URL` | 同上 |
+| `model-qwen-base-url` | 同上，没开时是 `GITHUB_QWEN_BASE_URL` | 同上 |
+| `model-google-base-url` | 环境参数文件的 `GITHUB_GOOGLE_BASE_URL` | 走别的入口才改 |
 
-还有两个地址不在 Nacos 里，写在服务自己的环境变量里，也是自动算的：Nacos 的（`GITHUB_NACOS_SERVER_ADDR`）和 RustFS 的（`GITHUB_RUSTFS_URL`）。
+还有几个地址不在 Nacos 里，写在服务自己的环境变量里，也是自动算的：Nacos 的（`GITHUB_NACOS_SERVER_ADDR`）、RustFS 的（`GITHUB_RUSTFS_URL`）和后台模型目录读的模型网关（`GITHUB_AI_MODEL_CATALOG_URL`、`GITHUB_AI_MODEL_CONSOLE_URL`）。
 
 ## 换 IP、端口或域名
 
@@ -104,7 +106,7 @@
 | 后台“文件存储”里登记过的 RustFS | 换了主机地址或 `MW_RUSTFS_PORT` | 接口地址在后台改不了，在数据库里改，命令见下 |
 | 9 个服务仓库的 `application-prod.yml`，Nacos 的缺省地址 | 它写的就是这台机器 | 9 个一起改，或者在开发机上用变量 `GITHUB_NACOS_SERVER_ADDR` 覆盖。只有开发机直接启动时用它，用 Compose 或 chart 部署的服务不看 |
 | 开发机上各服务的私有运行环境文件 | 里面有 `FLEET_SECURITY_IDENTITY_OPENBAO_URI` | 删掉或改掉，它会盖过 Nacos 里的 OpenBao 地址 |
-| 防火墙、域名解析、反向代理 | 换了端口或主机名 | 浏览器要连得到网关（7100，或它前面的代理）、Keycloak（`MW_KEYCLOAK_PORT`）和 RustFS（`MW_RUSTFS_PORT`）；其余端口只给服务用，不对外开 |
+| 防火墙、域名解析、反向代理 | 换了端口或主机名 | 浏览器要连得到网关（7100，或它前面的代理）、Keycloak（`MW_KEYCLOAK_PORT`）和 RustFS（`MW_RUSTFS_PORT`）；模型网关的网页界面（`MW_LITELLM_PORT`）只给管理员在内网打开；其余端口只给服务用，不对外开 |
 
 改登记过的 RustFS 地址，在服务器参数文件所在的目录里执行。库名是环境名把连字符换成下划线，再加 `_ai`；地址末尾不带斜杠：
 
@@ -121,7 +123,7 @@ SQL
 
 ## 加一个可选分组
 
-把名字写进服务器参数文件的 `MW_PROFILES`，几个用逗号分隔，再重跑。分步装的跑 `python3 bootstrap.py up`，开了 `storage` 的每个环境再跑一次 `env-file` 与 `service-env`。然后：
+把名字写进服务器参数文件的 `MW_PROFILES`，几个用逗号分隔，再重跑。分步装的跑 `python3 bootstrap.py up`，开了 `storage` 或 `ai` 的每个环境再跑一次 `env-file` 与 `service-env`，`ai` 的还要渲染并发布 `DEFAULT_GROUP`。然后：
 
 | 分组 | 还要你做什么 |
 |---|---|
@@ -131,12 +133,20 @@ SQL
 | `storage` | 重启 ai，再到后台“文件存储”里登记它；打开后台的电脑要信任 `public/bootstrap-ca.pem`。步骤见 [README.md](README.md) 的 RustFS 一节 |
 | `monitoring` | 不用。现在还没有服务往里写日志 |
 | `kibana` | 不用。要和 `monitoring` 一起开 |
+| `ai` | **开之前**先看环境参数文件：以前在 `GITHUB_QWEN_API_KEY`、`GITHUB_RAG_QWEN_API_KEY`、`GITHUB_DEEPSEEK_API_KEY` 里填过上游密钥的，先抄到服务器参数文件的 `MW_QWEN_API_KEY`、`MW_DEEPSEEK_API_KEY`，开了以后那几项会换成模型网关的访问密钥。没抄就重跑，它会停下来点名，不会盖掉。重跑以后重启 ai、ai-agent、rag。以后关掉它，那几项退回空的，要重新填上游密钥、重启这三个 |
 
 ## 每次升级要调整什么
 
 最新的在最上面，编号是[安装镜像](../../installer/README.md)的版本；用仓库检出的，看检出里 `ops/installer/VERSION` 写到哪一版。
 
 升级就是换上新的安装镜像或者更新仓库检出，然后重跑；分步装的换掉这个目录，跑 `init` 补上新增的键，再 `up`。参数文件里已有的值不动。配置变了的中间件会重建，那一会儿不可用。
+
+### 1.2.0（2026-12-30）：模型网关
+
+- 多了可选分组 `ai`：千问、DeepSeek 与嵌入模型都经过自己的 LiteLLM，上游密钥只放在它那里。不开就不用管，这几家的地址与密钥照旧由你填。
+- 自动补上的键：服务器参数文件里它的端口、内存、口令与访问密钥，还有等你填的 `MW_QWEN_API_KEY`、`MW_DEEPSEEK_API_KEY`；环境参数文件里的 `GITHUB_AI_MODEL_CATALOG_URL`、`GITHUB_AI_MODEL_CATALOG_KEY`、`GITHUB_AI_MODEL_CONSOLE_URL`。PostgreSQL 里多一个空库 `litellm`。
+- 要你做的：不开这个分组，不用做什么。`MW_PROFILES` 写的是 `all` 的，重跑就会开它。要开的，先照上文“加一个可选分组”里 `ai` 那一行做；自己给 ai 配过 `AI_MODELCONTROLPLANE_*` 的，重跑以后删掉手配的。以前给 `GITHUB_GOOGLE_API_KEY` 随便填过一个值的，现在可以清空：空着 ai-agent 也起得来。
+- 要重启的：不开这个分组的不用；开了的是 ai、ai-agent、rag。
 
 ### 1.1.0（2026-12-30）：图库、对象存储、日志库
 

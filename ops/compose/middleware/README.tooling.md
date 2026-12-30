@@ -52,7 +52,7 @@ python3 bootstrap.py provision --env "<环境名>"
 | `init --host-type {linux,nas} --advertise-host <主机> --env <主环境> [--data-root <目录>] [--profiles <分组,…>]` | 从 `hosts/<类型>.env.example` 生成 `.env`，私有值随机生成。文件已经在时，参数都可以省，只补样例里新增的键和被清空的私有值；给了参数又与已有的值不同就拒绝，不改。不需要 Docker |
 | `up [--timeout 秒] [--skip-identity]` | 启动，等到常驻服务全部通过健康检查、一次性任务全部以 0 退出。下载镜像不算在时限里。改了 `.env` 以后也是跑它，配置变了的容器会重建。没登记证书代理的主机，OpenBao 的监听证书只在这时续签，每周至少跑一次。登记过的代理缺省都带上；它们的凭据失效、要重新登记时，先加 `--skip-identity` 把别的起来 |
 | `status [--json]` | 每个服务的状态、实际镜像与 `images.lock` 是否一致、与 Docker 主机的时钟差。只读 |
-| `check` | 开了图库、对象存储、日志库的，给它们各做一次真实的写、读、删，再确认越权的、口令不对的都被拒绝。用过的探针当场删掉。一个都没开就说没有要核对的。要先 `up` |
+| `check` | 开了图库、对象存储、日志库的，给它们各做一次真实的写、读、删，用过的探针当场删掉；开了模型网关的，把登记了的模型各真调一次，会花很少的一点上游费用，还没填密钥的只列出来，不算没过。再确认越权的、口令不对的都被拒绝。一个都没开就说没有要核对的。要先 `up` |
 | `env-file --env <环境> [--out <文件>] [--set 键=值]` | 生成或刷新一个环境的参数文件，缺省 `env/<环境>.env`。不需要 Docker |
 | `provision --env <环境> [--env-file <文件>] [--dry-run]` | 建库与角色、RocketMQ 主题与账号、Nacos 命名空间与应用账号。已有的不动，口令改成参数文件里的 |
 | `images list`、`images save`、`images load` | 离线镜像，见下文 |
@@ -107,6 +107,7 @@ python3 bootstrap.py provision --env "<环境名>"
 | `GITHUB_KEYCLOAK_ISSUER_URI` | `https://<MW_ADVERTISE_HOST>:<MW_KEYCLOAK_PORT>/realms/<环境名>` |
 | `GITHUB_OPENBAO_URI` | `https://<MW_ADVERTISE_HOST>:<MW_OPENBAO_PORT>` |
 | `GITHUB_RUSTFS_URL` | `https://<MW_ADVERTISE_HOST>:<MW_RUSTFS_PORT>`；`MW_PROFILES` 里没有 `storage` 时是空的。ai 只许连允许过的 S3 兼容存储，这个地址会自动加进去 |
+| `GITHUB_AI_MODEL_CATALOG_URL`、`GITHUB_AI_MODEL_CONSOLE_URL`、`GITHUB_AI_MODEL_CATALOG_KEY` | `http://<MW_ADVERTISE_HOST>:<MW_LITELLM_PORT>`、前一个加 `/ui`、`sk-` 加 `MW_LITELLM_CATALOG_SECRET`；`MW_PROFILES` 里没有 `ai` 时都是空的。后台的模型目录从这里读，只进 ai 的进程环境 |
 
 **环境自己的账号与私有值**：首次生成，之后保留。清空一个私有值再跑一次 `env-file`，就重新生成。
 
@@ -123,7 +124,7 @@ python3 bootstrap.py provision --env "<环境名>"
 
 各服务的引导配置（`application-prod.yml`）给 Nacos 的地址、命名空间、账号、口令带缺省值，开发机上不给变量直接启动用的就是它们，指的是哪个环境见 [环境配置入口规范](../../../docs/ai-coding/ENVIRONMENT_CONFIG_SPEC.md)。建的正是那个环境时，`GITHUB_NACOS_PASSWORD` 不能用随机生成的：`env-file` 之后、`provision` 之前改成引导配置里的口令；已经建好的，改完再跑一次 `provision`。用 Compose 或 chart 部署的服务不看缺省值，这四项由 `service-env` 的产物显式给。
 
-**外部输入**：首次写空值或缺省值，之后保留，直接在文件里改。`env-file` 每次都会列出还空着、要你填的。每个键填什么、空着会怎样、改完重启谁，见[装好以后要调整什么](README.adjust.md)的“要你填的”。
+**外部输入**：首次写空值或缺省值，之后保留，直接在文件里改。例外是开了分组 `ai` 的：千问、DeepSeek 与嵌入模型的地址、密钥和模型名（`GITHUB_DEEPSEEK_*`、`GITHUB_QWEN_*`、`GITHUB_RAG_QWEN_*` 八个）由模型网关给，和派生键一样每次刷新，手改会被盖掉，也不收 `--set`；分组关掉以后退回首次的值，重新由你填。`env-file` 每次都会列出还空着、要你填的。每个键填什么、空着会怎样、改完重启谁，见[装好以后要调整什么](README.adjust.md)的“要你填的”。
 
 真实密钥直接写进文件，不用 `--set`：命令行参数会留在 shell 历史和进程列表里。
 
@@ -243,7 +244,7 @@ python3 bootstrap.py images load --from "<目录>"
 | `GITHUB_KEYCLOAK_PROMETHEUS_CLIENT_SECRET` | Keycloak 的 `apply_env.py`，再同步给 Prometheus | 不用 |
 | `GITHUB_PERSONAL_CANARY_SIGNING_KEY` | 渲染并发布 `DEFAULT_GROUP`，立刻换上；那一刻还在路上的灰度请求会被拒一次 | 不用 |
 | `GITHUB_AI_STORAGE_ENCRYPTION_KEY` | `service-env`。之后在后台“文件存储”里把每个存储的凭据重新输一遍；没有泄露就别换 | ai |
-| 模型密钥 | 直接改文件，再 `service-env` | ai-agent；`GITHUB_RAG_QWEN_API_KEY` 是 rag |
+| 模型密钥 | 直接改文件，再 `service-env`。开了分组 `ai` 的，除了 Google 的都不在这里改，见下一张表 | ai-agent；`GITHUB_RAG_QWEN_API_KEY` 是 rag；`GITHUB_GOOGLE_API_KEY` 是 ai-agent 与 ai |
 | `GITHUB_AI_STORAGE_ALLOWED_ORIGINS` | 直接改文件，再 `service-env` | ai |
 | 其余外部输入 | 直接改文件，再渲染并发布它所在的分组 | 用到它的服务 |
 
@@ -253,6 +254,8 @@ python3 bootstrap.py images load --from "<目录>"
 |---|---|---|
 | `MW_REDIS_PASSWORD` | `up`、每个环境 `env-file`、渲染并发布 `DEFAULT_GROUP` | 每个环境的 9 个 |
 | `MW_NACOS_AUTH_TOKEN` | `up`。已经登录的令牌全部失效 | 每个环境的 9 个 |
+| `MW_QWEN_API_KEY`、`MW_DEEPSEEK_API_KEY` | 这两个不会生成，直接把新的写进去，再 `up` | 不用 |
+| `MW_LITELLM_AGENT_SECRET`、`MW_LITELLM_RAG_VECTOR_SECRET`、`MW_LITELLM_CATALOG_SECRET` | `up`、每个环境 `env-file`、`service-env`。`up` 一做完旧的就作废，几步连着做 | 依次是 ai-agent、rag、ai |
 | 其余 | 有的只在第一次建数据时写进组件，例如 Nacos 管理员口令、Keycloak 引导客户端的密钥，之后改 `.env` 不会跟着变，要先在组件里改。各组件的做法见 [README.md](README.md) | 不用。`MW_NACOS_ADMIN_PASSWORD` 换完，每个环境再跑一次 `env-file` |
 
 ## 升级镜像
@@ -262,5 +265,6 @@ python3 bootstrap.py images load --from "<目录>"
 ## 要留意的
 
 - 发布到一半失败时，先用原来的参数重跑到成功，再改别的参数。否则远端有几份既不是旧快照、也不是新的候选，会被当成有人改过而拒绝覆盖。
-- ai 的模型控制面变量（`AI_MODELCONTROLPLANE_*`）不在 `service-env` 的产物里，要用时自己加到 ai 的进程环境。
+- ai 的模型控制面变量（`AI_MODELCONTROLPLANE_*`）只在开了分组 `ai` 时由 `service-env` 给。用别处的模型网关时自己加到 ai 的进程环境，三个一起给：只给一部分，ai 起不来。
+- `GITHUB_GOOGLE_API_KEY` 空着时，`service-env` 给 ai-agent 写一个用不了的占位值 `not-configured`：它没有值就起不来。这时千问又有密钥的，另外给 ai 写 `AI_AGENTCLIENT_DEFAULTPROVIDER=qwen`，新装好的环境第一次对话就用千问；在后台选过缺省模型的，以选过的为准。
 - 给 `hosts/*.env.example` 加私有值时，值留空，行尾写 `# generate:<种类>`。种类只有三种：`password`（32 位字母数字）、`base64-32`（32 个随机字节的标准 Base64）、`hex-32`（32 个随机字节的十六进制），写别的 `init` 会报错。两份样例都要加，已经部署的机器再跑一次 `init` 就会补上。

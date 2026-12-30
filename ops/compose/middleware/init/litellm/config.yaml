@@ -1,5 +1,7 @@
-# Public bootstrap example: no provider credential, model or business prompt is stored here.
-# v1.108.4 config contract; runtime/migration/privacy fixtures remain required.
+# prepare copies this file and fleet_safe_logger.py into the directory mounted at /etc/litellm: the image does not
+# run as root, and on a NAS it could not read them from ./init.
+# No provider credential, model or business prompt is stored here; init.py registers them through the admin API.
+# Written against v1.108.4: check the option names again when the image changes.
 model_list: []
 
 general_settings:
