@@ -2,11 +2,12 @@
 """中间件从零演练的核对：只对真实起来的中间件跑，由 .github/workflows/middleware-rehearsal.yml 调用。
 
 文件名不以 test 开头，`python3 -m unittest discover -s ops/tests` 不会收它；这里的判断逻辑由 test_rehearsal_checks.py
-用假的 Docker 输出和本地 HTTP 服务验证。四个子命令都认 ops/scripts/fresh_environment.py 的工作目录：
+用假的 Docker 输出和本地 HTTP 服务验证。五个子命令都认 ops/scripts/fresh_environment.py 的工作目录，用谁装的就用谁跑：
 
   snapshot  记下第一遍之后的样子：常驻容器、一次性任务、产出文件的摘要、Nacos 每份配置的修改时刻
   compare   第二遍之后再记一次并比对，有变化就列出名字
   verify    应用账号逐份读回两个分组；写 FLEET_SECURITY 必须被拒（带两个正向对照）；不带令牌读不到
+  renewal   把 OpenBao 的证书代理临时换成签几分钟证书的，看对外的证书自己换两次，再换回来
   collect   失败时收集状态与各容器日志的末尾，先遮掉全部私有值再落盘
 
 输出只有名字、状态与路径，不输出任何配置值。退出码：0 全部通过，1 有一项不过，2 命令行写错。
@@ -14,6 +15,7 @@
 """
 import argparse
 import base64
+import contextlib
 import hashlib
 import http.client
 import json
@@ -22,14 +24,17 @@ from pathlib import Path
 import re
 import secrets
 import shlex
+import ssl
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
 OPS = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(OPS / "scripts"))
+sys.path[:0] = [str(OPS / "scripts"), str(OPS / "compose" / "middleware")]
+import bootstrap
 from nacos_groups import DEFAULT_GROUP, FLEET_SECURITY, GROUPS
 from start_service import private_environment
 
@@ -57,6 +62,8 @@ class Layout:
         self.service_env = self.work / "service-env"
         self.public = self.work / "data" / "public"
         self.operator = self.work / "data" / "openbao" / "operator"
+        self.identity = self.work / "identity"
+        self.agents = self.work / "data" / "agents"
 
 
 def compose_parameters(text):
@@ -222,7 +229,10 @@ def login_as(nacos, values, prefix):
 def file_digests(layout):
     """产出文件的摘要，键是相对工作目录的路径。缺一类就报错：少比一类，“无变更”就不算数。"""
     digests = {}
-    for source in (layout.parameters, layout.environment_file, layout.rendered, layout.service_env, layout.public):
+    sources = [layout.parameters, layout.environment_file, layout.rendered, layout.service_env, layout.public]
+    if os.geteuid() == 0:  # 用 root 装的才登记身份
+        sources += [layout.identity, layout.agents]
+    for source in sources:
         files = [source] if source.is_file() else sorted(path for path in source.rglob("*") if path.is_file())
         if not files:
             raise CheckFailed("没有找到这类产出：" + str(source.relative_to(layout.work)))
@@ -318,6 +328,57 @@ def verify_policy_group_is_read_only(nacos, app, admin):
     left = [group for group in GROUPS if nacos.version(group, probe, admin) is not None]
     if left:
         raise CheckFailed("探针没删干净：" + "、".join(left))
+
+
+# ---------- renewal ----------
+
+TEMPORARY_AGENT = "fleet-rehearsal-openbao-agent"
+POLL_SECONDS = 5
+
+
+def served_certificate(host, port):
+    """OpenBao 现在对外用的那张证书的摘要。只看它换没换，不核对是谁签的。"""
+    return hashlib.sha256(ssl.get_server_certificate((host, int(port)), timeout=10).encode()).hexdigest()
+
+
+def wait_until_replaced(read, before, seconds, complaint):
+    """等对外的证书换成另一张，返回新的摘要。重读证书的一瞬间连不上不算。"""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        time.sleep(POLL_SECONDS)
+        with contextlib.suppress(OSError):
+            after = read()
+            if after != before:
+                return after
+    raise CheckFailed(complaint)
+
+
+def watch_renewal(compose, docker, cache, read, lifetime=180):
+    """常驻的代理隔二十几天才换一次证书，等不了：停掉它，用同一份配置起一个只签几分钟证书的。
+
+    第一次换是它刚起来时签的，第二次是到期之前自己续的。代理留下的缓存每次都删掉，下一个起来才会当场去签。"""
+    before = read()
+    compose("stop", "openbao-agent")
+    try:
+        cache.unlink()
+        compose("run", "--detach", "--no-deps", "--name", TEMPORARY_AGENT, "--env", f"LISTENER_TTL={lifetime}s", "openbao-agent")
+        first = wait_until_replaced(read, before, 120, "临时的证书代理起来 120 秒，OpenBao 对外的证书没有换")
+        before = wait_until_replaced(read, first, lifetime + 60, f"{lifetime} 秒的证书到期之前没有续签")
+    finally:
+        docker("rm", "--force", TEMPORARY_AGENT)
+        cache.unlink(missing_ok=True)
+        compose("start", "openbao-agent")
+    wait_until_replaced(read, before, 120, "常驻的证书代理起来 120 秒，OpenBao 对外的证书没有换")
+
+
+def renewal(layout, docker):
+    server = bootstrap.load_server(layout.middleware)
+    middleware = bootstrap.Docker(layout.middleware, server)
+
+    def compose(*arguments):
+        middleware.must(middleware.compose + list(arguments), f"docker compose {arguments[0]} ")
+    watch_renewal(compose, docker, Path(server["MW_DATA_ROOT"]) / "openbao" / "tls" / "agent-cache.pem",
+                  lambda: served_certificate(server["MW_ADVERTISE_HOST"], server.get("MW_OPENBAO_PORT") or "8200"))
 
 
 # ---------- 遮值与收集 ----------
@@ -417,7 +478,7 @@ def read_private_tree(location, prefix=None):
 
 
 def private_values(layout, extra=(), read_tree=read_private_tree):
-    """遮值用的清单：两份参数文件里的私有值、OpenBao 的初始化产出，再加 extra 里的文件或目录。
+    """遮值用的清单：两份参数文件里的私有值、OpenBao 的初始化产出、登记下来的身份凭据，再加 extra 里的文件或目录。
 
     还没走到生成那一步的文件可以没有；有却读不了就报错，宁可不收日志也不放出没遮干净的内容。"""
     values = {}
@@ -426,7 +487,7 @@ def private_values(layout, extra=(), read_tree=read_private_tree):
     if layout.environment_file.exists():
         values.update(private_environment(layout.environment_file))
     private = {name: value for name, value in values.items() if value and not is_public(name, value)}
-    for location in (layout.operator, *extra):
+    for location in (layout.operator, layout.identity, layout.agents, *extra):
         for name, text in read_tree(Path(location)).items():
             private.update(leaf_values(name, text))
     return private
@@ -470,9 +531,9 @@ def collect(layout, output, docker, project, tail, extra=(), read_tree=read_priv
     except (CheckFailed, ValueError, OSError) as error:
         return [write_collected(output, "not-collected.txt", f"没有收集日志：{error}\n")]
     written = []
-    bootstrap = layout.middleware / "bootstrap.py"
-    if bootstrap.is_file():
-        status = subprocess.run([sys.executable, str(bootstrap), "status"], cwd=layout.middleware, stdout=subprocess.PIPE,
+    script = layout.middleware / "bootstrap.py"
+    if script.is_file():
+        status = subprocess.run([sys.executable, str(script), "status"], cwd=layout.middleware, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
         written.append(write_collected(output, "status.txt",
                                        redactor.clean(status.stdout) + f"退出码 {status.returncode}\n"))
@@ -489,7 +550,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     for name, note in (("snapshot", "记下第一遍之后的样子"), ("compare", "与第一遍的快照比对"),
-                       ("verify", "逐份读回并核对分组权限"), ("collect", "失败时收集遮过值的日志")):
+                       ("verify", "逐份读回并核对分组权限"), ("renewal", "看 OpenBao 的监听证书自己续签"),
+                       ("collect", "失败时收集遮过值的日志")):
         command = commands.add_parser(name, help=note)
         command.add_argument("--env", dest="environment", required=True, metavar="环境名")
         command.add_argument("--work-dir", type=Path, required=True, help="fresh_environment.py 的 --work-dir")
@@ -526,6 +588,9 @@ def main(argv=None):
             verify_policy_group_is_read_only(nacos, app, admin)
             print("应用账号写 FLEET_SECURITY 被拒；同一个请求管理员能写，应用账号也能写自己的 DEFAULT_GROUP")
             print(f"应用账号逐份读回 {verify_readback(nacos, app, layout)} 份配置，与渲染结果逐字节一致")
+        elif args.command == "renewal":
+            renewal(layout, docker)
+            print("几分钟的证书到期之前自己换过了，OpenBao 没有重启；常驻的证书代理已换回来")
         else:
             for name in collect(layout, args.output, docker, project, args.tail):
                 print("已收集 " + name)

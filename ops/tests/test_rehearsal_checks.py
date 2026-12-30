@@ -2,6 +2,7 @@
 import base64
 import contextlib
 import io
+import itertools
 import json
 import os
 import re
@@ -11,6 +12,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 from urllib.parse import parse_qs, quote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -203,6 +205,17 @@ class SnapshotTests(WorkDirectoryTests):
         (self.layout.service_env / "compose/common.env").unlink()
         with self.assertRaisesRegex(CheckFailed, "service-env"):
             self.snapshot()
+
+    def test_an_installation_by_root_is_compared_with_its_identities(self):
+        """身份凭据只有用 root 装的才有：那时少了要报错，换过一次也看得出来；没用 root 装的不要求。"""
+        with mock.patch.object(checks.os, "geteuid", return_value=0):
+            for missing, path in ((self.layout.identity, "user/approle.json"), (self.layout.agents, "openbao/secret_id")):
+                with self.assertRaisesRegex(CheckFailed, missing.name):
+                    self.snapshot()
+                self.write(missing / path, "first-credential")
+            before = self.snapshot()
+            self.write(self.layout.agents / "openbao/secret_id", "second-credential")
+            self.assertEqual(checks.changes(before, self.snapshot()), ["文件 data/agents/openbao/secret_id：变了（内容）"])
 
     def test_no_containers_is_an_error(self):
         self.containers = []
@@ -401,9 +414,16 @@ class CollectTests(WorkDirectoryTests):
 
     def test_values_from_extra_files_are_redacted_as_well(self):
         read_tree = {self.layout.operator: {"root-token": "s.root-token-value"},
-                     Path("seed.json"): {"seed.json": json.dumps({"password": "seeded-user-password"})}}.get
-        _, texts = self.collect(read_tree, extra=[Path("seed.json")])
+                     Path("seed.json"): {"seed.json": json.dumps({"password": "seeded-user-password"})}}
+        _, texts = self.collect(lambda location: read_tree.get(location, {}), extra=[Path("seed.json")])
         self.assertEqual(texts["logs/openbao.log"], "root token <已遮:root-token#0>, user <已遮:seed.json#0>\n")
+
+    def test_identity_credentials_are_redacted_as_well(self):
+        read_tree = {self.layout.agents: {"agents/openbao/secret_id": "s.root-token-value"},
+                     self.layout.identity: {"identity/user/approle.json": json.dumps({"secret_id": "seeded-user-password"})}}
+        _, texts = self.collect(lambda location: read_tree.get(location, {}))
+        self.assertEqual(texts["logs/openbao.log"],
+                         "root token <已遮:agents/openbao/secret_id#0>, user <已遮:identity/user/approle.json#0>\n")
 
     def test_nothing_is_collected_when_a_private_file_cannot_be_read(self):
         def denied(location):
@@ -428,6 +448,55 @@ class CollectTests(WorkDirectoryTests):
             checks.read_private_tree(self.layout.operator, prefix=["false"])
         with self.assertRaisesRegex(CheckFailed, "sudo"):
             checks.read_private_tree(self.layout.operator, prefix=["no-such-command-for-this-test"])
+
+
+class RenewalTests(unittest.TestCase):
+    """看证书自己换两次：命令记下来，时钟与对外的证书都是假的。"""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.cache = Path(temporary.name) / "agent-cache.pem"
+        self.cache.write_text("常驻代理留下的")
+        self.events, self.now = [], 0
+        for name, value in (("monotonic", lambda: self.now), ("sleep", self.sleep)):
+            patcher = mock.patch.object(checks.time, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def command(self, *arguments):
+        self.events.append((*arguments[:1], arguments[-1], self.cache.exists()))
+        if arguments[0] == "run":
+            self.assertIn("LISTENER_TTL=180s", arguments)
+            self.cache.write_text("临时代理留下的")
+
+    def test_the_certificate_changes_twice_and_the_resident_agent_is_back(self):
+        certificates = itertools.chain(["常驻"] * 3, [OSError("正在重读"), "第一张"], ["第一张"] * 30, itertools.repeat("第二张"))
+        checks.watch_renewal(self.command, self.command, self.cache, self.reader(certificates, last=["第三张"]), lifetime=180)
+        # 每次换代理之前都把上一个留下的缓存删掉：有缓存它就不会当场去签。
+        self.assertEqual(self.events, [("stop", "openbao-agent", True), ("run", "openbao-agent", False),
+                                       ("rm", checks.TEMPORARY_AGENT, True), ("start", "openbao-agent", False)])
+
+    def reader(self, certificates, last=()):
+        """依次读到这些；常驻的代理再起来以后读到 last 的。"""
+        last = iter(last)
+
+        def read():
+            found = next(last) if self.events[-1:] and self.events[-1][0] == "start" else next(certificates)
+            if isinstance(found, OSError):
+                raise found
+            return found
+        return read
+
+    def test_a_certificate_that_is_not_renewed_in_time_fails_and_the_resident_agent_is_back(self):
+        certificates = itertools.chain(["常驻"], itertools.repeat("第一张"))
+        with self.assertRaisesRegex(CheckFailed, "到期之前"):
+            checks.watch_renewal(self.command, self.command, self.cache, self.reader(certificates), lifetime=180)
+        self.assertLess(self.now, 600)
+        self.assertEqual([event[0] for event in self.events], ["stop", "run", "rm", "start"])
 
 
 class WorkflowTests(unittest.TestCase):
