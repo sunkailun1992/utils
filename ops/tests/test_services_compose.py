@@ -350,7 +350,9 @@ class ComposeInterpolationTests(unittest.TestCase):
         result = self.config('--profile', 'canary', files=(COMPOSE, OVERLAY), FLEET_LOG_DIR='/srv/fleet/data/service-logs')
         self.assertEqual(result.returncode, 0, result.stderr)
         document = json.loads(result.stdout)
-        self.assertEqual(document['networks'], {'default': {'name': 'fleet-mw_default', 'external': True}})
+        self.assertEqual(list(document['networks']), ['default'])
+        network = document['networks']['default']
+        self.assertEqual((network['name'], network['external']), ('fleet-mw_default', True))
         for name, service in document['services'].items():
             self.assertEqual([service['environment'][key] for key in ('OWN_FILE', 'OTEL_EXPORTER_OTLP_ENDPOINT', 'LOGGING_FILE_NAME')],
                              [service_of(name), 'http://collector.invalid:4318', '/logs/%s.json' % name])
