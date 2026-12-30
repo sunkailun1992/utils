@@ -72,7 +72,7 @@ FLEET_AI_AGENT_IMAGE=ghcr.io/<属主>/ai-agent@sha256:<摘要>
 
 变量名是服务名转大写、连字符换成下划线。给了的服务用它，没给的仍按前缀加标签；9 个都给了，那两项就可以不写。摘要从哪里查、部署前怎么核对来源证明见 [服务镜像](../../image/README.md)。仓库是私有的时先 `docker login`。
 
-服务器连不到镜像仓库时，在能联网的机器上按摘要拉下来（架构与服务器不同要加 `--platform`），`docker tag` 成同一个前缀与标签，`docker save` 成文件带过去 `docker load`，`.env` 里写这个前缀与标签。这时不要按摘要引用：有的镜像存储在导入后不保留仓库摘要。
+服务器连不到镜像仓库时，在能联网的机器上按摘要拉下来（架构与服务器不同要加 `--platform`），`docker tag` 成同一个前缀与标签，`docker save` 成文件带过去 `docker load`，`.env` 里写这个前缀与标签。这时不要按摘要引用：有的镜像存储在导入后不保留仓库摘要。带 RAG 引擎的还要多带四个：`rag-engine` 与 `rag-ocr` 照样 tag 成这个前缀与标签，不用另写变量；入口用的 Envoy 与证书代理用的 OpenBao，引用写在 `compose.engine.yaml` 里，导进去以后用 `FLEET_RAG_ENGINE_ENVOY_IMAGE`、`FLEET_RAG_ENGINE_AGENT_IMAGE` 按标签指过去。
 
 ## 带上监控
 
@@ -92,7 +92,7 @@ FLEET_LOG_DIR=<中间件数据根>/service-logs
 
 中间件开了分组 `engine` 的，再叠一份 `compose.engine.yaml`，在同一台机器上起 RAG 引擎、它的文字识别（OCR）和入口。对话查知识库、收 PDF 与图片、知识图谱都靠它。只有 x86_64 的镜像，内存上限一共约 3.75 GB。
 
-1. 在 `.env` 里加这几行。还要监控的，`COMPOSE_FILE` 最后再接上 `:compose.monitoring.yaml`；摘要的查法见“选镜像”：
+1. 在 `.env` 里加这几行。还要监控的，`COMPOSE_FILE` 最后再接上 `:compose.monitoring.yaml`；有 `compose.override.yaml` 的也接在最后，写了这一行，Compose 就不再自动叠它。摘要的查法见“选镜像”：
 
    ```dotenv
    COMPOSE_FILE=compose.yaml:compose.engine.yaml
@@ -102,8 +102,14 @@ FLEET_LOG_DIR=<中间件数据根>/service-logs
    FLEET_TRUST_BUNDLE_FILE=<中间件数据根>/public/trust-bundle.pem
    ```
 
-2. 再跑一次“第一次部署”第 5 步的 `up`。rag 是没有引擎时就在跑的，接着 `docker compose restart rag`，它才会去连。
-3. 核对。照 rag 走的路连一次，看别的服务是不是进不去、图片里的字认不认得出、图库查不查得到；不写数据，不调模型：
+2. 再跑一次“第一次部署”第 5 步的 `up`。没有引擎时就传过文件的（Word 与 Excel 收得进去），起来以后马上跑这一条，给已有的集合加上稀疏向量那一栏。没跑之前，新文件一份也传不进去；这期间失败的，跑完到页面上点重试：
+
+   ```bash
+   docker compose exec rag-engine python -m rag_engine.sparse_index prepare --apply
+   ```
+
+3. rag 是没有引擎时就在跑的，`docker compose restart rag`，它才会去连。
+4. 核对。照 rag 走的路连一次，看别的服务是不是进不去、图片里的字认不认得出、图库查不查得到、上一条要不要跑；不写数据，不调模型：
 
    ```bash
    sudo python3 ops/scripts/check_engine.py --env "<环境名>" --env-file "<环境参数文件>" \
@@ -117,10 +123,9 @@ FLEET_LOG_DIR=<中间件数据根>/service-logs
      "ghcr.io/<属主>/fleet-installer:<版本>" /opt/fleet/ops/scripts/check_engine.py --env "<环境名>" …
    ```
 
-4. 没有引擎时就传过文档的，每个知识库补一遍，这一会儿别上传。不补的话，这个知识库查不了：
+5. 没有引擎时就传过文件的，每个知识库再补一遍，这一会儿别上传。不补的话，这个知识库查不了：
 
    ```bash
-   docker compose exec rag-engine python -m rag_engine.sparse_index prepare --apply
    docker compose exec rag-engine python -m rag_engine.sparse_index backfill \
      --tenant "<租户编号>" --knowledge-base "<知识库编码>" --apply --writers-paused
    ```
@@ -129,7 +134,7 @@ FLEET_LOG_DIR=<中间件数据根>/service-logs
 
 - 入口是 `rag-engine-envoy`，发布在 18091：它看调用方的证书，只放 rag 进去，监控只拿得到指标。引擎与 OCR 没有发布端口。
 - `docker compose ps` 里 `rag-engine` 不健康，多半是图库连不上：检索与解析照常能用，图谱用不了，它自己会一直重试。
-- 引擎与 rag 各有各的版本，升级前先看 rag 仓库的 `engine/README.md`。
+- 引擎与 rag 各有各的版本，升级前先看 rag 仓库的 `engine/README.md`。升级引擎是改 `FLEET_RAG_ENGINE_IMAGE`，再跑不带服务名的 `up`：入口与证书代理的配置由引擎镜像写出来，只点名 `rag-engine` 的话，它们还是旧的。
 
 ## 对外提供服务
 
@@ -228,6 +233,7 @@ docker compose --profile canary restart <服务>-canary
 | `FLEET_RAG_ENGINE_AGENT_DIR` | 带引擎时必填 | 引擎的证书代理登录 OpenBao 用的凭据目录，中间件数据根下的 `agents/rag-engine`，绝对路径 |
 | `FLEET_TRUST_BUNDLE_FILE` | 带引擎时必填 | 中间件数据根下的 `public/trust-bundle.pem`，绝对路径 |
 | `FLEET_RAG_ENGINE_IMAGE`、`FLEET_RAG_OCR_IMAGE` | 无 | 引擎与 OCR 的完整镜像引用；不给就按共同的前缀加标签 |
+| `FLEET_RAG_ENGINE_ENVOY_IMAGE`、`FLEET_RAG_ENGINE_AGENT_IMAGE` | 编排里写的，带摘要 | 入口用的 Envoy 与证书代理用的 OpenBao。镜像是导入的、只能按标签引用时才写，见“选镜像” |
 | `FLEET_RAG_ENGINE_PUBLISH` | `18091` | 引擎的入口在宿主机上的发布口，可以写成“绑定地址:端口”。端口要和中间件 `.env` 的 `MW_RAG_ENGINE_PORT` 相同 |
 | `FLEET_RAG_ENGINE_MEMORY`、`FLEET_RAG_OCR_MEMORY` | `1536m`、`2g` | 引擎与 OCR 的内存上限 |
 | `FLEET_EXTRA_HOST` | 无 | 把一个域名指到指定地址，写成“域名:地址”。容器里解析不了 Keycloak 等组件的域名，或要让它指到内网入口时用 |
@@ -263,7 +269,7 @@ services:
 - 带上监控以后，9 个服务与中间件在同一个 Docker 网络里，也连得到那边没有发布、没有登录的端口，例如 Prometheus 的。
 - 同一个服务的正常实例与灰度实例共用一份身份。两边恰好同时续期时，磁盘上可能留下不成对的证书与私钥：正在跑的进程用的是内存里那份，不受影响；下次启动会发现对不上，用凭据重新取一份。
 - 经反向代理从外网登录这条路没有在 CI 里走过，CI 只在本机冒烟。
-- RAG 引擎在 CI 里只做到第 3 步的核对。传文件、检索、生成图谱要真的模型，没有在那里走过。
+- RAG 引擎在 CI 里只做到第 4 步的核对。传文件、检索、生成图谱要真的模型，没有在那里走过。
 - 宿主机重启后，容器各自拉起，不按依赖顺序；服务会自己重连，全部就绪比第一次启动慢一些。
 - 进程起不来或参数没给齐时，Docker 会一直重试，间隔逐渐拉长。
 - 容器日志由 Docker 保管，缺省不轮转。在服务器的 `/etc/docker/daemon.json` 里给日志驱动设 `max-size` 与 `max-file`。

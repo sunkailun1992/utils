@@ -159,9 +159,10 @@ SQL
 **开 `engine`**：对话查知识库、收 PDF 与图片、知识图谱都靠 RAG 引擎。没有它，知识库只收得了 Word 与 Excel，而且收进去也查不到。
 
 1. 内存另留约 3.75 GB。引擎与它的文字识别（OCR）只有 x86_64 的镜像，ARM 的机器上开不了，`MW_PROFILES` 也就不能写 `all`，要逐个写。
-2. 用 root 重跑。引擎的入口要一张服务端证书，替它登记要 root；不用 root 的，照 [TLS 与身份](README.identity.md)单独登记 `rag-engine`。
-3. 重跑以后，rag 就只认这台机器上的引擎了，接着把它起起来：叠上 `compose.engine.yaml`，照[服务的编排](../services/README.md)的“带上 RAG 引擎”做，最后重启 rag、跑一遍核对。
-4. 没有引擎时就传过文档的，每个知识库还要补一遍，命令在同一节；不补，这个知识库查不了。
+2. 连着别处的引擎、自己填过 `GITHUB_RAG_ENGINE_URL` 的：换成这台机器上的，就先在环境参数文件里清空它；不换，就别开这个分组。漏了，重跑会停下来点名，不会盖掉。
+3. 用 root 重跑。引擎的入口要一张服务端证书，替它登记要 root；不用 root 的，照 [TLS 与身份](README.identity.md)单独登记 `rag-engine`。
+4. 重跑以后，rag 就只认这台机器上的引擎了，接着把它起起来：叠上 `compose.engine.yaml`，照[服务的编排](../services/README.md)的“带上 RAG 引擎”做，最后重启 rag、跑一遍核对。
+5. 没有引擎时就传过文件的，重跑以后先别上传：到同一节的 `sparse_index prepare` 跑完，新文件才传得进去。然后每个知识库再补一遍，命令也在那里；不补，这个知识库查不了。
 
 **关 `engine`**：在服务那边执行 `docker compose rm --stop --force rag-engine-envoy rag-engine rag-ocr rag-engine-agent rag-engine-config`，再从 `.env` 的 `COMPOSE_FILE` 里去掉 `compose.engine.yaml`；然后从 `MW_PROFILES` 里去掉它、重跑，重启 rag。
 
@@ -175,7 +176,7 @@ SQL
 
 - 多了可选分组 `engine`：RAG 引擎、文字识别（OCR）和它们的入口，与 9 个服务起在同一台机器上。以前要照 rag 仓库的说明另外部署，地址自己填。
 - 自动补上的键：服务器参数文件里的 `MW_RAG_ENGINE_PORT`、`MW_KEYCLOAK_PROMETHEUS_SECRET`；环境参数文件里的 `GITHUB_RAG_OCR_KEY`、`GITHUB_NEO4J_URL`、`GITHUB_NEO4J_PASSWORD`、`GITHUB_RAG_ENGINE_MODEL_KEY`，后三个没开这个分组时是空的。
-- 要你做的：`MW_PROFILES` 没写 `all` 的，不用做什么，想要它就照上文“开 `engine`”做。写的是 `all` 的，**重跑之前**先定下来：x86_64 的机器重跑以后，rag 会去连这台机器上的引擎，所以要接着把引擎起起来，不想起就先把 `all` 换成现在用的几个分组；ARM 的机器必须换，不换会停下来说明。接着别处的引擎、自己填过 `GITHUB_RAG_ENGINE_URL` 的，开了会换成这台机器上的，不想换就别开。
+- 要你做的：`MW_PROFILES` 没写 `all` 的，不用做什么，想要它就照上文“开 `engine`”做。写的是 `all` 的，**重跑之前**先定下来：x86_64 的机器重跑以后，rag 会去连这台机器上的引擎，所以要接着把引擎起起来，以前传过文件的还要给集合加一栏，不加，新文件一份也传不进去，都照“开 `engine`”做；不想起就先把 `all` 换成现在用的几个分组。ARM 的机器必须换，不换会停下来说明。连着别处的引擎、自己填过 `GITHUB_RAG_ENGINE_URL` 的，重跑会停下来点名，不会盖掉。
 - 要重启的：开了的是 rag。没开的不用。
 
 ### 1.3.0（2026-12-31）：监控

@@ -4,7 +4,8 @@
     python3 check_engine.py --env <环境名> --env-file <环境参数文件> --identity-root <服务身份目录> --public <数据根>/public
 
 依次看：对面真的是引擎；没有令牌的不收；别的服务拿着自己的证书进不来；没有证书的连不上；一张带字的图片认得出字（引擎与 OCR）；
-空知识库的图谱查得回来（引擎与图库）。不写数据，不调模型，所以没填模型的密钥也能跑；检索要有传过的文档，这里不看。
+空知识库的图谱查得回来（引擎与图库）；没有引擎时建的集合补上了稀疏向量那一栏（Qdrant）。不写数据，不调模型，所以没填模型的密钥也能跑；
+检索要有传过的文档，这里不看。
 用的是 rag 与 user 的证书，它们各自起来过一次才有；服务身份目录只有属主（10001）与 root 读得到。
 不打印令牌与密钥。退出码：0 都对；1 有一样不对；2 参数或文件有问题。
 """
@@ -23,7 +24,7 @@ import urllib.request
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "compose" / "middleware"))
-from fleet_provision import ProvisionError, read_environment, required
+from fleet_provision import ProvisionError, derived_names, read_environment, required
 
 # 与 rag 仓库验收 OCR 用的是同一张：合成的标题与表格，没有真实资料。
 IMAGE = HERE / "check-engine.png"
@@ -47,6 +48,7 @@ class Engine:
         address = urllib.parse.urlsplit(required(values, "GITHUB_RAG_ENGINE_URL"))
         self.address, self.server = (address.hostname, address.port or 443), f"rag-engine.{name}.internal"
         self.values, self.identities, self.public = values, identity_root / name, public
+        self.collection = derived_names(name)["qdrantCollection"]
         for path in (public / "trust-bundle.pem", public / "bootstrap-ca.pem",
                      *(self.identities / caller / part for caller in ("rag", "user") for part in ("cert.pem", "key.pem"))):
             path.open("rb").close()  # ssl 自己读不了时，不说是哪个文件
@@ -66,10 +68,11 @@ class Engine:
             connection.request("POST", path, json.dumps(body or {}).encode(), headers)
             response = connection.getresponse()
             return response.status, response.read()
-        except ssl.SSLCertVerificationError:
-            raise CheckFailed("GITHUB_RAG_ENGINE_URL 那头有应答，但它的证书不是引擎的") from None
+        except ssl.SSLCertVerificationError as error:
+            raise CheckFailed(f"GITHUB_RAG_ENGINE_URL 那头有应答，但它的证书不是引擎的（{error.verify_message}）") from None
         except (OSError, http.client.HTTPException) as error:
-            raise NotYet(f"连不上引擎的入口（{type(error).__name__}）：看 rag-engine-envoy 与 rag-engine-agent 起来没有") from None
+            raise NotYet(f"连不上引擎的入口（{getattr(error, 'reason', None) or type(error).__name__}）：看 rag-engine-envoy 与 "
+                         "rag-engine-agent 起来没有；写着 CERTIFICATE_EXPIRED 的，是 rag 或 user 自己的证书过期了") from None
         finally:
             connection.close()
 
@@ -90,11 +93,33 @@ class Engine:
         except (OSError, ValueError, KeyError) as error:
             raise CheckFailed(f"向 Keycloak 取不到令牌（{type(error).__name__}）") from None
 
+    def prepared(self):
+        """rag 放文档的集合里有没有稀疏向量那一栏；还没传过文件，集合就不存在，返回 None。"""
+        address = f"http://{required(self.values, 'GITHUB_QDRANT_HOST')}:{required(self.values, 'GITHUB_QDRANT_PORT')}/collections/{self.collection}"
+        try:
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(address, timeout=20) as response:
+                return bool(json.load(response)["result"]["config"]["params"].get("sparse_vectors"))
+        except urllib.error.HTTPError as error:
+            error.close()
+            if error.code == 404:
+                return None
+            raise CheckFailed(f"向量库说不出集合是什么样（状态码 {error.code}）") from None
+        except (OSError, ValueError, KeyError) as error:
+            raise CheckFailed(f"连不上向量库（{type(error).__name__}）") from None
+
 
 def said(status, body):
     """状态码，加上引擎自己的错误码；响应体里别的都不带出来。"""
     code = re.search(rb'"([A-Z][A-Z0-9_]{3,63})"', body)
     return f"状态码 {status}" + (" " + code.group(1).decode() if code and status != 200 else "")
+
+
+def failed(what, hint, status, body):
+    """这一步没成的说法。401 是引擎核对不了 rag 的令牌，和正在看的那样东西无关，别让人去查错地方。"""
+    if status == 401:
+        return NotYet("引擎核对不了 rag 的令牌：看 rag-engine 日志里的 rag_engine_auth_failed。JWKS_UNAVAILABLE 是它连不上 Keycloak，"
+                      "或者不信 Keycloak 的证书；TOKEN_INVALID 多半是签发地址对不上")
+    return NotYet(f"{what}（{said(status, body)}）：{hint}")
 
 
 def patiently(attempt, seconds):
@@ -136,7 +161,7 @@ def check(engine, seconds):
     def recognizes():
         status, body = engine.request("rag", "/v1/parses", engine.token(), document, seconds=90)
         if status != 200:
-            raise NotYet(f"图片解析不了（{said(status, body)}）：看 rag-ocr 起来没有")
+            raise failed("图片解析不了", "看 rag-ocr 起来没有", status, body)
         text = "".join(chunk["content"] for chunk in json.loads(body)["chunks"])
         if not all(word in text for word in WORDS):
             raise CheckFailed("图片里的字没有认出来")
@@ -147,12 +172,18 @@ def check(engine, seconds):
     def draws():
         status, body = engine.request("rag", GRAPH, engine.token(), {"knowledgeBase": "fleet-check", "activeSources": []})
         if status != 200:
-            raise NotYet(f"图谱查不了（{said(status, body)}）：引擎连不上图库时就是这样")
+            raise failed("图谱查不了", "引擎连不上图库时就是这样", status, body)
         if json.loads(body)["nodeCount"]:
             raise CheckFailed("空知识库的图谱里有东西")
 
     patiently(draws, seconds)
     print("图谱查得回来", flush=True)
+
+    prepared = engine.prepared()
+    if prepared is False:
+        raise CheckFailed("以前传过文件，那时建的集合里没有稀疏向量那一栏，新文件一份也传不进去。在服务的目录里跑："
+                          "docker compose exec rag-engine python -m rag_engine.sparse_index prepare --apply")
+    print("向量库里的集合备好了" if prepared else "还没有传过文件，集合由第一份文件建", flush=True)
 
 
 def main(arguments=None):

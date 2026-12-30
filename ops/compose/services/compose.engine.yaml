@@ -1,6 +1,7 @@
 # 带上 RAG 引擎：叠在 compose.yaml 后面，在同一台机器上起引擎、它的文字识别（OCR）与双向 TLS 入口（可选分组 engine）。
 #   docker compose -f compose.yaml -f compose.engine.yaml up -d
-# 或者在 .env 里写 COMPOSE_FILE=compose.yaml:compose.engine.yaml，以后的命令都带上它；还要监控的，再接 :compose.monitoring.yaml。
+# 或者在 .env 里写 COMPOSE_FILE=compose.yaml:compose.engine.yaml，以后的命令都带上它；还要监控的，再接 :compose.monitoring.yaml；
+# 有 compose.override.yaml 的也要自己接在最后，写了这一行它就不再自动叠上。
 # 多要两个变量 FLEET_RAG_ENGINE_AGENT_DIR、FLEET_TRUST_BUNDLE_FILE；地址与密钥在 FLEET_SERVICE_ENV_DIR 的三份 rag-*.env 里，开着分组
 # engine 时 service-env 才写出它们，所以没有引擎的环境误带了这一份，会当场报缺文件。说明见 README.md“带上 RAG 引擎”。
 #
@@ -40,7 +41,7 @@ services:
   # 给入口签服务端证书并续签，证书与私钥只在内存盘上。凭据由 ops/openbao/enroll_service.py --agent rag-engine 登记。
   rag-engine-agent:
     <<: *hardened
-    image: openbao/openbao:2.7.4@sha256:6e7c059d654591ae0bc342e9d86d7f8e8c63ecc3353d1b7ea9087da302969908
+    image: "${FLEET_RAG_ENGINE_AGENT_IMAGE:-openbao/openbao:2.7.4@sha256:6e7c059d654591ae0bc342e9d86d7f8e8c63ecc3353d1b7ea9087da302969908}"
     restart: unless-stopped
     mem_limit: 128m
     cpus: 0.25
@@ -161,7 +162,7 @@ services:
   # 对外的入口：核对客户端证书，按调用方的身份放行，再转给 rag-engine:8091。它的镜像没有外壳，做不了健康检查，用 check_engine.py 从外面核对。
   rag-engine-envoy:
     <<: *hardened
-    image: envoyproxy/envoy:distroless-v1.40.2@sha256:09ca6f2140a61ad8df11779a4a30d52b48433d444466328494f9188c9c35eded
+    image: "${FLEET_RAG_ENGINE_ENVOY_IMAGE:-envoyproxy/envoy:distroless-v1.40.2@sha256:09ca6f2140a61ad8df11779a4a30d52b48433d444466328494f9188c9c35eded}"
     restart: unless-stopped
     mem_limit: 128m
     cpus: 0.5

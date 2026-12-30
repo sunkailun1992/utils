@@ -372,6 +372,22 @@ class EngineTests(unittest.TestCase):
         self.assertEqual({"GITHUB_RAG_ENGINE_URL", self.SCRAPE}, set(kept))
         self.assertEqual("own-secret", rest[self.SCRAPE])
 
+    def test_an_engine_elsewhere_is_not_replaced_when_the_group_opens(self):
+        """ARM 的机器用不了自带的引擎，只能连别处的；写着 all 重跑，不能先换掉填好的地址再说架构不对。它没有地方可抄，只有换和不换两条路。"""
+        own = "https://engine.example.test:18091"
+        typed = {**self.build(self.CLOSED)[0], "GITHUB_RAG_ENGINE_URL": own, "GITHUB_RAG_HYBRID_WRITE_ENABLED": "true"}
+        with self.assertRaises(provision.ProvisionError) as caught:
+            provision.check_taken_over(typed, self.OPEN)
+        message = str(caught.exception)
+        self.assertEqual(({"GITHUB_RAG_ENGINE_URL"}, {"MW_PROFILES"}),
+                         (set(re.findall(r"GITHUB_[A-Z_]+", message)), set(re.findall(r"MW_[A-Z_]+", message))))
+        self.assertNotIn(own, message)
+        moved = self.build({**self.OPEN, "MW_ADVERTISE_HOST": "192.0.2.99"})[0]
+        for title, existing in (("清空了", {**typed, "GITHUB_RAG_ENGINE_URL": ""}), ("填的就是这台机器上的", {**typed, **self.TYPED_BY_HAND}),
+                                ("上次就开着，这次换了主机", moved), ("第一次装", {})):
+            with self.subTest(title):
+                provision.check_taken_over(existing, self.OPEN)
+
     def test_the_file_says_which_keys_the_engine_fills_in(self):
         lines = provision.environment_text("github-test", self.build(self.CLOSED)[0]).splitlines()
         for key in (*self.TYPED_BY_HAND, self.SCRAPE):

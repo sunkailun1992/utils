@@ -1,4 +1,4 @@
-"""ops/scripts/check_engine.py：替身是一个要客户端证书的 HTTPS 入口（后面就当是引擎）和一个发令牌的 Keycloak，证书用 openssl 现做。"""
+"""ops/scripts/check_engine.py：替身是一个要客户端证书的 HTTPS 入口（后面就当是引擎）、一个发令牌的 Keycloak 和一个 Qdrant，证书用 openssl 现做。"""
 import base64
 import contextlib
 import io
@@ -41,29 +41,32 @@ def certificate(folder, name, extensions, issuer=None):
 
 
 class Server:
-    """本机的一个 HTTPS 服务：每个 POST 交给 answer(调用方身份, 路径, 头, 正文)，照它给的 (状态码, 正文) 回。"""
+    """本机的一个 HTTPS 服务，不给证书目录就是明文的：每个请求交给 answer(调用方身份, 路径, 头, 正文)，照它给的 (状态码, 正文) 回。"""
 
     def __init__(self, folder, answer, callers=None, optional=False):
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
-                body = self.rfile.read(int(self.headers["Content-Length"]))
-                names = dict((self.connection.getpeercert() or {}).get("subjectAltName", ()))
+                body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                names = dict((self.connection.getpeercert() or {}).get("subjectAltName", ())) if folder else {}
                 status, text = answer(names.get("URI", "").rpartition("/")[2], self.path, self.headers, body)
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(text)))
                 self.end_headers()
                 self.wfile.write(text)
 
+            do_GET = do_POST
+
             def log_message(self, *arguments):
                 pass
 
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.load_cert_chain(folder / "cert.pem", folder / "key.pem")
-        if callers:
-            context.load_verify_locations(callers)
-            context.verify_mode = ssl.CERT_OPTIONAL if optional else ssl.CERT_REQUIRED
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
+        if folder:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(folder / "cert.pem", folder / "key.pem")
+            if callers:
+                context.load_verify_locations(callers)
+                context.verify_mode = ssl.CERT_OPTIONAL if optional else ssl.CERT_REQUIRED
+            self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.port = self.server.server_port
@@ -79,6 +82,12 @@ class CheckEngineTests(unittest.TestCase):
 
     RECOGNIZED = (200, {"chunks": [{"content": "知识库升级验收\n检索文档"}, {"content": "扫描文件 8 正常"}]})
     EMPTY = (200, {"nodeCount": 0})
+    REFUSED = (401, {"error": {"code": "UNAUTHORIZED"}})
+
+    @staticmethod
+    def collection(**sparse):
+        """Qdrant 说的集合是什么样。没有引擎时 rag 建的只有稠密向量，开着引擎建的多一栏稀疏的。"""
+        return 200, {"result": {"config": {"params": {"vectors": {"size": 1024, "distance": "Cosine"}, **sparse}}}}
 
     @classmethod
     def setUpClass(cls):
@@ -132,16 +141,25 @@ class CheckEngineTests(unittest.TestCase):
             return 401, b'{"error":"unauthorized_client"}'
         return 200, json.dumps({"access_token": f"{TOKEN}-{self.now}"}).encode()
 
-    def check(self, listening=True, identity="rag-engine", optional=False, identities=None, **plan):
-        self.plan = {"callers": {"rag"}, "tokens": True, "issues": True, "parses": [self.RECOGNIZED], "graphs": [self.EMPTY], **plan}
+    def qdrant(self, caller, path, headers, body):
+        self.assertEqual("/collections/demo_a_rag", path)
+        status, answer = self.plan["stored"]
+        return status, json.dumps(answer).encode()
+
+    def check(self, listening=True, identity="rag-engine", optional=False, identities=None, storing=True, **plan):
+        self.plan = {"callers": {"rag"}, "tokens": True, "issues": True, "parses": [self.RECOGNIZED], "graphs": [self.EMPTY],
+                     "stored": self.collection(sparse_vectors={"lexical-v1": {"modifier": "idf"}}), **plan}
         engine = Server(self.root / "identity" / NAME / identity, self.engine, self.root / "public/trust-bundle.pem", optional)
         keycloak = Server(self.root / "keycloak", self.keycloak)
         self.addCleanup(keycloak.close)
         self.addCleanup(engine.close) if listening else engine.close()
+        qdrant = Server(None, self.qdrant)
+        self.addCleanup(qdrant.close) if storing else qdrant.close()
         path = self.root / "demo-a.env"
         path.write_text(f"GITHUB_NACOS_NAMESPACE={NAME}\nGITHUB_RAG_ENGINE_URL=https://127.0.0.1:{engine.port}\n"
                         f"GITHUB_KEYCLOAK_ISSUER_URI=https://127.0.0.1:{keycloak.port}/realms/{NAME}\n"
-                        f"GITHUB_KEYCLOAK_RAG_CLIENT_SECRET={SECRET}\n", encoding="utf-8")
+                        f"GITHUB_KEYCLOAK_RAG_CLIENT_SECRET={SECRET}\n"
+                        f"GITHUB_QDRANT_HOST=127.0.0.1\nGITHUB_QDRANT_PORT={qdrant.port}\n", encoding="utf-8")
         path.chmod(0o600)
         output, error = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(error):
@@ -153,7 +171,7 @@ class CheckEngineTests(unittest.TestCase):
 
     def test_a_working_engine_passes(self):
         code, output, error = self.check()
-        self.assertEqual((0, "", 4, 0), (code, error, len(output.splitlines()), self.now))
+        self.assertEqual((0, "", 5, 0), (code, error, len(output.splitlines()), self.now))
         self.assertEqual({"rag", "user"}, {caller for caller, _ in self.requests})
 
     def test_an_engine_that_is_still_starting_is_waited_for(self):
@@ -165,18 +183,48 @@ class CheckEngineTests(unittest.TestCase):
         self.assertEqual((1 + rounds) * check_engine.POLL_SECONDS, self.now)
 
     def test_each_broken_piece_is_named(self):
-        for change, reason in (({"listening": False}, "连不上引擎的入口"), ({"identity": "user"}, "不是引擎的"),
+        for change, reason in (({"listening": False}, "连不上引擎的入口"), ({"identity": "user"}, "不是引擎的（Hostname mismatch"),
                                ({"tokens": False}, "应该是 401"), ({"issues": False}, "Keycloak 没有给 github-rag 令牌"),
                                ({"callers": {"rag", "user"}}, "只放行 rag"), ({"optional": True}, "没有客户端证书也连得上"),
                                ({"parses": [(503, {"error": {"code": "OCR_UNAVAILABLE"}})]}, "OCR_UNAVAILABLE"),
                                ({"parses": [(200, {"chunks": [{"content": "知识库升级验收"}]})]}, "没有认出来"),
                                ({"graphs": [(503, {"error": {"code": "GRAPH_WORKER_UNAVAILABLE"}})]}, "GRAPH_WORKER_UNAVAILABLE"),
-                               ({"graphs": [(200, {"nodeCount": 3})]}, "空知识库的图谱里有东西")):
+                               ({"graphs": [(200, {"nodeCount": 3})]}, "空知识库的图谱里有东西"),
+                               ({"storing": False}, "向量库"), ({"stored": (500, {})}, "状态码 500")):
             with self.subTest(change=change):
                 self.now = 0
                 code, _, error = self.check(**change)
                 self.assertEqual(1, code)
                 self.assertIn(reason, error)
+
+    def test_a_token_the_engine_cannot_check_is_not_blamed_on_something_else(self):
+        """引擎取不到 Keycloak 的公钥、签发地址对不上，都回 401。前两项照样过，到认图片时才看得出来：别让人去查 OCR 和图库。"""
+        for part in ("parses", "graphs"):
+            with self.subTest(part):
+                self.now = 0
+                code, _, error = self.check(**{part: [self.REFUSED]})
+                self.assertEqual(1, code)
+                self.assertIn("rag_engine_auth_failed", error)
+                self.assertNotRegex(error, "rag-ocr|图库")
+
+    def test_the_reason_a_handshake_failed_is_told(self):
+        """rag 或 user 自己的证书过期了，入口在握手时就拒绝：只说连不上，会让人去查入口。"""
+        refused = ssl.SSLError(1, "alert")
+        refused.reason = "SSLV3_ALERT_CERTIFICATE_EXPIRED"
+        with mock.patch.object(check_engine.http.client.HTTPConnection, "connect", side_effect=refused):
+            code, _, error = self.check()
+        self.assertEqual(1, code)
+        self.assertIn("SSLV3_ALERT_CERTIFICATE_EXPIRED", error)
+
+    def test_a_collection_from_before_the_engine_has_to_be_prepared(self):
+        """开了 engine，rag 每收一份文件都先看集合有没有稀疏向量那一栏，没有就不收。还没传过文件的没有集合，第一份文件会建，不算不对。"""
+        code, _, error = self.check(stored=(404, {"status": {"error": "Not found"}}))
+        self.assertEqual((0, ""), (code, error))
+        for sparse in ({}, {"sparse_vectors": None}, {"sparse_vectors": {}}):
+            with self.subTest(sparse=sparse):
+                code, _, error = self.check(stored=self.collection(**sparse))
+                self.assertEqual(1, code)
+                self.assertIn("python -m rag_engine.sparse_index prepare --apply", error)
 
     def test_a_file_that_cannot_be_read_is_not_a_broken_engine(self):
         """rag 与 user 没起来过就没有证书。要说出是哪个文件，不能说成引擎连不上。"""

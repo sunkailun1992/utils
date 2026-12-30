@@ -177,11 +177,11 @@ SUPPLIED = {"ai": (
     # 两头要一样：Prometheus 拿它向 Keycloak 取令牌，再去抓引擎。
     ("GITHUB_KEYCLOAK_PROMETHEUS_CLIENT_SECRET", "{MW_KEYCLOAK_PROMETHEUS_SECRET}"),
 )}
-# 其中人填过就不能丢的 -> 开了分组以后，改填到服务器参数文件的哪个键。
+# 其中人填过就不能丢的 -> 开了分组以后，改填到服务器参数文件的哪个键。空串是没有地方可抄：要接着用手填的，就别开那个分组。
 TAKEN_OVER = {"GITHUB_DEEPSEEK_API_KEY": "MW_DEEPSEEK_API_KEY", "GITHUB_DEEPSEEK_BASE_URL": "MW_DEEPSEEK_BASE_URL",
               "GITHUB_QWEN_API_KEY": "MW_QWEN_API_KEY", "GITHUB_QWEN_BASE_URL": "MW_QWEN_BASE_URL",
               "GITHUB_RAG_QWEN_API_KEY": "MW_QWEN_API_KEY", "GITHUB_RAG_QWEN_BASE_URL": "MW_QWEN_BASE_URL",
-              "GITHUB_ACTUATOR_TOKEN": "MW_ACTUATOR_TOKEN"}
+              "GITHUB_ACTUATOR_TOKEN": "MW_ACTUATOR_TOKEN", "GITHUB_RAG_ENGINE_URL": ""}
 
 # (键, 怎么来, 说明)。name:<写法> 是账号名，{E} 环境名、{U} 下划线写法；random:<种类> 见 random_value。
 OWN = (
@@ -484,11 +484,18 @@ def without_closed_groups(existing, server):
 
 def check_taken_over(existing, server):
     """分组刚打开时，手填的上游密钥、接口地址与运维令牌会换成它给的。和服务器参数文件里的不一样就停下：直接换掉，手填的就没了。"""
+    context = collections.defaultdict(str, server)
     for group in chosen_groups(server.get("MW_PROFILES", "")):
         if _was_open(group, existing):  # 文件里的已经是它给的
             continue
-        waiting = ["{}（{}）".format(key, TAKEN_OVER[key]) for key, _ in SUPPLIED.get(group, ())
-                   if key in TAKEN_OVER and existing.get(key) not in (None, "", FIRST[key], server.get(TAKEN_OVER[key]))]
+        typed = [(key, template) for key, template in SUPPLIED.get(group, ())
+                 if key in TAKEN_OVER and existing.get(key) not in (None, "", FIRST[key])]
+        replaced = [key for key, template in typed if not TAKEN_OVER[key] and existing[key] != template.format_map(context)]
+        if replaced:
+            raise ProvisionError("分组 {0} 刚打开，环境参数文件里手填的 {1} 会换成这台机器上的。要接着用手填的，就从 .env 的 MW_PROFILES 里"
+                                 "去掉 {0}（写的是 all 就改成逐个写）；要换，就先在环境参数文件里清空它。然后重跑".format(group, "、".join(replaced)))
+        waiting = ["{}（{}）".format(key, TAKEN_OVER[key]) for key, _ in typed
+                   if TAKEN_OVER[key] and existing[key] != server.get(TAKEN_OVER[key])]
         if waiting:
             raise ProvisionError("分组 {} 刚打开，环境参数文件里手填的这几项会换成它给的，可是和 .env 里对应的键（括号里的）不一样：{}。"
                                  "还要用的抄到 .env，不要的在环境参数文件里清空，再重跑".format(group, "、".join(waiting)))

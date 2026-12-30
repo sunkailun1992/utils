@@ -299,6 +299,15 @@ class EngineOverlayTests(unittest.TestCase):
         self.assertEqual(self.services[self.CONFIG]['network_mode'], 'none')
         self.assertIs(self.overlay['networks']['rag-ocr']['internal'], True)
 
+    def test_every_image_can_be_named_on_a_server_without_a_registry(self):
+        """导入的镜像有的只剩标签，编排里写死带摘要的引用就用不上。每个容器都有一个变量能指过去；第三方的缺省照旧带摘要。"""
+        for name, variable in (('rag-engine', 'ENGINE'), (self.CONFIG, 'ENGINE'), (self.OCR, 'OCR'),
+                               (self.AGENT, 'ENGINE_AGENT'), (self.ENVOY, 'ENGINE_ENVOY')):
+            image = self.services[name]['image']
+            self.assertTrue(image.startswith('${FLEET_RAG_%s_IMAGE:-' % variable), name)
+            if name in (self.AGENT, self.ENVOY):
+                self.assertRegex(image, r':-[a-z/]+:[a-z0-9.-]+@sha256:[0-9a-f]{64}\}$', name)
+
     def test_rag_and_prometheus_look_for_it_where_it_is(self):
         for kind in ('linux', 'nas'):
             sample = (OPS / ('compose/middleware/hosts/%s.env.example' % kind)).read_text(encoding='utf-8')
@@ -339,7 +348,7 @@ class EngineOverlayTests(unittest.TestCase):
     def test_the_agent_gets_what_it_needs_to_log_in(self):
         """它和中间件里的那几个代理是同一个程序，要的东西也一样：连哪里、信谁、按什么名字核对、自己的凭据。"""
         agent = self.services[self.AGENT]
-        self.assertEqual(agent['image'], self.middleware['openbao-agent']['image'])
+        self.assertEqual(agent['image'], '${FLEET_RAG_ENGINE_AGENT_IMAGE:-%s}' % self.middleware['openbao-agent']['image'])
         given = set(agent['environment']) | {'BAO_ADDR', 'BAO_TLS_SERVER_NAME', 'RAG_ENGINE_TRUST_DOMAIN'}  # 后三个在 rag-engine-agent.env 里
         self.assertLessEqual({key for key in self.middleware['openbao-agent']['environment'] if key.startswith('BAO_')}, given)
         binds = self.binds(self.AGENT)
