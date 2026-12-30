@@ -677,6 +677,15 @@ class DockerCommandTests(DockerCase):
             with self.subTest(command=command):
                 self.assertEqual(("vector", "identity"), self.groups(command))
 
+    def test_up_can_leave_the_certificate_agents_out(self):
+        """登记之前的那次 up 不带它们：凭据失效时它们起不来，不能挡住后面重新登记的那一步。"""
+        self.edit(MW_PROFILES="vector")
+        (self.root / "data" / "agents" / "openbao").mkdir(parents=True)
+        self.docker()
+        self.assertEqual(0, self.run_command("up", "--skip-identity")[0])
+        self.assertEqual([], self.calls("--profile", "identity"))
+        self.assertTrue(self.calls("--profile", "vector"))
+
     @unittest.skipIf(os.geteuid() == 0, "root 不受目录权限限制")
     def test_an_agent_directory_that_cannot_be_looked_at_is_not_taken_for_missing(self):
         agents = self.root / "data" / "agents"

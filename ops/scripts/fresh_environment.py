@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
-"""在一台有仓库检出的新机器上，从零到“中间件都起来了、Nacos 里有这个环境的全部配置、各服务的环境变量已裁好”。
+"""在一台有仓库检出的新机器上，从零到“中间件都起来了、Nacos 里有这个环境的全部配置、各服务的环境变量与身份都备好”。
 
-要有 Python 3.9 以上、Docker（带 Compose 插件，2.3.0 以上）、Java 17 以上、ruby 与 terraform 1.14 以上。工作目录在 Git 仓库外，整个是私有的：
+要有 Python 3.9 以上、Docker（带 Compose 插件，2.3.0 以上）、Java 17 以上、ruby 与 terraform 1.14 以上。登记身份那一步要 root：
+凭据得归容器里的用户；不是 root 就跳过它，别的照做。工作目录在 Git 仓库外，整个是私有的：
 
     middleware/                  ops/compose/middleware 的副本，连同这台机器的 .env
+    services/                    ops/compose/services 的副本
     data/                        中间件的数据根目录
     env/<环境>.env               环境参数文件
     tf/{keycloak,openbao}/       Terraform 状态，要保留
     rendered/<环境>/<分组>       渲染好的配置
     published/<环境>/<分组>      最近一次发布成功的那份，下次发布按它核对远端有没有被别人改过
     service-env/{compose,k8s}/   各服务进程的环境变量
+    identity/<环境>/<服务>/      各服务向 OpenBao 取证用的凭据
 
-每一步都可重复执行，整条再跑一遍不改变任何东西。哪一步失败就停在哪一步，修好后重跑同一条命令。
-只打印步骤名与状态，以及子工具自己的输出（名字、键名与路径，不含值）。
+每一步都可重复执行，整条再跑一遍不改变任何东西。哪一步失败就停在哪一步，修好后重跑；重跑只要 --work-dir，别的参数以
+middleware/.env 为准。只打印步骤名与状态，以及子工具自己的输出（名字、键名与路径，不含值）。
 退出码：0 全部完成；2 参数有问题；3 缺工具；其余沿用失败的那条子命令的退出码。
 """
 import argparse
@@ -25,25 +28,32 @@ import time
 
 from nacos_groups import GROUPS
 from provision_env import ProvisionError, derived_names, outside_git, write_private
+from terraform_env import server_settings, service_url
+# 这两个在 compose/middleware 里，路径由 provision_env 加好
+from bootstrap import IDENTITY_GROUPS, chosen_groups, enrolled
+from fleet_provision import SERVICES
 
 REPOSITORY = Path(__file__).resolve().parents[2]
-MIDDLEWARE = REPOSITORY / "ops" / "compose" / "middleware"
-# 部署时生成的东西不跟着仓库检出走：检出里碰巧有也不拷，副本里已有的不动。与 ops/compose/middleware/.gitignore 一致。
-GENERATED = (".env", "env", "images", "compose.images.yaml")
+COMPOSE = REPOSITORY / "ops" / "compose"
+# 部署时生成的东西不跟着仓库检出走：检出里碰巧有也不拷，副本里已有的不动。与各目录的 .gitignore 一致。
+GENERATED = {"middleware": (".env", "env", "images", "compose.images.yaml"),
+             "services": (".env", "compose.override.yaml", "service-env", "identity")}
 
 
-def copy_middleware(destination):
-    """拷出中间件目录：部署只靠这一个目录，不读仓库里别的文件。"""
+def copy_deployment(name, destination):
+    """拷出 ops/compose 里的一个目录：部署只靠它自己，不读仓库里别的文件。"""
+    source = COMPOSE / name
+
     def ignored(directory, names):
-        top = Path(directory) == MIDDLEWARE
-        return {name for name in names
-                if name == "__pycache__" or (top and (name in GENERATED or name.endswith(".log")))}
+        top = Path(directory) == source
+        return {entry for entry in names
+                if entry == "__pycache__" or (top and (entry in GENERATED[name] or entry.endswith(".log")))}
     destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    shutil.copytree(MIDDLEWARE, destination, ignore=ignored, dirs_exist_ok=True)
+    shutil.copytree(source, destination, ignore=ignored, dirs_exist_ok=True)
     # 有的容器不以 root 运行，也要读得到 init/ 下的脚本，而 umask 收得紧的机器上检出的文件只有自己能读。
     # 效果等于 README.md 手工步骤里的 chmod -R a+rX init。
     for directory, _, files in os.walk(destination / "init"):
-        for path in [directory, *(os.path.join(directory, name) for name in files)]:
+        for path in [directory, *(os.path.join(directory, file) for file in files)]:
             mode = os.stat(path).st_mode & 0o777
             os.chmod(path, mode | 0o444 | (0o111 if mode & 0o111 else 0))
 
@@ -66,16 +76,28 @@ class FreshEnvironment:
     def directory(self, kind, group):
         return self.work / kind / self.args.env / group
 
+    def server(self):
+        """这台机器的服务器参数，init 之后才有。"""
+        return server_settings(self.middleware)
+
+    def agents(self):
+        """这台机器上该有的证书代理。"""
+        chosen = chosen_groups(self.server().get("MW_PROFILES", ""))
+        return [agent for _, agent, follows in IDENTITY_GROUPS if not follows or follows in chosen]
+
     def copy(self):
-        copy_middleware(self.middleware)
+        copy_deployment("middleware", self.middleware)
+        copy_deployment("services", self.work / "services")
         return []
 
     def init(self):
-        return [self.bootstrap("init", "--host-type", self.args.host_type, "--advertise-host", self.args.advertise_host,
-                               "--env", self.args.env, "--data-root", str(self.data))]
+        given = (("--env", self.args.env), ("--host-type", self.args.host_type), ("--advertise-host", self.args.advertise_host),
+                 ("--data-root", str(self.data)), ("--profiles", self.args.profiles))
+        return [self.bootstrap("init", *(part for flag, value in given if value is not None for part in (flag, value)))]
 
     def up(self):
-        return [self.bootstrap("up")]
+        # 证书代理留到登记之后再起：凭据失效时它们起不来，会让这一步失败，就走不到重新登记了。
+        return [self.bootstrap("up", "--skip-identity")]
 
     def environment_file(self):
         settings = [] if self.env_file.exists() else self.first_settings()
@@ -86,7 +108,7 @@ class FreshEnvironment:
     def first_settings(self):
         """环境参数文件第一次生成时补三项，免得还要人先填一轮才能登记登录回调、通过健康检查；之后以文件为准。"""
         given = dict(item.partition("=")[::2] for item in self.args.set)
-        gateway = given.get("GITHUB_GATEWAY_PUBLIC_URL") or f"http://{self.args.advertise_host}:7100"
+        gateway = given.get("GITHUB_GATEWAY_PUBLIC_URL") or f"http://{self.server()['MW_ADVERTISE_HOST']}:7100"
         defaults = {
             "GITHUB_GATEWAY_PUBLIC_URL": gateway,
             "GITHUB_ADMIN_WEB_ORIGINS": gateway,           # 没有单独的管理台，来源就是网关自己
@@ -145,9 +167,31 @@ class FreshEnvironment:
                    "--env-file", str(self.env_file), "--trust-bundle", str(public / "trust-bundle.pem"), "--extra-ca", str(public / "bootstrap-ca.pem")]
         return [command + ["--format", kind, "--out", str(self.work / "service-env" / kind)] for kind in ("compose", "k8s")]
 
+    def enroll(self):
+        """给证书代理与各服务登记 OpenBao 身份。服务装在集群里时凭 ServiceAccount 取证，只登记代理。"""
+        server, agents = self.server(), self.agents()
+        if os.geteuid() != 0:
+            print("不是 root，跳过：凭据要归容器里的用户。用 root 跑 ops/openbao/enroll_service.py 登记，命令见 "
+                  "ops/compose/middleware/README.identity.md", flush=True)
+            if not all(enrolled(server, agent) for agent in agents):
+                print("证书代理登记好之前，OpenBao 的监听证书只在跑 bootstrap.py up 时续签，每周至少跑一次", flush=True)
+            return []
+        token = self.data / "openbao" / "operator" / "root-token"
+        command = [sys.executable, str(REPOSITORY / "ops/openbao/enroll_service.py"), "--trust-domain", self.args.env,
+                   "--addr", service_url(server, "MW_OPENBAO_PORT", "8200"), "--ca-file", str(self.data / "public" / "trust-bundle.pem"),
+                   *(["--token-file", str(token)] if token.exists() else []),  # 初始化产出挪走以后，用环境变量 BAO_TOKEN 给
+                   "--agent", *agents, "--agent-root", str(self.data / "agents"), "--agent-owner", "100:1000"]
+        if not self.args.kubernetes_auth:
+            command += ["--service", *SERVICES, "--identity-root", str(self.work / "identity"), "--owner", "10001:10001"]
+        return [command]
+
+    def up_with_identity(self):
+        server = self.server()
+        return [self.bootstrap("up")] if any(enrolled(server, agent) for agent in self.agents()) else []
+
 
 STEPS = (
-    ("拷出中间件目录", FreshEnvironment.copy),
+    ("拷出部署目录", FreshEnvironment.copy),
     ("生成服务器参数文件", FreshEnvironment.init),
     ("起中间件", FreshEnvironment.up),
     ("生成环境参数文件", FreshEnvironment.environment_file),
@@ -159,6 +203,8 @@ STEPS = (
     ("读回核对配置", FreshEnvironment.compare),
     ("留下发布快照", FreshEnvironment.snapshot),
     ("裁出服务的环境变量", FreshEnvironment.service_env),
+    ("登记身份", FreshEnvironment.enroll),
+    ("起证书代理", FreshEnvironment.up_with_identity),
 )
 
 
@@ -175,9 +221,27 @@ def check_tools():
         raise ProvisionError("这台机器上没有 " + "、".join(missing), 3)
 
 
+def remembered(middleware):
+    """上一次记下的服务器参数，第一次装时是空的。读不了（没有权限）照常抛出去，不当成第一次。"""
+    try:
+        os.stat(middleware / ".env")
+    except (FileNotFoundError, NotADirectoryError):
+        return {}
+    return server_settings(middleware)
+
+
 def check_arguments(args):
     """动手之前就能看出来的参数问题都在这里拦住；返回工作目录的绝对路径。"""
+    work = outside_git(args.work_dir).resolve()
+    known = remembered(work / "middleware")
+    missing = [flag for flag, value, key in (("--env", args.env, "MW_HOME_ENV"), ("--host-type", args.host_type, "MW_HOST_TYPE"),
+                                             ("--advertise-host", args.advertise_host, "MW_ADVERTISE_HOST"))
+               if value is None and not known.get(key)]
+    if missing:
+        raise ProvisionError("第一次装要给 " + "、".join(missing))
+    args.env = known["MW_HOME_ENV"] if args.env is None else args.env
     derived_names(args.env)
+    chosen_groups(args.profiles or "")
     cluster = {"--kubernetes-host": args.kubernetes_host, "--kubernetes-ca-file": args.kubernetes_ca_file,
                "--token-reviewer-jwt-file": args.token_reviewer_jwt_file, "--kubernetes-namespace": args.kubernetes_namespace}
     missing = [name for name, value in cluster.items() if not value]
@@ -188,18 +252,20 @@ def check_arguments(args):
     for name in ("kubernetes_ca_file", "token_reviewer_jwt_file"):
         if getattr(args, name):
             setattr(args, name, getattr(args, name).resolve())  # 子命令的工作目录是仓库根，相对路径要先换成绝对的
-    return outside_git(args.work_dir).resolve()
+    return work
 
 
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--env", required=True, metavar="环境名", help="也是这台机器的主环境")
-    parser.add_argument("--host-type", required=True, choices=("linux", "nas"))
-    parser.add_argument("--advertise-host", required=True, metavar="主机",
-                        help="服务与别的机器访问这台机器用的主机名或 IPv4 地址；容器里也要连得上")
     parser.add_argument("--work-dir", required=True, type=Path, metavar="目录", help="工作目录，在 Git 仓库外")
     parser.add_argument("--set", action="append", default=[], metavar="键=值",
                         help="写进环境参数文件，可重复；真实密钥直接改文件，别放命令行")
+    first = parser.add_argument_group("第一次装时定下，前三个必给；之后都可以省，给了又与记下的不同就拒绝")
+    first.add_argument("--env", metavar="环境名", help="也是这台机器的主环境")
+    first.add_argument("--host-type", choices=("linux", "nas"))
+    first.add_argument("--advertise-host", metavar="主机",
+                       help="服务与别的机器访问这台机器用的主机名或 IPv4 地址；容器里也要连得上")
+    first.add_argument("--profiles", metavar="分组", help="启用的可选分组，写法同 bootstrap.py init")
     cluster = parser.add_argument_group("Kubernetes 认证（原样交给 ops/openbao/apply_env.py；开过之后每次都要带，不带等于关掉）")
     cluster.add_argument("--kubernetes-auth", action="store_true")
     cluster.add_argument("--kubernetes-host", metavar="URL")
@@ -229,9 +295,9 @@ def main(arguments=None):
                         print(f"发布与核对的日志：{environment.env_file.parent / 'last-nacos-sync.log'}", file=sys.stderr, flush=True)
                     return code
             print(f"{label}：完成，{time.monotonic() - started:.0f} 秒", flush=True)
-    except ProvisionError as error:
+    except ValueError as error:  # ProvisionError 也是它，自带退出码
         print(f"fresh_environment.py：{title + '：' if title else ''}{error}", file=sys.stderr)
-        return error.code
+        return getattr(error, "code", 2)
     except (OSError, shutil.Error) as error:
         print(f"fresh_environment.py：{title + '：' if title else ''}读写文件没有成功："
               f"{getattr(error, 'filename', None) or type(error).__name__}", file=sys.stderr)

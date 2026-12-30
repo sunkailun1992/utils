@@ -26,7 +26,7 @@ kubectl label namespace <命名空间> pod-security.kubernetes.io/enforce=restri
 
 ### 中间件与这个环境的 Nacos 配置
 
-已有中间件时按 [`ops/README.md`](../../README.md) 建好环境，`DEFAULT_GROUP` 与 `FLEET_SECURITY` 两个分组都渲染发布。新机器从零来，用 `ops/scripts/fresh_environment.py` 一次做完：起中间件、建环境、发布配置；带上下一节那几个 Kubernetes 认证参数时连 OpenBao 的认证方式也配好，“安装”里 `service-env` 的两份产物在它工作目录的 `service-env/k8s/` 下。
+已有中间件时按 [`ops/README.md`](../../README.md) 建好环境，`DEFAULT_GROUP` 与 `FLEET_SECURITY` 两个分组都渲染发布。新机器从零来，用 root 跑 `ops/scripts/fresh_environment.py` 一次做完：起中间件、建环境、发布配置、登记 OpenBao 的证书代理；带上下一节那几个 Kubernetes 认证参数时连 OpenBao 的认证方式也配好，“安装”里 `service-env` 的两份产物在它工作目录的 `service-env/k8s/` 下。
 
 环境参数文件里有几个键和集群有关：
 

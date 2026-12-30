@@ -25,7 +25,7 @@ import time
 
 OPS = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(OPS / "scripts"), str(OPS / "compose" / "middleware")]
-from fresh_environment import copy_middleware
+from fresh_environment import copy_deployment
 from lock_images import compose_images
 
 DAEMON = Path("/etc/docker/daemon.json")
@@ -163,7 +163,7 @@ def present(names):
 def save(work):
     """能上网的那台机器：按摘要拉下全部镜像，存成包。"""
     source = work / "source"
-    copy_middleware(source)
+    copy_deployment("middleware", source)
     try:
         run(sys.executable, source / "bootstrap.py", "images", "save", "--out", work / "bundle")
     except Failed:
@@ -184,7 +184,7 @@ def save(work):
 def load(work, host, environment):
     """不能上网的那台机器：本机一个要用的镜像都没有，只靠那些包导入，再把整套中间件起来。"""
     target = work / "middleware"
-    copy_middleware(target)
+    copy_deployment("middleware", target)
     names = image_names(target)
     # 存包和导入用同一种存储时，存包时拉下来的镜像还在：清掉，下面才证明得了镜像是包带来的。
     if quiet("docker", "image", "prune", "--all", "--force").returncode:

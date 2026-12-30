@@ -89,7 +89,7 @@ class DescribeTests(unittest.TestCase):
 
     def test_every_saved_bundle_is_described(self):
         """存包通过时也把每个包的结构打出来：日志里留着真的 Docker 在这种镜像存储上存出了什么。"""
-        def copied(target):
+        def copied(_, target):
             target.mkdir(parents=True)
             (target / "compose.yaml").write_text("services:\n  demo:\n    image: demo:1@sha256:" + "a" * 64 + "\n", encoding="utf-8")
 
@@ -98,7 +98,7 @@ class DescribeTests(unittest.TestCase):
             bundle.mkdir()
             archive(bundle, {"manifest.json": json.dumps([{"Config": "a.json", "RepoTags": ["demo:1"]}])}, "demo_1.tar")
 
-        with tempfile.TemporaryDirectory() as directory, mock.patch.object(rehearsal, "copy_middleware", side_effect=copied), \
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(rehearsal, "copy_deployment", side_effect=copied), \
                 mock.patch.object(rehearsal, "run", side_effect=saved), contextlib.redirect_stdout(io.StringIO()) as said:
             rehearsal.save(Path(directory))
         self.assertRegex(said.getvalue(), r"(?m)^demo_1\.tar：\d+ MB$")
@@ -118,7 +118,7 @@ class DescribeTests(unittest.TestCase):
             older = archive(work / "bundle", {"manifest.json": "[]"}, "older.tar")
             os.utime(str(older), (1, 1))
             archive(work / "bundle", {"manifest.json": json.dumps([{"Config": "a.json", "RepoTags": ["demo:2"]}])}, "newest.tar")
-            with mock.patch.object(rehearsal, "copy_middleware"), contextlib.redirect_stdout(io.StringIO()) as said, \
+            with mock.patch.object(rehearsal, "copy_deployment"), contextlib.redirect_stdout(io.StringIO()) as said, \
                     mock.patch.object(rehearsal, "run", side_effect=rehearsal.Failed("images save 的退出码是 1")), \
                     self.assertRaisesRegex(rehearsal.Failed, "退出码是 1"):
                 rehearsal.save(work)
@@ -133,7 +133,7 @@ class GuardTests(unittest.TestCase):
         commands = (["store", "classic"], ["save", "--work-dir", "/nonexistent"],
                     ["load", "--work-dir", "/nonexistent", "--advertise-host", "192.0.2.10", "--env", "github-ci"])
         with mock.patch.dict(os.environ, {"GITHUB_ACTIONS": ""}), mock.patch.object(rehearsal.subprocess, "run") as run, \
-                mock.patch.object(rehearsal, "copy_middleware") as copy, contextlib.redirect_stderr(io.StringIO()) as said:
+                mock.patch.object(rehearsal, "copy_deployment") as copy, contextlib.redirect_stderr(io.StringIO()) as said:
             for arguments in commands:
                 with self.subTest(command=arguments[0]):
                     self.assertEqual(rehearsal.main(arguments), 2)

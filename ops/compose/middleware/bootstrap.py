@@ -207,11 +207,11 @@ def enrolled(values, agent):
     return True
 
 
-def enabled_groups(values):
-    """这台机器要带上的分组：人选的，加上登记过代理的。"""
+def enabled_groups(values, identity=True):
+    """这台机器要带上的分组：人选的，加上登记过代理的；identity 为假时不带后一种。"""
     chosen = chosen_groups(values.get("MW_PROFILES", ""))
     return chosen + [group for group, agent, follows in IDENTITY_GROUPS
-                     if (not follows or follows in chosen) and enrolled(values, agent)]
+                     if identity and (not follows or follows in chosen) and enrolled(values, agent)]
 
 
 def check_server(values):
@@ -358,7 +358,7 @@ def judge(service, container):
 class Docker:
     """这台机器上的 Docker 与这个 Compose 项目。"""
 
-    def __init__(self, directory, values, offline=True):
+    def __init__(self, directory, values, offline=True, identity=True):
         self.directory = directory
         self.mask = masker(values)
         self.command = shlex.split(os.environ.get("FLEET_DOCKER") or values.get("MW_DOCKER") or "docker")
@@ -367,7 +367,7 @@ class Docker:
             "--env-file", str(directory / ".env"), "-f", str(directory / "compose.yaml")]
         if offline and (directory / OFFLINE).is_file():
             self.compose += ["-f", str(directory / OFFLINE)]
-        for group in enabled_groups(values):
+        for group in enabled_groups(values, identity):
             self.compose += ["--profile", group]
 
     def run(self, command, text=None, timeout=None, out=subprocess.PIPE):
@@ -484,7 +484,7 @@ def command_up(args, directory):
     values = load_server(directory, refresh=True)
     timeout = args.timeout or start_timeout(values)
     check_offline(directory)
-    docker = Docker(directory, values)
+    docker = Docker(directory, values, identity=not args.skip_identity)
     offset = docker.preflight()[1]
     if abs(offset) >= MAX_CLOCK_OFFSET_SECONDS:
         raise ProvisionError("Docker 主机与本机的时钟差了 {} 秒，先校时：证书与令牌都按时间核对".format(int(abs(offset))), 3)
@@ -972,6 +972,7 @@ def build_parser():
 
     up = commands.add_parser("up", help="启动，等到常驻服务全部健康、一次性任务全部以 0 退出")
     up.add_argument("--timeout", type=_seconds, metavar="秒", help="缺省取 .env 的 MW_START_TIMEOUT_SECONDS")
+    up.add_argument("--skip-identity", action="store_true", help="先不带登记过的证书代理，已经在跑的不动；重新登记它们之前用")
     up.set_defaults(run=command_up)
 
     status = commands.add_parser("status", help="各服务的状态、实际镜像与 images.lock 是否一致、时钟差")

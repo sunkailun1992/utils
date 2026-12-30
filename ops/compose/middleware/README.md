@@ -70,10 +70,10 @@ NAS 上现在跑的那一套（容器名 `orb-*`）不归这份编排管，不�
 
 5. **其余在仓库检出里做。** Keycloak 与 OpenBao 的配置由 Terraform 管（`ops/keycloak/apply_env.py`、`ops/openbao/apply_env.py`，用 `--middleware-dir` 指到这个目录）；Nacos 配置的渲染与发布见 [ops/nacos/README.md](../../nacos/README.md)。
 
-全新的机器上如果有仓库检出，可以不走上面五步，用一条命令从零做到 Nacos 里有这个环境的全部配置。它把本目录拷一份到工作目录里再执行，数据也放在工作目录下，所以不要和手工做的五步混用：
+全新的机器上如果有仓库检出，可以不走上面五步，用一条命令从零做到 Nacos 里有这个环境的全部配置、服务的环境变量与身份都备好。它把本目录拷一份到工作目录里再执行，数据也放在工作目录下，所以不要和手工做的五步混用：
 
 ```bash
-python3 ops/scripts/fresh_environment.py --env <环境名> --host-type linux --advertise-host <主机名或地址> --work-dir <工作目录>
+sudo python3 ops/scripts/fresh_environment.py --env <环境名> --host-type linux --advertise-host <主机名或地址> --work-dir <工作目录>
 ```
 
 没起来时在本目录看是哪个服务、为什么（NAS 上命令前面加 `sudo -n`）：

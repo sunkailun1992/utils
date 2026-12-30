@@ -15,7 +15,11 @@ import fresh_environment
 from nacos_groups import GROUPS
 
 BOOTSTRAP, ENVIRONMENT = "W/middleware/bootstrap.py", ["--env", "github-ci", "--env-file", "W/env/github-ci.env"]
-SYNC = "R/ops/scripts/sync_nacos.py"
+SYNC, ENROLL = "R/ops/scripts/sync_nacos.py", "R/ops/openbao/enroll_service.py"
+FIRST_TIME = ("--env", "github-ci", "--host-type", "linux", "--advertise-host", "192.0.2.10")
+SERVICES = ("gateway", "user", "message", "report", "ai", "ai-agent", "ai-memory", "rag", "mcp")
+DEFAULTS = ("GITHUB_GATEWAY_PUBLIC_URL=http://192.0.2.10:7100", "GITHUB_ADMIN_WEB_ORIGINS=http://192.0.2.10:7100",
+            "GITHUB_FLEET_HTTP_ANONYMOUS_PROBES=true")
 
 
 def rendered(group):
@@ -27,11 +31,13 @@ class FreshEnvironmentTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
-        self.work, self.source = self.root / "fleet", self.root / "source"
-        self.source.mkdir()
-        (self.source / "bootstrap.py").write_text("# 假的\n")
-        self.commands, self.codes = [], {}
-        for target, name, value in ((fresh_environment, "MIDDLEWARE", self.source), (subprocess, "run", self.fake_run),
+        self.work, self.compose = self.root / "fleet", self.root / "compose"
+        for name in ("middleware/bootstrap.py", "services/compose.yaml"):
+            (self.compose / name).parent.mkdir(parents=True)
+            (self.compose / name).write_text("# 假的\n")
+        self.commands, self.codes, self.user = [], {}, 0
+        for target, name, value in ((fresh_environment, "COMPOSE", self.compose), (subprocess, "run", self.fake_run),
+                                    (fresh_environment.os, "geteuid", lambda: self.user),
                                     (fresh_environment.shutil, "which", lambda tool: "/usr/bin/" + tool)):
             patcher = mock.patch.object(target, name, value)
             patcher.start()
@@ -43,6 +49,8 @@ class FreshEnvironmentTests(unittest.TestCase):
         self.assertEqual(fresh_environment.REPOSITORY, options["cwd"])
         words = [word.replace(str(self.work), "W").replace(str(fresh_environment.REPOSITORY), "R") for word in command[1:]]
         self.commands.append(words)
+        if words[1] == "init" and not (self.work / "middleware" / ".env").exists():
+            self.server(MW_PROFILES=words[words.index("--profiles") + 1] if "--profiles" in words else "")
         if words[1] == "env-file":
             path = Path(command[command.index("--out") + 1])
             path.parent.mkdir(exist_ok=True)
@@ -51,23 +59,36 @@ class FreshEnvironmentTests(unittest.TestCase):
             output = Path(command[command.index("--output") + 1])
             output.mkdir(parents=True, exist_ok=True)
             (output / "a.yaml").write_text(output.name + ": 1\n")
-        return subprocess.CompletedProcess(command, next((code for word, code in self.codes.items() if word in words), 0))
+        code = next((code for word, code in self.codes.items() if word in words), 0)
+        if words[0] == ENROLL and not code:
+            for name in words[words.index("--agent") + 1:words.index("--agent-root")]:
+                (self.work / "data" / "agents" / name).mkdir(parents=True, exist_ok=True)
+        return subprocess.CompletedProcess(command, code)
+
+    def server(self, **changes):
+        """这台机器的服务器参数文件。"""
+        values = {"MW_HOST_TYPE": "linux", "MW_ADVERTISE_HOST": "192.0.2.10", "MW_HOME_ENV": "github-ci",
+                  "MW_DATA_ROOT": self.work / "data", "MW_OPENBAO_PORT": "18200", "MW_PROFILES": "", **changes}
+        path = self.work / "middleware" / ".env"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(f"{key}={value}\n" for key, value in values.items()))
+        path.chmod(0o600)
 
     def run_command(self, *arguments):
         out, error = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(error):
-            code = fresh_environment.main(["--env", "github-ci", "--host-type", "linux", "--advertise-host", "192.0.2.10",
-                                           "--work-dir", str(self.work), *map(str, arguments)])
+            code = fresh_environment.main(["--work-dir", str(self.work), *map(str, arguments)])
         return code, out.getvalue() + error.getvalue()
 
-    def expected(self, settings=(), previous=False):
-        """整条从头到尾的命令。"""
+    def expected(self, settings=(), previous=False, given=FIRST_TIME, enrolled=("--service", *SERVICES, "--identity-root", "W/identity",
+                                                                            "--owner", "10001:10001")):
+        """整条从头到尾的命令。given 是交给 init 的参数，enrolled 是登记哪些服务。"""
         settings = [part for item in settings for part in ("--set", item)]
         service = ["R/ops/scripts/provision_env.py", "service-env", *ENVIRONMENT, "--trust-bundle",
                    "W/data/public/trust-bundle.pem", "--extra-ca", "W/data/public/bootstrap-ca.pem"]
         return [
-            [BOOTSTRAP, "init", "--host-type", "linux", "--advertise-host", "192.0.2.10", "--env", "github-ci", "--data-root", "W/data"],
-            [BOOTSTRAP, "up"],
+            [BOOTSTRAP, "init", *given, "--data-root", "W/data"],
+            [BOOTSTRAP, "up", "--skip-identity"],
             [BOOTSTRAP, "env-file", "--env", "github-ci", "--out", "W/env/github-ci.env", *settings],
             [BOOTSTRAP, "provision", *ENVIRONMENT],
             ["R/ops/keycloak/apply_env.py", *ENVIRONMENT, "--middleware-dir", "W/middleware", "--state-dir", "W/tf/keycloak"],
@@ -77,26 +98,57 @@ class FreshEnvironmentTests(unittest.TestCase):
                *(["--previous", "W/published/github-ci/" + group] if previous else [])] for group in GROUPS),
             *([SYNC, *ENVIRONMENT, "--group", group, "--directory", rendered(group)] for group in GROUPS),
             *([*service, "--format", kind, "--out", "W/service-env/" + kind] for kind in ("compose", "k8s")),
+            [ENROLL, "--trust-domain", "github-ci", "--addr", "https://192.0.2.10:18200", "--ca-file", "W/data/public/trust-bundle.pem",
+             "--agent", "openbao", "--agent-root", "W/data/agents", "--agent-owner", "100:1000", *enrolled],
+            [BOOTSTRAP, "up"],
         ]
 
     def test_the_whole_run_and_the_run_after_it(self):
-        code, output = self.run_command()
+        code, output = self.run_command(*FIRST_TIME)
         self.assertEqual(0, code, output)
-        self.assertEqual(self.expected(["GITHUB_GATEWAY_PUBLIC_URL=http://192.0.2.10:7100",
-                                        "GITHUB_ADMIN_WEB_ORIGINS=http://192.0.2.10:7100",
-                                        "GITHUB_FLEET_HTTP_ANONYMOUS_PROBES=true"]), self.commands)
-        self.assertTrue((self.work / "middleware" / "bootstrap.py").is_file())
+        self.assertEqual(self.expected(DEFAULTS), self.commands)
+        for name in ("middleware/bootstrap.py", "services/compose.yaml"):
+            self.assertTrue((self.work / name).is_file())
         for group in GROUPS:
             published = self.work / "published" / "github-ci" / group / "a.yaml"
             self.assertEqual((group + ": 1\n", 0o600), (published.read_text(), published.stat().st_mode & 0o777))
-        self.commands.clear()
-        # 环境参数文件已经在了：不再补缺省，免得盖掉人改过的值；发布时带上一次的快照。
+        # 环境参数文件已经在了：不再补缺省，免得盖掉人改过的值；发布时带上一次的快照。参数可以照样给，也可以只给工作目录。
+        for given in (FIRST_TIME, ()):
+            self.commands.clear()
+            self.assertEqual(0, self.run_command(*given)[0])
+            self.assertEqual(self.expected(previous=True, given=("--env", "github-ci", *given[2:])), self.commands)
+
+    def test_the_first_run_names_every_argument_it_misses(self):
+        for given, missing in (((), "--env、--host-type、--advertise-host"), (("--env", "github-ci"), "--host-type、--advertise-host")):
+            with self.subTest(missing=missing):
+                code, output = self.run_command(*given)
+                self.assertEqual((2, []), (code, self.commands))
+                self.assertIn(" " + missing + "\n", output)
+                self.assertFalse(self.work.exists())
+
+    @unittest.skipIf(os.geteuid() == 0, "root 不受目录权限限制")
+    def test_settings_out_of_reach_are_not_mistaken_for_a_first_run(self):
+        """用 root 装的，换成普通用户重跑：要说读不了哪个文件，而不是叫人把第一次的参数再给一遍。"""
+        self.server()
+        (self.work / "middleware").chmod(0o000)
+        self.addCleanup((self.work / "middleware").chmod, 0o700)
+        code, output = self.run_command()
+        self.assertEqual((2, []), (code, self.commands))
+        self.assertIn("middleware/.env", output)
+        self.assertNotIn("第一次", output)
+
+    def test_a_run_that_broke_off_early_is_finished_without_arguments(self):
+        """第一次停在起中间件：环境参数文件还没有，网关地址要按记下的对外地址补。"""
+        self.codes = {"up": 4}
+        self.assertEqual(4, self.run_command(*FIRST_TIME, "--profiles", "all")[0])
+        self.assertEqual([BOOTSTRAP, "init", *FIRST_TIME, "--data-root", "W/data", "--profiles", "all"], self.commands[0])
+        self.commands, self.codes = [], {}
         self.assertEqual(0, self.run_command()[0])
-        self.assertEqual(self.expected(previous=True), self.commands)
+        self.assertEqual(self.expected(DEFAULTS, given=("--env", "github-ci")), self.commands)
 
     def test_what_the_operator_gives_wins_over_the_first_time_defaults(self):
         given = ["GITHUB_GATEWAY_PUBLIC_URL=https://gateway.example.test", "GITHUB_REDIS_DATABASE=3"]
-        arguments = [part for item in given for part in ("--set", item)]
+        arguments = [*FIRST_TIME, *(part for item in given for part in ("--set", item))]
         self.assertEqual(0, self.run_command(*arguments)[0])
         self.assertEqual(self.expected(["GITHUB_ADMIN_WEB_ORIGINS=https://gateway.example.test",
                                         "GITHUB_FLEET_HTTP_ANONYMOUS_PROBES=true", *given]), self.commands)
@@ -106,86 +158,116 @@ class FreshEnvironmentTests(unittest.TestCase):
 
     def test_a_failure_stops_there_and_names_the_step(self):
         self.codes = {"up": 4}
-        code, output = self.run_command()
+        code, output = self.run_command(*FIRST_TIME)
         self.assertEqual(4, code)
         self.assertIn("起中间件：失败，停在这一步（bootstrap.py 退出码 4）", output)
         self.assertEqual(["init", "up"], [words[1] for words in self.commands])
         self.codes = {"up": -9}  # 被信号结束
-        self.assertEqual(1, self.run_command()[0])
+        self.assertEqual(1, self.run_command(*FIRST_TIME)[0])
 
     def test_a_failed_publication_points_to_its_log_and_leaves_no_snapshot(self):
         self.codes = {SYNC: 1}
-        code, output = self.run_command()
+        code, output = self.run_command(*FIRST_TIME)
         self.assertEqual(1, code)
         self.assertIn(str(self.work / "env" / "last-nacos-sync.log"), output)
         self.assertEqual(SYNC, self.commands[-1][0])
         self.assertFalse((self.work / "published").exists())
 
+    def test_without_root_the_identities_are_left_to_the_operator(self):
+        """凭据归容器里的用户，写成别人的属主要 root。没登记也要说清后果；以前登记过的代理照样带起来。"""
+        self.user = 1000
+        code, output = self.run_command(*FIRST_TIME)
+        self.assertEqual(0, code, output)
+        self.assertEqual(self.expected(DEFAULTS)[:-2], self.commands)
+        for word in ("root", "enroll_service.py", "每周"):
+            self.assertIn(word, output)
+        (self.work / "data" / "agents" / "openbao").mkdir(parents=True)
+        self.commands.clear()
+        code, output = self.run_command()
+        self.assertEqual(0, code)
+        self.assertEqual([[BOOTSTRAP, "up"]], self.commands[-1:])
+        self.assertNotIn(ENROLL, [words[0] for words in self.commands])
+        self.assertNotIn("每周", output)
+
+    def test_the_management_token_comes_from_the_file_when_it_is_there(self):
+        """初始化产出已经挪走时不给文件，登记脚本改用环境变量 BAO_TOKEN。"""
+        token = self.work / "data" / "openbao" / "operator" / "root-token"
+        token.parent.mkdir(parents=True)
+        token.write_text("only-for-this-test\n")
+        code, output = self.run_command(*FIRST_TIME)
+        self.assertEqual(0, code)
+        self.assertNotIn("only-for-this-test", output)
+        enroll, = [words for words in self.commands if words[0] == ENROLL]
+        self.assertEqual("W/data/openbao/operator/root-token", enroll[enroll.index("--token-file") + 1])
+
     def test_cluster_arguments_come_together_and_reach_only_openbao(self):
         cluster = ["--kubernetes-host", "https://192.0.2.10:6443", "--kubernetes-ca-file", str(self.root / "ca.crt"),
                    "--token-reviewer-jwt-file", str(self.root / "reviewer.jwt"), "--kubernetes-namespace", "fleet"]
-        self.assertEqual(2, self.run_command("--kubernetes-auth")[0])
-        self.assertEqual(2, self.run_command(*cluster)[0])
+        self.assertEqual(2, self.run_command(*FIRST_TIME, "--kubernetes-auth")[0])
+        self.assertEqual(2, self.run_command(*FIRST_TIME, *cluster)[0])
         self.assertEqual([], self.commands)
         relative = [os.path.relpath(word) if word.startswith("/") else word for word in cluster]
-        self.assertEqual(0, self.run_command("--kubernetes-auth", *relative)[0])
+        self.assertEqual(0, self.run_command(*FIRST_TIME, "--kubernetes-auth", *relative)[0])
         carried, = [words for words in self.commands if "--kubernetes-auth" in words]
         self.assertEqual("R/ops/openbao/apply_env.py", carried[0])
         self.assertEqual(["--kubernetes-auth", *cluster], carried[-9:])
+        # 服务在集群里凭 ServiceAccount 取证，服务器上不留它们的凭据；证书代理照样登记。
+        self.assertEqual(self.expected(enrolled=())[-2:], self.commands[-2:])
 
     def test_problems_that_show_beforehand_stop_it_before_the_first_step(self):
         (self.root / ".git").mkdir()
-        code, output = self.run_command()
+        code, output = self.run_command(*FIRST_TIME)
         self.assertEqual((2, []), (code, self.commands))
         self.assertIn("Git", output)
         (self.root / ".git").rmdir()
-        self.assertEqual(2, self.run_command("--env", "Github_CI")[0])
+        self.assertEqual(2, self.run_command(*FIRST_TIME, "--env", "Github_CI")[0])
         with mock.patch.dict(os.environ, {"FLEET_TERRAFORM": "/opt/terraform"}), \
                 mock.patch.object(fresh_environment.shutil, "which", lambda tool: None if tool.startswith("/opt") else tool):
-            code, output = self.run_command()
+            code, output = self.run_command(*FIRST_TIME)
         self.assertEqual((3, []), (code, self.commands))
         self.assertIn("/opt/terraform", output)
         self.assertFalse(self.work.exists())
 
 
 class CopyTests(unittest.TestCase):
-    def test_the_copy_has_everything_but_what_a_deployment_generates(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            source, destination = Path(temporary) / "source", Path(temporary) / "work" / "middleware"
-            kept = ["bootstrap.py", "compose.yaml", "init/nacos/init.sh", "init/images/note.txt"]
-            for name in kept + [".env", "env/x.env", "images/a.tar", "compose.images.yaml", "last-up-failure.log",
-                                "__pycache__/a.pyc", "init/__pycache__/b.pyc"]:
-                (source / name).parent.mkdir(parents=True, exist_ok=True)
-                (source / name).write_text("来自检出")
-            destination.mkdir(parents=True)
-            (destination / ".env").write_text("这台机器自己的")
-            with mock.patch.object(fresh_environment, "MIDDLEWARE", source):
-                fresh_environment.copy_middleware(destination)
-                fresh_environment.copy_middleware(destination)
-            self.assertEqual(sorted(kept + [".env"]), sorted(
-                file.relative_to(destination).as_posix() for file in destination.rglob("*") if file.is_file()))
-            self.assertEqual("这台机器自己的", (destination / ".env").read_text())
+    def copied(self, name, files):
+        """仓库里的目录是 files（路径与权限），连拷两遍；副本里原来就有一份 .env。返回副本里每条路径与权限。"""
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        source, self.copy = Path(temporary.name) / "compose", Path(temporary.name) / "work" / name
+        for path, mode in files.items():
+            (source / name / path).parent.mkdir(parents=True, exist_ok=True)
+            (source / name / path).write_text("来自检出")
+            (source / name / path).chmod(mode)
+        self.copy.mkdir(parents=True)
+        (self.copy / ".env").write_text("这台机器自己的")
+        with mock.patch.object(fresh_environment, "COMPOSE", source):
+            fresh_environment.copy_deployment(name, self.copy)
+            fresh_environment.copy_deployment(name, self.copy)
+        self.assertEqual("这台机器自己的", (self.copy / ".env").read_text())
+        return {path.relative_to(self.copy).as_posix(): path.stat().st_mode & 0o777 for path in self.copy.rglob("*") if path.is_file()}
+
+    def test_the_copies_have_everything_but_what_a_deployment_generates(self):
+        for name, kept, generated in (
+                ("middleware", ["bootstrap.py", "compose.yaml", "init/nacos/init.sh", "init/images/note.txt"],
+                 [".env", "env/x.env", "images/a.tar", "compose.images.yaml", "last-up-failure.log", "__pycache__/a.pyc",
+                  "init/__pycache__/b.pyc"]),
+                ("services", ["compose.yaml", "README.md"], [".env", "compose.override.yaml", "service-env/user.env", "identity/x/bundle.pem"])):
+            with self.subTest(name=name):
+                self.assertEqual(sorted(kept + [".env"]), sorted(self.copied(name, dict.fromkeys(kept + generated, 0o644))))
 
     def test_containers_can_read_the_scripts_even_under_a_strict_umask(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            source, destination = Path(temporary) / "source", Path(temporary) / "work" / "middleware"
-            (source / "init" / "nacos").mkdir(parents=True)
-            for name, mode in (("init/nacos/init.sh", 0o600), ("init/nacos/run.sh", 0o700), ("bootstrap.py", 0o600),
-                               ("init/nacos", 0o700), ("init", 0o700)):
-                if not (source / name).is_dir():
-                    (source / name).write_text("来自检出")
-                (source / name).chmod(mode)
-            with mock.patch.object(fresh_environment, "MIDDLEWARE", source):
-                fresh_environment.copy_middleware(destination)
-                fresh_environment.copy_middleware(destination)
-            self.assertEqual({"init": 0o755, "init/nacos": 0o755, "init/nacos/init.sh": 0o644, "init/nacos/run.sh": 0o755,
-                              "bootstrap.py": 0o600},
-                             {path.relative_to(destination).as_posix(): path.stat().st_mode & 0o777
-                              for path in destination.rglob("*")})
+        modes = self.copied("middleware", {"init/nacos/init.sh": 0o600, "init/nacos/run.sh": 0o700, "bootstrap.py": 0o600})
+        self.assertEqual({"init/nacos/init.sh": 0o644, "init/nacos/run.sh": 0o755, "bootstrap.py": 0o600},
+                         {path: mode for path, mode in modes.items() if path != ".env"})
+        for directory in ("init", "init/nacos"):
+            self.assertEqual(0o755, (self.copy / directory).stat().st_mode & 0o777)
 
     def test_generated_files_are_ignored_by_git_too(self):
-        ignored = {line.rstrip("/") for line in (OPS / "compose" / "middleware" / ".gitignore").read_text().split()}
-        self.assertLessEqual(set(fresh_environment.GENERATED), ignored)
+        for name, generated in fresh_environment.GENERATED.items():
+            with self.subTest(name=name):
+                ignored = {line.rstrip("/") for line in (OPS / "compose" / name / ".gitignore").read_text().split()}
+                self.assertLessEqual(set(generated), ignored)
 
 
 if __name__ == "__main__":

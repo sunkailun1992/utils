@@ -15,7 +15,9 @@
 
 下面用 `/srv/fleet` 当存放目录，换成别的绝对路径也行。先建好并归部署的人所有：`sudo install -d -o "$(id -un)" /srv/fleet`。前两步在 utils 仓库根目录执行。
 
-1. 裁出每个服务的环境变量文件，得到 `common.env` 与 9 个 `<服务>.env`，里面有口令。用 `fresh_environment.py` 置备的环境不用做这一步：产物已经在 `<工作目录>/service-env/compose`，第 4 步的 `FLEET_SERVICE_ENV_DIR` 指到那里；中间件数据根就是 `<工作目录>/data`。
+用 root 跑过 `fresh_environment.py` 的服务器不用做前三步，东西都在它的工作目录里：`services/` 是这个目录的副本，第 4 步的 `.env` 写在那里；后三个路径依次是 `<工作目录>/service-env/compose`、`<工作目录>/identity`、`<工作目录>/data/public/bootstrap-ca.pem`。
+
+1. 裁出每个服务的环境变量文件，得到 `common.env` 与 9 个 `<服务>.env`，里面有口令。
 
    ```bash
    python3 ops/scripts/provision_env.py service-env --env "<环境名>" --env-file "<环境参数文件>" \

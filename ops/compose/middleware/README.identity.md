@@ -86,7 +86,9 @@ export BAO_ADDR="https://<主机>:8200" BAO_CACERT="<信任包>" BAO_TLS_SERVER_
 bao login -method=oidc
 ```
 
-再登记 OpenBao 自己的证书代理，然后跑一次 `up` 把它起来。`bootstrap.py` 看到 `agents/openbao/` 在，以后每次都带上它；监听证书由它续签，不用再靠定期跑 `up`：
+接着登记身份。用 root 跑的 `fresh_environment.py` 已经登记好，不用再做。
+
+先登记 OpenBao 自己的证书代理，然后跑一次 `up` 把它起来。`bootstrap.py` 看到 `agents/openbao/` 在，以后每次都带上它；监听证书由它续签，不用再靠定期跑 `up`：
 
 ```bash
 sudo python3 ops/openbao/enroll_service.py --trust-domain "<主环境>" \

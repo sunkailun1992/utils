@@ -59,7 +59,7 @@ AI 上传策略、完成登记和展示下载都调用统一门面；小程序�
 
 ## 从零搭一套
 
-中间件的编排、初始化与命令行工具在 [`compose/middleware`](compose/middleware/README.md)：把那个目录拷到一台 NAS 或 Linux 服务器，`bootstrap.py` 生成参数文件、起好中间件，再给每个环境建业务库、消息账号与 Nacos 命名空间。服务器上有本仓库的检出时，`scripts/fresh_environment.py` 一条命令做到“Nacos 里有这个环境的全部配置”。中间件不归那份编排管时，用 `scripts/provision_env.py` 只置备环境。参数文件的键、换地址与换私有值的步骤见[命令行工具与参数文件](compose/middleware/README.tooling.md)。
+中间件的编排、初始化与命令行工具在 [`compose/middleware`](compose/middleware/README.md)：把那个目录拷到一台 NAS 或 Linux 服务器，`bootstrap.py` 生成参数文件、起好中间件，再给每个环境建业务库、消息账号与 Nacos 命名空间。服务器上有本仓库的检出时，`scripts/fresh_environment.py` 一条命令做到“Nacos 里有这个环境的全部配置，服务的环境变量与身份都备好”。中间件不归那份编排管时，用 `scripts/provision_env.py` 只置备环境。参数文件的键、换地址与换私有值的步骤见[命令行工具与参数文件](compose/middleware/README.tooling.md)。
 
 服务引导配置里的缺省值是 `github-dev` 的账号与口令。在新服务器上重建 `github-dev` 本身时，参数文件的 `GITHUB_NACOS_PASSWORD` 要用那个值，不能用随机生成的：用 `fresh_environment.py` 时第一次就带上 `--set GITHUB_NACOS_PASSWORD=<那个口令>`（它本来就随仓库公开）；分步做时先在参数文件里改好，再建 Nacos 账号（`bootstrap.py provision` 或 `provision_env.py nacos`）。另起名字的环境不用管它，口令随机生成，五个变量都由部署给。这几个工具都不去读服务仓库。
 
@@ -86,7 +86,7 @@ python3 ops/scripts/sync_nacos.py --env github-dev --group FLEET_SECURITY
 
 `render_nacos.py` 只替换 YAML 标量中的 `GITHUB_*` 占位符，保留注释、分组与 Spring `${custom.*}` 引用，并与原语义渲染结果比较；凭据通过字符串序列化转义，不能拼成额外字段。渲染成功只证明本地产物已生成，发布前仍需读回当前 Nacos 配置。只属于某一个服务的私有值（Keycloak 客户端密钥、模型虚拟 key）保留占位符，由服务进程的环境变量在运行期解析。其余的值都由模板加私有输入文件渲染出来；发现只存在于远端的值，先补进私有输入文件或模板再发布（见 [Nacos 配置目录](nacos/README.md)）。输出目录含非当前模板的文件时直接报错。
 
-`sync_nacos.py` 默认只读，使用官方 Nacos SDK（类路径由 `tools/nacos-sync` 这个独立 Gradle 工程解析，不需要别的仓库；要有 Java 17 以上），逐 dataId 读回核对，遇到第一份不同就停；日志只在私有目录，每次运行盖掉上一次的，类路径解析失败时 Gradle 的输出也在那里。目录结构和说明使用 `nacos/catalog.json`，合并/删除清单见 `nacos/retired-dataids.json`。新建配置需显式 `--publish`；更新已有配置还需 `--previous <发布前的远端快照目录>/<分组>`（文件名即 dataId），程序比对旧内容并通过 CAS 发布，遇到漂移拒绝覆盖。真实配置只发到 `--env` 所选环境的命名空间、渲染目录名对应的分组，发布前按每份渲染结果的文件头再核对一遍环境与分组，但不核对文件是否齐全，所以候选只用刚渲染出来的目录；不写 Nacos 数据库。
+`sync_nacos.py` 默认只读，使用官方 Nacos SDK（类路径由 `tools/nacos-sync` 这个独立 Gradle 工程解析，不需要别的仓库；要有 Java 17 以上；不能上网时备好 jar，用环境变量 `FLEET_NACOS_CLASSPATH` 指过去），逐 dataId 读回核对，遇到第一份不同就停；日志只在私有目录，每次运行盖掉上一次的，类路径解析失败时 Gradle 的输出也在那里。目录结构和说明使用 `nacos/catalog.json`，合并/删除清单见 `nacos/retired-dataids.json`。新建配置需显式 `--publish`；更新已有配置还需 `--previous <发布前的远端快照目录>/<分组>`（文件名即 dataId），程序比对旧内容并通过 CAS 发布，遇到漂移拒绝覆盖。真实配置只发到 `--env` 所选环境的命名空间、渲染目录名对应的分组，发布前按每份渲染结果的文件头再核对一遍环境与分组，但不核对文件是否齐全，所以候选只用刚渲染出来的目录；不写 Nacos 数据库。
 
 发布按文件逐份进行，不是事务：停在中间时不要启动服务，原命令重跑可以接着发，两个分组都读回一致才启动。完整步骤与回滚见 [Nacos 配置目录](nacos/README.md)「发布步骤」「回滚」。
 
