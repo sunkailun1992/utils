@@ -24,6 +24,7 @@ on:
       - ops/nacos/**
       - ops/openbao/**
       - ops/scripts/**
+      - ops/tests/fake_model_api.py
       - ops/tests/offline_images_rehearsal.py
       - ops/tests/rehearsal_checks.py
       - ops/tools/nacos-sync/**
@@ -191,6 +192,7 @@ jobs:
         run: |
           python3 ops/tests/offline_images_rehearsal.py store "$IMAGE_STORE"
           python3 ops/tests/offline_images_rehearsal.py save --work-dir "$WORK_DIR"
+          df -h /
 
       # “不能上网的那台机器”：本机一个要用的镜像都没有，只靠那些包导入，再 up、status。
       - name: Load them into an empty image store and start everything
@@ -205,7 +207,7 @@ jobs:
   installer:
     name: Install with nothing but Docker (${{ matrix.architecture }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 145
+    timeout-minutes: 155
     strategy:
       fail-fast: false
       matrix:
@@ -288,7 +290,28 @@ jobs:
       # 容器健康只说明它活着：图库、对象存储、日志库各做一次真实读写，再确认越权的、没登录的都被拒绝。
       - name: Check the optional components with real reads and writes
         timeout-minutes: 10
-        run: $INSTALLER middleware --work-dir "$WORK_DIR" check
+        run: |
+          $INSTALLER middleware --work-dir "$WORK_DIR" check
+          free -m
+
+      # 上游模型的密钥是装好以后由人填的：照说明改 .env 再重跑，那时才登记模型。流水线里没有真密钥，站在上游位置的是一个假的
+      # 模型服务，所以这里证明的是登记、转发与各把访问密钥的权限，不是真的上游能用。它在后台一直跑到任务结束，后面重启 Docker 以后
+      # 的那次核对还要用。
+      - name: Fill in the keys of the model providers and call every model through the gateway
+        timeout-minutes: 10
+        run: |
+          key="rehearsal-$(openssl rand -hex 16)"
+          echo "::add-mask::$key"
+          printf '%s' "$key" > "$RUNNER_TEMP/upstream.key"
+          nohup python3 ops/tests/fake_model_api.py --port 18181 --key-file "$RUNNER_TEMP/upstream.key" \
+            > "$RUNNER_TEMP/upstream.log" 2>&1 &
+          sudo sed -i -E \
+            -e "s#^(MW_(QWEN|DEEPSEEK)_API_KEY)=.*#\1=$key#" \
+            -e "s#^(MW_(QWEN|DEEPSEEK)_BASE_URL)=.*#\1=http://$ADVERTISE_HOST:18181/v1#" "$WORK_DIR/middleware/.env"
+          $INSTALLER --work-dir "$WORK_DIR"
+          set -o pipefail
+          $INSTALLER middleware --work-dir "$WORK_DIR" check | tee "$RUNNER_TEMP/check.txt"
+          grep -q '5 个模型都调得通' "$RUNNER_TEMP/check.txt"
 
       - name: Watch the OpenBao certificate renew itself
         timeout-minutes: 15
