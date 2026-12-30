@@ -111,7 +111,7 @@ class KeyTableTests(unittest.TestCase):
 
     def test_external_keys_without_a_template_default_are_the_ones_the_operator_is_reminded_of(self):
         placeholders = self.placeholders()
-        self.assertEqual({key for key in provision.EXTERNAL_KEYS if None in placeholders[key]},
+        self.assertEqual({key for key in provision.EXTERNAL_KEYS if None in placeholders.get(key, ())},
                          {key for key, _, remind, _ in provision.EXTERNAL if remind})
 
     def test_runtime_secrets_go_to_the_service_whose_template_reads_them(self):
@@ -122,10 +122,23 @@ class KeyTableTests(unittest.TestCase):
                 self.assertEqual(found, set(provision.RUNTIME_KEYS.get(service, ())))
 
     def test_server_keys_are_all_that_derived_values_need(self):
-        self.assertEqual(set(SERVER), set(provision.SERVER_KEYS))
+        self.assertEqual(set(provision.DERIVED_KEYS), set(provision.derived_values("github-test", SERVER)))
         for key in SERVER:
             with self.subTest(key=key), self.assertRaisesRegex(provision.ProvisionError, key):
                 provision.derived_values("github-test", dict(SERVER, **{key: ""}))
+
+    def test_a_derived_key_of_an_optional_group_waits_for_the_group(self):
+        """没开对象存储就没有它的地址：键留空，也不提醒去填。老的 .env 里还没有那个端口键，不能因此报错。"""
+        key, address = "GITHUB_RUSTFS_URL", "https://192.0.2.10:18900"
+        for profiles, more, expected in (("", {}, ""), ("vector,graph", {}, ""), ("storage", {"MW_RUSTFS_PORT": "18900"}, address),
+                                         ("all", {"MW_RUSTFS_PORT": "18900"}, address)):
+            with self.subTest(profiles=profiles):
+                self.assertEqual(expected, provision.derived_values("github-test", dict(SERVER, MW_PROFILES=profiles, **more))[key])
+        report = provision.build_environment("github-test", {}, provision.derived_values("github-test", SERVER))[1]
+        self.assertNotIn(key, report.needed)
+        self.assertIn(key, report.blank)
+        with self.assertRaisesRegex(provision.ProvisionError, "MW_RUSTFS_PORT"):
+            provision.derived_values("github-test", dict(SERVER, MW_PROFILES="storage"))
 
 
 class EnvironmentFileTests(unittest.TestCase):
@@ -197,6 +210,24 @@ class EnvironmentFileTests(unittest.TestCase):
     def test_redis_database_must_be_a_number(self):
         with self.assertRaises(provision.ProvisionError):
             filled(GITHUB_REDIS_DATABASE="first")
+
+    def test_the_report_says_where_the_empty_keys_are_explained(self):
+        report = provision.build_environment("github-test", {}, provision.derived_values("github-test", SERVER), {}, "0")[1]
+        lines = [line for line in provision.report_lines("x.env", True, True, report) if "GITHUB_GOOGLE_API_KEY" in line]
+        self.assertEqual(1, len(lines))
+        self.assertIn("README.adjust.md", lines[0])
+
+    def test_storage_addresses_are_checked_before_ai_reads_them(self):
+        """写错一个，ai 整个起不来，要等到重启那一刻才发现。规则与 ai 的 StorageValidation.origin 相同。"""
+        key = "GITHUB_AI_STORAGE_ALLOWED_ORIGINS"
+        for good in ("", "https://s3.example.test", "http://192.0.2.7:9000, https://s3.example.test:443/"):
+            with self.subTest(good=good):
+                self.assertEqual(good, filled(**{key: good})[key])
+        for wrong in ("s3.example.test:9000", "ftp://s3.example.test", "https://", "https://s3.example.test/files",
+                      "https://someone@s3.example.test", "https://s3.example.test?x=1", "https://s3.example.test:70000",
+                      "https://s3.example.test:0", "https://s3.example.test;https://other.example.test"):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(provision.ProvisionError, key):
+                filled(**{key: wrong})
 
     def test_generated_values_have_the_length_their_readers_require(self):
         self.assertRegex(provision.random_value("password"), r"\A[A-Za-z0-9]{32}\Z")
@@ -554,6 +585,13 @@ class ServiceEnvironmentTests(unittest.TestCase):
                              GITHUB_MYBATIS_GRANT="someone", GITHUB_MYBATIS_LICENSE="licence-text")
         self.bundle, self.extra = certificate(self.ROOT), certificate(b"certificate authority of keycloak")
 
+    def read_by(self, service):
+        """这个服务自己读的私有值：Nacos 配置里留着的占位符，ai 另外直接从进程环境取存储控制台的根密钥。"""
+        found = {key: self.values[key] for key in provision.RUNTIME_KEYS.get(service, ())}
+        if service == "ai":
+            found["AI_STORAGE_KEK_B64"] = self.values["GITHUB_AI_STORAGE_ENCRYPTION_KEY"]
+        return found
+
     def test_compose_files_carry_only_what_each_service_reads(self):
         files = provision.compose_service_files("github-test", self.values, self.bundle, self.extra)
         self.assertEqual(["common.env"] + [service + ".env" for service in provision.SERVICES], list(files))
@@ -567,8 +605,7 @@ class ServiceEnvironmentTests(unittest.TestCase):
         }, compose_values(files["common.env"]))
         for service in provision.SERVICES:
             with self.subTest(service=service):
-                self.assertEqual({key: self.values[key] for key in provision.RUNTIME_KEYS.get(service, ())},
-                                 compose_values(files[service + ".env"]))
+                self.assertEqual(self.read_by(service), compose_values(files[service + ".env"]))
 
     def test_services_without_private_values_still_get_their_file(self):
         """按服务给私有值的表只有 5 个服务：另外 4 个照样要有自己的 env 文件（只有说明），集群里不为它们建空的 Secret。"""
@@ -619,6 +656,31 @@ class ServiceEnvironmentTests(unittest.TestCase):
         self.assertEqual("", compose_values(files["ai-agent.env"])["GITHUB_QWEN_API_KEY"])
         self.assertNotIn("USE_SYSTEM_CA_CERTS", files["common.env"])
 
+    def test_what_ai_reads_from_its_own_environment_is_written_only_when_it_has_a_value(self):
+        """这两个变量不经 Nacos，没有占位符：空的不写，存储控制台按没配处理。根密钥要是 32 字节的标准 Base64。
+
+        许填的地址有两份来源：本套 RustFS 的是派生的，别家的由操作者填，拼在一起给。"""
+        self.assertEqual(32, len(base64.b64decode(self.values["GITHUB_AI_STORAGE_ENCRYPTION_KEY"], validate=True)))
+        ours, theirs = {"GITHUB_RUSTFS_URL": "https://192.0.2.10:18900"}, {"GITHUB_AI_STORAGE_ALLOWED_ORIGINS": "https://s3.example.test"}
+        for changed, key, origins in (({}, True, None), (ours, True, "https://192.0.2.10:18900"), (theirs, True, "https://s3.example.test"),
+                                      (dict(ours, **theirs), True, "https://192.0.2.10:18900,https://s3.example.test"),
+                                      ({"GITHUB_AI_STORAGE_ENCRYPTION_KEY": ""}, False, None)):
+            values = dict(self.values, **changed)
+            secrets = yaml_documents(provision.k8s_service_files("github-test", values, self.bundle)["secrets.yaml"])
+            for form, found in (("compose", compose_values(provision.compose_service_files("github-test", values, self.bundle)["ai.env"])),
+                                ("k8s", next(secret["stringData"] for secret in secrets if secret["metadata"]["name"] == "fleet-ai"))):
+                with self.subTest(changed=sorted(changed), form=form):
+                    self.assertEqual(key, "AI_STORAGE_KEK_B64" in found)
+                    self.assertEqual(origins, found.get("AI_STORAGE_ALLOWED_ORIGINS"))
+
+    def test_a_storage_address_edited_by_hand_is_checked_too(self):
+        """直接改了参数文件、只跑 service-env 的，不会再经过 env-file。"""
+        values = dict(self.values, GITHUB_AI_STORAGE_ALLOWED_ORIGINS="s3.example.test:9000")
+        for build in (provision.compose_service_files, provision.k8s_service_files):
+            with self.subTest(build=build.__name__), \
+                    self.assertRaisesRegex(provision.ProvisionError, "GITHUB_AI_STORAGE_ALLOWED_ORIGINS"):
+                build("github-test", values, self.bundle)
+
     def test_special_characters_survive_compose_or_are_refused(self):
         values = dict(self.values, GITHUB_GOOGLE_API_KEY="a$b #c")
         files = provision.compose_service_files("github-test", values, self.bundle)
@@ -641,8 +703,7 @@ class ServiceEnvironmentTests(unittest.TestCase):
         secrets = {document["metadata"]["name"]: document for document in yaml_documents(files["secrets.yaml"])}
         self.assertEqual({"username": "github-test-app", "password": self.values["GITHUB_NACOS_PASSWORD"]},
                          secrets.pop("fleet-nacos")["stringData"])
-        self.assertEqual({"fleet-" + service: {key: self.values[key] for key in keys}
-                          for service, keys in provision.RUNTIME_KEYS.items()},
+        self.assertEqual({"fleet-" + service: self.read_by(service) for service in provision.RUNTIME_KEYS},
                          {name: document["stringData"] for name, document in secrets.items()})
         chart = yaml_documents(files["values.yaml"])[0]
         self.assertEqual("github-test", chart["environment"])

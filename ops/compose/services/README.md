@@ -171,7 +171,7 @@ docker compose --profile canary restart <服务>-canary
 
 别的改动写进旁边的 `compose.override.yaml`，Compose 会自动叠加上去：多指几个域名、换 JVM 参数、给某个服务打开 OTel agent（变量见 [服务镜像](../../image/README.md)）。叠加按服务名对应，灰度实例是另一个服务 `<服务>-canary`，要它也用上就照样再写一份。
 
-ai 的存储控制台（`AI_STORAGE_KEK_B64`、`AI_STORAGE_KEK_ID`、`AI_STORAGE_ALLOWED_ORIGINS`）与模型控制面（`AI_MODELCONTROLPLANE_APIBASEURL`、`AI_MODELCONTROLPLANE_APIKEY`、`AI_MODELCONTROLPLANE_CONSOLEBASEURL`）的变量不在第 1 步的产物里，用不到就不用管。要用时写进另一份 0600 的文件，值用单引号括起来，再在 `compose.override.yaml` 里加上它；叠加文件里的 `env_file` 是追加，原来那两份照样读：
+ai 的模型控制面（`AI_MODELCONTROLPLANE_APIBASEURL`、`AI_MODELCONTROLPLANE_APIKEY`、`AI_MODELCONTROLPLANE_CONSOLEBASEURL`）的变量不在第 1 步的产物里，用不到就不用管。要用时写进另一份 0600 的文件，值用单引号括起来，再在 `compose.override.yaml` 里加上它；叠加文件里的 `env_file` 是追加，原来那两份照样读：
 
 ```yaml
 services:
@@ -179,6 +179,8 @@ services:
     env_file:
       - /srv/fleet/ai-extra.env
 ```
+
+存储控制台的 `AI_STORAGE_KEK_B64` 与 `AI_STORAGE_ALLOWED_ORIGINS` 由第 1 步的产物给，不用再这样加。以前加过的，先看[装好以后要调整什么](../middleware/README.adjust.md)的“每次升级要调整什么”，再重跑第 1 步。
 
 ## 起不来时先看这几处
 

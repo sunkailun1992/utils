@@ -1,5 +1,5 @@
 #!/bin/sh
-# 一次性任务：核对参数，建各中间件的数据与配置目录并改属主，把 Redis、RocketMQ 的配置渲染进配置目录。
+# 一次性任务：核对参数，建各中间件的数据与配置目录并改属主，把 Redis、RocketMQ、Kibana 的配置渲染进配置目录。
 # 每次 up 都会重跑：属主与内容都没变就不动，所以第二次不改变任何东西。输出只有相对路径、键名与状态，没有值。
 set -eu
 LC_ALL=C
@@ -17,16 +17,38 @@ fail() {
 
 # 口令会原样写进配置文件、SQL 与 HTTP 表单，只收在这些地方都不用转义的字符。
 # 手工复制样例会得到“# generate:password”这样的假口令，也在这里被挡住。
+plain() { # 键；值留在 $value 里
+    eval "value=\${$1:-}"
+    case "$value" in
+        *[!A-Za-z0-9._~+/=-]*) fail "$1 有不允许的字符，只收字母、数字和 . _ ~ + / = -；用 bootstrap.py init 生成" ;;
+    esac
+}
 for key in \
     MW_POSTGRES_SUPERUSER_PASSWORD MW_REDIS_PASSWORD \
     MW_NACOS_AUTH_TOKEN MW_NACOS_IDENTITY_KEY MW_NACOS_IDENTITY_VALUE MW_NACOS_ADMIN_PASSWORD \
     MW_ROCKETMQ_ADMIN_PASSWORD MW_KEYCLOAK_DB_PASSWORD MW_OPENBAO_DB_PASSWORD; do
-    eval "value=\${$key:-}"
-    case "$value" in
-        "") fail "$key 没有值，用 bootstrap.py init 生成 .env" ;;
-        *[!A-Za-z0-9._~+/=-]*) fail "$key 有不允许的字符，只收字母、数字和 . _ ~ + / = -；用 bootstrap.py init 生成" ;;
-    esac
+    plain "$key"
+    [ -n "$value" ] || fail "$key 没有值，用 bootstrap.py init 生成 .env"
 done
+# 可选分组的：没开的分组可以没有值。开了却没有值，bootstrap.py 在起之前就报。
+for key in \
+    MW_NEO4J_PASSWORD MW_RUSTFS_ROOT_PASSWORD MW_RUSTFS_APP_PASSWORD \
+    MW_ELASTICSEARCH_PASSWORD MW_ELASTICSEARCH_WRITER_PASSWORD MW_ELASTICSEARCH_READER_PASSWORD \
+    MW_KIBANA_PASSWORD MW_KIBANA_ENCRYPTION_SECRET; do
+    plain "$key"
+done
+# 这几样太短，组件自己不收，起来之后才在它的日志里说。
+long_enough() { # 键 最少几个字符；没有值的不管
+    eval "value=\${$1:-}"
+    [ -z "$value" ] || [ "${#value}" -ge "$2" ] || fail "$1 太短，至少要 $2 个字符"
+}
+long_enough MW_NEO4J_PASSWORD 8
+long_enough MW_RUSTFS_ROOT_PASSWORD 8
+long_enough MW_RUSTFS_APP_PASSWORD 8
+long_enough MW_KIBANA_ENCRYPTION_SECRET 32
+case "${MW_NEO4J_PASSWORD:-}" in
+    */*) fail "MW_NEO4J_PASSWORD 不能有 /：Neo4j 的镜像拿它分开账号与口令" ;;
+esac
 [ "${#MW_NACOS_AUTH_TOKEN}" -ge 43 ] || fail "MW_NACOS_AUTH_TOKEN 太短：原文至少 32 字节，再做 Base64"
 
 host="${MW_ADVERTISE_HOST:-}"
@@ -110,7 +132,8 @@ render() {
     echo "$2 已更新"
 }
 
-# 属主是各镜像自己的运行用户：postgres 与 redis 都是 999，rocketmq 是 3000，其余以 root 运行。
+# 属主是各镜像自己的运行用户：postgres 与 redis 都是 999，rocketmq 是 3000，neo4j 是 7474，rustfs 是 10001，
+# elasticsearch 与 kibana 是 1000，其余以 root 运行。
 own_dir postgres/data 999:999
 own_dir redis/config 999:999
 own_dir redis/data 999:999
@@ -122,6 +145,13 @@ own_dir rocketmq-broker/store 3000:3000
 own_dir rocketmq-dashboard/data 0:0
 own_dir seata/sessionStore 0:0
 own_dir qdrant/storage 0:0
+own_dir neo4j/data 7474:7474
+own_dir neo4j/logs 7474:7474
+own_dir rustfs/data 10001:10001
+own_dir elasticsearch/data 1000:0
+own_dir kibana/data 1000:0
+own_dir kibana/config 1000:0
 
 render redis/redis.conf.template redis/config/redis.conf 999:999
 render rocketmq/broker.conf.template rocketmq-broker/config/broker.conf 3000:3000
+render kibana/kibana.yml kibana/config/kibana.yml 1000:0

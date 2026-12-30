@@ -39,6 +39,32 @@
         }
       }
     },
+    "elastic/elasticsearch:9.5.6": {
+      "index": "sha256:79b4f1de4c15e6eca824723086a51e5934406d614d410cc11be77748cafac537",
+      "platforms": {
+        "linux/amd64": {
+          "config": "sha256:12a986c09134065d2403ff9dd2ee4c7bdcee9a7b94d77b655193db54a3b0e15e",
+          "manifest": "sha256:5a0702b4b97e89bb4d4a9b27b1dcbf983e7a4147954a42228b9efc5287a467e2"
+        },
+        "linux/arm64": {
+          "config": "sha256:2f12667e7e709f814e84268f6a6362689c63f41dbf8f67e085a5344769597df0",
+          "manifest": "sha256:32bce97c9af202e98708897d0445ac72275ded8b7887a2064d7605f07c8ebd2d"
+        }
+      }
+    },
+    "elastic/kibana:9.5.6": {
+      "index": "sha256:c7ed45da5c3cfea020fc6c99ce027f4d21d19dab330379c5115d5eb95f6ecebc",
+      "platforms": {
+        "linux/amd64": {
+          "config": "sha256:9f9254b4a4cb537ca14f9c53015e337c01956c9bada410877328362a0a2d70f5",
+          "manifest": "sha256:1a47923be51d43de09b036bfb936e4e36946b31605d41eaad2a20a8f57944081"
+        },
+        "linux/arm64": {
+          "config": "sha256:c545497504101eb0e7dde951e06c7d85c3dfbc14491e3a33e4109b966cb99496",
+          "manifest": "sha256:2fdd8144d004d2723b6a5f5e0f80da9a7cffaff404ff570df959410dd1ea6a61"
+        }
+      }
+    },
     "nacos/nacos-server:v3.3.0": {
       "index": "sha256:bf18e41d09efd4e72edc46b010d42dca49f776421413cb2637be1fff0d6ef90f",
       "platforms": {
@@ -49,6 +75,19 @@
         "linux/arm64": {
           "config": "sha256:16a6764ddd6d1962723539bf4dac85b9f45a49e94167e02d1cf28543940b22eb",
           "manifest": "sha256:ce3ba100c76ab216d735c8228c653dd523102f7da9e2bd951982557d95c88d02"
+        }
+      }
+    },
+    "neo4j:5.26.33-community": {
+      "index": "sha256:51d0314ef86074f519003da8dd4daaa9fff72b8479672b742d7cab7f3064e3ed",
+      "platforms": {
+        "linux/amd64": {
+          "config": "sha256:b3522b9d5d85bc7a0de78f0030a0e18b6a665d14b71987f6b2c296ba2ccad4dd",
+          "manifest": "sha256:3cbb98bbdc5d3bdff9553f8346d9c3758ba65c80dd563d778f677ba97c0f4a83"
+        },
+        "linux/arm64": {
+          "config": "sha256:fe2570214cdf39dcea639b83ecc116db476cb9eaa867bd04dd59551fecfc4329",
+          "manifest": "sha256:b5ba9424e6a1760397a362f0b35c7e350730d4ef754e3dab605093af64d6b012"
         }
       }
     },
@@ -114,6 +153,19 @@
         "linux/arm64": {
           "config": "sha256:cb8b43db4434f865e237cc95087ef312104509613d431f57bb638a4ba7e212e0",
           "manifest": "sha256:4bc4e13b4582612f4805bb415dcec80e267b110bf62924307009fedcc31d2b21"
+        }
+      }
+    },
+    "rustfs/rustfs:1.0.7": {
+      "index": "sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c",
+      "platforms": {
+        "linux/amd64": {
+          "config": "sha256:4e6d414b92e62aa96a4a1b7bbe7e2f147f661ea23ffc11b3faef7e2c69a97b2e",
+          "manifest": "sha256:d56a18b722567850f35bb11f9767d145809e5a98548d4fd3b20fd77318db8774"
+        },
+        "linux/arm64": {
+          "config": "sha256:76e467ade73b068c8ff814d870c37e6e4d704c95f9b40e7edca4d0ef06d458c1",
+          "manifest": "sha256:cbe0f3db10595b7b5a9020f80b31430e9d92f69db7914e2d11fc5c14add0c25d"
         }
       }
     }

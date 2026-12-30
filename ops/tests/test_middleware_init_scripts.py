@@ -50,12 +50,13 @@ class InitScriptTests(unittest.TestCase):
 
     def shell_environment(self, variables):
         inherited = {key: value for key, value in os.environ.items()
-                     if not key.startswith(("MW_", "PG", "NACOS_", "ROCKETMQ_", "FLEET_", "SEATA_"))}
+                     if not key.startswith(("MW_", "PG", "NACOS_", "ROCKETMQ_", "FLEET_", "SEATA_", "NEO4J_", "RUSTFS_", "ELASTIC",
+                                            "KIBANA_", "LOG_"))}
         return {**inherited, "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
                 "STUB_CALLS": str(self.calls_file), "STUB_STATE": str(self.state_file), **variables}
 
-    def run_script(self, script, variables, stdin="", init=INIT):
-        return subprocess.run(["sh", str(init / script)], input=stdin, capture_output=True, encoding="utf-8",
+    def run_script(self, script, variables, stdin="", init=INIT, arguments=()):
+        return subprocess.run(["sh", str(init / script), *arguments], input=stdin, capture_output=True, encoding="utf-8",
                               timeout=120, env=self.shell_environment(variables))
 
     def calls(self, name):
@@ -85,9 +86,9 @@ class ShellSyntaxTests(unittest.TestCase):
 
     def test_scripts_parse_as_posix_sh(self):
         """容器里都用 sh 执行，有的镜像里它是 dash，不认 bash 的写法。"""
-        scripts = [script for name in ("prepare", "postgres", "nacos", "rocketmq", "seata")
+        scripts = [script for name in ("prepare", "postgres", "nacos", "rocketmq", "seata", "neo4j", "rustfs", "elasticsearch")
                    for script in sorted((INIT / name).glob("*.sh"))]
-        self.assertGreaterEqual(len(scripts), 7)
+        self.assertGreaterEqual(len(scripts), 10)
         for script in scripts:
             with self.subTest(script=str(script.relative_to(INIT))):
                 checked = subprocess.run(["sh", "-n", str(script)], capture_output=True, encoding="utf-8")
@@ -99,10 +100,15 @@ class PrepareTests(InitScriptTests):
     PRIVATE = ("MW_POSTGRES_SUPERUSER_PASSWORD", "MW_REDIS_PASSWORD", "MW_NACOS_AUTH_TOKEN", "MW_NACOS_IDENTITY_KEY",
                "MW_NACOS_IDENTITY_VALUE", "MW_NACOS_ADMIN_PASSWORD", "MW_ROCKETMQ_ADMIN_PASSWORD",
                "MW_KEYCLOAK_DB_PASSWORD", "MW_OPENBAO_DB_PASSWORD")
+    OPTIONAL = ("MW_NEO4J_PASSWORD", "MW_RUSTFS_ROOT_PASSWORD", "MW_RUSTFS_APP_PASSWORD", "MW_ELASTICSEARCH_PASSWORD",
+                "MW_ELASTICSEARCH_WRITER_PASSWORD", "MW_ELASTICSEARCH_READER_PASSWORD", "MW_KIBANA_PASSWORD",
+                "MW_KIBANA_ENCRYPTION_SECRET")
     OWNERS = {"postgres/data": "999:999", "redis/config": "999:999", "redis/data": "999:999", "nacos/data": "0:0",
               "rocketmq-namesrv/logs": "3000:3000", "rocketmq-broker/config": "3000:3000",
               "rocketmq-broker/logs": "3000:3000", "rocketmq-broker/store": "3000:3000",
-              "rocketmq-dashboard/data": "0:0", "seata/sessionStore": "0:0", "qdrant/storage": "0:0"}
+              "rocketmq-dashboard/data": "0:0", "seata/sessionStore": "0:0", "qdrant/storage": "0:0",
+              "neo4j/data": "7474:7474", "neo4j/logs": "7474:7474", "rustfs/data": "10001:10001",
+              "elasticsearch/data": "1000:0", "kibana/data": "1000:0", "kibana/config": "1000:0"}
 
     def setUp(self):
         super().setUp()
@@ -135,13 +141,13 @@ class PrepareTests(InitScriptTests):
         self.variables = {"FLEET_DATA_ROOT": str(self.data), "FLEET_INIT_ROOT": str(self.init),
                           "MW_ADVERTISE_HOST": "mw.example", "MW_ROCKETMQ_BROKER_PORT": "10911",
                           "ROCKETMQ_ADMIN_USERNAME": "fleet-admin",
-                          **{key: key.lower().replace("_", "-") + "-" + "0123456789" * 4 for key in self.PRIVATE}}
+                          **{key: key.lower().replace("_", "-") + "-" + "0123456789" * 4 for key in self.PRIVATE + self.OPTIONAL}}
 
     def prepare(self, **changes):
         return self.run_script("prepare/prepare.sh", {**self.variables, **changes}, init=self.init)
 
-    def test_first_run_creates_directories_and_renders_both_configs(self):
-        """目录都建好、只有自己的运行用户进得去；两份配置只对运行用户可读，值都代进去了。"""
+    def test_first_run_creates_directories_and_renders_the_configs(self):
+        """目录都建好、只有自己的运行用户进得去；几份配置只对运行用户可读，值都代进去了。"""
         result = self.prepare()
         self.assertEqual(result.returncode, 0, result.stderr)
         changed = {call[-1]: call[-2] for call in self.calls("chown")}
@@ -151,7 +157,8 @@ class PrepareTests(InitScriptTests):
                 self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700)
                 self.assertEqual(changed.get(str(path), "0:0"), owner)
         redis, broker = self.data / "redis/config/redis.conf", self.data / "rocketmq-broker/config/broker.conf"
-        for path, owner in ((redis, "999:999"), (broker, "3000:3000")):
+        kibana = self.data / "kibana/config/kibana.yml"
+        for path, owner in ((redis, "999:999"), (broker, "3000:3000"), (kibana, "1000:0")):
             with self.subTest(file=path.name):
                 self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o400)
                 self.assertEqual(changed[str(path) + ".new"], owner)
@@ -167,12 +174,12 @@ class PrepareTests(InitScriptTests):
         for switch, expected in (("authenticationEnabled", "true"), ("authorizationEnabled", "true"),
                                  ("autoCreateTopicEnable", "false"), ("enablePropertyFilter", "true")):
             self.assertEqual(settings[switch], expected, switch)
-        self.assert_hidden([self.variables[key] for key in self.PRIVATE], result)
+        self.assert_hidden([self.variables[key] for key in self.PRIVATE + self.OPTIONAL], result)
 
     def test_second_run_changes_nothing(self):
         """up 每次都会重跑 prepare：第二次不改属主、不重写配置，正在用的服务不受影响。"""
         self.assertEqual(self.prepare().returncode, 0)
-        configs = sorted(self.data.rglob("*.conf"))
+        configs = sorted([*self.data.rglob("*.conf"), *self.data.rglob("*.yml")])
         before = [(path.stat().st_ino, path.stat().st_mtime_ns) for path in configs]
         self.forget_calls()
         result = self.prepare()
@@ -208,6 +215,13 @@ class PrepareTests(InitScriptTests):
                            ("MW_ROCKETMQ_ADMIN_PASSWORD", 'quote"inside'),
                            ("MW_KEYCLOAK_DB_PASSWORD", "dollar$inside"),
                            ("MW_NACOS_AUTH_TOKEN", "c2hvcnQtdG9rZW4="),
+                           ("MW_RUSTFS_APP_PASSWORD", "# generate:password"),
+                           ("MW_KIBANA_PASSWORD", 'quote"inside'),
+                           ("MW_NEO4J_PASSWORD", "slash/inside"),
+                           ("MW_NEO4J_PASSWORD", "seven77"),
+                           ("MW_RUSTFS_ROOT_PASSWORD", "seven77"),
+                           ("MW_RUSTFS_APP_PASSWORD", "seven77"),
+                           ("MW_KIBANA_ENCRYPTION_SECRET", "0123456789abcdef0123456789abcde"),
                            ("MW_ADVERTISE_HOST", ""),
                            ("MW_ADVERTISE_HOST", "0.0.0.0"),
                            ("MW_ADVERTISE_HOST", "http://mw.example"),
@@ -219,9 +233,14 @@ class PrepareTests(InitScriptTests):
                 result = self.prepare(**{key: value})
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(key, result.stderr)
-                if key in self.PRIVATE and value:
+                if key in self.PRIVATE + self.OPTIONAL and value:
                     self.assertNotIn(value, result.stdout + result.stderr)
                 self.assertEqual(list(self.data.iterdir()), [])
+
+    def test_groups_that_are_not_used_need_no_private_values(self):
+        """.env 是旧版本生成的，还没有可选分组的键：核心服务照常起。"""
+        result = self.prepare(**{key: "" for key in self.OPTIONAL})
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_loopback_address_only_warns(self):
         """单机试用可以写回环地址，但要说清楚别的机器连不上。"""

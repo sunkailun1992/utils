@@ -83,6 +83,28 @@ def derived_names(name):
     ))
 
 
+# ---------------------------------------------------------------- 中间件的可选分组
+
+# 服务器参数文件的 MW_PROFILES 里能写的，bootstrap.py 按这个顺序交给 Compose。
+GROUPS = ("vector", "console", "graph", "storage", "monitoring", "kibana")
+# 分组 -> 它离不开的分组。
+GROUP_NEEDS = {"kibana": "monitoring"}
+
+
+def chosen_groups(text):
+    """把 MW_PROFILES 的写法展开，all 是全部。认不出的在这里报错：Compose 对它一声不吭，只起核心服务。"""
+    names = {name.strip() for name in text.split(",")} - {""}
+    unknown = sorted(names - set(GROUPS) - {"all"})
+    if unknown:
+        raise ProvisionError("不认识的可选分组：{}。MW_PROFILES 能写 {}，用逗号分隔，或者写 all 表示全部".format(
+            "、".join(unknown), "、".join(GROUPS)))
+    chosen = [group for group in GROUPS if "all" in names or group in names]
+    for group in chosen:
+        if GROUP_NEEDS.get(group, group) not in chosen:
+            raise ProvisionError("可选分组 {} 要和 {} 一起开".format(group, GROUP_NEEDS[group]))
+    return chosen
+
+
 # ---------------------------------------------------------------- 环境参数文件的逐键表
 # 三类键（README 有同一张表）：派生键每次刷新；环境自己的账号与私有值首次生成、之后保留；外部输入首次写缺省、之后保留。
 # ops/nacos/** 模板里的 ${GITHUB_*} 占位符都要在这三张表里，由 test_fleet_provision.py 核对。
@@ -108,7 +130,11 @@ DERIVED = (
     ("GITHUB_KEYCLOAK_ISSUER_URI", "https://{MW_ADVERTISE_HOST}:{MW_KEYCLOAK_PORT}/realms/{E}", "",
      "Keycloak 签发地址；换地址后已签出去的令牌全部失效"),
     ("GITHUB_OPENBAO_URI", "https://{MW_ADVERTISE_HOST}:{MW_OPENBAO_PORT}", "", "OpenBao 的 https 基址"),
+    ("GITHUB_RUSTFS_URL", "https://{MW_ADVERTISE_HOST}:{MW_RUSTFS_PORT}", "",
+     "对象存储 RustFS 的地址，存储控制台许填它；没开分组 storage 就是空的"),
 )
+# 跟着可选分组走的派生键：没开那个分组就是空的，也不提醒去填。
+DERIVED_GROUPS = {"GITHUB_RUSTFS_URL": "storage"}
 
 # (键, 怎么来, 说明)。name:<写法> 是账号名，{E} 环境名、{U} 下划线写法；random:<种类> 见 random_value。
 OWN = (
@@ -136,6 +162,8 @@ OWN = (
      "客户端 github-openbao 的密钥；只给 Keycloak 与 OpenBao 的 Terraform，不进服务"),
     ("GITHUB_PERSONAL_CANARY_SIGNING_KEY", "random:base64url",
      "灰度路由凭据的签名密钥，32 字节的 base64url；9 个服务共用，渲染 DEFAULT_GROUP 必须有"),
+    ("GITHUB_AI_STORAGE_ENCRYPTION_KEY", "random:base64",
+     "存储控制台拿它加密存进数据库的存储凭据；只进 ai 的进程环境。换掉它，存过的凭据就解不开了"),
 )
 
 # (键, 首次写入的值, 空着要不要提醒, 说明)
@@ -163,6 +191,8 @@ EXTERNAL = (
     ("GITHUB_RAG_ENGINE_URL", "", False, "RAG 的 Python 引擎根地址；空值表示没有引擎"),
     ("GITHUB_RAG_DEFAULT_KNOWLEDGE_BASE", "general-knowledge", False, "缺省知识库编码"),
     ("GITHUB_RAG_HYBRID_WRITE_ENABLED", "false", False, "双写稠密与稀疏向量"),
+    ("GITHUB_AI_STORAGE_ALLOWED_ORIGINS", "", False,
+     "存储控制台另外许填的 S3 兼容存储地址，写全协议、主机、端口，多个用逗号分隔；本套 RustFS 的不用写，会自己加上"),
     ("GITHUB_ACTUATOR_TOKEN", "", False, "管理端点的运维令牌；空值关闭令牌入口"),
     ("GITHUB_SWAGGER_ENABLED", "false", False, "接口文档开关"),
     ("GITHUB_FLEET_HTTP_ANONYMOUS_PROBES", "false", False,
@@ -177,8 +207,6 @@ OWN_KEYS = tuple(row[0] for row in OWN)
 EXTERNAL_KEYS = tuple(row[0] for row in EXTERNAL)
 KNOWN_KEYS = DERIVED_KEYS + OWN_KEYS + EXTERNAL_KEYS
 NOTES = {row[0]: row[-1] for row in DERIVED + OWN + EXTERNAL}
-# 算派生键要用到的服务器参数。
-SERVER_KEYS = tuple(sorted(set(re.findall(r"\{(MW_[A-Z0-9_]+)\}", " ".join(row[1] for row in DERIVED)))))
 
 # 只在服务进程里解析的私有值，按服务给；渲染 Nacos 时保留占位符。对应 render_nacos.py 的 RUNTIME_ONLY。
 RUNTIME_KEYS = collections.OrderedDict((
@@ -188,6 +216,11 @@ RUNTIME_KEYS = collections.OrderedDict((
     ("ai-agent", ("GITHUB_GOOGLE_API_KEY", "GITHUB_DEEPSEEK_API_KEY", "GITHUB_QWEN_API_KEY")),
     ("rag", ("GITHUB_KEYCLOAK_RAG_CLIENT_SECRET", "GITHUB_RAG_QWEN_API_KEY")),
 ))
+# 服务不经 Nacos、自己从进程环境读的：服务 -> (变量名, 逐键表里的键，几个键的值用逗号拼起来)。空的不写，服务按没配处理。
+PROCESS_VARIABLES = {
+    "ai": (("AI_STORAGE_KEK_B64", ("GITHUB_AI_STORAGE_ENCRYPTION_KEY",)),
+           ("AI_STORAGE_ALLOWED_ORIGINS", ("GITHUB_RUSTFS_URL", "GITHUB_AI_STORAGE_ALLOWED_ORIGINS"))),
+}
 
 # mybatis-mate 的自动配置在没有授权时启动即抛错（please purchase activation code），带 utils 的 8 个服务都起不来。
 # 授权人与授权码没给全的环境，让服务排除这个自动配置；现在没有代码用它的增强能力，排除以后行为不变。
@@ -353,13 +386,31 @@ def parse_settings(items, allowed=KNOWN_KEYS):
 
 
 def derived_values(name, server):
-    """按服务器参数文件（MW_* 的字典）算出派生键。"""
+    """按服务器参数文件（MW_* 的字典）算出派生键；没开的可选分组，它的键是空的。"""
     environment_names(name)
-    missing = [key for key in SERVER_KEYS if not server.get(key)]
+    active = {None, *chosen_groups(server.get("MW_PROFILES", ""))}
+    templates = collections.OrderedDict(
+        (key, template if DERIVED_GROUPS.get(key) in active else "") for key, template, _, _ in DERIVED)
+    used = sorted(set(re.findall(r"\{(MW_[A-Z0-9_]+)\}", " ".join(templates.values()))))
+    missing = [key for key in used if not server.get(key)]
     if missing:
         raise ProvisionError("服务器参数文件里这些键没有值：" + "、".join(missing))
     context = dict(server, E=name)
-    return collections.OrderedDict((row[0], row[1].format_map(context)) for row in DERIVED)
+    return collections.OrderedDict((key, template.format_map(context)) for key, template in templates.items())
+
+
+def check_origins(values):
+    """存储控制台另外许填的地址，规则与 ai 的 StorageValidation.origin 相同：写错一个，ai 整个起不来。"""
+    key = "GITHUB_AI_STORAGE_ALLOWED_ORIGINS"
+    for item in filter(None, map(str.strip, values.get(key, "").split(","))):
+        try:
+            parts = urllib.parse.urlsplit(item)
+            port = parts.port
+        except ValueError:  # 端口不是数字，或者超过 65535
+            port = 0
+        if port == 0 or parts.scheme not in ("http", "https") or not parts.hostname or parts.path not in ("", "/") \
+                or "@" in parts.netloc or parts.query or parts.fragment:
+            raise ProvisionError(key + " 要写成 http(s)://主机[:端口]，不带路径，多个用逗号分隔")
 
 
 def manual_values(name, existing):
@@ -412,7 +463,8 @@ def build_environment(name, existing, derived, settings=None, redis_database="")
         values[key] = settings.get(key, existing.get(key, redis_database if key == "GITHUB_REDIS_DATABASE" else first))
     if values["GITHUB_REDIS_DATABASE"] and not re.fullmatch(r"[0-9]{1,4}", values["GITHUB_REDIS_DATABASE"]):
         raise ProvisionError("GITHUB_REDIS_DATABASE 要是整数")
-    reminded = {row[0] for row in EXTERNAL if row[2]} | {key for key in DERIVED_KEYS if key != "GITHUB_REDIS_PASSWORD"}
+    check_origins(values)
+    reminded = {row[0] for row in EXTERNAL if row[2]} | set(DERIVED_KEYS) - {"GITHUB_REDIS_PASSWORD"} - set(DERIVED_GROUPS)
     empty = [key for key in KNOWN_KEYS if not values[key]]
     return values, Report(
         refreshed=[key for key in DERIVED_KEYS if key in existing and existing[key] != values[key]],
@@ -426,7 +478,7 @@ def report_lines(path, fresh, changed, report):
     lines = ["环境参数文件 {}：{}".format(path, "已生成" if fresh else "已更新" if changed else "没有变化")]
     for title, keys in (("按服务器参数刷新的派生键", report.refreshed),
                         ("新生成的私有值", report.generated),
-                        ("还空着、要你填的（直接改文件，真实密钥别放命令行）", report.needed),
+                        ("还空着、要你填的（直接改文件，真实密钥别放命令行；逐键说明见 README.adjust.md）", report.needed),
                         ("空着也能用的", report.blank)):
         if keys:
             lines.append("  {}：{}".format(title, "、".join(keys)))
@@ -765,6 +817,14 @@ def excluded_autoconfigurations(values):
     return "" if all(values.get(key) for key in MYBATIS_MATE_KEYS) else MYBATIS_MATE_AUTOCONFIGURATION
 
 
+def service_variables(service, values):
+    """只给这一个服务的进程变量：[(变量名, 值)]。占位符没有值也写出来：它没有缺省，进程里缺了，服务直接起不来。"""
+    check_origins(values)
+    own = [(variable, ",".join(values[key] for key in keys if values.get(key)))
+           for variable, keys in PROCESS_VARIABLES.get(service, ())]
+    return [(key, values.get(key, "")) for key in RUNTIME_KEYS.get(service, ())] + [row for row in own if row[1]]
+
+
 def compose_service_files(name, values, bundle, extra_ca=None):
     """服务器上的 Compose 用：common.env 加 9 个 <服务>.env，返回 {文件名: 正文}。管理员账号不在里面。
 
@@ -791,9 +851,8 @@ def compose_service_files(name, values, bundle, extra_ca=None):
     files = collections.OrderedDict()
     files["common.env"] = header + "".join(_compose_line(key, value) + "\n" for key, value in common)
     for service in SERVICES:
-        # 没有值也写出 KEY=：占位符没有缺省，进程里缺这个变量会直接起不来。
         files[service + ".env"] = header + "".join(
-            _compose_line(key, values.get(key, "")) + "\n" for key in RUNTIME_KEYS.get(service, ()))
+            _compose_line(key, value) + "\n" for key, value in service_variables(service, values))
     return files
 
 
@@ -805,8 +864,8 @@ def k8s_service_files(name, values, bundle, extra_ca=None):
         certificates(extra_ca, "额外 CA")
     contents = collections.OrderedDict()
     contents["fleet-nacos"] = [("username", username), ("password", password)]
-    for service, keys in RUNTIME_KEYS.items():
-        contents["fleet-" + service] = [(key, values.get(key, "")) for key in keys]
+    for service in RUNTIME_KEYS:
+        contents["fleet-" + service] = service_variables(service, values)
     documents = ["apiVersion: v1\nkind: Secret\nmetadata:\n  name: {}\ntype: Opaque\nstringData:\n".format(secret)
                  + "".join("  {}: {}\n".format(key, _yaml_text(value)) for key, value in rows)
                  for secret, rows in contents.items()]

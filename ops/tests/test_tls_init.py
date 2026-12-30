@@ -36,6 +36,9 @@ tls/keycloak/server.pem
 tls/openbao/san.txt
 tls/openbao/server.key
 tls/openbao/server.pem
+tls/rustfs/rustfs_cert.pem
+tls/rustfs/rustfs_key.pem
+tls/rustfs/san.txt
 """.split()
 
 
@@ -78,7 +81,7 @@ class TlsInitTests(unittest.TestCase):
         files = self.host.snapshot()
         self.assertEqual(sorted(files), FILES)
         for name, (_, _, mode) in files.items():
-            if name.endswith(".key"):
+            if name.endswith((".key", "_key.pem")):
                 self.assertEqual(mode, 0o600, name)
         for name in ("openbao/audit", "openbao/plugins", "openbao/state"):
             self.assertTrue((self.data / name).is_dir(), name)
@@ -87,7 +90,8 @@ class TlsInitTests(unittest.TestCase):
     def test_server_certificates_cover_every_name_they_are_reached_by(self):
         self.succeed()
         for certificate, names in (("tls/keycloak/server.pem", ("keycloak", "localhost", "mw.example.test")),
-                                   ("tls/openbao/server.pem", ("openbao", "openbao.prod-a.internal", "mw.example.test"))):
+                                   ("tls/openbao/server.pem", ("openbao", "openbao.prod-a.internal", "mw.example.test")),
+                                   ("tls/rustfs/rustfs_cert.pem", ("rustfs", "localhost", "mw.example.test"))):
             for name in names:
                 self.assertTrue(self.host.verifies(certificate, "public/bootstrap-ca.pem", "-verify_hostname", name), name)
             self.assertFalse(self.host.verifies(certificate, "public/bootstrap-ca.pem", "-verify_hostname", "other.test"))
@@ -141,7 +145,8 @@ class TlsInitTests(unittest.TestCase):
                             "openbao/seal/prod-a-1.key": "100:1000", "openbao/audit": "100:1000",
                             "openbao/config/openbao.hcl": "0:1000", "openbao/run": "0:1000", "openbao/run/serve.sh": "0:1000",
                             "openbao/run/agent.hcl": "0:1000", "tls/bootstrap-ca.key": "0:0",
-                            "tls/identity/intermediate.key": "0:0"}.items():
+                            "tls/identity/intermediate.key": "0:0", "tls/rustfs": "10001:10001",
+                            "tls/rustfs/rustfs_key.pem": "10001:10001"}.items():
             self.assertEqual(self.host.owner(name), owner, name)
 
     def test_the_output_for_the_operator_belongs_to_whoever_deployed(self):
@@ -162,14 +167,15 @@ class TlsInitTests(unittest.TestCase):
         self.assertNotIn("已签", output)
         self.assertNotIn("已建", output)
 
-    def test_a_new_advertised_host_only_reissues_the_two_bootstrap_certificates(self):
+    def test_a_new_advertised_host_only_reissues_the_bootstrap_certificates(self):
         self.succeed()
         before = self.host.snapshot()
         self.succeed(host="192.0.2.10")
         after = self.host.snapshot()
         self.assertEqual(sorted(name for name in after if after[name] != before[name]),
                          [f"tls/{name}/{file}" for name in ("keycloak", "openbao")
-                          for file in ("san.txt", "server.key", "server.pem")])
+                          for file in ("san.txt", "server.key", "server.pem")]
+                         + [f"tls/rustfs/{file}" for file in ("rustfs_cert.pem", "rustfs_key.pem", "san.txt")])
 
     def test_a_bootstrap_certificate_is_reissued_before_it_expires(self):
         self.succeed()

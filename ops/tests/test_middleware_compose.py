@@ -9,11 +9,15 @@ OPS = Path(__file__).resolve().parents[1]
 MIDDLEWARE = OPS / "compose/middleware"
 sys.path[:0] = [str(OPS / "scripts"), str(MIDDLEWARE)]
 import bootstrap
+from fleet_provision import GROUP_NEEDS
 from render_nacos import yaml_json
 
 LONG_RUNNING = {"postgres", "redis", "nacos", "rocketmq-namesrv", "rocketmq-broker", "seata", "keycloak", "openbao"}
 ONE_SHOT = {"prepare", "tls-init", "postgres-init", "nacos-init", "rocketmq-init", "openbao-init"}
-OPTIONAL = {"openbao-agent": "identity", "qdrant": "vector", "rocketmq-dashboard": "console"}
+OPTIONAL = {"openbao-agent": "identity", "qdrant": "vector", "rocketmq-dashboard": "console", "neo4j": "graph",
+            "rustfs": "storage", "elasticsearch": "monitoring", "kibana": "kibana"}
+OPTIONAL_ONE_SHOT = {"rustfs-init": "storage", "elasticsearch-init": "monitoring"}
+GROUP_OF = {**OPTIONAL, **OPTIONAL_ONE_SHOT}
 
 # 样例里有、compose.yaml 用不到的键，各有各的用途；别的键没人用就该删掉。
 KEYS_FOR_BOOTSTRAP = {
@@ -24,7 +28,8 @@ KEYS_FOR_BOOTSTRAP = {
 }
 GENERATED = {"password", "base64-32", "hex-32"}
 PRIVATE_KEY = re.compile(r"(?:PASSWORD|SECRET|TOKEN|IDENTITY_KEY|IDENTITY_VALUE)$")
-PRIVATE_VARIABLE = re.compile(r"(?:PASSWORD|SECRET|SECRETKEY|TOKEN|IDENTITY_KEY|IDENTITY_VALUE|REDISCLI_AUTH)$")
+PRIVATE_VARIABLE = re.compile(
+    r"(?:PASSWORD|SECRET|SECRETKEY|SECRET_KEY|TOKEN|IDENTITY_KEY|IDENTITY_VALUE|REDISCLI_AUTH|NEO4J_AUTH)$")
 INTERPOLATION = re.compile(r"\$\{(MW_[A-Z0-9_]+)(?:(:-|:\?)([^{}]*))?\}")
 IMAGE = re.compile(r"[a-z0-9./_-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}")
 # init 会写进 .env 的三项，用例里随便填一个。
@@ -106,11 +111,35 @@ class MiddlewareComposeTests(unittest.TestCase):
         return published
 
     def test_core_services_are_complete_and_optional_ones_sit_behind_their_profile(self):
-        """14 个核心服务都在；OPTIONAL 里的不带上它的分组就不会起。"""
-        self.assertEqual(set(self.services), LONG_RUNNING | ONE_SHOT | set(OPTIONAL))
+        """14 个核心服务都在；GROUP_OF 里的不带上它的分组就不会起。"""
+        self.assertEqual(set(self.services), LONG_RUNNING | ONE_SHOT | set(GROUP_OF))
         for name, service in self.services.items():
             with self.subTest(service=name):
-                self.assertEqual(service.get("profiles", []), [OPTIONAL[name]] if name in OPTIONAL else [])
+                self.assertEqual(service.get("profiles", []), [GROUP_OF[name]] if name in GROUP_OF else [])
+
+    def test_a_group_only_depends_on_the_core_and_the_group_it_names(self):
+        """只开一个分组也要起得来：依赖了没开的服务，Compose 会说它没有定义。"""
+        for name, group in GROUP_OF.items():
+            for dependency in self.services[name].get("depends_on", {}):
+                with self.subTest(service=name, dependency=dependency):
+                    self.assertIn(GROUP_OF.get(dependency), (None, group, GROUP_NEEDS.get(group)))
+
+    def test_every_private_value_of_a_group_is_checked_before_it_starts(self):
+        """可选分组里不写必填插值，缺了值 Compose 不会说；bootstrap.py 照 GROUP_KEYS 在起之前报。"""
+        required = {key for key, operator, _ in INTERPOLATION.findall(self.text) if operator == ":?"}
+        for group in bootstrap.GROUPS:
+            text = json.dumps([self.services[name] for name in GROUP_OF if GROUP_OF[name] == group])
+            private = {key for key, _, _ in INTERPOLATION.findall(text) if PRIVATE_KEY.search(key)}
+            with self.subTest(group=group):
+                self.assertEqual(private - required, set(bootstrap.GROUP_KEYS.get(group, ())))
+
+    def test_every_port_of_a_group_is_known_to_bootstrap(self):
+        """没开的分组不占端口，bootstrap.py 照 GROUP_PORTS 略过它们；漏一个，没起的服务也会被报端口冲突。"""
+        for group in bootstrap.GROUPS:
+            ports = {key for name in GROUP_OF if GROUP_OF[name] == group for port in self.services[name].get("ports", [])
+                     for key, _, _ in INTERPOLATION.findall(port) if key.endswith("_PORT")}
+            with self.subTest(group=group):
+                self.assertEqual(ports, set(bootstrap.GROUP_PORTS.get(group, ())))
 
     def test_every_group_is_one_that_bootstrap_brings_along(self):
         """编排里的分组不是能写进 MW_PROFILES 的，就是登记过证书代理才带上的。两边差一个名字，那一组就永远起不来。"""
@@ -144,7 +173,7 @@ class MiddlewareComposeTests(unittest.TestCase):
 
     def test_one_shot_tasks_never_restart(self):
         """一次性任务失败要停下来给人看；restart 必须是带引号的 "no"，不带引号会被读成布尔值。"""
-        for name in sorted(ONE_SHOT & set(self.services)):
+        for name in sorted((ONE_SHOT | set(OPTIONAL_ONE_SHOT)) & set(self.services)):
             with self.subTest(service=name):
                 self.assertEqual(self.services[name]["restart"], "no")
 
@@ -153,7 +182,8 @@ class MiddlewareComposeTests(unittest.TestCase):
         for name, service in self.services.items():
             for dependency, rule in service.get("depends_on", {}).items():
                 with self.subTest(service=name, dependency=dependency):
-                    expected = "service_completed_successfully" if dependency in ONE_SHOT else "service_healthy"
+                    once = dependency in ONE_SHOT or dependency in OPTIONAL_ONE_SHOT
+                    expected = "service_completed_successfully" if once else "service_healthy"
                     self.assertEqual(rule, {"condition": expected})
         for name in sorted((LONG_RUNNING | set(OPTIONAL)) & set(self.services)):
             reached, pending = set(), [name]
@@ -206,6 +236,29 @@ class MiddlewareComposeTests(unittest.TestCase):
                       list(binds(self.services["rocketmq-broker"], self.host())))
         self.assertTrue((MIDDLEWARE / "init/rocketmq/apply.sh").is_file())
 
+    def test_every_group_check_runs_a_script_its_service_carries(self):
+        """bootstrap.py check 找的服务属于那个分组，脚本也真的挂在里面。"""
+        for group, _, command in bootstrap.CHECKS:
+            service = command[command.index("--no-deps" if command[0] == "run" else "-T") + 1]
+            words = self.services[service]["entrypoint"] if command[0] == "run" else command
+            script, = [word for word in words if word.startswith("/fleet-init/")]
+            mounted = {target: source for source, target, _ in binds(self.services[service], self.host())}
+            with self.subTest(group=group):
+                self.assertEqual(GROUP_OF[service], group)
+                self.assertTrue((MIDDLEWARE / mounted[script.rpartition("/")[0]] / script.rpartition("/")[2]).is_file())
+
+    def test_kibana_gets_its_private_values_through_a_file(self):
+        """镜像把它认识的环境变量都转成命令行参数，口令写在那里，主机上谁都看得到。换个它不认识的名字，在配置文件里引用。"""
+        kibana = self.services["kibana"]
+        private = {name for name, value in environment(kibana).items()
+                   if any(PRIVATE_KEY.search(key) for key, _, _ in INTERPOLATION.findall(str(value)))}
+        config = (MIDDLEWARE / "init/kibana/kibana.yml").read_text(encoding="utf-8")
+        self.assertTrue(private)
+        self.assertEqual({name for name in private if not name.startswith("FLEET_KIBANA_")}, set())
+        self.assertEqual(set(re.findall(r"\$\{(\w+)\}", config)), private)
+        folder = {target for _, target, _ in binds(kibana, self.host())}
+        self.assertIn(kibana["command"][kibana["command"].index("-c") + 1].rpartition("/")[0], folder)
+
     def test_started_scripts_are_mounted_into_their_container(self):
         """entrypoint 与 command 里写的 /fleet-init/… 脚本，要真的在绑进去的目录里。"""
         for name, service in self.services.items():
@@ -231,7 +284,10 @@ class MiddlewareComposeTests(unittest.TestCase):
                   "postgres-init": self.names(required, "postgres/init.sh"),
                   "nacos-init": self.names(required, "nacos/init.sh"),
                   "rocketmq-init": self.names(required, "rocketmq/lib.sh", "rocketmq/init.sh"),
-                  "rocketmq-broker": self.names(required, "rocketmq/lib.sh")}
+                  "rocketmq-broker": self.names(required, "rocketmq/lib.sh"),
+                  "neo4j": self.names(required, "neo4j/check.sh"),
+                  "rustfs-init": self.names(required, "rustfs/init.sh"),
+                  "elasticsearch-init": self.names(required, "elasticsearch/init.sh")}
         for name, variables in needed.items():
             with self.subTest(service=name):
                 self.assertTrue(variables)
@@ -259,7 +315,7 @@ class MiddlewareComposeTests(unittest.TestCase):
 
     def test_optional_services_have_no_required_interpolation(self):
         """没启用的分组 Compose 也会解析，写了 :? 就会拖累只起核心服务的机器。"""
-        for name in OPTIONAL:
+        for name in GROUP_OF:
             with self.subTest(service=name):
                 self.assertNotIn(":?", json.dumps(self.services[name], ensure_ascii=False))
 
@@ -331,7 +387,11 @@ class MiddlewareComposeTests(unittest.TestCase):
                 "rocketmq-broker": {10911: 10911},
                 "seata": {7091: 7091},
                 "qdrant": {6333: 6333},
-                "rocketmq-dashboard": {18082: 8082}}.items():
+                "rocketmq-dashboard": {18082: 8082},
+                "neo4j": {7474: 7474, 7687: 7687},
+                "rustfs": {18900: 9000},
+                "elasticsearch": {9200: 9200},
+                "kibana": {5601: 5601}}.items():
             with self.subTest(service=name):
                 self.assertEqual(self.ports(name, values), expected)
         self.assertEqual((values["MW_KEYCLOAK_PORT"], values["MW_OPENBAO_PORT"]), ("18443", "18200"))
@@ -340,9 +400,10 @@ class MiddlewareComposeTests(unittest.TestCase):
         """堆、直接内存或 Redis 数据上限加起来，比容器上限至少小 200 MB（元空间、线程栈、fork 时复制的页），
         否则装满之前先被系统杀掉。"""
         seata_direct = megabytes(environment(self.services["seata"])["JVM_MaxDirectMemorySize"])
+        kibana_heap = int(re.search(r"--max-old-space-size=(\d+)$", environment(self.services["kibana"])["NODE_OPTIONS"]).group(1))
         for kind in self.samples:
             size = {key: megabytes(value) for key, value in self.host(kind).items()
-                    if re.search(r"_(?:MEMORY|HEAP|MAXMEMORY)$", key)}
+                    if re.search(r"_(?:MEMORY|HEAP|MAXMEMORY|PAGECACHE)$", key)}
             for limit, inside in (
                     ("MW_REDIS_MEMORY", size["MW_REDIS_MAXMEMORY"]),
                     ("MW_NACOS_MEMORY", size["MW_NACOS_HEAP"]),
@@ -350,7 +411,11 @@ class MiddlewareComposeTests(unittest.TestCase):
                     ("MW_ROCKETMQ_BROKER_MEMORY",
                      size["MW_ROCKETMQ_BROKER_HEAP"] + size["MW_ROCKETMQ_BROKER_DIRECT_MEMORY"]),
                     ("MW_SEATA_MEMORY", size["MW_SEATA_HEAP"] + seata_direct),
-                    ("MW_ROCKETMQ_DASHBOARD_MEMORY", size["MW_ROCKETMQ_DASHBOARD_HEAP"])):
+                    ("MW_ROCKETMQ_DASHBOARD_MEMORY", size["MW_ROCKETMQ_DASHBOARD_HEAP"]),
+                    ("MW_NEO4J_MEMORY", size["MW_NEO4J_HEAP"] + size["MW_NEO4J_PAGECACHE"]),
+                    # Elasticsearch 自己把直接内存的上限定成堆的一半。
+                    ("MW_ELASTICSEARCH_MEMORY", size["MW_ELASTICSEARCH_HEAP"] * 3 // 2),
+                    ("MW_KIBANA_MEMORY", kibana_heap)):
                 with self.subTest(sample=kind, limit=limit):
                     self.assertLessEqual(inside + 200, size[limit])
 

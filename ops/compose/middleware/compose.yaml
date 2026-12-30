@@ -11,9 +11,11 @@ x-logging: &logging
 
 # RocketMQ 管理员的账号名：broker 配置、初始化、apply.sh 与控制台共用，只在这里写一次。
 x-rocketmq-admin: &rocketmq-admin fleet-admin
+# RustFS 根账号的名字，服务端与初始化共用。
+x-rustfs-root: &rustfs-root fleet-root
 
 services:
-  # 一次性任务：核对参数，建数据目录并改属主，渲染 Redis 与 RocketMQ 的配置。其余服务都等它成功。
+  # 一次性任务：核对参数，建数据目录并改属主，渲染 Redis、RocketMQ 与 Kibana 的配置。其余服务都等它成功。
   prepare:
     image: postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
     restart: "no"
@@ -34,11 +36,21 @@ services:
       MW_ROCKETMQ_ADMIN_PASSWORD: ${MW_ROCKETMQ_ADMIN_PASSWORD:?先运行 bootstrap.py init}
       MW_KEYCLOAK_DB_PASSWORD: ${MW_KEYCLOAK_DB_PASSWORD:?先运行 bootstrap.py init}
       MW_OPENBAO_DB_PASSWORD: ${MW_OPENBAO_DB_PASSWORD:?先运行 bootstrap.py init}
+      # 可选分组的，没开就可以没有值。
+      MW_NEO4J_PASSWORD: ${MW_NEO4J_PASSWORD:-}
+      MW_RUSTFS_ROOT_PASSWORD: ${MW_RUSTFS_ROOT_PASSWORD:-}
+      MW_RUSTFS_APP_PASSWORD: ${MW_RUSTFS_APP_PASSWORD:-}
+      MW_ELASTICSEARCH_PASSWORD: ${MW_ELASTICSEARCH_PASSWORD:-}
+      MW_ELASTICSEARCH_WRITER_PASSWORD: ${MW_ELASTICSEARCH_WRITER_PASSWORD:-}
+      MW_ELASTICSEARCH_READER_PASSWORD: ${MW_ELASTICSEARCH_READER_PASSWORD:-}
+      MW_KIBANA_PASSWORD: ${MW_KIBANA_PASSWORD:-}
+      MW_KIBANA_ENCRYPTION_SECRET: ${MW_KIBANA_ENCRYPTION_SECRET:-}
     volumes:
       - ${MW_DATA_ROOT:?先运行 bootstrap.py init}:/fleet-data
       - ./init/prepare:/fleet-init/prepare:ro
       - ./init/redis:/fleet-init/redis:ro
       - ./init/rocketmq:/fleet-init/rocketmq:ro
+      - ./init/kibana:/fleet-init/kibana:ro
       # postgres 镜像声明了数据卷；占住这个挂载点，免得每次重建容器都留下一个匿名卷。
       - type: tmpfs
         target: /var/lib/postgresql
@@ -293,7 +305,7 @@ services:
       start_period: 300s
     logging: *logging
 
-  # 一次性任务：建引导 CA，给 Keycloak 与 OpenBao 签引导证书，建主环境的身份根与中间 CA，生成封印密钥与 OpenBao 配置，
+  # 一次性任务：建引导 CA，给 Keycloak、OpenBao 与 RustFS 签证书，建主环境的身份根与中间 CA，生成封印密钥与 OpenBao 配置，
   # 导出公开材料。已有的不重建，证书只在名字变了、快到期或对不上时重签。
   tls-init:
     image: postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
@@ -481,9 +493,8 @@ services:
     logging: *logging
 
   # 可选分组 vector：在 .env 的 MW_PROFILES 里写 vector 才会起。
-  # 安全缺口（合入主干前要补）：这里没有给 Qdrant 配 API key，端口又跟着 MW_BIND_ADDRESS 发布，连得到这个端口的人都能读写向量库。
-  # rag 的 Java 客户端（rag.vector.qdrant-url）还不会带 key，所以现在不能直接要求 key；补法是客户端、Nacos 地址表与这里一起加。
-  # 在那之前：只在可信网段启用 vector，或用主机防火墙把这个端口限制到跑服务的主机。
+  # 已知边界：没有给 Qdrant 配 API key，连得到这个端口的人都能读写向量库，所以只能放在内网，或用主机防火墙把端口限制到跑服务的
+  # 主机。rag 的 Java 客户端（rag.vector.qdrant-url）还不会带 key；要加就客户端、Nacos 地址表与这里一起加。
   qdrant:
     profiles: ["vector"]
     image: qdrant/qdrant:v1.20.0@sha256:9bfc89f9914fc14876a88c05270685921a55b8877b254a98bcc1cc2f0a424cd2
@@ -554,6 +565,227 @@ services:
           read -r status <&3 && [[ $$status == HTTP/* ]]
       interval: 10s
       timeout: 5s
+      retries: 6
+      start_period: 300s
+    logging: *logging
+
+  # 可选分组 graph：图库 Neo4j 社区版，RAG 的知识图谱存在这里。口令只在第一次建库时写进去，之后改 .env 不会改它。
+  # 镜像每次启动都把口令放在 neo4j-admin 的命令行上一两秒，是上游的做法。
+  neo4j:
+    profiles: ["graph"]
+    image: neo4j:5.26.33-community@sha256:51d0314ef86074f519003da8dd4daaa9fff72b8479672b742d7cab7f3064e3ed
+    restart: unless-stopped
+    mem_limit: ${MW_NEO4J_MEMORY:-2048m}
+    # 停的时候要做一次检查点，机械盘上慢。
+    stop_grace_period: 120s
+    environment:
+      TZ: ${MW_TZ:-Asia/Singapore}
+      NEO4J_AUTH: neo4j/${MW_NEO4J_PASSWORD:-}
+      # APOC 就在镜像里，启动时拷进插件目录，不联网。只放行 RAG 引擎用到的；要读全库结构的那几个另外解除沙箱。
+      NEO4J_PLUGINS: '["apoc"]'
+      NEO4J_dbms_security_procedures_allowlist: apoc.meta.data,apoc.meta.subGraph,apoc.schema.nodes,apoc.schema.properties.distinct,apoc.any.property,apoc.map.clean,apoc.create.addLabels,apoc.merge.relationship,apoc.version
+      NEO4J_dbms_security_procedures_unrestricted: apoc.meta.data,apoc.meta.subGraph,apoc.schema.nodes,apoc.schema.properties.distinct,apoc.any.property
+      NEO4J_server_memory_heap_initial__size: ${MW_NEO4J_HEAP:-512m}
+      NEO4J_server_memory_heap_max__size: ${MW_NEO4J_HEAP:-512m}
+      NEO4J_server_memory_pagecache_size: ${MW_NEO4J_PAGECACHE:-512m}
+      # 网页登录后按这两个地址连回来。
+      NEO4J_server_bolt_advertised__address: ${MW_ADVERTISE_HOST}:${MW_NEO4J_BOLT_PORT:-7687}
+      NEO4J_server_http_advertised__address: ${MW_ADVERTISE_HOST}:${MW_NEO4J_HTTP_PORT:-7474}
+      # 不向厂商上报使用统计。
+      NEO4J_dbms_usage__report_enabled: "false"
+    ports:
+      - "${MW_BIND_ADDRESS:-0.0.0.0}:${MW_NEO4J_HTTP_PORT:-7474}:7474"
+      - "${MW_BIND_ADDRESS:-0.0.0.0}:${MW_NEO4J_BOLT_PORT:-7687}:7687"
+    volumes:
+      - ${MW_DATA_ROOT}/neo4j/data:/data
+      - ${MW_DATA_ROOT}/neo4j/logs:/logs
+      # bootstrap.py check 在这个容器里执行 /fleet-init/neo4j/check.sh。
+      - ./init/neo4j:/fleet-init/neo4j:ro
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
+    healthcheck:
+      # 登录进去查一句；每次要起一个 JVM，所以隔得久一点。
+      test: ["CMD-SHELL", "NEO4J_USERNAME=neo4j NEO4J_PASSWORD=\"$${NEO4J_AUTH#*/}\" cypher-shell 'RETURN 1' >/dev/null"]
+      interval: 30s
+      timeout: 15s
+      retries: 5
+      start_period: 300s
+    logging: *logging
+
+  # 可选分组 storage：S3 兼容的对象存储 RustFS，走 HTTPS，证书由 tls-init 签。不开它的网页控制台，要管理就用镜像自带的 rc。
+  rustfs:
+    profiles: ["storage"]
+    image: rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
+    restart: unless-stopped
+    mem_limit: ${MW_RUSTFS_MEMORY:-512m}
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      TZ: ${MW_TZ:-Asia/Singapore}
+      # 根账号每次启动从这里取，换口令改 .env 就生效；只给 rustfs-init 用，不给业务。
+      RUSTFS_ACCESS_KEY: *rustfs-root
+      RUSTFS_SECRET_KEY: ${MW_RUSTFS_ROOT_PASSWORD:-}
+      RUSTFS_TLS_PATH: /opt/tls
+      # 证书文件换过就自己重读。
+      RUSTFS_TLS_RELOAD_ENABLE: "1"
+      RUSTFS_CONSOLE_ENABLE: "false"
+      # 留空时日志走标准输出，不往容器里写文件。
+      RUSTFS_OBS_LOG_DIRECTORY: ""
+    ports:
+      - "${MW_BIND_ADDRESS:-0.0.0.0}:${MW_RUSTFS_PORT:-9000}:9000"
+    volumes:
+      - ${MW_DATA_ROOT}/rustfs/data:/data
+      - ${MW_DATA_ROOT}/tls/rustfs:/opt/tls:ro
+    depends_on:
+      tls-init:
+        condition: service_completed_successfully
+    healthcheck:
+      # 在容器里看自己，不核对证书。
+      test: ["CMD", "curl", "-fsSk", "-o", "/dev/null", "https://127.0.0.1:9000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 60s
+    logging: *logging
+
+  # 一次性任务：建主环境的桶、只限这一个桶的策略与应用账号，已有的不动。bootstrap.py check 也用它，带参数 check。
+  rustfs-init:
+    profiles: ["storage"]
+    image: rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
+    restart: "no"
+    # 镜像缺省用户不是 root，在只认主组的 NAS 上读不到绑进来的脚本。
+    user: "0:0"
+    entrypoint: ["sh", "/fleet-init/rustfs/init.sh"]
+    environment:
+      TZ: ${MW_TZ:-Asia/Singapore}
+      MW_HOME_ENV: ${MW_HOME_ENV}
+      RUSTFS_ENDPOINT: https://rustfs:9000
+      RUSTFS_CA_FILE: /fleet-public/bootstrap-ca.pem
+      RUSTFS_ROOT_USER: *rustfs-root
+      RUSTFS_ROOT_PASSWORD: ${MW_RUSTFS_ROOT_PASSWORD:-}
+      RUSTFS_APP_PASSWORD: ${MW_RUSTFS_APP_PASSWORD:-}
+    volumes:
+      - ./init/rustfs:/fleet-init/rustfs:ro
+      - ${MW_DATA_ROOT}/public:/fleet-public:ro
+      # rc 的别名文件里有口令，只放内存盘。
+      - type: tmpfs
+        target: /run/init
+      # 占住镜像声明的数据卷，理由同 prepare。
+      - type: tmpfs
+        target: /data
+    depends_on:
+      rustfs:
+        condition: service_healthy
+    logging: *logging
+
+  # 可选分组 monitoring：日志库 Elasticsearch，单节点，走 HTTP，只给内网。
+  elasticsearch:
+    profiles: ["monitoring"]
+    image: elastic/elasticsearch:9.5.6@sha256:79b4f1de4c15e6eca824723086a51e5934406d614d410cc11be77748cafac537
+    restart: unless-stopped
+    mem_limit: ${MW_ELASTICSEARCH_MEMORY:-2048m}
+    stop_grace_period: 60s
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    environment:
+      TZ: ${MW_TZ:-Asia/Singapore}
+      discovery.type: single-node
+      # 不给名字就用容器号，每次重建都换一个。
+      node.name: elasticsearch
+      bootstrap.memory_lock: "true"
+      # 不用内存映射，就不必改宿主机的 vm.max_map_count。
+      node.store.allow_mmap: "false"
+      xpack.security.enabled: "true"
+      xpack.security.enrollment.enabled: "false"
+      xpack.security.http.ssl.enabled: "false"
+      xpack.security.transport.ssl.enabled: "false"
+      # 引导口令：没在日志库里改过 elastic 的口令之前一直用它，改过以后以改过的为准。
+      ELASTIC_PASSWORD: ${MW_ELASTICSEARCH_PASSWORD:-}
+      ES_JAVA_OPTS: "-Xms${MW_ELASTICSEARCH_HEAP:-1024m} -Xmx${MW_ELASTICSEARCH_HEAP:-1024m}"
+    ports:
+      - "${MW_BIND_ADDRESS:-0.0.0.0}:${MW_ELASTICSEARCH_PORT:-9200}:9200"
+    volumes:
+      - ${MW_DATA_ROOT}/elasticsearch/data:/usr/share/elasticsearch/data
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
+    healthcheck:
+      # 口令经标准输入给 curl，不进命令行。
+      test:
+        - CMD-SHELL
+        - >-
+          printf 'user = "elastic:%s"' "$$ELASTIC_PASSWORD" |
+          curl -fsS --max-time 8 -K - -o /dev/null 'http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow&timeout=5s'
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 120s
+    logging: *logging
+
+  # 一次性任务：建主环境运行日志的索引模板与数据流、一个只写一个只读的日志账号，设 Kibana 内置账号的口令。
+  # bootstrap.py check 也用它，带参数 check。
+  elasticsearch-init:
+    profiles: ["monitoring"]
+    image: elastic/elasticsearch:9.5.6@sha256:79b4f1de4c15e6eca824723086a51e5934406d614d410cc11be77748cafac537
+    restart: "no"
+    user: "0:0"
+    entrypoint: ["sh", "/fleet-init/elasticsearch/init.sh"]
+    environment:
+      TZ: ${MW_TZ:-Asia/Singapore}
+      MW_HOME_ENV: ${MW_HOME_ENV}
+      ELASTICSEARCH_URL: http://elasticsearch:9200
+      ELASTIC_PASSWORD: ${MW_ELASTICSEARCH_PASSWORD:-}
+      LOG_WRITER_PASSWORD: ${MW_ELASTICSEARCH_WRITER_PASSWORD:-}
+      LOG_READER_PASSWORD: ${MW_ELASTICSEARCH_READER_PASSWORD:-}
+      KIBANA_SYSTEM_PASSWORD: ${MW_KIBANA_PASSWORD:-}
+      LOG_RETENTION_DAYS: ${MW_LOG_RETENTION_DAYS:-30}
+    volumes:
+      - ./init/elasticsearch:/fleet-init/elasticsearch:ro
+      # 给 curl 的登录文件里有口令，只放内存盘。
+      - type: tmpfs
+        target: /run/init
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    logging: *logging
+
+  # 可选分组 kibana：日志库的网页界面，要和 monitoring 一起开；走 HTTP，只给内网，用 elastic 登录。
+  kibana:
+    profiles: ["kibana"]
+    image: elastic/kibana:9.5.6@sha256:c7ed45da5c3cfea020fc6c99ce027f4d21d19dab330379c5115d5eb95f6ecebc
+    restart: unless-stopped
+    mem_limit: ${MW_KIBANA_MEMORY:-2048m}
+    # 给了 -c 就不读镜像自带的配置；私有值为什么在文件里引用，见 init/kibana/kibana.yml。
+    command: ["/usr/local/bin/kibana-docker", "-c", "/fleet-config/kibana.yml"]
+    environment:
+      TZ: ${MW_TZ:-Asia/Singapore}
+      NODE_OPTIONS: --max-old-space-size=1024
+      SERVER_HOST: 0.0.0.0
+      SERVER_SHUTDOWNTIMEOUT: 5s
+      SERVER_PUBLICBASEURL: http://${MW_ADVERTISE_HOST}:${MW_KIBANA_PORT:-5601}
+      ELASTICSEARCH_HOSTS: http://elasticsearch:9200
+      ELASTICSEARCH_USERNAME: kibana_system
+      I18N_DEFAULTLOCALE: zh-CN
+      TELEMETRY_OPTIN: "false"
+      NEWSFEED_ENABLED: "false"
+      FLEET_KIBANA_PASSWORD: ${MW_KIBANA_PASSWORD:-}
+      FLEET_KIBANA_ENCRYPTION_SECRET: ${MW_KIBANA_ENCRYPTION_SECRET:-}
+    ports:
+      - "${MW_BIND_ADDRESS:-0.0.0.0}:${MW_KIBANA_PORT:-5601}:5601"
+    volumes:
+      - ${MW_DATA_ROOT}/kibana/data:/usr/share/kibana/data
+      - ${MW_DATA_ROOT}/kibana/config:/fleet-config:ro
+    depends_on:
+      elasticsearch-init:
+        condition: service_completed_successfully
+    healthcheck:
+      # 没登录时只回总的状态，不正常就是 503。
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:5601/api/status"]
+      interval: 10s
+      timeout: 10s
       retries: 6
       start_period: 300s
     logging: *logging

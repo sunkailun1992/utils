@@ -572,10 +572,10 @@ def collect(layout, output, docker, project, tail, extra=(), read_tree=read_priv
                                 stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
         written.append(write_collected(output, "status.txt",
                                        redactor.clean(status.stdout) + f"退出码 {status.returncode}\n"))
-    sync_log = layout.environment_file.parent / "last-nacos-sync.log"
-    if sync_log.is_file():
-        written.append(write_collected(output, "last-nacos-sync.log",
-                                       redactor.clean(sync_log.read_text(encoding="utf-8", errors="replace"))))
+    # 命令行工具没做成时控制台上只有一句，细节在这几份日志里。
+    for log in (*sorted(layout.middleware.glob("last-*.log")), layout.environment_file.parent / "last-nacos-sync.log"):
+        if log.is_file():
+            written.append(write_collected(output, log.name, redactor.clean(log.read_text(encoding="utf-8", errors="replace"))))
     return written + collect_containers(output, redactor, docker, project, tail)
 
 

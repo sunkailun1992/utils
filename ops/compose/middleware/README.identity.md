@@ -11,16 +11,16 @@
 
 | 根 | 签什么 | 谁信任它 | 私钥在哪 |
 |---|---|---|---|
-| 引导 CA，`public/bootstrap-ca.pem`，10 年 | Keycloak 的 HTTPS 证书，OpenBao 第一次启动用的证书（825 天，剩 60 天内跑 `up` 会重签） | 各服务的 JVM，OpenBao（读 Keycloak 的发现文档时），Terraform | 留在服务器：`tls/bootstrap-ca.key` |
+| 引导 CA，`public/bootstrap-ca.pem`，10 年 | Keycloak 与 RustFS 的 HTTPS 证书，OpenBao 第一次启动用的证书（825 天，剩 60 天内跑 `up` 会重签） | 各服务的 JVM，OpenBao（读 Keycloak 的发现文档时），Terraform | 留在服务器：`tls/bootstrap-ca.key` |
 | 身份根，`public/trust-bundle.pem`，10 年 | 中间 CA（5 年）；中间 CA 在 OpenBao 的 `pki` 挂载里，签各服务的证书与 OpenBao 的监听证书 | 各服务（按信任包和它的指纹核对），访问 OpenBao 的工具 | 交给操作者：`openbao/operator/identity-root.key` |
 
 信任域就是 `MW_HOME_ENV`：服务的身份是 `spiffe://<主环境>/<服务>`，OpenBao 自己是 `spiffe://<主环境>/openbao`。中间 CA 的名字约束只许 `<主环境>.internal` 的 DNS 名与 `<主环境>` 的 URI，签不出别的环境的身份。
 
-Keycloak 每小时重读一次证书文件，重签后不用重启它。
+Keycloak 每小时、RustFS 每 30 秒看一次证书文件，重签后不用重启它们。
 
 ## 第一次 `up` 做了什么
 
-1. `tls-init` 建引导 CA，给 Keycloak 与 OpenBao 各签一张证书；建身份根与中间 CA；生成 OpenBao 的封印密钥与配置；把公开材料放进 `public/`。
+1. `tls-init` 建引导 CA，给 Keycloak、OpenBao 与 RustFS 各签一张证书；建身份根与中间 CA；生成 OpenBao 的封印密钥与配置；把公开材料放进 `public/`。
 2. Keycloak 与 OpenBao 启动。Keycloak 在空库里建 master 域和引导管理客户端 `fleet-bootstrap`。
 3. `openbao-init` 初始化 OpenBao（静态封印，之后重启自己解封），核对审计已打开，把中间 CA 导进 PKI 并删掉它的私钥文件，再把监听证书换成 PKI 签的，发 SIGHUP 让 OpenBao 重读，不重启。
 
@@ -31,7 +31,7 @@ Keycloak 每小时重读一次证书文件，重签后不用重启它。
 | 路径 | 内容 | 属主与权限 |
 |---|---|---|
 | `tls/bootstrap-ca.key`、`tls/bootstrap-ca.pem` | 引导 CA | root，目录 0700 |
-| `tls/keycloak/`、`tls/openbao/` | 引导 CA 签的两张证书 | 1000:0 与 root，0700 |
+| `tls/keycloak/`、`tls/openbao/`、`tls/rustfs/` | 引导 CA 签的三张证书；没开对象存储也先签好 | 1000:0、root 与 10001:10001，0700 |
 | `tls/identity/` | 中间 CA 与身份根的证书、主环境名 | root，0700 |
 | `openbao/config/openbao.hcl` | 服务端配置，第一次由 `init/openbao/openbao.hcl.template` 生成，之后不覆盖 | 0:1000，0750 |
 | `openbao/run/` | OpenBao 的启动脚本与 `openbao-agent` 的配置，每次 `up` 照 `init/openbao/` 更新，两个容器重启以后才用上新的 | 0:1000，0750 |
@@ -137,7 +137,7 @@ sudo python3 ops/openbao/enroll_service.py --trust-domain "<主环境>" \
 
 步骤见 [README.tooling.md](README.tooling.md) 的“换地址或端口”。这几个服务会发生的事：
 
-- 引导 CA 不变，两张引导证书在 `up` 时按新名字重签，各服务的 JVM 不用换信任。
+- 引导 CA 不变，三张引导证书在 `up` 时按新名字重签，各服务的 JVM 不用换信任。
 - Keycloak 容器重建，签发方地址变成新的。之前签出的令牌全部失效，所有人要重新登录；服务在拿到新的签发方地址之前，校验不过新令牌。
 - OpenBao 的监听证书里没有机器的地址，不用换；已签出的服务证书继续有效。只改 `MW_OPENBAO_PORT` 也会让 OpenBao 容器重建，它自己解封。
 

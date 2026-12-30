@@ -412,6 +412,17 @@ class CollectTests(WorkDirectoryTests):
         self.assertEqual((output / "logs/message-routes.log").read_text(encoding="utf-8"), "route <已遮:GITHUB_NACOS_PASSWORD>\n")
         self.assertIn(("exec", "message-id", "tail", "-n", "100", "/tmp/routes.json"), docker.calls)
 
+    def test_the_logs_the_tools_left_behind_are_collected_too(self):
+        """check、provision 没做成时控制台上只有一句，细节在这几份文件里；它们随执行器一起没了就查不了。"""
+        names = ("last-check-failure.log", "last-provision-failure.log", "last-nacos-sync.log")
+        for name in names:
+            folder = self.layout.environment_file.parent if name == "last-nacos-sync.log" else self.layout.middleware
+            self.write(folder / name, f"complained about {APP_PASSWORD}\n")
+        texts = self.collect(lambda location: {})[1]
+        for name in names:
+            with self.subTest(name=name):
+                self.assertEqual(texts.get(name), "complained about <已遮:GITHUB_NACOS_PASSWORD>\n")
+
     def test_values_from_extra_files_are_redacted_as_well(self):
         read_tree = {self.layout.operator: {"root-token": "s.root-token-value"},
                      Path("seed.json"): {"seed.json": json.dumps({"password": "seeded-user-password"})}}

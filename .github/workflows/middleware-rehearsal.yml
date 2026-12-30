@@ -205,7 +205,7 @@ jobs:
   installer:
     name: Install with nothing but Docker (${{ matrix.architecture }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 130
+    timeout-minutes: 145
     strategy:
       fail-fast: false
       matrix:
@@ -285,6 +285,11 @@ jobs:
           sudo python3 ops/tests/rehearsal_checks.py verify --env "$FLEET_ENVIRONMENT" --work-dir "$WORK_DIR"
           $INSTALLER middleware --work-dir "$WORK_DIR" status
 
+      # 容器健康只说明它活着：图库、对象存储、日志库各做一次真实读写，再确认越权的、没登录的都被拒绝。
+      - name: Check the optional components with real reads and writes
+        timeout-minutes: 10
+        run: $INSTALLER middleware --work-dir "$WORK_DIR" check
+
       - name: Watch the OpenBao certificate renew itself
         timeout-minutes: 15
         run: sudo python3 ops/tests/rehearsal_checks.py renewal --env "$FLEET_ENVIRONMENT" --work-dir "$WORK_DIR"
@@ -297,13 +302,14 @@ jobs:
           $INSTALLER --work-dir "$WORK_DIR"
           $INSTALLER middleware --work-dir "$WORK_DIR" status
 
-      # 服务器重启以后没有人去敲命令：整套中间件连同证书代理要自己回来。
+      # 服务器重启以后没有人去敲命令：整套中间件连同证书代理要自己回来，数据与账号也都还在。
       - name: Restart Docker and wait for everything to come back
-        timeout-minutes: 10
+        timeout-minutes: 15
         run: |
           sudo systemctl restart docker
           until $INSTALLER middleware --work-dir "$WORK_DIR" status > "$RUNNER_TEMP/status.txt" 2>&1; do sleep 10; done
           cat "$RUNNER_TEMP/status.txt"
+          $INSTALLER middleware --work-dir "$WORK_DIR" check
 
       - name: Collect redacted diagnostics of the installation
         if: failure()

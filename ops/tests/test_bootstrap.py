@@ -58,9 +58,20 @@ MW_NACOS_IDENTITY_KEY= # generate:hex-32
 MW_NACOS_ADMIN_PASSWORD= # generate:password
 # 换成自己构建的镜像时填。
 MW_KEYCLOAK_IMAGE=
+# 可选分组的私有值。
+MW_NEO4J_PASSWORD= # generate:password
+MW_RUSTFS_ROOT_PASSWORD= # generate:password
+MW_RUSTFS_APP_PASSWORD= # generate:password
+MW_ELASTICSEARCH_PASSWORD= # generate:password
+MW_ELASTICSEARCH_WRITER_PASSWORD= # generate:password
+MW_ELASTICSEARCH_READER_PASSWORD= # generate:password
+MW_KIBANA_PASSWORD= # generate:password
+MW_KIBANA_ENCRYPTION_SECRET= # generate:hex-32
 """
 GENERATED = ("MW_POSTGRES_SUPERUSER_PASSWORD", "MW_REDIS_PASSWORD", "MW_NACOS_AUTH_TOKEN", "MW_NACOS_IDENTITY_KEY",
-             "MW_NACOS_ADMIN_PASSWORD")
+             "MW_NACOS_ADMIN_PASSWORD", "MW_NEO4J_PASSWORD", "MW_RUSTFS_ROOT_PASSWORD", "MW_RUSTFS_APP_PASSWORD",
+             "MW_ELASTICSEARCH_PASSWORD", "MW_ELASTICSEARCH_WRITER_PASSWORD", "MW_ELASTICSEARCH_READER_PASSWORD",
+             "MW_KIBANA_PASSWORD", "MW_KIBANA_ENCRYPTION_SECRET")
 SECRET = re.compile(r"(?:PASSWORD|SECRET|TOKEN|SECRET_KEY|SIGNING_KEY|IDENTITY_KEY|IDENTITY_VALUE)$")
 
 
@@ -173,6 +184,10 @@ if "logs" in WORDS:
 if "exec" in WORDS:
     service = WORDS[WORDS.index("-T") + 1]
     answer("applied to " + service + " with " + STATE["secret"] + "\n", "complained about " + STATE["secret"] + "\n",
+           STATE["exec"].get(service, 0))
+if has(WORDS, "run", "--rm"):
+    service = WORDS[WORDS.index("--no-deps") + 1]
+    answer("checked " + service + " with " + STATE["secret"] + "\n", "complained about " + STATE["secret"] + "\n",
            STATE["exec"].get(service, 0))
 if "save" in WORDS:
     if "--platform" in WORDS and not STATE["save_platform"]:
@@ -341,6 +356,7 @@ class InitTests(HostCase):
         self.assertTrue(after.startswith(before))
         self.assertEqual({"MW_NEW_PASSWORD", "MW_NEW_PORT"}, set(re.findall(r"(?m)^(MW_\w+)=", after[len(before):])))
         self.assertIn("新增的键：MW_NEW_PASSWORD、MW_NEW_PORT", output)
+        self.assertIn("README.adjust.md", output)
         self.assertEqual(32, len(self.server()["MW_NEW_PASSWORD"]))
 
     def test_a_cleared_value_is_generated_again_and_the_others_stay(self):
@@ -419,12 +435,12 @@ class InitTests(HostCase):
         self.assertEqual(0, self.run_command("init", "--profiles", "console,vector")[0])
         self.assertEqual("console,vector", self.server()["MW_PROFILES"])
         before = (self.directory / ".env").read_bytes()
-        for same in ("vector, console", "all"):
+        for same in ("vector, console", "vector,console,vector"):
             with self.subTest(same=same):
                 code, output = self.run_command("init", "--profiles", same)
                 self.assertEqual(0, code, output)
                 self.assertEqual(before, (self.directory / ".env").read_bytes())
-        for other in ("vector", ""):
+        for other in ("vector", "", "all"):
             with self.subTest(other=other):
                 code, output = self.run_command("init", "--profiles", other)
                 self.assertEqual(2, code)
@@ -438,6 +454,16 @@ class InitTests(HostCase):
         for word in ("vektor", "vector、console", "all"):
             self.assertIn(word, output)
         self.assertFalse((self.directory / ".env").exists())
+
+    def test_a_group_that_needs_another_one_names_it(self):
+        """Kibana 只是日志库的界面：单开它，Compose 会说依赖的服务没有定义，看不出要改哪里。"""
+        code, output = self.run_command("init", "--host-type", "linux", "--advertise-host", "192.0.2.10", "--env", "github-test",
+                                        "--profiles", "kibana")
+        self.assertEqual(2, code)
+        self.assertIn("kibana", output)
+        self.assertIn("monitoring", output)
+        self.assertFalse((self.directory / ".env").exists())
+        self.assertEqual(["monitoring", "kibana"], bootstrap.chosen_groups("kibana, monitoring"))
 
     def test_the_directory_works_without_the_repository(self):
         for name in ("bootstrap.py", "fleet_provision.py", "lock_images.py"):
@@ -465,6 +491,15 @@ class ServerFileTests(HostCase):
         self.assertIn("MW_NACOS_GRPC_PORT", output)
         self.assertEqual(0, self.init()[0])
         self.assertEqual("19848", self.server()["MW_NACOS_GRPC_PORT"])
+
+    def test_a_group_that_is_off_does_not_occupy_its_ports(self):
+        """升级时补进旧 .env 的缺省端口，可能正好是别处改用了的那个：没开的分组不占端口，开了再报。"""
+        self.edit(MW_QDRANT_PORT="5432")
+        self.assertEqual(0, self.run_command("env-file", "--env", "github-test")[0])
+        self.edit(MW_PROFILES="vector")
+        code, output = self.run_command("env-file", "--env", "github-test")
+        self.assertEqual(3, code)
+        self.assertIn("MW_POSTGRES_PORT、MW_QDRANT_PORT", output)
 
     def test_spellings_that_compose_reads_differently_are_refused(self):
         for raw in ("a$b", '"a$b"', "a\\b", "'a\\b'", "  # 只有注释"):
@@ -667,6 +702,25 @@ class DockerCommandTests(DockerCase):
                     self.assertIn(wrong, output)
         self.assertEqual([], self.calls())
 
+    def test_a_group_whose_private_values_are_missing_points_at_init(self):
+        """.env 是旧版本生成的、又开了新分组：容器会拿着空口令起来，要先停下。init 补上以后就能起。"""
+        original = (self.directory / ".env").read_bytes()
+        for group, keys in bootstrap.GROUP_KEYS.items():
+            with self.subTest(group=group):
+                (self.directory / ".env").write_bytes(original)
+                self.edit(MW_PROFILES=",".join(filter(None, (provision.GROUP_NEEDS.get(group), group))), **{keys[-1]: ""})
+                self.docker()
+                code, output = self.run_command("up")
+                self.assertEqual((2, []), (code, self.calls()), output)
+                self.assertIn(keys[-1], output)
+                self.assertIn("bootstrap.py init", output)
+                self.assertEqual(0, self.run_command("init")[0])
+                self.assertEqual(0, self.run_command("up")[0])
+        # 没开的分组缺什么都不管。
+        (self.directory / ".env").write_bytes(original)
+        self.edit(MW_NEO4J_PASSWORD="")
+        self.assertEqual(0, self.run_command("up")[0])
+
     def test_the_certificate_agent_comes_along_once_it_is_enrolled(self):
         """登记时先在旁边写齐再改成这个目录名，所以只看目录；登记之前带上它，整套 up 会因为它起不来而失败。"""
         self.edit(MW_PROFILES="vector")
@@ -714,6 +768,44 @@ class DockerCommandTests(DockerCase):
     def test_the_daemon_clock_is_read_with_nanoseconds_and_offsets(self):
         self.assertAlmostEqual(bootstrap._timestamp("2026-12-25T00:00:00.123456789Z"),
                                bootstrap._timestamp("2026-12-25T08:00:00.123456789+08:00"), places=3)
+
+
+class CheckTests(DockerCase):
+    """容器健康不等于能用：每个开了的分组各跑一次自己的核对脚本。"""
+
+    COMMANDS = [["exec", "--user", "0:0", "-T", "neo4j", "sh", "/fleet-init/neo4j/check.sh"],
+                ["run", "--rm", "-T", "--no-deps", "rustfs-init", "check"],
+                ["run", "--rm", "-T", "--no-deps", "elasticsearch-init", "check"]]
+
+    def check(self, groups, **state):
+        """返回 (退出码, 输出, 依次跑的核对命令)。"""
+        self.edit(MW_PROFILES=groups)
+        self.docker(**state)
+        code, output = self.run_command("check")
+        commands = [call["words"][call["words"].index(word):] for call in self.calls("--project-name")
+                    for word in ("exec", "run") if word in call["words"]]
+        return code, output, commands
+
+    def test_every_group_that_is_on_is_checked(self):
+        code, output, commands = self.check("all")
+        self.assertEqual((0, self.COMMANDS), (code, commands), output)
+        self.assertIn("对象存储：checked rustfs-init with ***", output)
+        self.assertEqual((0, self.COMMANDS[1:2]), self.check("storage")[::2])
+
+    def test_it_says_so_when_there_is_nothing_to_check(self):
+        """什么都不打印就退出 0，会被当成核对过了。"""
+        code, output, commands = self.check("vector")
+        self.assertEqual((0, []), (code, commands))
+        self.assertIn("没有要核对的", output)
+
+    def test_one_failure_does_not_hide_the_others(self):
+        code, output, commands = self.check("all", exec={"neo4j": 1, "elasticsearch-init": 1})
+        self.assertEqual((1, self.COMMANDS), (code, commands))
+        for word in ("图库：没有通过，complained about ***", "对象存储：checked", "日志库：没有通过"):
+            self.assertIn(word, output)
+        log = self.directory / "last-check-failure.log"
+        self.assertEqual(0o600, log.stat().st_mode & 0o777)
+        self.assertEqual(2, log.read_text(encoding="utf-8").count("complained about ***"))
 
 
 class StatusTests(DockerCase):
@@ -864,6 +956,15 @@ class ProvisionTests(DockerCase):
         self.assertIn("env-file --env github-test", output)
         self.assertEqual([], self.calls())
         nacos.assert_not_called()
+
+    def test_a_file_written_before_a_derived_key_existed_is_not_another_servers_file(self):
+        """派生键以后还会加。缺的那个键现在算出来也是空的，就不算对不上。"""
+        lines = self.path.read_text(encoding="utf-8").splitlines()
+        kept = [line for line in lines if not line.startswith("GITHUB_RUSTFS_URL=")]
+        self.assertEqual(1, len(lines) - len(kept))
+        provision.write_private(self.path, "\n".join(kept) + "\n")
+        code, output, _ = self.provision()
+        self.assertEqual(0, code, output)
 
     def test_an_environment_file_of_another_environment_is_refused(self):
         code, output = self.run_command("provision", "--env", "github-dev", "--env-file", self.path)
@@ -1224,8 +1325,9 @@ class DeliveredFileTests(HostCase):
                 self.assertNotIn("generate:", path.read_text(encoding="utf-8"))
                 values = self.server()
                 self.assertEqual([], [key for key, value in values.items() if SECRET.search(key) and not value])
-                self.assertEqual("192.0.2.10:" + values["MW_NACOS_PORT"],
-                                 provision.derived_values("github-test", values)["GITHUB_NACOS_SERVER_ADDR"])
+                derived = provision.derived_values("github-test", dict(values, MW_PROFILES="all"))
+                self.assertEqual("192.0.2.10:" + values["MW_NACOS_PORT"], derived["GITHUB_NACOS_SERVER_ADDR"])
+                self.assertEqual([], [key for key, value in derived.items() if not value])
 
     def test_the_compose_file_needs_nothing_newer_than_the_minimum_version(self):
         text = (MIDDLEWARE / "compose.yaml").read_text(encoding="utf-8")

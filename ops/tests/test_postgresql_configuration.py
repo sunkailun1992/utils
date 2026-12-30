@@ -9,8 +9,7 @@ from render_nacos import yaml_json
 from verify_configuration import check_parameter_comments
 from fleet_environment import read_template
 
-ROOT = Path(__file__).resolve().parents[3]
-CONFIG = ROOT / "utils/ops/nacos/DEFAULT_GROUP"
+CONFIG = Path(__file__).resolve().parents[1] / "nacos/DEFAULT_GROUP"
 SERVICES = ("ai", "ai-memory", "mcp", "message", "rag", "report", "user")
 
 

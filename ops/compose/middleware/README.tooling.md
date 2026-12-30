@@ -52,6 +52,7 @@ python3 bootstrap.py provision --env "<环境名>"
 | `init --host-type {linux,nas} --advertise-host <主机> --env <主环境> [--data-root <目录>] [--profiles <分组,…>]` | 从 `hosts/<类型>.env.example` 生成 `.env`，私有值随机生成。文件已经在时，参数都可以省，只补样例里新增的键和被清空的私有值；给了参数又与已有的值不同就拒绝，不改。不需要 Docker |
 | `up [--timeout 秒] [--skip-identity]` | 启动，等到常驻服务全部通过健康检查、一次性任务全部以 0 退出。下载镜像不算在时限里。改了 `.env` 以后也是跑它，配置变了的容器会重建。没登记证书代理的主机，OpenBao 的监听证书只在这时续签，每周至少跑一次。登记过的代理缺省都带上；它们的凭据失效、要重新登记时，先加 `--skip-identity` 把别的起来 |
 | `status [--json]` | 每个服务的状态、实际镜像与 `images.lock` 是否一致、与 Docker 主机的时钟差。只读 |
+| `check` | 开了图库、对象存储、日志库的，给它们各做一次真实的写、读、删，再确认越权的、口令不对的都被拒绝。用过的探针当场删掉。一个都没开就说没有要核对的。要先 `up` |
 | `env-file --env <环境> [--out <文件>] [--set 键=值]` | 生成或刷新一个环境的参数文件，缺省 `env/<环境>.env`。不需要 Docker |
 | `provision --env <环境> [--env-file <文件>] [--dry-run]` | 建库与角色、RocketMQ 主题与账号、Nacos 命名空间与应用账号。已有的不动，口令改成参数文件里的 |
 | `images list`、`images save`、`images load` | 离线镜像，见下文 |
@@ -64,7 +65,7 @@ python3 bootstrap.py provision --env "<环境名>"
 | 码 | 意思 |
 |---|---|
 | 0 | 成功 |
-| 1 | `provision`、`images`、`down` 执行到一半失败 |
+| 1 | `provision`、`images`、`down` 执行到一半失败，或者 `check` 有一项没有通过 |
 | 2 | 参数或参数文件有问题 |
 | 3 | 前置检查不过：Docker 或 Compose 用不了、Compose 低于 2.3.0、时钟差到 30 秒、端口关系不对、离线镜像与 `compose.yaml` 不是一个版本 |
 | 4 | 有服务没起来或不健康 |
@@ -75,6 +76,7 @@ python3 bootstrap.py provision --env "<环境名>"
 | 停在哪里 | 日志 |
 |---|---|
 | `up` | 这个目录的 `last-up-failure.log`，没起来的服务各 200 行 |
+| `check` | 这个目录的 `last-check-failure.log` |
 | `provision` 的 PostgreSQL、RocketMQ | 这个目录的 `last-provision-failure.log` |
 | 配置 Keycloak、OpenBao | 状态目录里的 `terraform.log` |
 | 发布或核对 Nacos 配置 | 环境参数文件旁边的 `last-nacos-sync.log` |
@@ -84,7 +86,7 @@ python3 bootstrap.py provision --env "<环境名>"
 | 文件 | 几份 | 键 | 谁读 |
 |---|---|---|---|
 | 这个目录的 `.env` | 每台中间件主机一份 | `MW_*`，全部列在 `hosts/*.env.example` | Compose、`bootstrap.py`、两条 `apply_env.py` |
-| `<环境>.env` | 每个环境一份 | `GITHUB_*`，见下面三张表 | `bootstrap.py provision`、`provision_env.py`、`render_nacos.py`、`sync_nacos.py`、两条 `apply_env.py` |
+| `<环境>.env` | 每个环境一份 | `GITHUB_*`，分三类，见下 | `bootstrap.py provision`、`provision_env.py`、`render_nacos.py`、`sync_nacos.py`、两条 `apply_env.py` |
 
 都是 0600，不进 Git。服务进程不直接读它们：各服务要的变量由 `provision_env.py service-env` 裁出来，Nacos 管理员账号不在里面。
 
@@ -104,6 +106,7 @@ python3 bootstrap.py provision --env "<环境名>"
 | `GITHUB_QDRANT_HOST`、`GITHUB_QDRANT_PORT` | `MW_ADVERTISE_HOST`、`MW_QDRANT_PORT`；没启用 Qdrant 时也要有值，模板要用它拼地址 |
 | `GITHUB_KEYCLOAK_ISSUER_URI` | `https://<MW_ADVERTISE_HOST>:<MW_KEYCLOAK_PORT>/realms/<环境名>` |
 | `GITHUB_OPENBAO_URI` | `https://<MW_ADVERTISE_HOST>:<MW_OPENBAO_PORT>` |
+| `GITHUB_RUSTFS_URL` | `https://<MW_ADVERTISE_HOST>:<MW_RUSTFS_PORT>`；`MW_PROFILES` 里没有 `storage` 时是空的。ai 只许连允许过的 S3 兼容存储，这个地址会自动加进去 |
 
 **环境自己的账号与私有值**：首次生成，之后保留。清空一个私有值再跑一次 `env-file`，就重新生成。
 
@@ -116,28 +119,11 @@ python3 bootstrap.py provision --env "<环境名>"
 | `GITHUB_KEYCLOAK_GATEWAY_CLIENT_SECRET`、`GITHUB_KEYCLOAK_AI_CLIENT_SECRET`、`GITHUB_KEYCLOAK_RAG_CLIENT_SECRET`、`GITHUB_KEYCLOAK_USER_ADMIN_CLIENT_SECRET` | 随机 | Keycloak 客户端密钥，依次只进 gateway、ai、rag、user 的进程环境，不进 Nacos |
 | `GITHUB_KEYCLOAK_PROMETHEUS_CLIENT_SECRET`、`GITHUB_KEYCLOAK_OPENBAO_CLIENT_SECRET` | 随机 | 只给 Terraform，不进服务 |
 | `GITHUB_PERSONAL_CANARY_SIGNING_KEY` | 随机，32 字节 | 灰度凭据的签名密钥，网关和各服务共用一把（进 `canary.yaml`）；没在用灰度也要有，渲染 `DEFAULT_GROUP` 时必须给 |
+| `GITHUB_AI_STORAGE_ENCRYPTION_KEY` | 随机，32 字节 | 后台“文件存储”拿它加密存进数据库的存储凭据，只进 ai 的进程环境，不进 Nacos。换掉它，存过的凭据就解不开了；从别的环境搬 ai 的数据库时要一起带过来 |
 
 各服务的引导配置（`application-prod.yml`）给 Nacos 的地址、命名空间、账号、口令带缺省值，开发机上不给变量直接启动用的就是它们，指的是哪个环境见 [环境配置入口规范](../../../docs/ai-coding/ENVIRONMENT_CONFIG_SPEC.md)。建的正是那个环境时，`GITHUB_NACOS_PASSWORD` 不能用随机生成的：`env-file` 之后、`provision` 之前改成引导配置里的口令；已经建好的，改完再跑一次 `provision`。用 Compose 或 chart 部署的服务不看缺省值，这四项由 `service-env` 的产物显式给。
 
-**外部输入**：首次写空值或缺省值，之后保留，直接在文件里改。`env-file` 每次都会列出还空着、要你填的。
-
-| 键 | 首次写入 | 说明 |
-|---|---|---|
-| `GITHUB_GATEWAY_PUBLIC_URL` | 空，要填 | 网关对调用方公开的基址，`http(s)://主机:端口`。登录回调、mcp 与 ai-agent 登记的调用地址由它拼出 |
-| `GITHUB_ADMIN_WEB_ORIGINS` | 空，要填 | 管理台的浏览器来源，协议、主机、端口写全，多个用逗号分隔 |
-| `GITHUB_REDIS_DATABASE` | 主环境 `0`，别的环境必须给 | Redis 逻辑库号，共用一个实例的环境各用不同的号 |
-| `GITHUB_MYBATIS_GRANT`、`GITHUB_MYBATIS_LICENSE` | 空，要填 | mybatis-mate 的授权人与授权码。没给全时 `service-env` 让服务排除它的自动配置（`SPRING_AUTOCONFIGURE_EXCLUDE`），增强能力不可用；不排除的话带它的 8 个服务一启动就失败 |
-| `GITHUB_GOOGLE_API_KEY`、`GITHUB_DEEPSEEK_API_KEY`、`GITHUB_QWEN_API_KEY` | 空，要填 | 聊天模型密钥，只进 ai-agent 的进程环境 |
-| `GITHUB_RAG_QWEN_API_KEY` | 空，要填 | 嵌入模型密钥，只进 rag 的进程环境 |
-| `GITHUB_GOOGLE_CHAT_MODEL`、`GITHUB_DEEPSEEK_MODEL`、`GITHUB_QWEN_CHAT_MODEL` | 模板的缺省模型 | 模型 ID |
-| `GITHUB_DEEPSEEK_BASE_URL`、`GITHUB_QWEN_BASE_URL`、`GITHUB_RAG_QWEN_BASE_URL` | 官方入口 | 模型接口基址，走自建模型网关时改 |
-| `GITHUB_GOOGLE_BASE_URL` | 空，用官方入口 | 同上 |
-| `GITHUB_RAG_ENGINE_URL` | 空，没有引擎 | RAG 的 Python 引擎根地址 |
-| `GITHUB_RAG_DEFAULT_KNOWLEDGE_BASE`、`GITHUB_RAG_HYBRID_WRITE_ENABLED` | `general-knowledge`、`false` | 缺省知识库编码；双写稠密与稀疏向量 |
-| `GITHUB_ACTUATOR_TOKEN` | 空，关掉令牌入口 | 管理端点的运维令牌 |
-| `GITHUB_SWAGGER_ENABLED` | `false` | 接口文档开关 |
-| `GITHUB_FLEET_HTTP_ANONYMOUS_PROBES` | `false` | 存活、就绪探针不带客户端证书也放行。服务跑在容器里（Compose 或 Kubernetes）的环境要设 `true`，再发布 `FLEET_SECURITY` 分组；`fresh_environment.py` 第一次生成时已设好 |
-| `GITHUB_CANARY_SERVICES`、`GITHUB_CANARY_USERS`、`GITHUB_CANARY_PERCENT` | 空、空、`0`，没有灰度 | 有灰度实例的服务、走灰度的登录名、其余登录用户走灰度的百分比；改完发布 `DEFAULT_GROUP`，见 [Nacos 配置目录](../../nacos/README.md)「灰度的名单与比例改哪里」 |
+**外部输入**：首次写空值或缺省值，之后保留，直接在文件里改。`env-file` 每次都会列出还空着、要你填的。每个键填什么、空着会怎样、改完重启谁，见[装好以后要调整什么](README.adjust.md)的“要你填的”。
 
 真实密钥直接写进文件，不用 `--set`：命令行参数会留在 shell 历史和进程列表里。
 
@@ -210,6 +196,8 @@ python3 bootstrap.py images load --from "<目录>"
 
 ## 换地址或端口
 
+哪些要改、哪些自动跟着变，先看[装好以后要调整什么](README.adjust.md)的“换 IP、端口或域名”；这里是分步装的逐条命令。
+
 1. 改 `.env` 的 `MW_ADVERTISE_HOST` 或 `MW_*_PORT`，只改这一处。Nacos 的 gRPC 端口固定是主端口加 1000，`up` 会算好写回。
 2. `python3 bootstrap.py up`。配置变了的容器重建，Keycloak 的服务器证书按新地址重签。
 3. 每个环境跑一次 `python3 bootstrap.py env-file --env "<环境名>"`，派生键跟着刷新。`GITHUB_GATEWAY_PUBLIC_URL`、`GITHUB_ADMIN_WEB_ORIGINS` 不是派生键，含旧地址的话自己改。
@@ -235,6 +223,7 @@ python3 bootstrap.py images load --from "<目录>"
    ```
 
 6. 服务引导配置里的 Nacos 缺省地址指的就是这台机器时，9 个服务一起改成新地址，或者在开发机上用 `GITHUB_NACOS_SERVER_ADDR` 覆盖。
+7. 后台“文件存储”里登记过这套 RustFS 的，接口地址另外改，命令在上面说的那一节。
 
 换了 `MW_ADVERTISE_HOST` 或 `MW_KEYCLOAK_PORT`，Keycloak 的签发地址就变了，已经签出去的令牌全部失效，用户要重新登录。
 
@@ -253,7 +242,9 @@ python3 bootstrap.py images load --from "<目录>"
 | `GITHUB_KEYCLOAK_OPENBAO_CLIENT_SECRET` | Keycloak 与 OpenBao 的 `apply_env.py` | 不用 |
 | `GITHUB_KEYCLOAK_PROMETHEUS_CLIENT_SECRET` | Keycloak 的 `apply_env.py`，再同步给 Prometheus | 不用 |
 | `GITHUB_PERSONAL_CANARY_SIGNING_KEY` | 渲染并发布 `DEFAULT_GROUP`，立刻换上；那一刻还在路上的灰度请求会被拒一次 | 不用 |
+| `GITHUB_AI_STORAGE_ENCRYPTION_KEY` | `service-env`。之后在后台“文件存储”里把每个存储的凭据重新输一遍；没有泄露就别换 | ai |
 | 模型密钥 | 直接改文件，再 `service-env` | ai-agent；`GITHUB_RAG_QWEN_API_KEY` 是 rag |
+| `GITHUB_AI_STORAGE_ALLOWED_ORIGINS` | 直接改文件，再 `service-env` | ai |
 | 其余外部输入 | 直接改文件，再渲染并发布它所在的分组 | 用到它的服务 |
 
 `.env` 里的私有值，清空以后用原来的参数再跑一次 `init` 会重新生成：
@@ -271,5 +262,5 @@ python3 bootstrap.py images load --from "<目录>"
 ## 要留意的
 
 - 发布到一半失败时，先用原来的参数重跑到成功，再改别的参数。否则远端有几份既不是旧快照、也不是新的候选，会被当成有人改过而拒绝覆盖。
-- ai 的对象存储与模型控制面变量（`AI_STORAGE_*`、`AI_MODELCONTROLPLANE_*`）不在 `service-env` 的产物里，要用时自己加到 ai 的进程环境。
+- ai 的模型控制面变量（`AI_MODELCONTROLPLANE_*`）不在 `service-env` 的产物里，要用时自己加到 ai 的进程环境。
 - 给 `hosts/*.env.example` 加私有值时，值留空，行尾写 `# generate:<种类>`。种类只有三种：`password`（32 位字母数字）、`base64-32`（32 个随机字节的标准 Base64）、`hex-32`（32 个随机字节的十六进制），写别的 `init` 会报错。两份样例都要加，已经部署的机器再跑一次 `init` 就会补上。

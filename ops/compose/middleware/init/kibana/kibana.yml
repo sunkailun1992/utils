@@ -1,0 +1,6 @@
+# 只引用私有值，由 prepare 拷进数据根。镜像把它认识的环境变量都转成命令行参数，口令写在那里，主机上谁都看得到；
+# 所以容器里的环境变量换成它不认识的名字，在这里引用。其余设置写在 compose.yaml 的环境变量里，改了容器会重建。
+elasticsearch.password: "${FLEET_KIBANA_PASSWORD}"
+xpack.security.encryptionKey: "${FLEET_KIBANA_ENCRYPTION_SECRET}"
+xpack.encryptedSavedObjects.encryptionKey: "${FLEET_KIBANA_ENCRYPTION_SECRET}"
+xpack.reporting.encryptionKey: "${FLEET_KIBANA_ENCRYPTION_SECRET}"

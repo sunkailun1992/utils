@@ -11,7 +11,7 @@
 服务器参数在 .env（MW_* 键），环境参数在 env/<环境>.env（GITHUB_* 键），都是 0600。输出只有名字、状态、键名与路径。
 环境变量 FLEET_DOCKER 是调 Docker 的命令，给了就盖过 .env 的 MW_DOCKER。
 
-退出码：0 成功；1 provision、images、down 执行中失败；2 参数或参数文件有问题；3 前置检查不过（Docker 与 Compose、时钟、
+退出码：0 成功；1 provision、check、images、down 执行中失败；2 参数或参数文件有问题；3 前置检查不过（Docker 与 Compose、时钟、
 端口关系、离线镜像与 compose.yaml 的版本）；4 有服务没起来或不健康；5 实际镜像与 images.lock 不一致（只在 status）。
 """
 import argparse
@@ -32,9 +32,9 @@ import tarfile
 import time
 
 from fleet_provision import (
-    EXTERNAL_KEYS, MAX_CLOCK_OFFSET_SECONDS, OWN_KEYS, ProvisionError, build_environment, derived_names, derived_values,
-    environment_names, environment_text, masker, parse_environment, parse_settings, postgres_sql, provision_nacos,
-    random_value, read_environment, report_lines, rocketmq_lines, rocketmq_state, write_private)
+    EXTERNAL_KEYS, GROUPS, MAX_CLOCK_OFFSET_SECONDS, OWN_KEYS, ProvisionError, build_environment, chosen_groups, derived_names,
+    derived_values, environment_names, environment_text, masker, parse_environment, parse_settings, postgres_sql,
+    provision_nacos, random_value, read_environment, report_lines, rocketmq_lines, rocketmq_state, write_private)
 from lock_images import PLACEHOLDER, compose_images, image_ids, read_lock
 
 DIRECTORY = Path(__file__).resolve().parent
@@ -176,22 +176,28 @@ def check_host(value):
     raise ProvisionError("对外地址要是主机名或 IPv4 地址，不带协议和端口，也不能是 localhost、127.*、0.0.0.0")
 
 
-# 可选分组：MW_PROFILES 里能写的，按这个顺序交给 Compose。
-GROUPS = ("vector", "console")
+# 可选分组 -> 开了它就必须有值的私有键。compose.yaml 里可选的服务不写必填插值，缺了值会拿着空口令起来，所以在这里核对。
+GROUP_KEYS = {
+    "graph": ("MW_NEO4J_PASSWORD",),
+    "storage": ("MW_RUSTFS_ROOT_PASSWORD", "MW_RUSTFS_APP_PASSWORD"),
+    "monitoring": ("MW_ELASTICSEARCH_PASSWORD", "MW_ELASTICSEARCH_WRITER_PASSWORD", "MW_ELASTICSEARCH_READER_PASSWORD",
+                   "MW_KIBANA_PASSWORD"),
+    "kibana": ("MW_KIBANA_PASSWORD", "MW_KIBANA_ENCRYPTION_SECRET"),
+}
+
+# 可选分组 -> 它发布的端口。没开的分组不占端口，查重复时略过。
+GROUP_PORTS = {
+    "vector": ("MW_QDRANT_PORT",),
+    "console": ("MW_ROCKETMQ_DASHBOARD_PORT",),
+    "graph": ("MW_NEO4J_HTTP_PORT", "MW_NEO4J_BOLT_PORT"),
+    "storage": ("MW_RUSTFS_PORT",),
+    "monitoring": ("MW_ELASTICSEARCH_PORT",),
+    "kibana": ("MW_KIBANA_PORT",),
+}
 
 # 要证书代理的服务自成一组：(compose.yaml 里的分组, 代理的名字, 跟着哪个可选分组，空串是一直跟着)。不由人写，登记过代理才
 # 带上：没有凭据它们起不来，整套 up 会跟着失败。
 IDENTITY_GROUPS = (("identity", "openbao", ""),)
-
-
-def chosen_groups(text):
-    """把 MW_PROFILES 的写法展开，all 是全部。认不出的在这里报错：Compose 对它一声不吭，只起核心服务。"""
-    names = {name.strip() for name in text.split(",")} - {""}
-    unknown = sorted(names - set(GROUPS) - {"all"})
-    if unknown:
-        raise ProvisionError("不认识的可选分组：{}。MW_PROFILES 能写 {}，用逗号分隔，或者写 all 表示全部".format(
-            "、".join(unknown), "、".join(GROUPS)))
-    return [group for group in GROUPS if "all" in names or group in names]
 
 
 def enrolled(values, agent):
@@ -215,21 +221,27 @@ def enabled_groups(values, identity=True):
 
 
 def check_server(values):
-    """必填键、可选分组与端口关系。前两样按参数问题报（2），后一样按前置检查报（3）。"""
+    """必填键、可选分组和它们的私有值、端口关系。端口按前置检查报（3），其余按参数问题报（2）。"""
     missing = [key for key in ("MW_ADVERTISE_HOST", "MW_HOME_ENV", "MW_DATA_ROOT") if not values.get(key)]
     if missing:
         raise ProvisionError(".env 里这些键必须有值：" + "、".join(missing))
     check_host(values["MW_ADVERTISE_HOST"])
     environment_names(values["MW_HOME_ENV"])
-    chosen_groups(values.get("MW_PROFILES", ""))
+    chosen = chosen_groups(values.get("MW_PROFILES", ""))
+    for group in chosen:
+        missing = [key for key in GROUP_KEYS.get(group, ()) if not values.get(key)]
+        if missing:
+            raise ProvisionError("开了可选分组 {}，.env 里却没有 {}：跑一次 bootstrap.py init 会补上".format(
+                group, "、".join(missing)))
     if not re.fullmatch(r"/[^:]+", values["MW_DATA_ROOT"]):
         raise ProvisionError("MW_DATA_ROOT 要是绝对路径，不能是根目录，不能含冒号")
     ports, problems = collections.OrderedDict(), []
+    unused = {key for group, keys in GROUP_PORTS.items() if group not in chosen for key in keys}
     for key, value in values.items():
         if key.endswith("_PORT") and value:
             if not re.fullmatch(r"[0-9]{1,5}", value) or not 1 <= int(value) <= 65535:
                 problems.append(key + " 不是 1 到 65535 的端口号")
-            else:
+            elif key not in unused:
                 ports.setdefault(int(value), []).append(key)
     problems += ["、".join(keys) + " 用了同一个端口" for keys in ports.values() if len(keys) > 1]
     if values.get("MW_NACOS_GRPC_PORT", "") != grpc_port(values):
@@ -318,7 +330,7 @@ def command_init(args, directory):
 
     say(".env：{}".format("已生成" if fresh else "已补上缺的键" if changed else "已有，没有变化"))
     if added and not fresh:
-        say("新增的键：" + "、".join(added))
+        say("新增的键：{}。升级还要跟着调整什么，见 README.adjust.md".format("、".join(added)))
     if generated:
         say("随机生成的私有值：" + "、".join(generated))
     return 0
@@ -646,7 +658,7 @@ def command_provision(args, directory):
     path = Path(args.env_file) if args.env_file else directory / "env" / (args.env + ".env")
     values = read_environment(path, args.env)
     # 拿着另一台机器或旧地址的参数文件，账号会建到这里、服务却连去别处。
-    stale = [key for key, value in derived_values(args.env, server).items() if values.get(key) != value]
+    stale = [key for key, value in derived_values(args.env, server).items() if values.get(key, "") != value]
     if stale:
         raise ProvisionError("环境参数文件与 .env 对不上（{}），先跑 bootstrap.py env-file --env {}".format("、".join(stale), args.env))
     sql, state, mask = postgres_sql(args.env, values), rocketmq_lines(args.env, values), masker(server, values)
@@ -663,6 +675,42 @@ def command_provision(args, directory):
     changes = provision_nacos(args.env, values, dry_run=args.dry_run, say=lambda text: say("Nacos：" + mask(text)))
     say("{}：Nacos {}{} 处".format(args.env, "会改动 " if args.dry_run else "改动了 ", changes))
     return 0
+
+
+# ---------------------------------------------------------------- check
+
+# (可选分组, 叫什么, 核对它的命令)。有初始化任务的借它再起一个临时容器，没有的在服务的容器里跑；都以 root 跑，才读得到绑进来的脚本。
+CHECKS = (
+    ("graph", "图库", ("exec", "--user", "0:0", "-T", "neo4j", "sh", "/fleet-init/neo4j/check.sh")),
+    ("storage", "对象存储", ("run", "--rm", "-T", "--no-deps", "rustfs-init", "check")),
+    ("monitoring", "日志库", ("run", "--rm", "-T", "--no-deps", "elasticsearch-init", "check")),
+)
+
+
+def command_check(args, directory):
+    """容器健康只说明它活着。这里给开了的分组各做一次真实读写，再确认越权的、没登录的都被拒绝；一项没过不挡后面的。"""
+    values = load_server(directory)
+    check_offline(directory)
+    chosen = chosen_groups(values.get("MW_PROFILES", ""))
+    checks = [(title, command) for group, title, command in CHECKS if group in chosen]
+    if not checks:
+        say("没有要核对的：{}都没有开".format("、".join(title for _, title, _ in CHECKS)))
+        return 0
+    docker, details = Docker(directory, values), []
+    docker.preflight()
+    for title, command in checks:
+        result = docker.run(docker.compose + list(command), timeout=300)
+        if result.code == 0:
+            say("{}：{}".format(title, docker.last_line(result.out)))
+            continue
+        say("{}：没有通过，{}".format(title, "300 秒没有做完" if result.code is None else docker.last_line(result.err)))
+        details += ["== " + title, result.out, result.err]
+    if not details:
+        return 0
+    path = directory / "last-check-failure.log"
+    write_private(path, docker.mask("\n".join(details) + "\n"))
+    say("细节：{}".format(path))
+    return 1
 
 
 # ---------------------------------------------------------------- 离线镜像
@@ -978,6 +1026,9 @@ def build_parser():
     status = commands.add_parser("status", help="各服务的状态、实际镜像与 images.lock 是否一致、时钟差")
     status.add_argument("--json", action="store_true")
     status.set_defaults(run=command_status)
+
+    commands.add_parser("check", help="给开了的可选分组各做一次真实读写，再确认越权的都被拒绝；要先 up").set_defaults(
+        run=command_check)
 
     env_file = commands.add_parser("env-file", help="生成或刷新一个环境的参数文件")
     env_file.add_argument("--env", required=True, metavar="环境名")

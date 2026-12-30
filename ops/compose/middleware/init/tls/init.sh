@@ -1,7 +1,7 @@
 #!/bin/sh
 # 一次性任务 tls-init：在数据根下备好 TLS 与身份要用的文件，见 README 的“TLS 与身份”。在 postgres 镜像里以 root 跑，只用 sh 与 openssl。
 #
-# 每次 up 都会跑，第二次起不改变任何东西：引导 CA、身份根、封印密钥、OpenBao 配置有了就不动；两张引导证书只在名字变了、
+# 每次 up 都会跑，第二次起不改变任何东西：引导 CA、身份根、封印密钥、OpenBao 配置有了就不动；三张引导证书只在名字变了、
 # 60 天内到期、不是当前引导 CA 签的或与私钥不配时重签；公开材料与权威文件一致就不写。输出只有名字与状态。
 set -eu
 umask 077
@@ -18,6 +18,7 @@ HOST=${MW_ADVERTISE_HOST:-}
 # 官方镜像里的用户与组
 KEYCLOAK_OWNER=1000:0
 OPENBAO_OWNER=100:1000
+RUSTFS_OWNER=10001:10001
 
 IDENTITY=$DATA/tls/identity
 OPERATOR=$DATA/openbao/operator
@@ -119,21 +120,23 @@ operator_owner() {
   printf '0:0\n'
 }
 
-server_certificate() { # 目录名 CN SAN 属主
+server_certificate() { # 目录名 CN SAN 属主 [证书文件名 私钥文件名]
   dir=$DATA/tls/$1
+  certificate=$dir/${5:-server.pem}
+  key=$dir/${6:-server.key}
   reason=
-  if ! paired "$dir/server.pem" "$dir/server.key"; then
+  if ! paired "$certificate" "$key"; then
     reason="还没有，或与私钥不配"
   elif [ "$(cat "$dir/san.txt" 2>/dev/null || :)" != "$3" ]; then
     reason="名字变了"
-  elif ! valid_for "$dir/server.pem" 5184000; then
+  elif ! valid_for "$certificate" 5184000; then
     reason="60 天内到期"
-  elif ! openssl verify -CAfile "$CA_CERT" "$dir/server.pem" >/dev/null 2>&1; then
+  elif ! openssl verify -CAfile "$CA_CERT" "$certificate" >/dev/null 2>&1; then
     reason="不是当前引导 CA 签的"
   fi
   if [ -z "$reason" ]; then
-    own "$dir/server.key" "$4" 0600
-    own "$dir/server.pem" "$4" 0644
+    own "$key" "$4" 0600
+    own "$certificate" "$4" 0644
     say "$1 的引导证书不用换"
     return 0
   fi
@@ -142,8 +145,8 @@ server_certificate() { # 目录名 CN SAN 属主
   ssl req -new -key "$WORK/server.key" -sha256 -config "$WORK/server.cnf" -out "$WORK/server.csr"
   sign "$WORK/server.csr" "$CA_CERT" "$CA_KEY" 825 "$WORK/server.cnf" v3_server "$WORK/server.pem"
   printf '%s\n' "$3" >"$WORK/san.txt"
-  put "$WORK/server.key" "$dir/server.key" "$4" 0600
-  put "$WORK/server.pem" "$dir/server.pem" "$4" 0644
+  put "$WORK/server.key" "$key" "$4" 0600
+  put "$WORK/server.pem" "$certificate" "$4" 0644
   put "$WORK/san.txt" "$dir/san.txt" "$4" 0644
   say "$1 的引导证书已签（${reason}）"
 }
@@ -153,6 +156,7 @@ OPERATOR_OWNER=$(operator_owner)
 ensure_dir "$DATA/tls" 0:0 0700
 ensure_dir "$DATA/tls/keycloak" "$KEYCLOAK_OWNER" 0700
 ensure_dir "$DATA/tls/openbao" 0:0 0700
+ensure_dir "$DATA/tls/rustfs" "$RUSTFS_OWNER" 0700
 ensure_dir "$IDENTITY" 0:0 0700
 ensure_dir "$DATA/openbao" 0:0 0755
 ensure_dir "$DATA/openbao/config" 0:1000 0750
@@ -171,7 +175,7 @@ mkdir "$WORK"
 trap 'rm -rf "$WORK"' EXIT
 trap 'exit 1' HUP INT TERM
 
-# 引导 CA：只签 Keycloak 的证书与 OpenBao 首次启动的证书。证书最后写，有它就算建好了。
+# 引导 CA：只签 Keycloak 与 RustFS 的证书、OpenBao 首次启动的证书。证书最后写，有它就算建好了。
 if [ -f "$CA_CERT" ]; then
   [ -f "$CA_KEY" ] || die "有 tls/bootstrap-ca.pem 却没有它的私钥：从备份放回 tls/bootstrap-ca.key；" \
     "没有备份就删掉证书重跑，会建一个新的引导 CA，之后要重新发布环境配置并重启服务"
@@ -189,6 +193,8 @@ fi
 server_certificate keycloak keycloak "DNS:keycloak,DNS:localhost,IP:127.0.0.1,$HOST_SAN" "$KEYCLOAK_OWNER"
 server_certificate openbao "openbao.$ENV_NAME.internal" \
   "DNS:openbao,DNS:openbao.$ENV_NAME.internal,DNS:localhost,IP:127.0.0.1,$HOST_SAN" 0:0
+# RustFS 只认这两个文件名。没开 storage 分组时也签，以后打开就能用。
+server_certificate rustfs rustfs "DNS:rustfs,DNS:localhost,IP:127.0.0.1,$HOST_SAN" "$RUSTFS_OWNER" rustfs_cert.pem rustfs_key.pem
 
 # 身份根与中间 CA：根的私钥交给操作者保管，中间 CA 的私钥由 openbao-init 导进 OpenBao 后删掉。
 # 根证书最后写，有它就算建好了，之后绝不重建：各服务只信这一张根。
