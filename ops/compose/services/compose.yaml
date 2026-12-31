@@ -78,6 +78,9 @@ x-service: &service
   # 把一个域名指到指定地址，写法是“域名:地址”；要指几个就用 compose.override.yaml 加。
   extra_hosts:
     - "${FLEET_EXTRA_HOST:-host.docker.internal:host-gateway}"
+  # 服务启动时才读 Nacos 的配置与信任的 CA，它们换了内容 Compose 看不出来。安装程序把两样的指纹写在这里，变了就重建容器；自己起的不用给。
+  labels:
+    fleet.config-revision: "${FLEET_CONFIG_REVISION:-}"
 
 # 健康检查在容器里打自己的就绪端点。那里是双向 TLS 的 HTTPS，服务端证书只有 SPIFFE 标识、没有 localhost，所以用 -k 不校验；
 # 不带客户端证书能通过，靠的是策略文件里的匿名探针开关（GITHUB_FLEET_HTTP_ANONYMOUS_PROBES=true 后发布），没开就一直是 403。

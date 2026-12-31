@@ -55,6 +55,9 @@ services:
       SKIP_SETCAP: "true"
       # 配置是引擎镜像写的，Compose 看不出挂进来的文件换了内容；换了引擎镜像，靠这一项重建它。
       FLEET_CONFIG_FROM: *engine-image
+    # 信任的 CA 换了内容也一样，靠安装程序写的指纹，见 compose.yaml。
+    labels:
+      fleet.config-revision: "${FLEET_CONFIG_REVISION:-}"
     # 与 9 个服务用同一项：中间件的对外地址是个只在这里指定的域名时，连 OpenBao、Keycloak 也要靠它。
     extra_hosts:
       - "${FLEET_EXTRA_HOST:-host.docker.internal:host-gateway}"
@@ -137,6 +140,8 @@ services:
       RAG_ENGINE_GRAPH_MAX_TRIPLETS_PER_CHUNK: "8"
       # 采不采样跟着 rag 走；没有上游的也全采，和 9 个服务一样。
       RAG_ENGINE_TRACE_SAMPLE_RATIO: "1"
+    labels:
+      fleet.config-revision: "${FLEET_CONFIG_REVISION:-}"
     extra_hosts:
       - "${FLEET_EXTRA_HOST:-host.docker.internal:host-gateway}"
     tmpfs:

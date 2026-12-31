@@ -183,6 +183,17 @@ class ServicesComposeTests(unittest.TestCase):
         self.assertEqual(len(published['gateway']), 1)
         self.assertTrue(published['gateway'][0].endswith(':7100'))
 
+    def test_a_changed_configuration_recreates_whoever_reads_it_at_startup(self):
+        """Nacos 的配置、挂进来的 CA 换了内容，Compose 都看不出来。安装程序把它们的指纹写进这个标签，变了就重建；自己起的留空，不受影响。"""
+        engine = yaml_json(ENGINE_OVERLAY.read_text(encoding='utf-8'))['services']
+        web = yaml_json(WEB_OVERLAY.read_text(encoding='utf-8'))['services']
+        labelled = {name for services in (self.services, engine, web) for name, service in services.items()
+                    if service.get('labels') == {'fleet.config-revision': '${FLEET_CONFIG_REVISION:-}'}}
+        # 灰度实例也带着：不替人重建它，但看得出它用的是哪一份。OCR、入口与后台启动时不读这些，不用跟着重启。
+        self.assertEqual(labelled, set(HEALTH_PORTS) | CANARIES | {'rag-engine', 'rag-engine-agent'})
+        self.assertEqual({name for services in (engine, web) for name, service in services.items() if 'labels' in service},
+                         {'rag-engine', 'rag-engine-agent'})
+
     def test_dubbo_port_is_fixed(self):
         for name, service in self.services.items():
             self.assertEqual(service['environment']['DUBBO_PROTOCOL_PORT'], '20880', name)
