@@ -3,7 +3,8 @@
 # （那两样在 kellen-workspace 的 e2e.yml）。
 #
 # 装法有两种，各演练一遍：用仓库检出直接跑脚本（rehearsal，普通用户）；只用 Docker 与安装镜像（root）。后一种分在两个任务里：
-# installer 开全部可选分组，逐样弄坏、换证书、重启；one-command 一条命令连 9 个服务一起起，再登录进去。
+# installer 开全部可选分组，逐样弄坏、换证书、重启；one-command 一条命令连 9 个服务一起起，再登录进去真的用一遍，
+# 能上网的、不能上网的服务器各一次。
 # 全部通过以后，主干上的这一次把安装镜像发布到 GHCR。
 #
 # 不用任何仓库密文：口令与密钥都在执行器上随机生成，跟着机器一起销毁。
@@ -29,6 +30,7 @@ on:
       - ops/tests/offline_images_rehearsal.py
       - ops/tests/rehearsal_checks.py
       - ops/tests/rehearsal_login.py
+      - ops/tests/rehearsal_use.py
       - ops/tools/nacos-sync/**
   workflow_dispatch:
 
@@ -556,11 +558,28 @@ jobs:
           retention-days: 7
 
   # 一条命令装到能登录，照 ops/installer/README.md 开头那一条：给了 --images 与 --admin，9 个服务、RAG 引擎与管理后台也由它起，第一个管理员也由它
-  # 建，最后自己核对一遍。再拿这个管理员照浏览器的走法登录进去。监控与 Kibana 不开：和 9 个服务一起，执行器的内存放不下，它们在上面那个任务里。
+  # 建，最后自己核对一遍。再拿这个管理员照浏览器的走法登录进去，真的用一遍。监控与 Kibana 不开：和 9 个服务一起，执行器的内存放不下，它们在上面
+  # 那个任务里。
+  #
+  # 做两遍。online 的镜像从仓库拉。offline 照说明里“不能上网的服务器”：这台执行器先当能上网的那台，把要用的镜像存成一个目录；再删光镜像、断掉
+  # 往外的连接，当不能上网的那台，只靠那个目录装。往后的步骤两遍相同，它最后多换一次分组：放不下的那几组，断着网也要起得来。
   one-command:
-    name: Everything with one command
+    name: Everything with one command (${{ matrix.network }})
     runs-on: ubuntu-26.04
-    timeout-minutes: 170
+    timeout-minutes: 280
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - network: online
+            folder: /srv/fleet
+            images: /srv/fleet/own-images.env
+          - network: offline
+            folder: /srv/fleet-offline
+            images: /srv/fleet-offline
+            mount: -v /srv/fleet-offline:/srv/fleet-offline:ro
+            # 后来加开分组的，要再给一次那个目录：导入的只有开着的分组要用的
+            again: --images /srv/fleet-offline
     env:
       FLEET_ENVIRONMENT: github-ci
       PUBLIC_HOST: fleet.example.test
@@ -568,7 +587,7 @@ jobs:
       ADMIN: alice
       INSTALLER: >-
         docker run --rm --network host -v /var/run/docker.sock:/var/run/docker.sock -v /srv/fleet:/srv/fleet
-        fleet-installer:rehearsal
+        ${{ matrix.mount }} fleet-installer:rehearsal
 
     steps:
       - name: Check out the installer
@@ -590,9 +609,8 @@ jobs:
           echo "ADVERTISE_HOST=$address" >> "$GITHUB_ENV"
           sudo ss --listening --tcp --numeric --processes 'sport = :443'
 
-      # 镜像用自己的清单，按摘要钉住：别的仓库发布了新版本，这里的结果不跟着变。上游模型的密钥空着，装得完、登录得进去。
-      - name: Install and start everything with one command
-        timeout-minutes: 45
+      # 镜像用自己的清单，按摘要钉住：别的仓库发布了新版本，这里的结果不跟着变。
+      - name: Choose every image by its digest
         env:
           USER_IMAGE: user@sha256:7eb00075aa1bb91f8bc9ef1c56631ffc13a71a5b10869893dc94aead6666f1e4
           MESSAGE_IMAGE: message@sha256:097ddedcaf6953c7a53b12ba764d1bbde376fbed4b465be22006e30c660b3a4d
@@ -608,8 +626,8 @@ jobs:
           ADMIN_WEB_IMAGE: admin-web@sha256:aba986ea13b461f08cff830cce0272db43de16f47728315fe5882e4ec6e7345e
         run: |
           registry="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}"
-          sudo mkdir -m 700 "$WORK_DIR"
-          sudo tee "$WORK_DIR/own-images.env" > /dev/null <<EOF
+          sudo mkdir -p ${{ matrix.folder }}
+          sudo tee ${{ matrix.folder }}/own-images.env > /dev/null <<EOF
           FLEET_USER_IMAGE=$registry/$USER_IMAGE
           FLEET_MESSAGE_IMAGE=$registry/$MESSAGE_IMAGE
           FLEET_REPORT_IMAGE=$registry/$REPORT_IMAGE
@@ -623,11 +641,68 @@ jobs:
           FLEET_RAG_OCR_IMAGE=$registry/$RAG_OCR_IMAGE
           FLEET_ADMIN_WEB_IMAGE=$registry/$ADMIN_WEB_IMAGE
           EOF
+
+      - name: Save every image on a machine with a network
+        if: matrix.network == 'offline'
+        timeout-minutes: 40
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v /srv/fleet-offline:/srv/fleet-offline \
+            fleet-installer:rehearsal images save --out /srv/fleet-offline --images /srv/fleet-offline/own-images.env
+          sudo du -sh /srv/fleet-offline
+          df -h /
+
+      # 拦的是 root 的进程（Docker 的守护进程、共用宿主机网络的安装镜像）与桥接网络里的容器；执行器自己的代理不是 root，它还要往外报进度。内网照样通，
+      # 168.63.129.16 是这台云主机自己的 DNS，也留着：查得到地址却怎么也连不上，比一查就没有更难应付。丢掉不回话，也比当场拒绝难应付。
+      - name: Remove every image and cut the network
+        if: matrix.network == 'offline'
+        timeout-minutes: 20
+        run: |
+          from_host() { sudo curl --silent --output /dev/null --max-time 20 https://ghcr.io/v2/; }
+          from_a_container() {
+            docker run --rm --entrypoint python3 fleet-installer:rehearsal \
+              -c 'import socket; socket.create_connection(("ghcr.io", 443), 20).close()'
+          }
+          # 断之前先证明这两条路本来是通的；拉镜像那一条，存的时候刚走过。
+          from_host
+          from_a_container
+
+          docker system prune --all --force --volumes > /dev/null
+          test -z "$(docker image ls --all --quiet)"
+          docker load --input /srv/fleet-offline/fleet-installer.tar
+          docker tag "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/fleet-installer:$(cat /srv/fleet-offline/VERSION)" fleet-installer:rehearsal
+
+          sudo iptables --new-chain FLEET-OFFLINE
+          for inside in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 127.0.0.0/8 169.254.0.0/16 168.63.129.16/32; do
+            sudo iptables --append FLEET-OFFLINE --destination "$inside" --jump RETURN
+          done
+          # 只记容器的：这台机器自己的连接多，会把内核日志冲掉。
+          sudo iptables --append FLEET-OFFLINE ! --source "$ADVERTISE_HOST" --jump LOG --log-prefix 'fleet-offline: '
+          sudo iptables --append FLEET-OFFLINE --jump DROP
+          sudo iptables --insert OUTPUT --match owner --uid-owner 0 --jump FLEET-OFFLINE
+          sudo iptables --insert DOCKER-USER --jump FLEET-OFFLINE
+          if from_host; then exit 1; fi
+          if from_a_container 2> /dev/null; then exit 1; fi
+          if timeout 120 docker pull --quiet "$(sed -n '1s/^[^=]*=//p' /srv/fleet-offline/own-images.env)"; then exit 1; fi
+
+          # 之后每跑一次，记下上次以来哪个容器往哪里连、几次。名字要趁容器还在的时候查。
+          cat > "$RUNNER_TEMP/blocked.sh" <<'EOF'
+          names="$(docker ps --quiet | xargs docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}={{$.Name}} {{end}}' | tr '\n' ' ')"
+          sudo dmesg --read-clear | grep 'fleet-offline: ' | awk -v names="$names" '
+            BEGIN { count = split(names, pairs, " "); for (i = 1; i <= count; i++) { cut = index(pairs[i], "="); name[substr(pairs[i], 1, cut - 1)] = substr(pairs[i], cut + 1) } }
+            { split("", at); for (i = 1; i <= NF; i++) { cut = index($i, "="); if (cut) at[substr($i, 1, cut - 1)] = substr($i, cut + 1) }
+              print ((at["SRC"] in name) ? name[at["SRC"]] : at["SRC"]), at["DST"], at["PROTO"], at["DPT"] }' | sort | uniq -c | sort -rn >> "$RUNNER_TEMP/blocked.txt"
+          EOF
+          sudo dmesg --clear
+
+      # 上游模型的密钥空着，装得完、登录得进去。
+      - name: Install and start everything with one command
+        timeout-minutes: 45
+        run: |
           # 443 只开在这台机器自己的地址上，原因见上面那个任务。人先写在 services/.env 里的，安装程序照着用。
-          sudo mkdir "$WORK_DIR/services"
+          sudo mkdir -p "$WORK_DIR/services"
           echo "FLEET_WEB_PUBLISH=$ADVERTISE_HOST:443" | sudo tee "$WORK_DIR/services/.env" > /dev/null
           $INSTALLER --work-dir "$WORK_DIR" --env "$FLEET_ENVIRONMENT" --host-type linux --advertise-host "$ADVERTISE_HOST" \
-            --public-host "$PUBLIC_HOST" --profiles vector,graph,storage,ai,engine,web --images "$WORK_DIR/own-images.env" --admin "$ADMIN"
+            --public-host "$PUBLIC_HOST" --profiles vector,graph,storage,ai,engine,web --images ${{ matrix.images }} --admin "$ADMIN"
           free -m
 
       # 临时口令只能用一次：要先改掉，才回得到后台。改好的那个留给后面再登录时用。
@@ -646,23 +721,64 @@ jobs:
           $INSTALLER --work-dir "$WORK_DIR"
           running | diff "$RUNNER_TEMP/before.txt" -
 
-      # 照 ops/compose/middleware/README.adjust.md 换一个端口、加开一组：改 .env，再跑同一条命令。服务要跟着换过去：登录的会话存在 Redis 里，
-      # 还连着旧端口的话进不去。
-      - name: Change a port, open another group and run it again
+      # 照 ops/compose/middleware/README.adjust.md 换一个端口、加开一组、填上模型的密钥：改 .env，再跑同一条命令。服务要跟着换过去：登录的会话存在
+      # Redis 里，还连着旧端口的话进不去。流水线里没有真密钥，站在上游位置的是一个假的模型服务，它照给它的资料原样答，对不对看得出来。
+      - name: Change a port, open another group, fill in the model keys and run it again
         timeout-minutes: 30
         run: |
-          sudo sed -i -E -e 's/^(MW_REDIS_PORT)=.*/\1=16379/' -e 's/^(MW_PROFILES)=(.*)/\1=\2,console/' "$WORK_DIR/middleware/.env"
-          $INSTALLER --work-dir "$WORK_DIR"
+          key="rehearsal-$(openssl rand -hex 16)"
+          echo "::add-mask::$key"
+          printf '%s' "$key" > "$RUNNER_TEMP/upstream.key"
+          nohup python3 ops/tests/fake_model_api.py --port 18181 --key-file "$RUNNER_TEMP/upstream.key" \
+            > "$RUNNER_TEMP/upstream.log" 2>&1 &
+          sudo sed -i -E -e 's/^(MW_REDIS_PORT)=.*/\1=16379/' -e 's/^(MW_PROFILES)=(.*)/\1=\2,console/' \
+            -e "s#^(MW_(QWEN|DEEPSEEK)_API_KEY)=.*#\1=$key#" \
+            -e "s#^(MW_(QWEN|DEEPSEEK)_BASE_URL)=.*#\1=http://$ADVERTISE_HOST:18181/v1#" "$WORK_DIR/middleware/.env"
+          $INSTALLER --work-dir "$WORK_DIR" ${{ matrix.again }}
           sudo python3 ops/tests/rehearsal_login.py --env "$FLEET_ENVIRONMENT" --work-dir "$WORK_DIR" --username "$ADMIN" \
             --password-file "$RUNNER_TEMP/administrator/password"
           free -m
 
+      # 装得完、登录得进去，还不等于能用：对话一句，传一份表格等它处理完，检索、看图谱，再问一句只有那份表格里才有答案的。
+      - name: Upload a table and ask about it
+        timeout-minutes: 25
+        run: |
+          sudo python3 ops/tests/rehearsal_use.py --env "$FLEET_ENVIRONMENT" --work-dir "$WORK_DIR" --username "$ADMIN" \
+            --password-file "$RUNNER_TEMP/administrator/password"
+          docker stats --no-stream --format 'table {{.Name}}\t{{.MemUsage}}\t{{.MemPerc}}'
+          free -m
+
       # 上面用的是钉住的镜像。--images latest 另外看一眼：每个都查得到、都有摘要，只查不装。
       - name: Look up the latest images without installing them
+        if: matrix.network == 'online'
         timeout-minutes: 5
         run: |
           docker run --rm -v "$WORK_DIR:$WORK_DIR:ro" --entrypoint python3 fleet-installer:rehearsal \
             /opt/fleet/ops/scripts/service_images.py --middleware-dir "$WORK_DIR/middleware" --out /tmp/images.env --images latest
+
+      # 照说明里的“去掉一个分组”：先停服务，再停中间件，改 MW_PROFILES，重跑。监控、Kibana 这几样平时爱往外连的，断着网也要起得来、过得了核对。
+      - name: Swap in the groups there was no room for, still without a network
+        if: matrix.network == 'offline'
+        timeout-minutes: 45
+        run: |
+          bash "$RUNNER_TEMP/blocked.sh"
+          sudo sh -euc 'cd "$1"; docker compose down' sh "$WORK_DIR/services"
+          $INSTALLER middleware --work-dir "$WORK_DIR" down
+          sudo sed -i -E 's/^(MW_PROFILES)=.*/\1=console,storage,monitoring,kibana,web/' "$WORK_DIR/middleware/.env"
+          $INSTALLER --work-dir "$WORK_DIR" ${{ matrix.again }}
+          sudo python3 ops/tests/rehearsal_login.py --env "$FLEET_ENVIRONMENT" --work-dir "$WORK_DIR" --username "$ADMIN" \
+            --password-file "$RUNNER_TEMP/administrator/password"
+          docker stats --no-stream --format 'table {{.Name}}\t{{.MemUsage}}\t{{.MemPerc}}'
+          free -m
+
+      # 装在内网里的，一个组件都不该往外连：用不着，连不上时还会一遍遍地等。
+      - name: Find no container that tried to leave
+        if: matrix.network == 'offline'
+        timeout-minutes: 5
+        run: |
+          bash "$RUNNER_TEMP/blocked.sh"
+          cat "$RUNNER_TEMP/blocked.txt"
+          test ! -s "$RUNNER_TEMP/blocked.txt"
 
       - name: Collect redacted diagnostics of everything
         if: failure()
@@ -678,7 +794,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: one-command-diagnostics
+          name: one-command-diagnostics-${{ matrix.network }}
           path: ${{ runner.temp }}/diagnostics
           retention-days: 7
 

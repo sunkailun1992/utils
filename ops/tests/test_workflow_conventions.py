@@ -73,5 +73,20 @@ class TimeoutTests(unittest.TestCase):
         self.assertIn('middleware-rehearsal.yml:rehearsal', checked)
 
 
+class UploadTests(unittest.TestCase):
+    """同一次运行里产物不能重名，后传的那一份会失败。有矩阵的任务，名字里要带上是哪一路，不然几路都没过时只留得下一路的现场。"""
+
+    def test_an_upload_from_a_matrix_says_which_one_it_is(self):
+        checked = []
+        for path in sorted(WORKFLOWS.glob('*.yml')):
+            for name, job in yaml_json(path.read_text(encoding='utf-8'))['jobs'].items():
+                for step in job.get('steps') or []:
+                    if 'matrix' in (job.get('strategy') or {}) and 'actions/upload-artifact@' in (step.get('uses') or ''):
+                        checked.append(f'{path.name}:{name}')
+                        with self.subTest(job=checked[-1]):
+                            self.assertIn('${{ matrix.', step['with']['name'])
+        self.assertIn('middleware-rehearsal.yml:installer', checked)
+
+
 if __name__ == '__main__':
     unittest.main()

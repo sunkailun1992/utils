@@ -159,8 +159,8 @@ class WorkflowTests(unittest.TestCase):
             for step in job["steps"]:
                 self.assertNotRegex(step.get("run", ""), r"fresh_environment\.py|bootstrap\.py|gradlew|apply_env\.py")
             self.assertTrue(job["env"]["INSTALLER"].startswith("docker run --rm "))
-        # 9 个服务、引擎与后台也由它起，不另外敲命令
-        self.assertNotIn("docker compose", "".join(step.get("run", "") for step in self.complete["steps"]))
+        # 9 个服务、引擎与后台也由它起，不另外敲命令；只有照说明去掉分组时，要先在服务的目录里停一次
+        self.assertEqual(["down"], re.findall(r"docker compose (\w+)", "".join(step.get("run", "") for step in self.complete["steps"])))
 
     def test_the_image_knows_where_the_others_are(self):
         """9 个服务的镜像与它在同一个镜像仓库：演练的、发布的，构建时都写进去；发布以后再读一遍。"""

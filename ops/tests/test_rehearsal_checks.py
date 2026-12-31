@@ -141,6 +141,11 @@ class FakeNacos(JsonServer):
         return (200, {"code": 0, "message": "success", "data": True}) if allowed else (403, {"code": 403, "data": None})
 
 
+def reported(attributes):
+    """Jaeger 应答里的一段：哪个服务、在哪个环境里报的。"""
+    return {"resource": {"attributes": [{"key": key, "value": {"stringValue": value}} for key, value in attributes.items()]}, "scopeSpans": []}
+
+
 class FakeStores(JsonServer):
     """Jaeger 的按链路号查询与日志库的查询，听在同一个端口上。"""
 
@@ -152,7 +157,7 @@ class FakeStores(JsonServer):
         if path.startswith("/api/v3/traces/"):
             self.asked += 1
             found = self.traces.get(path.rpartition("/")[2]) if self.asked > self.late else None
-            return (200, {"result": {"resourceSpans": [found]}}) if found else (404, {"error": {"httpCode": 404}})
+            return (200, {"result": {"resourceSpans": found}}) if found else (404, {"error": {"httpCode": 404}})
         if (path, authorization) == ("/github_ci_runtime_log/_search", "Basic " + base64.b64encode(
                 b"github-ci-log-reader:reader-password-123456").decode()):
             self.queries.append(values["q"])
@@ -639,8 +644,7 @@ class ObserveTests(WorkDirectoryTests):
             address = {"user": "https://localhost:7500/actuator/health/readiness", "rag-engine": "http://127.0.0.1:8091/health"}[self.service]
             self.assertIn(address, " ".join(arguments))
             trace, = re.findall(r"\b00-([0-9a-f]{32})-[0-9a-f]{16}-01$", "\n".join(arguments), re.M)
-            self.stores.traces[trace] = {"resource": {"attributes": [
-                {"key": key, "value": {"stringValue": value}} for key, value in self.reports.items()]}, "scopeSpans": []}
+            self.stores.traces[trace] = [reported(self.reports)]
             return self.status
         if arguments[:2] == ("exec", "prometheus-id") and "/targets?" in arguments[-1]:
             self.assertTrue(arguments[-1].endswith("&scrapePool=fleet-" + self.service), arguments[-1])
@@ -700,9 +704,19 @@ class ObserveTests(WorkDirectoryTests):
             server.shutdown()
         self.assertEqual(("200", [("/health", "00-aa-bb-01")]), (printed.strip(), asked))
 
+    def test_a_trace_names_the_services_of_this_environment_it_went_through(self):
+        """一次请求经过几个服务，就有几个名字。别的环境报的不算；查不到的，一个都没有。"""
+        host, _, port = self.stores.address.partition(":")
+        parameters, trace = {"MW_ADVERTISE_HOST": host, "MW_JAEGER_PORT": port}, "a" * 32
+        self.stores.traces[trace] = [reported({"service.name": name, "deployment.environment.name": environment}) for name, environment in (
+            ("gateway", ENVIRONMENT), ("message", ENVIRONMENT), ("message", ENVIRONMENT), ("user", "another"))]
+        self.assertEqual({"gateway", "message"}, checks.traced_services(self.layout, parameters, trace))
+        self.assertEqual(set(), checks.traced_services(self.layout, parameters, "b" * 32))
+
     def test_what_did_not_arrive_is_named(self):
         for change, reason in (({"status": "503"}, "就绪端点"), ({"reports": {}}, "Jaeger"),
                                ({"reports": {"service.name": "user", "deployment.environment.name": "another"}}, "Jaeger"),
+                               ({"reports": {"service.name": "report", "deployment.environment.name": ENVIRONMENT}}, "Jaeger"),
                                ({"series": []}, "Prometheus"), ({"logs": 0}, "日志库")):
             with self.subTest(change=change):
                 before = {name: getattr(self, name) for name in ("status", "reports", "series")}
@@ -963,16 +977,68 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(order, sorted(order))
 
     ONE_COMMAND = "Install and start everything with one command"
+    PINNED = "Choose every image by its digest"
+    SAVED, CUT = "Save every image on a machine with a network", "Remove every image and cut the network"
+    CHANGED = "Change a port, open another group, fill in the model keys and run it again"
+    USED = "Upload a table and ask about it"
+    SWAPPED = "Swap in the groups there was no room for, still without a network"
+    LEAVING = "Find no container that tried to leave"
+
+    def in_order(self, text, *parts):
+        """这几段都在，前后次序也对。"""
+        position = 0
+        for part in parts:
+            self.assertIn(part, text[position:])
+            position = text.index(part, position) + 1
 
     def test_one_command_brings_up_everything_there_is_room_for(self):
         """监控与 Kibana 和 9 个服务一起，执行器的内存放不下，它们在另一个任务里；控制台留到后面才开。别的分组、每一个镜像，一个都不能少。"""
-        step = self.steps[self.ONE_COMMAND]
-        run = step["run"]
-        self.assertEqual(set(GROUPS) - {"monitoring", "kibana", "console"}, set(re.search(r"--profiles (\S+)", run).group(1).split(",")))
-        self.assertEqual({name for name, _ in IMAGES.values()}, self.pinned(step))
-        self.assertEqual(set(IMAGES), set(re.findall(r"(?m)^(FLEET_\w+)=", run)))
-        for part in ('--public-host "$PUBLIC_HOST"', '--images "$WORK_DIR/own-images.env"', '--admin "$ADMIN"'):
+        pins, run = self.steps[self.PINNED], self.steps[self.ONE_COMMAND]["run"]
+        self.assertEqual(set(GROUPS) - {"monitoring", "kibana", "console"}, self.groups(run))
+        self.assertEqual({name for name, _ in IMAGES.values()}, self.pinned(pins))
+        self.assertEqual(set(IMAGES), set(re.findall(r"(?m)^(FLEET_\w+)=", pins["run"])))
+        for part in ('--public-host "$PUBLIC_HOST"', "--images ${{ matrix.images }}", '--admin "$ADMIN"'):
             self.assertIn(part, run)
+
+    @staticmethod
+    def groups(run):
+        """这一步开的分组：命令行里给的，或者写进 .env 的。"""
+        return set(re.search(r"(?:--profiles |MW_PROFILES\)=\.\*/\\1=)([a-z,]+)", run).group(1).split(","))
+
+    def test_the_same_command_installs_with_and_without_a_network(self):
+        """断网的那一遍只有先前存好的那个目录：先删光本机的镜像，断掉往外的连接，三条路都证明真的不通了，再用同一条命令装。往后的步骤两遍相同，
+        只有开过没导入的分组时要再给一次那个目录。"""
+        strategy, names = self.document["jobs"]["one-command"]["strategy"], list(self.steps)
+        self.assertEqual({"fail-fast": False, "matrix": {"include": [
+            {"network": "online", "folder": "/srv/fleet", "images": "/srv/fleet/own-images.env"},
+            {"network": "offline", "folder": "/srv/fleet-offline", "images": "/srv/fleet-offline",
+             "mount": "-v /srv/fleet-offline:/srv/fleet-offline:ro", "again": "--images /srv/fleet-offline"}]}}, strategy)
+        order = [names.index(name) for name in (self.PINNED, self.SAVED, self.CUT, self.ONE_COMMAND)]
+        self.assertEqual(order, sorted(order))
+        only = {name for name, step in self.steps.items() if "matrix.network" in str(step.get("if", ""))}
+        self.assertEqual({self.SAVED, self.CUT, self.SWAPPED, self.LEAVING, "Look up the latest images without installing them"}, only)
+        self.assertIn("images save --out /srv/fleet-offline --images /srv/fleet-offline/own-images.env", self.steps[self.SAVED]["run"])
+        self.in_order(self.steps[self.CUT]["run"], "\nfrom_host\n", "\nfrom_a_container\n", "docker system prune --all", 'test -z "$(docker image ls --all --quiet)"',
+                      "docker load --input /srv/fleet-offline/fleet-installer.tar", "--jump DROP", "--insert OUTPUT --match owner --uid-owner 0", "--insert DOCKER-USER",
+                      "\nif from_host; then exit 1; fi\n", "\nif from_a_container", "\nif timeout 120 docker pull")
+
+    def test_every_group_starts_without_a_network(self):
+        """第一次放不下的那几组最后换上去，也只用那个目录：哪个组件非连外面不可，只有这里看得出来。换之前照说明先停服务、再停中间件。"""
+        run = self.steps[self.SWAPPED]["run"]
+        self.assertEqual(set(GROUPS), self.groups(self.steps[self.ONE_COMMAND]["run"]) | self.groups(run))
+        self.in_order(run, "docker compose down", '$INSTALLER middleware --work-dir "$WORK_DIR" down\n', "MW_PROFILES",
+                      '$INSTALLER --work-dir "$WORK_DIR" ${{ matrix.again }}\n', "ops/tests/rehearsal_login.py")
+
+    def test_no_container_may_try_to_leave_a_server_without_a_network(self):
+        """装在内网里的，一个组件都不该往外连：用不着，连不上时还会一遍遍地等。两批分组都记下来，名字趁容器还在的时候查，最后有一条就不过。
+        只记容器的：执行器自己的连接多，会把内核日志冲掉。"""
+        cut, swapped, last = (self.steps[name]["run"] for name in (self.CUT, self.SWAPPED, self.LEAVING))
+        note = 'bash "$RUNNER_TEMP/blocked.sh"\n'
+        self.in_order(cut, '--append FLEET-OFFLINE ! --source "$ADVERTISE_HOST" --jump LOG', "--append FLEET-OFFLINE --jump DROP", "\nif from_a_container",
+                      "\nsudo dmesg --clear")
+        self.assertLess(swapped.index(note), swapped.index("docker compose down"))
+        self.in_order(last, note, 'cat "$RUNNER_TEMP/blocked.txt"\n', 'test ! -s "$RUNNER_TEMP/blocked.txt"\n')
+        self.assertLess(list(self.steps).index(self.SWAPPED), list(self.steps).index(self.LEAVING))
 
     def test_port_443_is_only_opened_on_the_address_of_the_runner(self):
         """有的执行器自带的程序占着 127.0.0.2:443：在所有地址上开 443 会报端口被占，换一台又好了。起后台的两处都只开在这台机器自己的地址上，
@@ -990,14 +1056,15 @@ class WorkflowTests(unittest.TestCase):
         """没改东西的重跑一个容器都不重启；改了端口、加开一组以后，同一条命令把服务也换过去，人还登录得进去。"""
         names, login = list(self.steps), "ops/tests/rehearsal_login.py"
         order = [names.index(name) for name in (self.ONE_COMMAND, "Sign in as the first administrator", "Run the one command again and find nothing restarted",
-                                                "Change a port, open another group and run it again")]
+                                                self.CHANGED, self.USED, self.SWAPPED)]
         self.assertEqual(order, sorted(order))
-        first, again, changed = (self.steps[names[number]]["run"] for number in order[1:])
+        first, again, changed, used = (self.steps[names[number]]["run"] for number in order[1:5])
         self.assertIn(login, first)
         self.assertLess(again.index('$INSTALLER --work-dir "$WORK_DIR"\n'), again.index("diff "))
-        parts = [changed.index(part) for part in ("MW_REDIS_PORT", "MW_PROFILES", '$INSTALLER --work-dir "$WORK_DIR"\n', login)]
-        self.assertEqual(parts, sorted(parts))
-        self.assertIn(login, self.triggers["push"]["paths"])
+        self.in_order(changed, "MW_REDIS_PORT", "MW_PROFILES", "MW_(QWEN|DEEPSEEK)_API_KEY", '$INSTALLER --work-dir "$WORK_DIR" ${{ matrix.again }}\n', login)
+        # 装得完、登录得进去，还不等于能用：对话、传文件、检索、图谱都真的走一遍。
+        self.assertIn("ops/tests/rehearsal_use.py", used)
+        self.assertLessEqual({login, "ops/tests/rehearsal_use.py", "ops/tests/fake_model_api.py"}, set(self.triggers["push"]["paths"]))
 
     def test_actions_are_pinned_to_full_commits(self):
         for reference in re.findall(r"^\s*(?:- )?uses: (\S+)", self.text, re.M):
