@@ -32,8 +32,9 @@ CA_KEY=$DATA/tls/bootstrap-ca.key
 OFFICIAL=$DATA/tls/public
 
 say() { printf 'tls-init：%s\n' "$*"; }
+warn() { printf 'tls-init：%s\n' "$*" >&2; }
 die() {
-  printf 'tls-init：%s\n' "$*" >&2
+  warn "$*"
   exit 1
 }
 
@@ -165,10 +166,20 @@ server_certificate() { # 目录名 CN SAN 属主 [证书文件名 私钥文件�
 
 # 正式证书由人放进 tls/public：cert.pem 是自己那张、后面接着中间证书，key.pem 是私钥，ca.pem 是这条链的根证书。
 # 先核对再动手：换上才发现不对，登录页就打不开了。
+official_trusted() { # openssl verify 另加的选项；不行时原因在 reason 里
+  # 只认给的这张根证书，规则用严格的：引擎与核对脚本用的 Python 就是这么严
+  checked=$(openssl verify "$@" -x509_strict -CAfile "$WORK/official-ca.pem" -no-CApath -no-CAstore -untrusted "$OFFICIAL/cert.pem" \
+    -purpose sslserver -verify_hostname "$PUBLIC" "$OFFICIAL/cert.pem" 2>&1) && return 0
+  reason=$(printf '%s\n' "$checked" | sed -n 's/^error .* depth lookup: *//p' | head -n 1)
+  return 1
+}
+
 official_certificate() { # 没放返回 1；放了却用不了就停下，正在用的都没动
   given=
   for file in cert.pem key.pem ca.pem; do
-    [ ! -s "$OFFICIAL/$file" ] || given="$given $file"
+    [ -e "$OFFICIAL/$file" ] || [ -L "$OFFICIAL/$file" ] || continue
+    [ -s "$OFFICIAL/$file" ] || die "tls/public/$file 是空的，或者是软链接，指的地方在容器里看不到：要放文件本身"
+    given="$given $file"
   done
   [ -n "$given" ] || return 1
   [ "$given" = " cert.pem key.pem ca.pem" ] || die "tls/public 里只有${given}：cert.pem key.pem ca.pem 三个都要"
@@ -182,11 +193,15 @@ official_certificate() { # 没放返回 1；放了却用不了就停下，正在
   openssl x509 -in "$OFFICIAL/ca.pem" -out "$WORK/official-ca.pem" 2>/dev/null || die "读不了 tls/public/ca.pem：要 PEM 格式的证书"
   openssl x509 -in "$WORK/official-ca.pem" -noout -subject -nameopt multiline | grep -q commonName ||
     die "tls/public/ca.pem 的名字里没有 CN：各服务把它并入信任库时要用"
-  # 只认给的这张根证书，规则用严格的：引擎与核对脚本用的 Python 就是这么严
-  checked=$(openssl verify -x509_strict -CAfile "$WORK/official-ca.pem" -no-CApath -no-CAstore -untrusted "$OFFICIAL/cert.pem" \
-    -purpose sslserver -verify_hostname "$PUBLIC" "$OFFICIAL/cert.pem" 2>&1) || {
-    reason=$(printf '%s\n' "$checked" | sed -n 's/^error .* depth lookup: *//p' | head -n 1)
-    die "tls/public 里的证书用不了（${reason}）：要签给 ${PUBLIC}、没有过期，cert.pem 里后面接着中间证书，ca.pem 是这条链的根证书"
+  # 一个域名都没写在这里时，openssl 会退回去看 CN，下面那条就查不出来
+  openssl x509 -in "$OFFICIAL/cert.pem" -noout -ext subjectAltName 2>/dev/null | grep -q 'DNS:' ||
+    die "tls/public/cert.pem 的 subjectAltName 里没有域名：只写在 CN 里的，浏览器不认"
+  official_trusted -no_check_time ||
+    die "tls/public 里的证书用不了（${reason}）：要签给 ${PUBLIC}，cert.pem 里后面接着中间证书，ca.pem 是这条链的根证书"
+  official_trusted || {
+    # 时间另外看。正在用的到期了没换，停下来只会更糟：整套 up 都跑不了，OpenBao 的监听证书也没人续
+    cmp -s "$OFFICIAL/cert.pem" "$DATA/tls/keycloak/server.pem" || die "tls/public 里的证书用不了（${reason}）"
+    warn "正在用的正式证书过期了（${reason}），登录页、对象存储与管理后台都打不开：把新的 cert.pem、key.pem 放进 tls/public 再跑一次"
   }
 }
 
@@ -290,7 +305,8 @@ else
 fi
 
 # 公开材料：给 JVM 的引导 CA、只有一张根的信任包、信任包指纹（根证书 DER 的 SHA-256，fleet-identity 按它核对）。
-# 用正式证书的，它的根证书接在引导 CA 后面：两个都信，来回换的那一会儿也连得上。
+# 用正式证书的，它的根证书接在引导 CA 后面，两个都信：Keycloak 一分钟内才换上，那一会儿照样连得上。拿走正式证书时反过来，这里当场就只剩
+# 引导 CA，Keycloak 手上还是正式的那张，所以后面配置 Keycloak 那一步会等它换好。
 ssl x509 -in "$IDENTITY/root.pem" -outform DER -out "$WORK/root.der"
 openssl dgst -sha256 -r "$WORK/root.der" | cut -d' ' -f1 >"$WORK/trust-bundle.sha256"
 grep -Eq '^[0-9a-f]{64}$' "$WORK/trust-bundle.sha256" || die "算不出信任包指纹"

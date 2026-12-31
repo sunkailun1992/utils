@@ -560,6 +560,11 @@ def start_timeout(values):
     return int(text)
 
 
+# 只核对参数、往数据根里写文件的两个任务，动别的容器之前先单独跑一遍：建容器那一步会先停掉配置变了的旧容器，到那时才发现参数不对、
+# 证书用不了，旧的已经停了，新的又等着这两个任务，起不来。
+FIRST_TASKS = ("prepare", "tls-init")
+
+
 def _describe(row):
     return "{}：{}".format(row.service, "，".join(part for part in (row.state, row.health) if part))
 
@@ -584,6 +589,17 @@ def command_up(args, directory):
         Path(values["MW_DATA_ROOT"]).mkdir(parents=True, exist_ok=True)
     except OSError:
         pass
+
+    say("核对参数、备好证书（第一次要先下载一个镜像）")
+    for task in FIRST_TASKS:
+        attempt = docker.run(docker.compose + ["run", "--rm", "-T", "--no-deps", task])
+        # 写到标准错误里、以任务名开头的，是停下的原因或者要人留意的；别的行是 Compose 的进度。
+        said = [line for line in docker.mask(attempt.err).splitlines() if line.startswith(task + "：")]
+        if attempt.code != 0:
+            reason = "；".join(said) or "{}：{}".format(task, docker.last_line(attempt.err))
+            return _not_up(docker, reason + "。还没有动容器，正在跑的照旧", attempt, [])
+        for line in said:
+            say("  " + line)
 
     say("拉镜像、建容器（第一次要下载镜像，不算在时限里）")
     attempt = docker.run(docker.compose + ["up", "--no-start", "--quiet-pull"])
@@ -624,13 +640,15 @@ def _not_up(docker, reason, attempt, rows):
     """报出哪些服务没起来，日志留在私有文件里（遮掉 .env 的私有值），返回退出码 4。"""
     bad = [row for row in rows if not row.good]
     say("没有起来：" + reason)
+    parts = ["== docker compose", attempt.out, attempt.err]
     for row in bad:
-        say("  " + _describe(row))
-    parts = ["== docker compose up", attempt.out, attempt.err]
-    for row in bad:
+        text = _describe(row)
         if row.kind:
-            logs = docker.run(docker.compose + ["logs", "--no-color", "--tail", "200", row.service], timeout=60)
+            logs = docker.run(docker.compose + ["logs", "--no-color", "--no-log-prefix", "--tail", "200", row.service], timeout=60)
             parts += ["== " + row.service, logs.out, logs.err]
+            if row.failed and row.kind == "once":  # 一次性任务停下之前说的最后一句就是原因
+                text += "：" + docker.last_line(logs.err or logs.out)
+        say("  " + text)
     path = docker.directory / "last-up-failure.log"
     write_private(path, docker.mask("\n".join(parts) + "\n"))
     say("各服务的日志：{}".format(path))

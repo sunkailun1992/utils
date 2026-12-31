@@ -1,5 +1,6 @@
 """tls-init 的脚本：在临时目录里真用 openssl 跑，核对建了什么、归谁、第二次执行不动什么、换地址只重签什么、哪些情况停下不往下走。"""
 import hashlib
+import shutil
 import ssl
 import sys
 import tempfile
@@ -308,6 +309,8 @@ class OfficialCertificateTests(TlsInitCase):
                 ("direct", "DNS:" + cls.NAME, "serverAuth", "root"), ("stranger", "DNS:other.example.test", "serverAuth", "middle"),
                 ("client", "DNS:" + cls.NAME, "clientAuth", "middle")):
             certificate(cls.issued / name, name, ("subjectAltName=" + names, "extendedKeyUsage=" + purpose), cls.issued / issuer)
+        # 域名只写在 CN 里的老写法：openssl 核对名字时还认，浏览器与 Go 早就不认了。
+        certificate(cls.issued / "common", cls.NAME, ("extendedKeyUsage=serverAuth",), cls.issued / "middle")
         cls.trusted.mkdir()
         for name in ("root", "other"):
             (cls.trusted / (name + ".pem")).write_text(cls.text(name))
@@ -343,7 +346,7 @@ class OfficialCertificateTests(TlsInitCase):
             self.assertEqual((self.data / "tls/public/cert.pem").read_text(), (self.data / name).read_text(), name)
         for name, owner in self.KEYS.items():
             self.assertEqual((0o600, owner), (after[name][2], self.host.owner(name)), name)
-        # 两个 CA 都信：没换证书的内部连接、换回来的那一会儿，也都连得上。
+        # 两个 CA 都信：对象存储在容器之间仍用自己签的那一张，Keycloak 也要过一会儿才换上。
         self.assertEqual((self.data / "tls/bootstrap-ca.pem").read_text() + self.text("root"), (self.data / "public/bootstrap-ca.pem").read_text())
         self.assertTrue(self.host.verifies("tls/web/cert.pem", "public/bootstrap-ca.pem", "-untrusted", self.data / "tls/web/cert.pem",
                                            "-verify_hostname", self.NAME))
@@ -397,7 +400,8 @@ class OfficialCertificateTests(TlsInitCase):
         for change, reason in (
                 ({"key": encrypted}, "口令"), ({"key": self.text("other", "key.pem")}, "不是一对"), ({"chain": ()}, "unable to get local issuer"),
                 ({"ca": "other"}, "unable to get local issuer"), ({"ca": "middle", "chain": ()}, "unable to get issuer"),
-                ({"leaf": "stranger"}, "hostname mismatch"), ({"leaf": "client"}, "purpose")):
+                ({"leaf": "stranger"}, "hostname mismatch"), ({"leaf": "client"}, "purpose"),
+                ({"leaf": "common"}, "subjectAltName")):
             with self.subTest(change=sorted(change), reason=reason):
                 self.place(**change)
                 self.refuse(reason, public=self.NAME)
@@ -408,6 +412,38 @@ class OfficialCertificateTests(TlsInitCase):
         self.refuse("只放一张", public=self.NAME)
         authorities.unlink()
         self.refuse("cert.pem key.pem", public=self.NAME)
+
+    def test_a_link_to_nowhere_or_an_empty_file_is_not_the_same_as_none(self):
+        """certbot 的 live 目录里都是软链接，指着容器里看不见的地方：当成没放，就悄悄换回自己签的了。"""
+        self.succeed(public=self.NAME)
+        self.place()
+        self.succeed(public=self.NAME)
+        names = ("cert.pem", "key.pem", "ca.pem")
+        for title, put in (("断了的链接", lambda path: path.symlink_to("/nowhere/" + path.name)), ("空文件", lambda path: path.touch())):
+            for chosen in (names, names[:1]):
+                self.take_away()
+                self.place()
+                for name in chosen:
+                    path = self.data / "tls/public" / name
+                    path.unlink()
+                    put(path)
+                with self.subTest(title, files=len(chosen)):
+                    self.refuse("tls/public/cert.pem", public=self.NAME)
+
+    def test_one_in_use_that_expires_is_kept_and_mentioned(self):
+        """到期了没换，登录页本来就打不开了。这时再停下，OpenBao 的监听证书也没人续，一天之内服务之间跟着全断。"""
+        self.succeed(public=self.NAME)
+        self.place()
+        self.succeed(public=self.NAME)
+        self.host.sign("tls/public/cert.pem", self.issued / "leaf/key.pem", self.issued / "root/cert.pem", self.issued / "root/key.pem",
+                       "DNS:" + self.NAME, -1)
+        for name in self.CERTIFICATES:
+            shutil.copyfile(self.data / "tls/public/cert.pem", self.data / name)
+        before = self.host.snapshot()
+        result = self.start(public=self.NAME)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertRegex(result.stderr, "(?m)^tls-init：正在用的正式证书过期了")
+        self.assertEqual(before, self.host.snapshot())
 
     def test_an_expired_one_and_incomplete_ones_are_refused(self):
         self.succeed(public=self.NAME)

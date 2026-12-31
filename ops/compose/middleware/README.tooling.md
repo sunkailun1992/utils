@@ -50,7 +50,7 @@ python3 bootstrap.py provision --env "<环境名>"
 | 子命令 | 说明 |
 |---|---|
 | `init --host-type {linux,nas} --advertise-host <主机> --env <主环境> [--public-host <域名>] [--data-root <目录>] [--profiles <分组,…>]` | 从 `hosts/<类型>.env.example` 生成 `.env`，私有值随机生成。文件已经在时，参数都可以省，只补样例里新增的键和被清空的私有值；给了参数又与已有的值不同就拒绝，不改。不需要 Docker |
-| `up [--timeout 秒] [--skip-identity]` | 启动，等到常驻服务全部通过健康检查、一次性任务全部以 0 退出。下载镜像不算在时限里。改了 `.env` 以后也是跑它，配置变了的容器会重建。该登记还没登记的证书代理，最后会点名并说少了什么：没有 `openbao` 的，OpenBao 的监听证书只在这时续签，每周至少跑一次；没有 `prometheus` 的，Prometheus 不会起；没有 `rag-engine` 的，RAG 引擎的入口没有证书，rag 连不上它。登记过的代理缺省都带上；它们的凭据失效、要重新登记时，先加 `--skip-identity` 把别的起来 |
+| `up [--timeout 秒] [--skip-identity]` | 先核对参数、备好证书，有一样不对就停下，不动正在跑的；再启动，等到常驻服务全部通过健康检查、一次性任务全部以 0 退出。下载镜像不算在时限里。改了 `.env` 以后也是跑它，配置变了的容器会重建。该登记还没登记的证书代理，最后会点名并说少了什么：没有 `openbao` 的，OpenBao 的监听证书只在这时续签，每周至少跑一次；没有 `prometheus` 的，Prometheus 不会起；没有 `rag-engine` 的，RAG 引擎的入口没有证书，rag 连不上它。登记过的代理缺省都带上；它们的凭据失效、要重新登记时，先加 `--skip-identity` 把别的起来 |
 | `status [--json]` | 每个服务的状态、实际镜像与 `images.lock` 是否一致、与 Docker 主机的时钟差；还没登记的证书代理也点名，只提醒，不算问题。只读 |
 | `check` | 开了图库、对象存储、日志库的，给它们各做一次真实的写、读、删，用过的探针当场删掉；开了监控的，再给采集器报一条日志与一条链路、查回来，看 Prometheus 与 Grafana 的三个数据源通不通，最后说 9 个服务里几个抓得到指标、几个最近一小时有日志进库，开了 `engine` 的还说 RAG 引擎抓不抓得到（只说出来，不算没过）；开了模型网关的，把登记了的模型各真调一次，会花很少的一点上游费用，还没填密钥的只列出来，不算没过。再确认越权的、口令不对的都被拒绝。一个都没开就说没有要核对的。要先 `up` |
 | `env-file --env <环境> [--out <文件>] [--set 键=值]` | 生成或刷新一个环境的参数文件，缺省 `env/<环境>.env`。不需要 Docker |
@@ -68,7 +68,7 @@ python3 bootstrap.py provision --env "<环境名>"
 | 1 | `provision`、`images`、`down` 执行到一半失败，或者 `check` 有一项没有通过 |
 | 2 | 参数或参数文件有问题 |
 | 3 | 前置检查不过：Docker 或 Compose 用不了、Compose 低于 2.3.0、时钟差到 30 秒、端口关系不对、离线镜像与 `compose.yaml` 不是一个版本、开了这台机器没有镜像的分组 |
-| 4 | 有服务没起来或不健康 |
+| 4 | 有服务没起来或不健康；`up` 在动容器之前发现参数、证书不对，也是它 |
 | 5 | 实际镜像与 `images.lock` 不一致，只在 `status` |
 
 停下来以后看这几份日志，都是 0600，别贴进仓库：
@@ -141,7 +141,7 @@ python3 bootstrap.py env-file --env "<第二个环境>" --set GITHUB_REDIS_DATAB
 python3 bootstrap.py provision --env "<第二个环境>"
 ```
 
-OpenBao 只签主环境的服务身份，第二个环境的服务还不能用这一台的 OpenBao 取证，这是已知的缺口。
+OpenBao 只签主环境的服务身份，第二个环境的服务还不能用这一台的 OpenBao 取证，这是已知的缺口。开着分组 `web` 的，算给它的管理后台地址又和第一个环境的相同，登录会回到第一个那里：一套中间件只放得下一个环境的后台。
 
 中间件不归这个目录管时（例如用另一份编排起的），换成 `provision_env.py`，主机、端口与管理员账号从已有环境的参数文件抄，逐条执行：
 
@@ -220,7 +220,7 @@ python3 bootstrap.py images load --from "<目录>"
      --publish --previous "<上次发布的那份>/DEFAULT_GROUP"
    ```
 
-   `--previous` 是上次发布成功的渲染结果：远端与它不同，说明有人改过，就不会覆盖。第一次发布不用给。
+   `--previous` 是上次发布成功的渲染结果：远端与它不同，说明有人改过，就不会覆盖。第一次发布不用给。给了公开域名的，跑第一条的机器要解析得到它，见 [TLS 与身份](README.identity.md)的“Terraform 与身份登记”。
 5. 重新裁出服务的环境变量，再重启 9 个服务。用 Compose 跑服务时是 `docker compose up --detach --wait --force-recreate`，灰度实例不在里面，在跑的要另外点名重建（见 [服务的编排](../services/README.md)）：
 
    ```bash

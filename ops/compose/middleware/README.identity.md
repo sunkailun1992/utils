@@ -26,7 +26,7 @@ Keycloak 每分钟、RustFS 每 15 秒看一次证书文件，管理后台每次
 2. Keycloak 与 OpenBao 启动。Keycloak 在空库里建 master 域和引导管理客户端 `fleet-bootstrap`。
 3. `openbao-init` 初始化 OpenBao（静态封印，之后重启自己解封），核对审计已打开，把中间 CA 导进 PKI 并删掉它的私钥文件，再把监听证书换成 PKI 签的，发 SIGHUP 让 OpenBao 重读，不重启。
 
-两个任务每次 `up` 都会再跑，已经做过的不重做。看它们说了什么：`docker compose logs tls-init openbao-init`。
+两个任务每次 `up` 都会再跑，已经做过的不重做。动别的容器之前，`up` 会先把 `tls-init` 和核对参数的 `prepare` 单独跑一遍：参数不对、放进去的正式证书用不了，就停在那里，正在跑的照旧。看它们说了什么：`docker compose logs tls-init openbao-init`。
 
 数据根下的产出：
 
@@ -79,6 +79,7 @@ python3 ops/openbao/apply_env.py --env "<主环境>" --env-file "<参数文件>"
 
 - 状态目录每次都用同一个，里面有客户端密钥，别丢。换成空目录，Terraform 会当成新环境再建一遍，撞上已有的就失败。
 - 地址、凭据与密钥取自 `.env`、`public/`、`openbao/operator/root-token` 和环境参数文件，不用另外给。root token 已经吊销时，用环境变量 `BAO_TOKEN` 给一个管理员令牌。
+- 给了公开域名的，跑第一条的机器要解析得到它；解析不到，就在 `/etc/hosts` 里指到这台服务器。
 - 加 `--plan-only` 只看有没有变更。退出码：0 成功或没有变更，1 Terraform 失败，2 参数或参数文件有问题，3 `--plan-only` 时有变更。细节在状态目录的 `terraform.log`。
 - `env-file` 会生成 `GITHUB_KEYCLOAK_OPENBAO_CLIENT_SECRET`，所以维护者登录缺省开着。这时 OpenBao 要读 Keycloak 的发现文档，它的容器得能连回本机的 Keycloak 端口：给了公开域名的，编排已经把它指到这台机器自己；没给的走 `MW_ADVERTISE_HOST`。参数文件里没有这个键就不开。
 

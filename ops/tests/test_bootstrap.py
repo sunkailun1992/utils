@@ -215,7 +215,7 @@ if "exec" in WORDS:
            STATE["exec"].get(service, 0))
 if has(WORDS, "run", "--rm"):
     service = WORDS[WORDS.index("--no-deps") + (3 if "--entrypoint" in WORDS else 1)]
-    answer("checked " + service + " with " + STATE["secret"] + "\n", "complained about " + STATE["secret"] + "\n",
+    answer("checked " + service + " with " + STATE["secret"] + "\n", STATE["said"].get(service, "") + "complained about " + STATE["secret"] + "\n",
            STATE["exec"].get(service, 0))
 if "save" in WORDS:
     if "--platform" in WORDS and not STATE["save_platform"]:
@@ -612,7 +612,7 @@ class DockerCase(HostCase):
         defaults = {"compose": "2.39.1", "daemon": True, "skew": 0, "config": 0, "create": 0, "up": [0], "hang": 0, "exec": {},
                     "save_platform": True, "secret": self.server()["MW_REDIS_PASSWORD"], "rounds": list(rounds) or [HEALTHY],
                     "layout": "classic", "configs": {name: config_text(name) for name in (POSTGRES, KEYCLOAK)}, "extra": [],
-                    "inspect": {}, "architecture": "x86_64"}
+                    "inspect": {}, "architecture": "x86_64", "said": {}}
         (self.root / "state.json").write_text(json.dumps(dict(defaults, **state)), encoding="utf-8")
         (self.root / "calls.jsonl").write_text("", encoding="utf-8")
 
@@ -650,12 +650,40 @@ class UpTests(DockerCase):
         self.docker({"tls-init": task(code=3), "postgres": container(health="starting"), "keycloak": None})
         code, output = self.run_command("up")
         self.assertEqual(4, code)
-        self.assertIn("tls-init：失败，退出码 3", output)
+        # 一次性任务停下之前说的最后一句就是原因，不用去翻日志。
+        self.assertIn("tls-init：失败，退出码 3：*** in the log of tls-init", output)
+        self.assertIn("--no-log-prefix", self.calls("logs")[0]["words"])
         log = self.directory / "last-up-failure.log"
         self.assertEqual(0o600, log.stat().st_mode & 0o777)
         text = log.read_text(encoding="utf-8")
         self.assertIn("*** in the log of tls-init", text)
         self.assertNotIn(self.server()["MW_REDIS_PASSWORD"], text)
+
+    def test_what_would_not_work_is_found_before_any_container_is_touched(self):
+        """建容器那一步会先停掉配置变了的旧容器。到那时才发现证书用不了，登录页与 OpenBao 已经停了，新的又起不来。"""
+        for task in ("prepare", "tls-init"):
+            with self.subTest(task=task):
+                self.docker(exec={task: 1}, said={task: task + "：用不了，原因在这里\n"})
+                code, output = self.run_command("up")
+                self.assertEqual(4, code)
+                self.assertIn(task + "：用不了，原因在这里", output)
+                self.assertNotIn("complained", output)
+                self.assertEqual([], self.calls("up"))
+                self.assertIn("complained about ***", (self.directory / "last-up-failure.log").read_text(encoding="utf-8"))
+        # 镜像拉不下来这类，任务自己来不及说：给最后一行。
+        self.docker(exec={"prepare": 1})
+        self.assertIn("prepare：complained about ***", self.run_command("up")[1])
+
+    def test_both_tasks_run_on_their_own_first_and_what_they_warn_about_is_shown(self):
+        self.docker(said={"tls-init": "tls-init：正在用的正式证书过期了\n"})
+        code, output = self.run_command("up")
+        self.assertEqual(0, code, output)
+        self.assertIn("tls-init：正在用的正式证书过期了", output)
+        self.assertNotIn("complained", output)
+        self.assertEqual([["run", "--rm", "-T", "--no-deps", "prepare"], ["run", "--rm", "-T", "--no-deps", "tls-init"],
+                          ["up", "--no-start", "--quiet-pull"], ["up", "-d", "--quiet-pull"]],
+                         [call["words"][call["words"].index(word):] for call in self.calls("--project-name")
+                          for word in ("run", "up") if word in call["words"]])
 
     def test_a_service_without_a_health_check_is_never_ready(self):
         self.docker(dict(HEALTHY, postgres=container(health="")))
