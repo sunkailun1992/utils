@@ -55,9 +55,9 @@ def save(args, registry):
     docker, out = bootstrap.Docker(MIDDLEWARE, {}), args.out
     platform = args.platform or docker.preflight()[0]
     groups = [group for group in GROUPS if GROUP_PLATFORMS.get(group, platform) == platform]
-    manifest = handed_over(args.images, groups) if args.images else looked_up({}, groups, registry, False)[0]
-    if "engine" in groups:
-        manifest = {**third_party(), **manifest}
+    listed = {**third_party(), **(handed_over(args.images, groups) if args.images else looked_up({}, groups, registry, False)[0])}
+    # 自己的清单里可能写着那个平台没有的，例如从 x86_64 的服务器抄来的 RAG 引擎
+    manifest = {key: listed[key] for key in (*wanted(groups), *(THIRD_PARTY if "engine" in groups else ()))}
     version, folder = VERSION.read_text(encoding="utf-8").strip(), out / "services"
 
     (out / "images.env").unlink(missing_ok=True)

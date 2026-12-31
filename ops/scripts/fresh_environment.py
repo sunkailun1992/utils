@@ -14,7 +14,7 @@
     published/<环境>/<分组>      最近一次发布成功的那份，下次发布按它核对远端有没有被别人改过
     service-env/{compose,k8s}/   各服务进程的环境变量
     identity/<环境>/<服务>/      各服务向 OpenBao 取证用的凭据
-    images.env                   9 个服务、RAG 引擎与管理后台各用哪个镜像，给过 --images 才有
+    images.env                   9 个服务、RAG 引擎与管理后台各用哪个镜像，给过 --images 才有；还没定下时，那个参数先记在 images.request 里
     admin/<登录名>.txt           要建的管理员与他的临时口令，给过 --admin 才有
 
 每一步都可重复执行，整条再跑一遍不改变任何东西。哪一步失败就停在哪一步，修好后重跑；重跑只要 --work-dir，别的参数以
@@ -34,6 +34,7 @@ import time
 from first_admin import check_username
 from nacos_groups import GROUPS
 from provision_env import ProvisionError, derived_names, outside_git, read_environment, write_private
+from service_images import handed_over
 from terraform_env import interrupts_deferred, kubernetes_choice, server_settings, service_url
 # 这两个在 compose/middleware 里，路径由 provision_env 加好
 from bootstrap import check_public_host, chosen_groups, enrolled, expected_agents, unregistered
@@ -41,6 +42,7 @@ from fleet_provision import SERVICES, gateway_address
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 COMPOSE = REPOSITORY / "ops" / "compose"
+REQUEST = "images.request"  # 记着 --images 给的是什么，镜像都定下、导入好了就删掉
 # 部署时生成的东西不跟着仓库检出走：检出里碰巧有也不拷，副本里已有的不动。与各目录的 .gitignore 一致。
 GENERATED = {"middleware": (".env", "env", "images", "compose.images.yaml"),
              "services": (".env", "compose.override.yaml", "service-env", "identity")}
@@ -70,7 +72,7 @@ class FreshEnvironment:
     def __init__(self, args, work):
         self.args, self.work = args, work
         self.middleware, self.data = work / "middleware", work / "data"
-        self.env_file, self.images = work / "env" / f"{args.env}.env", work / "images.env"
+        self.env_file, self.images, self.asked = work / "env" / f"{args.env}.env", work / "images.env", work / REQUEST
 
     def bootstrap(self, *arguments):
         return [sys.executable, str(self.middleware / "bootstrap.py"), *arguments]
@@ -89,8 +91,15 @@ class FreshEnvironment:
     def copy(self):
         copy_deployment("middleware", self.middleware)
         copy_deployment("services", self.work / "services")
-        if self.args.admin:  # 先记下要建谁：中间停了，重跑不用再给
+        # 用哪些镜像、要建谁，都先记下：中间停了，重跑不用再给
+        if self.args.images:
+            write_private(self.asked, self.args.images + "\n")
+        if self.args.admin:
             file = self.work / "admin" / f"{self.args.admin}.txt"
+            for other in file.parent.glob("*.txt"):
+                if other != file and not other.stat().st_size:  # 上一次给的，还没动手建
+                    other.unlink()
+                    print(f"{other.stem} 还没有建，换成这次给的 {self.args.admin}", flush=True)
             if not file.exists():
                 write_private(file, "")
         return []
@@ -98,19 +107,23 @@ class FreshEnvironment:
     def init(self):
         given = (("--env", self.args.env), ("--host-type", self.args.host_type), ("--advertise-host", self.args.advertise_host),
                  ("--public-host", self.args.public_host), ("--data-root", str(self.data)), ("--profiles", self.args.profiles))
-        commands = [self.bootstrap("init", *(part for flag, value in given if value is not None for part in (flag, value)))]
-        if self.args.images or self.args.upgrade or self.images.exists():
-            commands.append([sys.executable, str(REPOSITORY / "ops/scripts/service_images.py"), "--middleware-dir", str(self.middleware), "--out", str(self.images),
-                             *(["--images", self.args.images] if self.args.images else []), *(["--upgrade"] if self.args.upgrade else [])])
+        return [self.bootstrap("init", *(part for flag, value in given if value is not None for part in (flag, value)))]
+
+    def choose_images(self):
+        """定下 9 个服务、RAG 引擎与管理后台各用哪个镜像。给的是 images save 存下来的目录，就连中间件的一起导入。"""
+        if not (self.args.images or self.args.upgrade or self.images.exists()):
+            return []
+        commands = [[sys.executable, str(REPOSITORY / "ops/scripts/service_images.py"), "--middleware-dir", str(self.middleware), "--out", str(self.images),
+                     *(["--images", self.args.images] if self.args.images else []), *(["--upgrade"] if self.args.upgrade else [])]]
+        if self.args.images not in (None, "latest") and Path(self.args.images).is_dir():
+            commands += [[sys.executable, str(REPOSITORY / "ops/scripts/offline_images.py"), "load", "--from", self.args.images, "--work-dir", str(self.work)],
+                         self.bootstrap("images", "load", "--from", str(Path(self.args.images) / "middleware"))]
         return commands
 
     def up(self):
-        saved, commands = Path(self.args.images or ""), []
-        if self.args.images and saved.is_dir():
-            commands = [[sys.executable, str(REPOSITORY / "ops/scripts/offline_images.py"), "load", "--from", str(saved), "--work-dir", str(self.work)],
-                        self.bootstrap("images", "load", "--from", str(saved / "middleware"))]
+        self.asked.unlink(missing_ok=True)  # 都定下、导入好了，以后照 images.env
         # 证书代理留到登记之后再起：凭据失效时它们起不来，会让这一步失败，就走不到重新登记了。
-        return [*commands, self.bootstrap("up", "--skip-identity")]
+        return [self.bootstrap("up", "--skip-identity")]
 
     def environment_file(self):
         settings = self.followed_settings() if self.env_file.exists() else self.first_settings()
@@ -244,8 +257,9 @@ class FreshEnvironment:
 STEPS = (
     ("拷出部署目录", FreshEnvironment.copy),
     ("生成服务器参数文件", FreshEnvironment.init),
-    # 排在起中间件之前：那一步要拉镜像，最容易停，第一次给的 --set 这时已经记下，重跑不用再给
+    # 排在下面两步之前：查镜像、拉镜像最容易停，第一次给的 --set 这时已经记下，重跑不用再给
     ("生成环境参数文件", FreshEnvironment.environment_file),
+    ("定下用哪些镜像", FreshEnvironment.choose_images),
     ("起中间件", FreshEnvironment.up),
     ("建库、消息账号与 Nacos 命名空间", FreshEnvironment.provision),
     ("配置 Keycloak", FreshEnvironment.keycloak),
@@ -327,6 +341,8 @@ def check_arguments(args):
     if not args.kubernetes_auth and len(missing) < len(cluster):
         raise ProvisionError("、".join(name for name in cluster if name not in missing) + " 要和 --kubernetes-auth 一起给")
     kubernetes_choice(args.kubernetes_auth, work / "tf" / "openbao")
+    if args.images is None and (work / REQUEST).exists():
+        args.images = (work / REQUEST).read_text(encoding="utf-8").strip()
     starting = args.images or args.upgrade or (work / "images.env").exists()
     if starting and args.kubernetes_auth:
         raise ProvisionError("--images 是在这台机器上起 9 个服务，--kubernetes-auth 是它们装在集群里，只能用一样")
@@ -338,6 +354,7 @@ def check_arguments(args):
             raise ProvisionError("--admin 要和 --images 一起给：管理员要等 9 个服务起来以后才建得了")
     if args.images and args.images != "latest":
         args.images = str(Path(args.images).resolve())  # 子命令的工作目录是仓库根，相对路径要先换成绝对的
+        handed_over(Path(args.images), chosen_groups(known.get("MW_PROFILES", "") if args.profiles is None else args.profiles))
     for name in ("kubernetes_ca_file", "token_reviewer_jwt_file"):
         if getattr(args, name):
             setattr(args, name, getattr(args, name).resolve())

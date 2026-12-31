@@ -40,7 +40,8 @@ docker run --rm --network host \
   "ghcr.io/<属主>/fleet-installer:<版本>" middleware --work-dir /srv/fleet status
 ```
 
-- 装到一半失败了、按 Ctrl-C 停了，修好以后重跑；改了 `middleware/.env` 或环境参数文件，也是重跑。重跑只要 `--work-dir`，已经做好的不动。开着 OpenBao 的 Kubernetes 认证的，那几个参数还要给，漏了会停下来说明。
+- 装到一半失败了、按 Ctrl-C 停了，修好以后重跑；改了 `middleware/.env` 或环境参数文件，也是重跑。重跑只要 `--work-dir`，已经做好的不动。开着 OpenBao 的 Kubernetes 认证的，那几个参数还要给，漏了会停下来说明；升级时停下的，要再带上 `--upgrade`。
+- 要用的端口被服务器上别的程序占着（管理后台用的 443 最常见），会停下来说是哪一个：停掉它，或者在 `middleware/.env` 里换一个 `MW_*_PORT`，再重跑。
 - 换新版本的安装镜像也是重跑：部署目录里的脚本与编排换成新的，参数文件、数据与 Terraform 状态不动。先看那一页的“每次升级要调整什么”。
 - 9 个服务、RAG 引擎与管理后台要升级，重跑时加 `--upgrade`，会说换了哪些。只换一个的，改 `images.env` 里那一行再重跑；退回旧版本也是改它，数据库的表结构不会跟着退。
 - 重跑时，用到新值的服务会重建，到新容器就绪为止不可用；没变的不动。
@@ -81,7 +82,7 @@ docker run --rm --network host \
 ```
 
 - 每个镜像导入之前核对内容，导入以后再读回来核对一遍，对不上的不用。
-- 导入好以后，平时重跑还是只带 `--work-dir`。没导完就停了的、后来加开分组的，重跑要再带上 `--images` 和那个目录。
+- 导入好以后，平时重跑还是只带 `--work-dir`，那个目录也不用再挂。没导完就停了的，重跑时还要挂着它；后来加开分组的，要挂着它、再带上 `--images`。
 - 升级：用新版本的安装镜像重新存一份、导入它，再带上 `--images` 重跑。
 - 千问、DeepSeek 与 Google 的模型在外面。服务器一点也连不出去的，对话和知识库用不了，别的照常；内网有自己的模型网关的，把 `MW_QWEN_BASE_URL`、`MW_DEEPSEEK_BASE_URL` 指过去，见[装好以后要调整什么](../compose/middleware/README.adjust.md)的“服务器参数文件里”。
 

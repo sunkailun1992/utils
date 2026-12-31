@@ -27,6 +27,7 @@ BEGIN, END = "# >>> fleet-installer", "# <<< fleet-installer"
 # 可选分组 -> 要叠的那份编排。
 OVERLAYS = {"engine": "compose.engine.yaml", "web": "compose.web.yaml", "monitoring": "compose.monitoring.yaml"}
 OVERRIDE = "compose.override.yaml"
+SHARED = ("FLEET_IMAGE_REGISTRY", "FLEET_IMAGE_TAG")  # 不逐个写，用一个前缀加一个标签写整套镜像
 REVISION = "fleet.config-revision"  # 与服务编排里的标签同名
 
 
@@ -133,16 +134,26 @@ def check_own_files(own, values, path):
         raise ProvisionError(f"{path} 里自己写了 COMPOSE_FILE，开着的分组还要 {'、'.join(missing)}：补上，或者删掉那一行，交给安装程序写")
 
 
+def check_own_images(own, manifest, path):
+    """人用 SHARED 写了整套镜像的：清单里逐个写的会盖过它，版本就悄悄换了。每个镜像都另外逐个写了的，那两行用不上，不管。"""
+    written = [key for key in SHARED if key in own]
+    if written and not set(manifest) <= set(own):
+        raise ProvisionError(f"{path} 里自己写了 {'、'.join(written)}，images.env 里又逐个写着镜像，不知道该用哪一套。用 images.env 的，就把自己写的删掉；"
+                             "用自己那一套的，照 images.env 的写法逐个写成一份文件，重跑时用 --images 给，再把它们删掉")
+
+
 def deploy(args):
     work, directory = args.work_dir, args.work_dir / "services"
     server, environment = bootstrap.load_server(work / "middleware"), environment_settings(args.env_file, args.env)
     if not (work / "images.env").exists():
         raise ProvisionError(f"没有镜像清单 {work / 'images.env'}：加 --images latest 重跑")
     revision = config_revision(work, args.env, Path(server["MW_DATA_ROOT"]))
-    values, path = compose_settings(work, server, read_manifest(work / "images.env"), revision), directory / ".env"
+    manifest, path = read_manifest(work / "images.env"), directory / ".env"
+    values = compose_settings(work, server, manifest, revision)
     before, after = split_text(path.read_text(encoding="utf-8") if path.exists() else "", path)
     own = own_settings([*before, *after])
     check_own_files(own, values, path)
+    check_own_images(own, manifest, path)
     write_private(path, merged_text(before, after, values, own))
     kept = [key for key in values if key in own]
     if kept:

@@ -133,6 +133,18 @@ class SettingsTests(DeployCase):
                     self.assertIn(name, output)
                     self.assertEqual(f"COMPOSE_FILE={own}\n", self.path.read_text())
 
+    def test_a_whole_set_of_ones_own_is_not_replaced_without_a_word(self):
+        """一个前缀加一个标签写了整套镜像的：清单里逐个写的会盖过它，版本就悄悄换了。两样都说得通，停下来让人选。"""
+        own = "FLEET_IMAGE_REGISTRY=registry.example.test/own\nFLEET_IMAGE_TAG=7\n"
+        self.path.write_text(own)
+        code, output = self.deploy()
+        self.assertEqual((2, [], own), (code, self.calls(), self.path.read_text()))
+        for word in ("FLEET_IMAGE_REGISTRY、FLEET_IMAGE_TAG", "images.env", "--images"):
+            self.assertIn(word, output)
+        # 每个镜像都逐个写了的，那两行用不上，照常起。
+        self.path.write_text(own + "".join(f"{key}={image}\n" for key, image in IMAGES.items()))
+        self.assertEqual(0, self.deploy()[0])
+
     def test_an_override_still_comes_last(self):
         """写了 COMPOSE_FILE，Compose 就不再自动叠上它。"""
         (self.services / "compose.override.yaml").write_text("services: {}\n")

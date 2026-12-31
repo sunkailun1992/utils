@@ -157,6 +157,8 @@ def handed_over(path, groups):
     """自己给的清单，或者 images save 存下来的目录里的那一份。"""
     if not path.exists():
         raise ProvisionError(f"没有 {path}。用安装镜像的，要把它也挂进容器：docker run 加 -v {path}:{path}:ro，或者放进工作目录里")
+    if path.is_dir() and not (path / "images.env").is_file():
+        raise ProvisionError(f"{path} 里没有 images.env：不是 images save 存下来的目录，或者没有存完")
     manifest = read_manifest(path / "images.env" if path.is_dir() else path)
     missing = [key for key in wanted(groups) if key not in manifest]
     if missing:
@@ -211,7 +213,8 @@ def main(arguments=None, registry=None):
         changed = write_private(args.out, manifest_text(manifest))
     except ValueError as error:  # ProvisionError 也是它，自带退出码
         code = getattr(error, "code", 2)
-        print(f"service_images.py：{error}" + ("。清单没有改。不能上网的服务器用 images save 存下来的那一套；没有公开的镜像要先 docker login。"
+        again = "，接着升级要再带上 --upgrade" if args.upgrade else ""
+        print(f"service_images.py：{error}" + (f"。清单没有改{again}。不能上网的服务器用 images save 存下来的那一套；没有公开的镜像要先 docker login。"
                                                "都见安装镜像的 README.md" if code == 1 else ""), file=sys.stderr)
         return code
     except OSError as error:

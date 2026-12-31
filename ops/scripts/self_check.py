@@ -18,7 +18,7 @@ from deploy_services import Services
 from provision_env import read_environment
 # 这两个在 compose/middleware 里，路径由 provision_env 加好
 import bootstrap
-from fleet_provision import EXTERNAL, chosen_groups, public_host
+from fleet_provision import EXTERNAL, SERVICES, chosen_groups, public_host
 
 HERE = Path(__file__).resolve().parent
 # 浏览器要打开的；没开管理后台时还有网关。别的端口都只该给内网。
@@ -32,10 +32,10 @@ _SIZE = re.compile(r"([0-9.]+)\s*([KMGT]?)i?B")
 _MEGABYTES = {"": 2 ** -20, "K": 2 ** -10, "M": 1, "G": 2 ** 10, "T": 2 ** 20}
 
 
-def health(stacks):
-    """没有正常在跑的，一行一个。"""
-    return [f"{row.service}：{'，'.join(part for part in (row.state, row.health) if part)}"
-            for stack in stacks for row in stack.rows(stack.services()) if not row.good]
+def health(stacks, by_hand):
+    """每个服务现在的样子，没有容器的 kind 是空串。9 个服务由人自己起的（by_hand），先只起其中几个也行，没起的不算在里面。"""
+    middleware, *services = stacks
+    return middleware.rows(middleware.services()) + [row for stack in services for row in stack.rows(stack.services()) if row.kind or not by_hand]
 
 
 def running(stacks):
@@ -71,6 +71,8 @@ def port_lines(containers, web):
 
 def memory_lines(stack, containers):
     """各容器用了多少内存，从多到少；快到上限的另外点名：再往上就会被系统杀掉。"""
+    if not containers:
+        return  # 一个编号都不带，docker stats 会把别的容器也列出来
     shown = stack.must(stack.command + ["stats", "--no-stream", "--format", _MEMORY, *containers], "看容器的内存", 120)
     rows = []
     for line in shown.splitlines():
@@ -81,7 +83,7 @@ def memory_lines(stack, containers):
     rows.sort(reverse=True)
     yield f"{len(rows)} 个容器一共用了 {sum(used for used, _, _ in rows) / 1024:.1f} GB 内存：" + "、".join(
         f"{service} {used:.0f} MB" for used, _, service in rows)
-    full = [f"{service}（上限 {limit:.0f} MB）" for used, limit, service in rows if used >= NEARLY_FULL * limit]
+    full = [f"{service}（上限 {limit:.0f} MB）" for used, limit, service in rows if limit and used >= NEARLY_FULL * limit]  # 系统没开内存统计的，两个都是 0
     if full:
         yield (f"  快到上限的：{'、'.join(full)}。中间件的在 middleware/.env 里调大 MW_*_MEMORY，服务的在 services/.env 里调大 FLEET_*_MEMORY，"
                "再重跑一次安装")
@@ -117,21 +119,26 @@ def self_check(args):
         stacks.append(Services(work / "services", server, values))
     containers = running(stacks)
     present = {service for service, _ in containers.values()}
+    gateway = next((port for service, ports in containers.values() if service == "gateway" for _, port in ports), 7100)  # 人可能挪过
 
-    failed = health(stacks)
+    rows = health(stacks, not (work / "images.env").exists())
+    failed = [f"{row.service}：{'，'.join(part for part in (row.state, row.health) if part)}" for row in rows if not row.good]
     for line in failed:
         print(f"没有正常在跑：{line}", flush=True)
     common = ["--env", args.env, "--env-file", args.env_file, "--public", public]
     for title, service, wanted, command in (
             ("中间件", "postgres", True, [middleware / "bootstrap.py", "check"]),
             ("RAG 引擎", "rag-engine-envoy", "engine" in groups, [HERE / "check_engine.py", *common, "--identity-root", work / "identity"]),
-            ("管理后台", "admin-web", "web" in groups, [HERE / "check_web.py", *common])):
+            ("管理后台", "admin-web", "web" in groups, [HERE / "check_web.py", *common, "--gateway-port", gateway])):
         if wanted and service in present:
             print(f"-- 核对{title}", flush=True)
             if subprocess.run([sys.executable, *map(str, command)], stdin=subprocess.DEVNULL, check=False).returncode:
                 failed.append(title)
-    absent = [title for title, service, wanted in (("9 个服务", "gateway", True), ("RAG 引擎", "rag-engine-envoy", "engine" in groups),
-                                                   ("管理后台", "admin-web", "web" in groups)) if wanted and service not in present]
+    started = {row.service for row in rows if row.kind}
+    idle = [service for service in SERVICES if service not in started]
+    absent = [title for title, wanted in (
+        ("9 个服务" if len(idle) == len(SERVICES) else f"9 个服务里的 {'、'.join(idle)} ", idle),
+        ("RAG 引擎", "engine" in groups and "rag-engine-envoy" not in started), ("管理后台", "web" in groups and "admin-web" not in started)) if wanted]
 
     print("-- 这台机器现在的样子", flush=True)
     for line in (*port_lines(containers, "web" in groups), *memory_lines(stacks[0], containers)):

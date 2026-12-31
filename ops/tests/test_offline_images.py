@@ -167,8 +167,14 @@ class OfflineImagesTests(DockerCase):
         self.assertEqual([[published, OWN], [RUNNING, OWN]], [call["words"][-2:] for call in self.calls("tag") if call["words"][-1] == OWN])
         # 头一次断了，又拉了一次
         self.assertEqual(["linux/arm64"] * 2 + ["linux/amd64"], [call["words"][-2] for call in self.calls("pull") if call["words"][-1] == published])
-        # RAG 引擎只有 x86_64 的镜像。
-        self.assertEqual({key: name for key, name in NAMES.items() if "rag-" not in name}, self.manifest())
+        # RAG 引擎只有 x86_64 的镜像。清单是从 x86_64 的服务器抄来的，里面写着它，也一样不存。
+        without = {key: name for key, name in NAMES.items() if "rag-" not in name}
+        self.assertEqual(without, self.manifest())
+        path = self.root / "own.env"
+        path.write_text("".join(f"{key}={reference}\n" for key, reference in {**NAMES, **OTHERS}.items()))
+        self.ready(published=[published])
+        code, output = self.save("--platform", "linux/arm64", "--images", path)
+        self.assertEqual((0, without), (code, self.manifest()), output)
 
     def test_images_of_ones_own_come_out_under_a_tag(self):
         name = "own/user:" + "a" * 12

@@ -39,7 +39,7 @@ sudo FLEET_IMAGE_REGISTRY="ghcr.io/<属主>" python3 ops/scripts/fresh_environme
 - `middleware/` 是这个目录的副本，日常操作在那里跑 `bootstrap.py`；`data/` 是数据根目录。
 - `services/` 是[服务编排](../services/README.md)的副本，`service-env/compose/` 与 `identity/` 是起服务要的环境变量与凭据。
 - `tf/` 是 Terraform 状态，`published/` 是最近一次发布的配置，两个都要保留。
-- `images.env` 记着 9 个服务、RAG 引擎与管理后台各用哪个镜像，`admin/` 里是第一个管理员的临时口令；给过 `--images`、`--admin` 才有。
+- `images.env` 记着 9 个服务、RAG 引擎与管理后台各用哪个镜像，`admin/` 里是第一个管理员的临时口令；给过 `--images`、`--admin` 才有。镜像还没定下就停了的，`images.request` 记着 `--images` 给的是什么，重跑时照它，定下以后自己删掉。
 
 服务器上只放这个目录时：
 

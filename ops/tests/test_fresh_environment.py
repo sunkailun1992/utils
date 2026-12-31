@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -60,18 +61,18 @@ class FreshEnvironmentTests(unittest.TestCase):
         self.assertEqual(fresh_environment.REPOSITORY, options["cwd"])
         words = [word.replace(str(self.work), "W").replace(str(fresh_environment.REPOSITORY), "R") for word in command[1:]]
         self.commands.append(words)
+        code = next((code for word, code in self.codes.items() if word in words), 0)
         if words[1] == "init" and not (self.work / "middleware" / ".env").exists():
             self.server(MW_PROFILES=words[words.index("--profiles") + 1] if "--profiles" in words else "")
         if words[1] == "env-file":
             self.environment(Path(command[command.index("--out") + 1]),
                              dict(item.split("=", 1) for flag, item in zip(command, command[1:]) if flag == "--set"))
-        if words[0] == IMAGES:
+        if words[0] == IMAGES and not code:
             (self.work / "images.env").touch()
         if words[0].endswith("render_nacos.py"):
             output = Path(command[command.index("--output") + 1])
             output.mkdir(parents=True, exist_ok=True)
             (output / "a.yaml").write_text(output.name + ": 1\n")
-        code = next((code for word, code in self.codes.items() if word in words), 0)
         if words[0] == ENROLL and not code:
             for name in words[words.index("--agent") + 1:words.index("--agent-root")]:
                 (self.work / "data" / "agents" / name).mkdir(parents=True, exist_ok=True)
@@ -88,6 +89,12 @@ class FreshEnvironmentTests(unittest.TestCase):
         values.update(GITHUB_NACOS_NAMESPACE="github-ci", GITHUB_POSTGRESQL_HOST=server["MW_ADVERTISE_HOST"], GITHUB_ADMIN_WEB_URL=console, **given)
         path.write_text("".join(f"{key}={value}\n" for key, value in values.items()))
         path.chmod(0o600)
+
+    def listed(self, path):
+        """自己写的一份镜像清单：9 个服务都有，没有可选分组的。"""
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("".join(f"FLEET_{name.upper().replace('-', '_')}_IMAGE=own/{name}:1\n" for name in SERVICES))
+        return path
 
     def server(self, **changes):
         """这台机器的服务器参数文件。"""
@@ -114,8 +121,8 @@ class FreshEnvironmentTests(unittest.TestCase):
                    "W/data/public/trust-bundle.pem", "--extra-ca", "W/data/public/bootstrap-ca.pem"]
         return [
             [BOOTSTRAP, "init", *given, "--data-root", "W/data"],
-            *([] if images is None else [[IMAGES, "--middleware-dir", "W/middleware", "--out", "W/images.env", *images]]),
             [BOOTSTRAP, "env-file", "--env", "github-ci", "--out", "W/env/github-ci.env", *settings],
+            *([] if images is None else [[IMAGES, "--middleware-dir", "W/middleware", "--out", "W/images.env", *images]]),
             [BOOTSTRAP, "up", "--skip-identity"],
             [BOOTSTRAP, "provision", *ENVIRONMENT],
             ["R/ops/keycloak/apply_env.py", *ENVIRONMENT, "--middleware-dir", "W/middleware", "--state-dir", "W/tf/keycloak"],
@@ -166,6 +173,47 @@ class FreshEnvironmentTests(unittest.TestCase):
                 self.assertEqual(self.expected(previous=True, given=("--env", "github-ci"), images=images, admins=admins), self.commands)
         self.assertEqual("# 建好了\n", file.read_text())
 
+    def test_a_stop_before_the_images_are_there_forgets_nothing(self):
+        """没登录镜像仓库、网断了，就停在查镜像那一步。第一次给的 --images、--admin、--set 那时都已经记下，照说明只带工作目录重跑也接着装。"""
+        given = "GITHUB_NACOS_PASSWORD=given-only-once"
+        for images in ("latest", str(self.listed(self.root / "own" / "images.env"))):
+            for stopped in (IMAGES, "env-file"):
+                with self.subTest(images=images, stopped=stopped):
+                    shutil.rmtree(self.work, ignore_errors=True)
+                    self.commands, self.codes = [], {stopped: 1}
+                    self.assertEqual(1, self.run_command(*FIRST_TIME, "--set", given, "--images", images, "--admin", "alice")[0])
+                    self.assertIn(given, self.commands[1])
+                    self.commands, self.codes = [], {}
+                    self.assertEqual(0, self.run_command()[0])
+                    self.assertEqual(self.expected(given=("--env", "github-ci"), images=("--images", images), admins=("alice",)), self.commands)
+                    self.commands.clear()  # 定下以后照 images.env 来，不再带
+                    self.assertEqual(0, self.run_command()[0])
+                    self.assertEqual(self.expected(previous=True, given=("--env", "github-ci"), images=(), admins=("alice",)), self.commands)
+
+    def test_a_list_that_cannot_be_used_is_refused_before_the_first_step(self):
+        """要到起服务前才看，中间件已经装了一半；照说明只带工作目录重跑，用的又成了别的镜像。"""
+        listed = self.listed(self.root / "own.env")
+        for given, said in (((self.root / "nowhere",), "-v "), ((listed, "--profiles", "web"), "FLEET_ADMIN_WEB_IMAGE")):
+            with self.subTest(said=said):
+                code, output = self.run_command(*FIRST_TIME, "--images", *given)
+                self.assertEqual((2, []), (code, self.commands))
+                self.assertIn(said, output)
+                self.assertFalse(self.work.exists())
+        self.assertEqual(0, self.run_command(*FIRST_TIME, "--images", listed)[0])
+        self.server(MW_PROFILES="web")  # 后来加开了分组，自己的清单里没有它
+        self.commands.clear()
+        self.assertEqual((2, []), (self.run_command("--images", listed)[0], self.commands))
+
+    def test_a_name_that_was_mistyped_is_not_created_as_well(self):
+        """建出来的人管得了整个平台：打错的名字还没建，换一个重跑，就不该连它一起建。"""
+        self.codes = {"up": 4}
+        self.assertEqual(4, self.run_command(*FIRST_TIME, "--images", "latest", "--admin", "alcie")[0])
+        self.commands, self.codes = [], {}
+        code, output = self.run_command("--admin", "alice")
+        self.assertEqual(0, code, output)
+        self.assertEqual(["alice"], [words[words.index("--username") + 1] for words in self.commands if "--username" in words])
+        self.assertIn("alcie", output)
+
     def test_without_images_it_says_what_is_left(self):
         code, output = self.run_command(*FIRST_TIME)
         self.assertEqual(0, code)
@@ -173,11 +221,17 @@ class FreshEnvironmentTests(unittest.TestCase):
             self.assertIn(word, output)
 
     def test_a_set_saved_elsewhere_is_imported_before_anything_is_started(self):
-        saved = self.root / "offline"
-        saved.mkdir()
+        saved = self.listed(self.root / "offline" / "images.env").parent
+        self.codes = {OFFLINE: 1}  # 包坏了一个：换好以后只带工作目录重跑，从头再导
+        self.assertEqual(1, self.run_command(*FIRST_TIME, "--images", os.path.relpath(saved))[0])
+        self.commands, self.codes = [], {}
+        self.assertEqual(0, self.run_command()[0])
+        imported = [[OFFLINE, "load", "--from", str(saved), "--work-dir", "W"], [BOOTSTRAP, "images", "load", "--from", str(saved / "middleware")]]
+        self.assertEqual([*imported, [BOOTSTRAP, "up", "--skip-identity"]], self.commands[3:6])
+        shutil.rmtree(self.work)
+        self.commands.clear()
         self.assertEqual(0, self.run_command(*FIRST_TIME, "--images", os.path.relpath(saved))[0])
-        self.assertEqual([[OFFLINE, "load", "--from", str(saved), "--work-dir", "W"], [BOOTSTRAP, "images", "load", "--from", str(saved / "middleware")],
-                          [BOOTSTRAP, "up", "--skip-identity"]], self.commands[3:6])
+        self.assertEqual(imported, self.commands[3:5])
         self.assertEqual(self.expected(DEFAULTS, images=("--images", str(saved))), [words for words in self.commands if "load" not in words])
         # 已经在这台机器上了，重跑不带它就不再导。自己给的清单也不用导。
         for given in ((), ("--images", saved / "images.env")):

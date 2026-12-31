@@ -689,7 +689,7 @@ def start(docker, services, timeout):
         if time.monotonic() >= deadline:
             return _not_up(docker, "{} 秒内没有全部就绪".format(timeout), attempt, rows)
         if attempt.code != 0 and tries >= 3:
-            return _not_up(docker, "docker compose up 连续 {} 次没有成功".format(tries), attempt, rows)
+            return _not_up(docker, "docker compose up 连续 {} 次没有成功：{}".format(tries, docker.last_line(attempt.err)), attempt, rows)
         time.sleep(POLL_SECONDS)
 
 
@@ -697,6 +697,8 @@ def _not_up(docker, reason, attempt, rows):
     """报出哪些服务没起来，日志留在私有文件里（遮掉参数文件的私有值），返回退出码 4。"""
     bad = [row for row in rows if not row.good]
     say("没有起来：" + reason)
+    if any(text in attempt.err for text in ("address already in use", "port is already allocated")):
+        say("  要用的端口被别的程序占着。停掉它，或者照 README.adjust.md 的“换 IP、端口或域名”换一个端口，再重跑")
     parts = ["== docker compose", attempt.out, attempt.err]
     for row in bad:
         text = _describe(row)

@@ -203,7 +203,7 @@ if has(WORDS, "up", "--no-start"):
     answer(error="creating with " + STATE["secret"] + "\n", code=STATE["create"])
 if has(WORDS, "up", "-d"):
     time.sleep(STATE["hang"])
-    answer(error="starting with " + STATE["secret"] + "\n", code=STATE["up"][min(count("up", "-d"), len(STATE["up"])) - 1])
+    answer(error="starting with " + STATE["secret"] + "\n" + STATE["refused"], code=STATE["up"][min(count("up", "-d"), len(STATE["up"])) - 1])
 if has(WORDS, "ps", "--quiet"):
     answer("id-running\n" if STATE["started"] else "")
 if "{{.State.StartedAt}}" in WORDS:
@@ -624,7 +624,7 @@ class DockerCase(HostCase):
         defaults = {"compose": "2.39.1", "daemon": True, "skew": 0, "config": 0, "create": 0, "up": [0], "hang": 0, "exec": {},
                     "save_platform": True, "secret": self.server()["MW_REDIS_PASSWORD"], "rounds": list(rounds) or [HEALTHY],
                     "layout": "classic", "configs": {name: config_text(name) for name in (POSTGRES, KEYCLOAK)}, "extra": [],
-                    "inspect": {}, "said": {}, "started": "", "architecture": "x86_64", "others": "", "published": [], "broken": []}
+                    "inspect": {}, "said": {}, "started": "", "architecture": "x86_64", "others": "", "published": [], "broken": [], "refused": ""}
         (self.root / "state.json").write_text(json.dumps(dict(defaults, **state)), encoding="utf-8")
         (self.root / "calls.jsonl").write_text("", encoding="utf-8")
 
@@ -768,6 +768,22 @@ class UpTests(DockerCase):
         self.assertEqual(4, code)
         self.assertIn("连续 3 次", output)
         self.assertEqual(3, len(self.calls("up", "-d")))
+
+    def test_a_port_that_is_taken_is_named(self):
+        """服务器上原来就有别的程序占着 443，很平常。只说没有起来，人要去翻日志才知道是哪个端口。"""
+        waiting = {"tls-init": task(), "postgres": container(), "keycloak": container(KEYCLOAK, state="created", health="")}
+        for refused in ("Error response from daemon: failed to bind host port 0.0.0.0:8443/tcp: address already in use\n",
+                        "Error response from daemon: Bind for 0.0.0.0:8443 failed: port is already allocated\n"):
+            with self.subTest(refused=refused):
+                self.docker(waiting, up=[1], refused=refused)
+                code, output = self.run_command("up")
+                self.assertEqual(4, code)
+                self.assertIn(refused.strip(), output)
+                self.assertIn("README.adjust.md", output)
+        self.docker(waiting, up=[1])  # 别的原因也说出来，但不往端口上猜
+        output = self.run_command("up")[1]
+        self.assertIn("连续 3 次没有成功：starting with ***", output)
+        self.assertNotIn("端口", output)
 
     def test_an_image_that_cannot_be_pulled_stops_before_starting(self):
         self.docker(create=1)

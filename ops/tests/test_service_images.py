@@ -165,6 +165,10 @@ class ServiceImagesTests(unittest.TestCase):
         code, output = self.run_command("--images", self.work / "nowhere")
         self.assertEqual((2, before), (code, self.out.read_bytes()))
         self.assertIn(f"-v {self.work / 'nowhere'}:", output)
+        (self.work / "half").mkdir()  # images save 最后才写清单
+        code, output = self.run_command("--images", self.work / "half")
+        self.assertEqual((2, before), (code, self.out.read_bytes()))
+        self.assertIn("没有存完", output)
 
     def test_a_directory_saved_for_offline_use_is_read_without_the_network(self):
         """按摘要引用的镜像导入以后认不出来，所以那份清单只写标签，起 RAG 引擎要用的两个别家的镜像也在里面。"""
@@ -192,6 +196,7 @@ class ServiceImagesTests(unittest.TestCase):
                 self.assertEqual((1, before), (code, self.out.read_bytes()))
                 for word in ("连不上镜像仓库", "images save", "docker login"):
                     self.assertIn(word, output)
+                self.assertEqual("--upgrade" in arguments, "再带上 --upgrade" in output)  # 没记下来：不会在以后哪一次重跑时忽然升级
         self.registry.failure = None
         for versions in ([], ["1.2", "v1.2.0"]):  # 一个 x.y.z 的都没有
             self.registry.versions["admin-web"] = versions
