@@ -207,7 +207,7 @@ docker compose logs <服务名>
 
 ### Keycloak 26.8.2 与 OpenBao 2.7.4（`tls-init`、`keycloak`、`openbao`、`openbao-init`、`openbao-agent`）
 
-- 配置：Keycloak 用官方镜像的生产模式，库在 PostgreSQL，HTTPS 证书由 `tls-init` 建的引导 CA 签，也可以换成正式的。新建容器后第一次启动会先做一次构建，启动会慢一些；嫌慢就用 `MW_KEYCLOAK_IMAGE` 换成预构建的镜像。OpenBao 也存在 PostgreSQL，静态封印，重启后自己解封；服务端配置第一次由模板生成，之后不覆盖。
+- 配置：Keycloak 用官方镜像的生产模式，库在 PostgreSQL，HTTPS 证书由 `tls-init` 建的引导 CA 签，也可以换成正式的。新建容器后第一次启动会先做一次构建，启动会慢一些；嫌慢就用 `MW_KEYCLOAK_IMAGE` 换成预构建的镜像。它建表用的 Liquibase 不往外报使用情况。OpenBao 也存在 PostgreSQL，静态封印，重启后自己解封；服务端配置第一次由模板生成，之后不覆盖。
 - 初始化：`tls-init` 建引导 CA、主环境的身份根与中间 CA、封印密钥，把公开材料放进 `${MW_DATA_ROOT}/public/`。Keycloak 在空库里建引导管理客户端 `fleet-bootstrap`，域与客户端由 `ops/keycloak/apply_env.py` 建。`openbao-init` 初始化 OpenBao、核对审计已打开、把中间 CA 导进 PKI，再把监听证书换成 PKI 签的；策略与认证方式由 `ops/openbao/apply_env.py` 建。
 - **监听证书续签**：OpenBao 的监听证书只有 30 天，过期以后服务续不了自己的证书，一天之内服务之间的调用会全断。登记过证书代理的主机由 `openbao-agent` 自己续；没登记的只在跑 `up` 时续签（剩不到 10 天就换），每周至少跑一次 `up`。怎么登记见 [TLS 与身份](README.identity.md) 的“Terraform 与身份登记”。
 - 判健康：Keycloak 读管理端口 9000 的 `/health/ready`，镜像里没有 curl，用 bash 的 `/dev/tcp` 发请求。OpenBao 用 `bao status`：已解封、或还没初始化都算健康，初始化过却封着、连不上都不算；它不核对证书，证书过期从这里看不出来。

@@ -266,6 +266,7 @@ class MiddlewareComposeTests(unittest.TestCase):
         """上报使用统计、查新版本、从网上取插件与价目表，这些镜像缺省都开着。装在内网里用不着，断了网的机器上还会一遍遍地等。
         Grafana 的开关多，在 test_middleware_monitoring.py 里。"""
         switches = {
+            "keycloak": {"LIQUIBASE_ANALYTICS_ENABLED": "false"},
             "qdrant": {"QDRANT__TELEMETRY_DISABLED": "true"},
             "neo4j": {"NEO4J_dbms_usage__report_enabled": "false"},
             "rustfs": {"RUSTFS_CHECK_UPDATE": "false"},

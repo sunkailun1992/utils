@@ -377,6 +377,8 @@ services:
       # 健康检查在管理端口 9000，不发布；走明文，因为镜像里没有 curl，bash 又做不了 TLS。
       KC_HEALTH_ENABLED: "true"
       KC_HTTP_MANAGEMENT_SCHEME: http
+      # 它建表用的 Liquibase 缺省每次启动都往外报使用情况。上游 2026-11 才在主干里关掉（keycloak 的议题 53066），换到带着它的版本以后可以去掉。
+      LIQUIBASE_ANALYTICS_ENABLED: "false"
       KC_BOOTSTRAP_ADMIN_CLIENT_ID: fleet-bootstrap
       KC_BOOTSTRAP_ADMIN_CLIENT_SECRET: ${MW_KEYCLOAK_BOOTSTRAP_CLIENT_SECRET:?先运行 bootstrap.py init}
     ports:
