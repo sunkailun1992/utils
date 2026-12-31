@@ -827,37 +827,79 @@ class WorkflowTests(unittest.TestCase):
             "Install everything from scratch", "Take a snapshot", "Run everything again", "Compare with the snapshot")]
         self.assertEqual(order, sorted(order))
 
+    def run_with(self, name, *files):
+        """这一步叠的正好是这几份编排，它们必填的变量到这一步都写进了 .env。返回这一步的命令。"""
+        run, order = self.steps[name]["run"], list(self.steps)
+        self.assertIn("COMPOSE_FILE=" + ":".join(files) + "\n", re.sub(r"#'.*", "", run))
+        needed = {key for file in files for key in re.findall(
+            r"(?<!\$)\$\{(FLEET_\w+):\?", (OPS / "compose/services" / file).read_text(encoding="utf-8"))}
+        written = "\n".join(self.steps[step].get("run", "") for step in order[:order.index(name) + 1])
+        self.assertEqual(set(), needed - set(re.findall(r"(?m)^\s*(FLEET_\w+)=", written)))
+        return run
+
+    def pinned(self, step):
+        """这一步用到的镜像，都按摘要钉住。"""
+        return {re.fullmatch(r"([a-z-]+)@sha256:[0-9a-f]{64}", image).group(1) for image in step["env"].values()}
+
+    ONE_SERVICE = "Run one service with the monitoring overlay and find what it reports"
+
     def test_one_service_runs_with_the_monitoring_overlay(self):
         """中间件都健康，不等于服务的监控接上了：真起一个服务，照说明叠上那份文件，再把它报的找回来。"""
-        step = self.steps["Run one service with the monitoring overlay and find what it reports"]
-        self.assertRegex(step["env"]["USER_IMAGE"], r"^user@sha256:[0-9a-f]{64}$")
-        files = [OPS / "compose/services" / name for name in ("compose.yaml", "compose.monitoring.yaml")]
-        self.assertIn("COMPOSE_FILE=" + ":".join(file.name for file in files), step["run"])
-        needed = {name for file in files for name in re.findall(r"(?<!\$)\$\{(FLEET_\w+):\?", file.read_text(encoding="utf-8"))}
-        self.assertEqual(set(), needed - set(re.findall(r"(?m)^\s*(FLEET_\w+)=", step["run"])))
+        step = self.steps[self.ONE_SERVICE]
+        self.assertEqual({"user"}, self.pinned(step))
+        self.run_with(self.ONE_SERVICE, "compose.yaml", "compose.monitoring.yaml")
         self.assertLess(step["run"].index("rehearsal_checks.py observe"), step["run"].index("抓得到指标的有 1 个"))
         self.assertIn("最近一小时有日志进库的有 1 个", step["run"])
         self.assertIn("--also fleet-services", self.steps["Collect redacted diagnostics of the installation"]["run"])
 
+    CONSOLE = "Run the console and open it the way a browser does"
+    OFFICIAL = "Switch the console to a certificate from another authority"
     ENGINE = "Run the RAG engine behind its entrance and reach it the way rag does"
+    RESTART = "Restart Docker and wait for everything to come back"
 
     def test_every_optional_group_is_installed_where_it_can_run(self):
         """引擎与 OCR 只有 x86_64 的镜像。另一种机器上逐个写别的分组，一个都不能少；写 all 在那里会被拒绝。"""
         profiles = {entry["architecture"]: entry["profiles"] for entry in self.document["jobs"]["installer"]["strategy"]["matrix"]["include"]}
         self.assertEqual({"amd64": "all", "arm64": ",".join(group for group in GROUPS if group not in GROUP_PLATFORMS)}, profiles)
-        self.assertIn("--profiles ${{ matrix.profiles }}", self.steps["Install with the installer image"]["run"])
+        run = self.steps["Install with the installer image"]["run"]
+        self.assertIn("--profiles ${{ matrix.profiles }}", run)
+        # 开了 web，网关对外的地址与管理台来源由它给，再用 --set 填会被拒绝
+        self.assertIn('--public-host "$PUBLIC_HOST"', run)
+        self.assertNotIn("--set", run)
+
+    def test_the_console_is_opened_the_way_a_browser_does(self):
+        """真起管理后台与网关，两种机器上都从对外的口走一遍；网关自己的端口只开在本机。"""
+        step = self.steps[self.CONSOLE]
+        self.assertNotIn("if", step)
+        self.assertEqual({"gateway", "admin-web"}, self.pinned(step))
+        run = self.run_with(self.CONSOLE, "compose.yaml", "compose.web.yaml", "compose.monitoring.yaml")
+        self.assertIn("\nFLEET_GATEWAY_PUBLISH=127.0.0.1:7100\n", run)
+        self.assertLess(run.index("docker compose up"), run.index("ops/scripts/check_web.py"))
+
+    def test_the_console_moves_to_another_certificate(self):
+        """照说明换一次正式证书：放好三个文件、重跑、浏览器连的三处都换上，服务重启以后也信得过。后面的步骤接着用它。"""
+        run, names = self.steps[self.OFFICIAL]["run"], list(self.steps)
+        sample = (OPS / "compose/middleware/hosts/linux.env.example").read_text(encoding="utf-8")
+        ports = [re.search(rf"^MW_{name}_PORT=(\d+)", sample, re.M).group(1) for name in ("KEYCLOAK", "RUSTFS", "WEB")]
+        order = [run.index(part) for part in ("/data/tls/public/", '$INSTALLER --work-dir "$WORK_DIR"\n', f"for port in {' '.join(ports)}; do",
+                                              "docker compose restart user gateway", "ops/scripts/check_web.py")]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual({"cert.pem", "key.pem", "ca.pem"}, set(re.findall(r"/data/tls/public/(\S+?)\"", run)))
+        self.assertTrue(names.index(self.CONSOLE) < names.index(self.OFFICIAL) < names.index(self.ENGINE))
+
+    def test_the_console_comes_back_after_docker_was_restarted(self):
+        names, again = list(self.steps), "Open the console again after the restart"
+        self.assertNotIn("if", self.steps[again])
+        # 照说明里没有仓库检出的办法，用安装镜像跑同一个程序
+        self.assertRegex(self.steps[again]["run"], r"fleet-installer:rehearsal \\\n\s*/opt/fleet/ops/scripts/check_web\.py")
+        self.assertLess(names.index(self.RESTART), names.index(again))
 
     def test_the_engine_runs_and_is_reached_through_its_entrance(self):
         """真起引擎、OCR、入口与证书代理，再照 rag 走的路核对；它报的链路、日志、指标也要找得回来。"""
         step = self.steps[self.ENGINE]
         self.assertEqual("matrix.architecture == 'amd64'", step["if"])
-        self.assertEqual({"rag", "rag-engine", "rag-ocr"}, {re.fullmatch(r"([a-z-]+)@sha256:[0-9a-f]{64}", image).group(1)
-                                                           for image in step["env"].values()})
-        files = [OPS / "compose/services" / name for name in ("compose.yaml", "compose.engine.yaml", "compose.monitoring.yaml")]
-        self.assertIn("COMPOSE_FILE=" + ":".join(file.name for file in files), step["run"])
-        before = self.steps["Run one service with the monitoring overlay and find what it reports"]["run"]
-        needed = {name for file in files for name in re.findall(r"(?<!\$)\$\{(FLEET_\w+):\?", file.read_text(encoding="utf-8"))}
-        self.assertEqual(set(), needed - set(re.findall(r"(?m)^\s*(FLEET_\w+)=", before + "\n" + step["run"])))
+        self.assertEqual({"rag", "rag-engine", "rag-ocr"}, self.pinned(step))
+        self.run_with(self.ENGINE, "compose.yaml", "compose.web.yaml", "compose.engine.yaml", "compose.monitoring.yaml")
         order = [step["run"].index(part) for part in ("docker compose up", "Settings.model_fields", "check_engine.py",
                                                       "observe --service rag-engine", "RAG 引擎的指标抓得到")]
         self.assertEqual(order, sorted(order))
@@ -874,12 +916,11 @@ class WorkflowTests(unittest.TestCase):
     def test_the_engine_comes_back_after_docker_was_restarted(self):
         """它的证书只在内存盘上，重启以后要自己重新取；那时 OpenBao、图库也都还在起。"""
         names = list(self.steps)
-        restart = "Restart Docker and wait for everything to come back"
         again = "Reach the RAG engine again after the restart"
         self.assertEqual("matrix.architecture == 'amd64'", self.steps[again]["if"])
         # 照说明里没有仓库检出的办法，用安装镜像跑同一个程序
         self.assertRegex(self.steps[again]["run"], r"fleet-installer:rehearsal \\\n\s*/opt/fleet/ops/scripts/check_engine\.py")
-        self.assertTrue(names.index(self.ENGINE) < names.index(restart) < names.index(again))
+        self.assertTrue(names.index(self.ENGINE) < names.index(self.RESTART) < names.index(again))
 
     def test_the_log_store_goes_away_while_a_service_is_running(self):
         away = "Stop the log store for a while and find what was logged meanwhile"

@@ -207,7 +207,7 @@ jobs:
   installer:
     name: Install with nothing but Docker (${{ matrix.architecture }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 235
+    timeout-minutes: 275
     strategy:
       fail-fast: false
       matrix:
@@ -218,9 +218,11 @@ jobs:
           # RAG 引擎与 OCR 只有 x86_64 的镜像，写 all 在这里会被拒绝，所以逐个写。
           - architecture: arm64
             runner: ubuntu-26.04-arm
-            profiles: vector,console,graph,storage,monitoring,kibana,ai
+            profiles: vector,console,graph,storage,monitoring,kibana,ai,web
     env:
       FLEET_ENVIRONMENT: github-ci
+      # 浏览器用的域名。它在哪里都解析不到：装的时候、容器里、核对时，都要自己认得就是这台机器。
+      PUBLIC_HOST: fleet.example.test
       WORK_DIR: /srv/fleet
       INSTALLER: >-
         docker run --rm --network host -v /var/run/docker.sock:/var/run/docker.sock -v /srv/fleet:/srv/fleet
@@ -267,12 +269,12 @@ jobs:
           test "$code" = 3
           test -z "$(docker ps --all --quiet)"
 
+      # 开着管理后台（web），网关对外的地址与管理台来源由它给，不用另外填。
       - name: Install with the installer image
         timeout-minutes: 30
         run: |
           $INSTALLER --work-dir "$WORK_DIR" --env "$FLEET_ENVIRONMENT" --host-type linux --advertise-host "$ADVERTISE_HOST" \
-            --profiles ${{ matrix.profiles }} --set GITHUB_GATEWAY_PUBLIC_URL=https://gateway.invalid \
-            --set GITHUB_ADMIN_WEB_ORIGINS=https://admin.invalid
+            --public-host "$PUBLIC_HOST" --profiles ${{ matrix.profiles }}
 
       - name: Take a snapshot of the installation
         run: |
@@ -333,6 +335,7 @@ jobs:
           FLEET_IDENTITY_ROOT=$WORK_DIR/identity
           FLEET_EXTRA_CA_FILE=$WORK_DIR/data/public/bootstrap-ca.pem
           FLEET_LOG_DIR=$WORK_DIR/data/service-logs
+          FLEET_EXTRA_HOST=$PUBLIC_HOST:host-gateway
           EOF
           sudo sh -euc 'cd "$1"; docker compose up --detach --no-deps --wait --wait-timeout 600 user' sh "$WORK_DIR/services"
           sudo python3 ops/tests/rehearsal_checks.py observe --env "$FLEET_ENVIRONMENT" --work-dir "$WORK_DIR"
@@ -348,6 +351,64 @@ jobs:
         timeout-minutes: 20
         run: sudo python3 ops/tests/rehearsal_checks.py outage --env "$FLEET_ENVIRONMENT" --work-dir "$WORK_DIR"
 
+      # 照 ops/compose/services/README.md“带上管理后台”起它与网关，再从对外的口走一遍浏览器会走的路：页面、没登录的接口、登录页。
+      # 登录进去以后的事不在这里走。镜像是 gateway 1.7.0 与 admin-web 1.3.0，按摘要钉住。
+      - name: Run the console and open it the way a browser does
+        timeout-minutes: 15
+        env:
+          GATEWAY_IMAGE: gateway@sha256:bdfa4e38187c0de135eaef5f659c9ffcec66569624a6c17adba4fc1654d31ec7
+          ADMIN_WEB_IMAGE: admin-web@sha256:aba986ea13b461f08cff830cce0272db43de16f47728315fe5882e4ec6e7345e
+        run: |
+          registry="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}"
+          sudo sed -i '/^COMPOSE_FILE=/d' "$WORK_DIR/services/.env"
+          sudo tee --append "$WORK_DIR/services/.env" > /dev/null <<EOF
+          COMPOSE_FILE=compose.yaml:compose.web.yaml:compose.monitoring.yaml
+          FLEET_GATEWAY_IMAGE=$registry/$GATEWAY_IMAGE
+          FLEET_ADMIN_WEB_IMAGE=$registry/$ADMIN_WEB_IMAGE
+          FLEET_WEB_TLS_DIR=$WORK_DIR/data/tls/web
+          FLEET_GATEWAY_PUBLISH=127.0.0.1:7100
+          EOF
+          sudo sh -euc 'cd "$1"; docker compose up --detach --no-deps --wait --wait-timeout 600 gateway admin-web' sh "$WORK_DIR/services"
+          sudo python3 ops/scripts/check_web.py --env "$FLEET_ENVIRONMENT" --env-file "$WORK_DIR/env/$FLEET_ENVIRONMENT.env" \
+            --public "$WORK_DIR/data/public"
+
+      # 照 ops/compose/middleware/README.adjust.md“换成正式证书”换一次。流水线里没有公共 CA，另建一个当它，带一层中间证书。浏览器连的
+      # 三处都要换上；user 与网关重启以后，只靠 public/bootstrap-ca.pem 也要信得过它。换上就不换回去：后面的引擎与重启 Docker 接着用它。
+      - name: Switch the console to a certificate from another authority
+        timeout-minutes: 25
+        run: |
+          certificates="$(mktemp -d)"
+          issue() { # 名字 签发者 扩展……，签发者写自己就是自签
+            local name="$1" signer=(-CA "$2.pem" -CAkey "$2.key" -CAcreateserial)
+            [ "$1" != "$2" ] || signer=(-signkey "$1.key")
+            shift 2
+            printf '%s\n' subjectKeyIdentifier=hash authorityKeyIdentifier=keyid "$@" > extensions
+            openssl req -new -newkey rsa:2048 -nodes -subj "/CN=$name" -keyout "$name.key" -out request 2> /dev/null
+            openssl x509 -req -in request "${signer[@]}" -days 30 -extfile extensions -out "$name.pem" 2> /dev/null
+          }
+          (
+            cd "$certificates"
+            issue authority authority basicConstraints=critical,CA:TRUE keyUsage=critical,keyCertSign
+            issue intermediate authority basicConstraints=critical,CA:TRUE keyUsage=critical,keyCertSign
+            issue console intermediate "subjectAltName=DNS:$PUBLIC_HOST" extendedKeyUsage=serverAuth
+            cat console.pem intermediate.pem > chain.pem
+          )
+          sudo cp "$certificates/chain.pem" "$WORK_DIR/data/tls/public/cert.pem"
+          sudo cp "$certificates/console.key" "$WORK_DIR/data/tls/public/key.pem"
+          sudo cp "$certificates/authority.pem" "$WORK_DIR/data/tls/public/ca.pem"
+          $INSTALLER --work-dir "$WORK_DIR"
+          # 登录页、对象存储、管理后台
+          for port in 8443 9000 443; do
+            until openssl s_client -connect "$ADVERTISE_HOST:$port" -servername "$PUBLIC_HOST" -verify_hostname "$PUBLIC_HOST" \
+              -CAfile "$certificates/authority.pem" -no-CApath -no-CAstore -verify_return_error < /dev/null > /dev/null 2>&1; do sleep 5; done
+            echo "$port 换上了"
+          done
+          sudo sh -euc 'cd "$1"; docker compose restart user gateway
+            docker compose up --detach --no-deps --wait --wait-timeout 600 user gateway' sh "$WORK_DIR/services"
+          sudo python3 ops/scripts/check_web.py --env "$FLEET_ENVIRONMENT" --env-file "$WORK_DIR/env/$FLEET_ENVIRONMENT.env" \
+            --public "$WORK_DIR/data/public"
+          free -m
+
       # 照 ops/compose/services/README.md“带上 RAG 引擎”起它、文字识别（OCR）与双向 TLS 入口，再照 rag 走的路核对：别的服务和没有
       # 证书的都进不来，图片里的字认得出，图库查得到；它报的链路、日志、指标也要找得回来。核对要用 rag 的证书，所以 rag 也起一次。没有引擎
       # 时就传过文件的，那时建的集合要补一次才收得了新文件，这里也照着走一遍。传文件、检索、生成图谱在 kellen-workspace 的端到端里走。
@@ -360,8 +421,9 @@ jobs:
           RAG_OCR_IMAGE: rag-ocr@sha256:cf306d85456fe73e242ca264437a075f64cc376ce7b02b5d88b530f4e9a95e13
         run: |
           registry="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}"
-          sudo sed -i 's#^COMPOSE_FILE=.*#COMPOSE_FILE=compose.yaml:compose.engine.yaml:compose.monitoring.yaml#' "$WORK_DIR/services/.env"
+          sudo sed -i '/^COMPOSE_FILE=/d' "$WORK_DIR/services/.env"
           sudo tee --append "$WORK_DIR/services/.env" > /dev/null <<EOF
+          COMPOSE_FILE=compose.yaml:compose.web.yaml:compose.engine.yaml:compose.monitoring.yaml
           FLEET_RAG_IMAGE=$registry/$RAG_IMAGE
           FLEET_RAG_ENGINE_IMAGE=$registry/$RAG_ENGINE_IMAGE
           FLEET_RAG_OCR_IMAGE=$registry/$RAG_OCR_IMAGE
@@ -431,6 +493,14 @@ jobs:
           docker run --rm --network host -v "$WORK_DIR:$WORK_DIR:ro" --entrypoint python3 fleet-installer:rehearsal \
             /opt/fleet/ops/scripts/check_engine.py --env "$FLEET_ENVIRONMENT" --env-file "$WORK_DIR/env/$FLEET_ENVIRONMENT.env" \
             --identity-root "$WORK_DIR/identity" --public "$WORK_DIR/data/public"
+
+      # 网关要等 Nacos、Keycloak 都回来才起得来，中间会自己重启几次，所以多等一会儿。
+      - name: Open the console again after the restart
+        timeout-minutes: 15
+        run: |
+          docker run --rm --network host -v "$WORK_DIR:$WORK_DIR:ro" --entrypoint python3 fleet-installer:rehearsal \
+            /opt/fleet/ops/scripts/check_web.py --env "$FLEET_ENVIRONMENT" --env-file "$WORK_DIR/env/$FLEET_ENVIRONMENT.env" \
+            --public "$WORK_DIR/data/public" --wait 600
 
       - name: Collect redacted diagnostics of the installation
         if: failure()
