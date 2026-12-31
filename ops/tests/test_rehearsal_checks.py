@@ -462,6 +462,15 @@ class CollectTests(WorkDirectoryTests):
         self.assertEqual(["fleet-mw", "fleet-services"], [word.rpartition("=")[2] for call in docker.calls for word in call
                                                           if word.startswith("label=com.docker.compose.project=")])
 
+    def test_prometheus_is_asked_about_its_targets(self):
+        """一个目标为什么抓不到，它不写进日志，只在目标列表里说。"""
+        output, docker = self.layout.work / "diagnostics", FakeDocker([inspected("prometheus")], {
+            "prometheus-id:file": f"421 Misdirected Request for {APP_PASSWORD}\n"})
+        written = checks.collect(self.layout, output, docker, "fleet-mw", 100, read_tree=lambda location: {})
+        self.assertEqual(["containers.json", "logs/prometheus.log", "logs/prometheus-targets.log"], written)
+        self.assertEqual("421 Misdirected Request for <已遮:GITHUB_NACOS_PASSWORD>\n", (output / written[-1]).read_text(encoding="utf-8"))
+        self.assertEqual("http://127.0.0.1:9090/api/v1/targets?state=active", docker.calls[-1][-1])
+
     def test_values_from_extra_files_are_redacted_as_well(self):
         read_tree = {self.layout.operator: {"root-token": "s.root-token-value"},
                      Path("seed.json"): {"seed.json": json.dumps({"password": "seeded-user-password"})}}
@@ -610,7 +619,7 @@ class ObserveTests(WorkDirectoryTests):
         host, _, port = self.stores.address.partition(":")
         self.write(self.layout.parameters, f"MW_PROJECT=fleet-mw\nMW_ADVERTISE_HOST={host}\nMW_JAEGER_PORT={port}\n"
                    f"MW_ELASTICSEARCH_PORT={port}\nMW_ELASTICSEARCH_READER_PASSWORD=reader-password-123456\n")
-        self.status, self.series, self.now = "200", [{}], 0
+        self.status, self.series, self.targets, self.now = "200", [{}], [], 0
         self.running("user")
         for target, name, value in ((checks.time, "monotonic", lambda: self.now), (checks.time, "sleep", self.sleep),
                                     (checks, "Docker", lambda command: self.docker)):
@@ -632,6 +641,9 @@ class ObserveTests(WorkDirectoryTests):
             self.stores.traces[trace] = {"resource": {"attributes": [
                 {"key": key, "value": {"stringValue": value}} for key, value in self.reports.items()]}, "scopeSpans": []}
             return self.status
+        if arguments[:2] == ("exec", "prometheus-id") and "/targets?" in arguments[-1]:
+            self.assertTrue(arguments[-1].endswith("&scrapePool=fleet-" + self.service), arguments[-1])
+            return json.dumps({"status": "success", "data": {"activeTargets": self.targets}})
         if arguments[:2] == ("exec", "prometheus-id"):
             self.assertIn("query=" + quote(f'up{{job="fleet-{self.service}"}} == 1'), arguments[-1])
             return json.dumps({"status": "success", "data": {"resultType": "vector", "result": self.series}})
@@ -701,6 +713,18 @@ class ObserveTests(WorkDirectoryTests):
                 self.assertIn(reason, output)
                 for name, value in before.items():
                     setattr(self, name, value)
+
+    def test_prometheus_says_why_it_got_nothing(self):
+        """不带出来就只能猜。它说的话里有私有值的，照样遮掉。"""
+        self.series = []
+        for targets, said in (([{"health": "down", "lastError": "cannot fetch token: 421 Misdirected Request, reader-password-123456"}],
+                               "421 Misdirected Request"),
+                              ([{"health": "unknown", "lastError": ""}], "unknown"), ([], "没有这个目标")):
+            with self.subTest(said=said):
+                self.targets = targets
+                code, output = self.observe()
+                self.assertEqual(1, code)
+                self.assertIn(said, output)
 
 
 class OutageTests(WorkDirectoryTests):

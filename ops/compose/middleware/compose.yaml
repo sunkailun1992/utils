@@ -59,10 +59,11 @@ services:
       MW_OTLP_TOKEN: ${MW_OTLP_TOKEN:-}
       MW_ACTUATOR_TOKEN: ${MW_ACTUATOR_TOKEN:-}
       MW_KEYCLOAK_PROMETHEUS_SECRET: ${MW_KEYCLOAK_PROMETHEUS_SECRET:-}
-      # 监控的配置按开着的分组取舍，里面写着环境名，还有从看板点过去的 Jaeger 地址。
+      # 监控的配置按开着的分组取舍，里面写着环境名、从看板点过去的 Jaeger 地址，还有 Prometheus 去哪里取令牌。
       MW_PROFILES: ${MW_PROFILES:-}
       MW_HOME_ENV: ${MW_HOME_ENV:?先运行 bootstrap.py init}
       MW_JAEGER_PORT: ${MW_JAEGER_PORT:-16686}
+      MW_KEYCLOAK_PORT: ${MW_KEYCLOAK_PORT:-8443}
     volumes:
       - ${MW_DATA_ROOT:?先运行 bootstrap.py init}:/fleet-data
       - ./init/prepare:/fleet-init/prepare:ro
@@ -1004,6 +1005,9 @@ services:
       - --storage.tsdb.retention.size=2GB
     environment:
       TZ: ${MW_TZ:-Asia/Singapore}
+    # 取令牌连的是浏览器用的那个名字，这里认得它就是这台机器，与 openbao 的相同。
+    extra_hosts:
+      - "${MW_PUBLIC_HOST:-host.docker.internal}:${MW_PUBLIC_HOST_ADDRESS:-host-gateway}"
     volumes:
       - ${MW_DATA_ROOT}/prometheus/config:/etc/prometheus/config:ro
       - ${MW_DATA_ROOT}/prometheus/certs:/etc/prometheus/certs:ro

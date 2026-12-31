@@ -154,7 +154,7 @@ class PrepareCase(InitScriptTests):
         self.variables = {"FLEET_DATA_ROOT": str(self.data), "FLEET_INIT_ROOT": str(self.init),
                           "MW_ADVERTISE_HOST": "mw.example", "MW_ROCKETMQ_BROKER_PORT": "10911",
                           "ROCKETMQ_ADMIN_USERNAME": "fleet-admin", "MW_PROFILES": "all", "MW_HOME_ENV": "demo",
-                          "MW_JAEGER_PORT": "16686",
+                          "MW_JAEGER_PORT": "16686", "MW_KEYCLOAK_PORT": "8443",
                           **{key: key.lower().replace("_", "-") + "-" + "0123456789" * 4 for key in self.PRIVATE + self.OPTIONAL}}
 
     def prepare(self, **changes):

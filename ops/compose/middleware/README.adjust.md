@@ -59,7 +59,7 @@
 |---|---|---|
 | `MW_ADVERTISE_HOST` | 服务和别的机器访问这台服务器用的主机名或 IPv4 地址（`--advertise-host`） | 以后可能换 IP 的，一开始就用主机名。主机名在容器里也要解析得到 |
 | `MW_PUBLIC_HOST` | 浏览器用的域名（`--public-host`）：登录页、管理后台与对象存储的地址用它，服务之间照旧用上面那个 | 只写域名，不收 IP；空着就都用上面那个。填了它，服务那边的 `.env` 要有 `FLEET_EXTRA_HOST=<域名>:host-gateway`，见[服务的编排](../services/README.md)的“第一次部署” |
-| `MW_PUBLIC_HOST_ADDRESS` | OpenBao 的容器按那个域名连 Keycloak 时去哪个地址 | 空着就是这台机器自己。只有 `MW_BIND_ADDRESS` 写了具体地址的才要填，写同一个；上一行的 `host-gateway` 也换成它 |
+| `MW_PUBLIC_HOST_ADDRESS` | OpenBao 与 Prometheus 的容器按那个域名连 Keycloak 时去哪个地址 | 空着就是这台机器自己。只有 `MW_BIND_ADDRESS` 写了具体地址的才要填，写同一个；上一行的 `host-gateway` 也换成它 |
 | `MW_HOME_ENV` | 主环境的名字（`--env`） | 定了就不能改 |
 | `MW_DATA_ROOT` | 数据放在哪个目录（`--data-root`） | 用安装镜像或 `fresh_environment.py` 装的固定是 `<工作目录>/data` |
 | `MW_PROFILES` | 开哪些可选分组（`--profiles`） | 空着只装核心的，见下文“加一个可选分组” |
@@ -206,7 +206,7 @@ Grafana、Nacos 控制台这些 http 的页面，用 `MW_ADVERTISE_HOST` 打开�
 - 多了可选分组 `web`：管理后台与它的 https 入口，和 9 个服务起在同一台机器上，网关不再对外。另外，浏览器可以单独用一个域名，证书也可以换成正式的，不开这个分组也能用。
 - 自动补上的键：服务器参数文件里的 `MW_PUBLIC_HOST`、`MW_PUBLIC_HOST_ADDRESS`、`MW_WEB_PORT`，前两个空着，和以前一样；环境参数文件里的 `GITHUB_ADMIN_WEB_URL`，没开这个分组时是空的。
 - 要你做的：`MW_PROFILES` 没写 `all` 的，不用做什么，想要它就照上文“开 `web`”做。写的是 `all` 的，**重跑之前**先定下来：重跑以后，登录回调与网关许的来源都换成管理后台的地址，所以要接着把它起起来，占端口 443（NAS 是 10443）；不想要就先把 `all` 换成现在用的几个分组。自己填过 `GITHUB_GATEWAY_PUBLIC_URL`、`GITHUB_ADMIN_WEB_ORIGINS` 的，重跑会停下来点名，不会盖掉。以前用主机名打开过登录页、后来 Grafana 这类 http 页面打不开的浏览器，清掉它对这个主机名“只走 https”的记录（HSTS）就好：登录页与它们同名时，不再让浏览器记这一条。
-- 要重启的：Keycloak 与 OpenBao 的容器会各重建一次，那一会儿登录不了，几分钟内自己恢复。开了 `web` 的，9 个服务重启一次；没开的不用。
+- 要重启的：Keycloak 与 OpenBao 的容器会各重建一次，那一会儿登录不了，几分钟内自己恢复；开着监控的，Prometheus 也重建一次。开了 `web` 的，9 个服务重启一次；没开的不用。
 
 ### 1.4.0（2026-12-31）：RAG 引擎
 

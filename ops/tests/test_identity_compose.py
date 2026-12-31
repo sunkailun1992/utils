@@ -69,10 +69,13 @@ class IdentityComposeTests(unittest.TestCase):
         self.assertEqual(tls["environment"]["MW_PUBLIC_HOST"], "${MW_PUBLIC_HOST:-}")
         self.assertEqual(keycloak["ports"], ["${MW_BIND_ADDRESS:-0.0.0.0}:${MW_KEYCLOAK_PORT:-8443}:8443"])
 
-    def test_openbao_finds_the_public_name_on_this_machine(self):
-        """开维护者登录时 OpenBao 自己去 Keycloak 取公钥，用的是公开域名：直接指到这台机器，不靠 DNS，也不到外网绕一圈。"""
-        self.assertEqual(self.services["openbao"]["extra_hosts"],
-                         ["${MW_PUBLIC_HOST:-host.docker.internal}:${MW_PUBLIC_HOST_ADDRESS:-host-gateway}"])
+    def test_containers_that_call_keycloak_find_the_public_name_on_this_machine(self):
+        """OpenBao 开维护者登录要去 Keycloak 取公钥，Prometheus 抓 RAG 引擎之前要去取令牌，用的都是公开域名：直接指到这台机器，不靠
+        DNS，也不到外网绕一圈。"""
+        for name in ("openbao", "prometheus"):
+            with self.subTest(service=name):
+                self.assertEqual(["${MW_PUBLIC_HOST:-host.docker.internal}:${MW_PUBLIC_HOST_ADDRESS:-host-gateway}"],
+                                 self.services[name].get("extra_hosts"))
 
     def test_a_replaced_certificate_is_picked_up_without_a_restart(self):
         """放好正式证书、重跑一次就换上。Keycloak 缺省一小时才重读，等那么久会以为没换成；它不收 30 秒以下的。"""

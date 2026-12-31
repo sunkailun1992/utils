@@ -438,11 +438,11 @@ def read_json(address, login=None):
 
 
 def wait_for(found, seconds, complaint):
-    """等到 found() 给出真值。"""
+    """等到 found() 给出真值。complaint 是没等到时说什么；要到那时才问得出来的，给一个函数。"""
     deadline = time.monotonic() + seconds
     while not found():
         if time.monotonic() >= deadline:
-            raise CheckFailed(f"等了 {seconds} 秒，" + complaint)
+            raise CheckFailed(f"等了 {seconds} 秒，" + (complaint() if callable(complaint) else complaint))
         time.sleep(POLL_SECONDS)
 
 
@@ -484,13 +484,20 @@ def observe(layout, docker, project, parameters, service, seconds=180):
                            "_exists_:Resource.service.version", 'NOT Resource.service.version:"unknown"'))
     prometheus = one_container(docker, project, "prometheus")["id"]  # 它不发布端口，在它自己的容器里问
 
+    def asked(path):
+        return json.loads(docker("exec", prometheus, "wget", "-q", "-T", "5", "-O", "-", "http://127.0.0.1:9090/api/v1/" + path))["data"]
+
     def scraped():
-        return json.loads(docker("exec", prometheus, "wget", "-q", "-T", "5", "-O", "-", "http://127.0.0.1:9090/api/v1/query?query="
-                                 + urllib.parse.quote(f'up{{job="fleet-{service}"}} == 1')))["data"]["result"]
+        return asked("query?query=" + urllib.parse.quote(f'up{{job="fleet-{service}"}} == 1'))["result"]
+
+    def unscraped():
+        """为什么抓不到，它不写进日志，只在目标列表里说。"""
+        said = [target["lastError"] or target["health"] for target in asked(f"targets?state=active&scrapePool=fleet-{service}")["activeTargets"]]
+        return f"Prometheus 抓不到 {service} 的指标：" + Redactor(private_only(parameters)).clean("；".join(said) or "它没有这个目标")
 
     for found, complaint in ((traced, f"{service} 的那一次请求，Jaeger 里查不到，或者写的不是这个服务、这个环境"),
                              (lambda: count_logs(layout, parameters, wanted), f"日志库里没有 {service} 的日志，或者没有写明环境与版本"),
-                             (scraped, f"Prometheus 抓不到 {service} 的指标")):
+                             (scraped, unscraped)):
         wait_for(found, seconds, complaint)
 
 
@@ -556,6 +563,10 @@ GENERIC = (
 def is_public(name, value):
     """值里带 @ 的一律不算公开：可能是写了账号口令的地址。"""
     return "@" not in value and (name in PUBLIC_NAMES or name.endswith(PUBLIC_SUFFIXES))
+
+
+def private_only(values):
+    return {name: value for name, value in values.items() if value and not is_public(name, value)}
 
 
 def variants(value):
@@ -639,7 +650,7 @@ def private_values(layout, extra=(), read_tree=read_private_tree):
         values.update(compose_parameters(layout.parameters.read_text(encoding="utf-8")))
     if layout.environment_file.exists():
         values.update(private_environment(layout.environment_file))
-    private = {name: value for name, value in values.items() if value and not is_public(name, value)}
+    private = private_only(values)
     for location in (layout.operator, layout.identity, layout.agents, *extra):
         for name, text in read_tree(Path(location)).items():
             private.update(leaf_values(name, text))
@@ -651,6 +662,10 @@ def write_collected(output, name, text):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
     return name
+
+
+# 不写进日志、要问它自己的：Prometheus 的每个目标为什么抓不到。
+ANSWERS = {"prometheus": ("targets", ("wget", "-q", "-T", "5", "-O", "-", "http://127.0.0.1:9090/api/v1/targets?state=active"))}
 
 
 def collect_containers(output, redactor, docker, project, tail, file_logs=FILE_LOGS):
@@ -668,6 +683,9 @@ def collect_containers(output, redactor, docker, project, tail, file_logs=FILE_L
         if state["service"] in file_logs and state["status"] == "running":
             path = file_logs[state["service"]]
             sources[f"{state['service']}-{Path(path).stem}"] = ("exec", state["id"], "tail", "-n", str(tail), path)
+        if state["service"] in ANSWERS and state["status"] == "running":
+            what, question = ANSWERS[state["service"]]
+            sources[f"{state['service']}-{what}"] = ("exec", state["id"], *question)
         for name, command in sources.items():
             try:
                 log = docker(*command, merge=True)

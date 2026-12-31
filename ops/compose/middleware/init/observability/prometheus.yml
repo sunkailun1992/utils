@@ -109,11 +109,10 @@ scrape_configs:
     oauth2:
       client_id: github-prometheus
       client_secret_file: /run/secrets/prometheus_client_secret
-      token_url: https://keycloak:8443/realms/@MW_HOME_ENV@/protocol/openid-connect/token
+      # 连签发地址，不连容器名：正式证书里没有容器名；另外报一个名字也不行，它与请求头里的主机名不同，Keycloak 就回 421。
+      token_url: https://@FLEET_PUBLIC_HOST@:@MW_KEYCLOAK_PORT@/realms/@MW_HOME_ENV@/protocol/openid-connect/token
       tls_config:
         ca_file: /public/bootstrap-ca.pem
-        # 换成正式证书以后，它的证书里没有 keycloak 这个名字。
-        server_name: "@FLEET_PUBLIC_HOST@"
     tls_config: {<<: *tls, server_name: rag-engine.@MW_HOME_ENV@.internal}
     static_configs:
       - targets: ["rag-engine-envoy:8443"]

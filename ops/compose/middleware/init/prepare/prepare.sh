@@ -91,7 +91,7 @@ unreadable=$(find "$init_root/rocketmq" \( -type f ! -perm -004 \) -o \( -type d
 FLEET_GROUPS=",$(printf '%s' "${MW_PROFILES:-}" | tr -d ' \t'),"
 # 运行日志的数据流，写法与 init/elasticsearch/init.sh 的相同。
 FLEET_LOG_STREAM="$(printf '%s' "${MW_HOME_ENV:-}" | tr - _)_runtime_log"
-# 浏览器用的主机名，Keycloak 的证书里一定有它，换不换正式证书都一样。
+# 浏览器用的主机名，也是登录令牌的签发地址用的那个。Keycloak 的证书换不换成正式的，里面都有它。
 FLEET_PUBLIC_HOST="${MW_PUBLIC_HOST:-$host}"
 export FLEET_GROUPS FLEET_LOG_STREAM FLEET_PUBLIC_HOST
 

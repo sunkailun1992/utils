@@ -150,12 +150,11 @@ class RenderedMonitoringTests(PrepareCase):
         self.assertIn("""tr - _)_runtime_log\"""", (INIT / "elasticsearch/init.sh").read_text(encoding="utf-8"))
 
     def test_prometheus_scrapes_the_services_the_way_the_existing_one_does(self):
-        """与 ops/observability/render.py 渲染给现网的逐项相同，只是目标换成编排里的名字。取令牌的那条连接多写两项：信哪个 CA、按哪个
-        名字核对，见下一条。"""
+        """与 ops/observability/render.py 渲染给现网的逐项相同，只是目标换成编排里的名字。取令牌的那条连接多写一项：信哪个 CA。"""
         config = yaml_json(self.files(environment="github-dev")["prometheus/config/prometheus.yml"])
         wanted = existing.render({
             "environment": "github-dev", "engine": "rag-engine-envoy:8443", "http_mtls": True,
-            "keycloak_token_url": "https://keycloak:8443/realms/github-dev/protocol/openid-connect/token",
+            "keycloak_token_url": "https://mw.example:8443/realms/github-dev/protocol/openid-connect/token",
             "services": {name: f"{name}:{port}" for name, port in HEALTH_PORTS.items()}})
         jobs = {job["job_name"]: job for job in config["scrape_configs"]}
         self.assertEqual(len(jobs), len(config["scrape_configs"]))
@@ -164,13 +163,15 @@ class RenderedMonitoringTests(PrepareCase):
                          {name: job for name, job in jobs.items() if name != "fleet-litellm"})
         self.assertEqual(wanted["global"], config["global"])
 
-    def test_keycloak_is_checked_by_the_name_every_certificate_of_it_carries(self):
-        """取令牌走容器名，正式证书里却只有公开域名：按浏览器用的那个名字核对，换不换证书都对得上。"""
+    def test_a_token_is_fetched_from_the_address_it_is_issued_at(self):
+        """正式证书里只有公开域名，没有容器名。用容器名连、另外报公开域名也不行：Keycloak 拿握手报的名字与请求头里的主机名比，不同就
+        回 421。连签发地址，几个名字才是同一个，换不换证书都一样。"""
         for public, name in (("", "mw.example"), ("fleet.example", "fleet.example")):
-            jobs = yaml_json(self.files(MW_PUBLIC_HOST=public)["prometheus/config/prometheus.yml"])["scrape_configs"]
+            files = self.files(MW_PUBLIC_HOST=public, MW_KEYCLOAK_PORT="18443")
+            login, = [job["oauth2"] for job in yaml_json(files["prometheus/config/prometheus.yml"])["scrape_configs"] if "oauth2" in job]
             with self.subTest(public=public):
-                self.assertEqual([{"ca_file": "/public/bootstrap-ca.pem", "server_name": name}],
-                                 [job["oauth2"]["tls_config"] for job in jobs if "oauth2" in job])
+                self.assertEqual((f"https://{name}:18443/realms/demo-a/protocol/openid-connect/token", {"ca_file": "/public/bootstrap-ca.pem"}),
+                                 (login["token_url"], login["tls_config"]))
 
     def test_the_model_gateway_is_scraped_when_it_is_there(self):
         """照 ops/ai-gateway 给现网的那份模板：只留点名的指标。没开分组 ai 就没有这个任务，不然它一直是抓不到。"""
@@ -190,7 +191,7 @@ class RenderedMonitoringTests(PrepareCase):
             with self.subTest(profiles=profiles):
                 self.assertEqual(expected, len(jobs))
                 for job in jobs:
-                    self.assertEqual(("rag-engine.demo-a.internal", "https://keycloak:8443/realms/demo-a/protocol/openid-connect/token", "demo-a"),
+                    self.assertEqual(("rag-engine.demo-a.internal", "https://mw.example:8443/realms/demo-a/protocol/openid-connect/token", "demo-a"),
                                      (job["tls_config"]["server_name"], job["oauth2"]["token_url"], job["static_configs"][0]["labels"]["environment"]))
 
     def test_alerts_only_differ_about_the_certificates(self):
