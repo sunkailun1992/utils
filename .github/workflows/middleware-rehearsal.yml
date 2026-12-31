@@ -207,7 +207,7 @@ jobs:
   installer:
     name: Install with nothing but Docker (${{ matrix.architecture }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 275
+    timeout-minutes: 290
     strategy:
       fail-fast: false
       matrix:
@@ -373,9 +373,10 @@ jobs:
             --public "$WORK_DIR/data/public"
 
       # 照 ops/compose/middleware/README.adjust.md“换成正式证书”换一次。流水线里没有公共 CA，另建一个当它，带一层中间证书。浏览器连的
-      # 三处都要换上；user 与网关重启以后，只靠 public/bootstrap-ca.pem 也要信得过它。换上就不换回去：后面的引擎与重启 Docker 接着用它。
+      # 三处都要换上；user 与网关重启以后，只靠 public/bootstrap-ca.pem 也要信得过它。先放一张错的，又赶上 Keycloak 的参数变了：要在动容器
+      # 之前停下，登录页照旧打得开。换上以后拿走一次，退回自己签的也接着能用。最后再换上，后面的引擎与重启 Docker 接着用它。
       - name: Switch the console to a certificate from another authority
-        timeout-minutes: 25
+        timeout-minutes: 40
         run: |
           certificates="$(mktemp -d)"
           issue() { # 名字 签发者 扩展……，签发者写自己就是自签
@@ -391,22 +392,47 @@ jobs:
             issue authority authority basicConstraints=critical,CA:TRUE keyUsage=critical,keyCertSign
             issue intermediate authority basicConstraints=critical,CA:TRUE keyUsage=critical,keyCertSign
             issue console intermediate "subjectAltName=DNS:$PUBLIC_HOST" extendedKeyUsage=serverAuth
-            cat console.pem intermediate.pem > chain.pem
+            issue stranger intermediate subjectAltName=DNS:other.example.test extendedKeyUsage=serverAuth
           )
-          sudo cp "$certificates/chain.pem" "$WORK_DIR/data/tls/public/cert.pem"
-          sudo cp "$certificates/console.key" "$WORK_DIR/data/tls/public/key.pem"
-          sudo cp "$certificates/authority.pem" "$WORK_DIR/data/tls/public/ca.pem"
+          place() { # 名字：把它的证书连同中间证书、私钥、根证书放进去
+            cat "$certificates/$1.pem" "$certificates/intermediate.pem" | sudo tee "$WORK_DIR/data/tls/public/cert.pem" > /dev/null
+            sudo cp "$certificates/$1.key" "$WORK_DIR/data/tls/public/key.pem"
+            sudo cp "$certificates/authority.pem" "$WORK_DIR/data/tls/public/ca.pem"
+          }
+          served_by() { # 根证书：等到登录页、对象存储、管理后台都拿得出它签的证书
+            for port in 8443 9000 443; do
+              until sudo openssl s_client -connect "$ADVERTISE_HOST:$port" -servername "$PUBLIC_HOST" -verify_hostname "$PUBLIC_HOST" \
+                -CAfile "$1" -no-CApath -no-CAstore -verify_return_error < /dev/null > /dev/null 2>&1; do sleep 5; done
+              echo "$port 换上了"
+            done
+          }
+          check() {
+            sudo python3 ops/scripts/check_web.py --env "$FLEET_ENVIRONMENT" --env-file "$WORK_DIR/env/$FLEET_ENVIRONMENT.env" \
+              --public "$WORK_DIR/data/public"
+          }
+
+          place stranger
+          sudo sed -i.before 's/^MW_KEYCLOAK_MEMORY=.*/MW_KEYCLOAK_MEMORY=1600m/' "$WORK_DIR/middleware/.env"
+          if $INSTALLER --work-dir "$WORK_DIR"; then exit 1; fi
+          check
+          sudo mv "$WORK_DIR/middleware/.env.before" "$WORK_DIR/middleware/.env"
+
+          place console
           $INSTALLER --work-dir "$WORK_DIR"
-          # 登录页、对象存储、管理后台
-          for port in 8443 9000 443; do
-            until openssl s_client -connect "$ADVERTISE_HOST:$port" -servername "$PUBLIC_HOST" -verify_hostname "$PUBLIC_HOST" \
-              -CAfile "$certificates/authority.pem" -no-CApath -no-CAstore -verify_return_error < /dev/null > /dev/null 2>&1; do sleep 5; done
-            echo "$port 换上了"
-          done
+          served_by "$certificates/authority.pem"
           sudo sh -euc 'cd "$1"; docker compose restart user gateway
             docker compose up --detach --no-deps --wait --wait-timeout 600 user gateway' sh "$WORK_DIR/services"
-          sudo python3 ops/scripts/check_web.py --env "$FLEET_ENVIRONMENT" --env-file "$WORK_DIR/env/$FLEET_ENVIRONMENT.env" \
-            --public "$WORK_DIR/data/public"
+          check
+
+          sudo rm "$WORK_DIR/data/tls/public/cert.pem" "$WORK_DIR/data/tls/public/key.pem" "$WORK_DIR/data/tls/public/ca.pem"
+          $INSTALLER --work-dir "$WORK_DIR"
+          served_by "$WORK_DIR/data/public/bootstrap-ca.pem"
+          check
+
+          place console
+          $INSTALLER --work-dir "$WORK_DIR"
+          served_by "$certificates/authority.pem"
+          check
           free -m
 
       # 照 ops/compose/services/README.md“带上 RAG 引擎”起它、文字识别（OCR）与双向 TLS 入口，再照 rag 走的路核对：别的服务和没有

@@ -901,13 +901,19 @@ class WorkflowTests(unittest.TestCase):
         self.assertLess(run.index("docker compose up"), run.index("ops/scripts/check_web.py"))
 
     def test_the_console_moves_to_another_certificate(self):
-        """照说明换一次正式证书：放好三个文件、重跑、浏览器连的三处都换上，服务重启以后也信得过。后面的步骤接着用它。"""
+        """照说明换一次正式证书：放好三个文件、重跑、浏览器连的三处都换上，服务重启以后也信得过。先放一张错的，又赶上 Keycloak 的参数变了：
+        要在动容器之前停下，登录页照旧打得开。换上以后拿走一次，退回自己签的也接着能用。最后再换上，后面的步骤接着用它。"""
         run, names = self.steps[self.OFFICIAL]["run"], list(self.steps)
         sample = (OPS / "compose/middleware/hosts/linux.env.example").read_text(encoding="utf-8")
         ports = [re.search(rf"^MW_{name}_PORT=(\d+)", sample, re.M).group(1) for name in ("KEYCLOAK", "RUSTFS", "WEB")]
-        order = [run.index(part) for part in ("/data/tls/public/", '$INSTALLER --work-dir "$WORK_DIR"\n', f"for port in {' '.join(ports)}; do",
-                                              "docker compose restart user gateway", "ops/scripts/check_web.py")]
-        self.assertEqual(order, sorted(order))
+        self.assertIn(f"for port in {' '.join(ports)}; do", run)
+        again, switched, position = '$INSTALLER --work-dir "$WORK_DIR"', 'served_by "$certificates/authority.pem"', 0
+        for part in ("\nplace stranger\n", "s/^MW_KEYCLOAK_MEMORY=", f"\nif {again}; then exit 1; fi\ncheck\n", "/middleware/.env.before",
+                     f"\nplace console\n{again}\n{switched}\n", "docker compose restart user gateway", "\ncheck\n",
+                     "\nsudo rm ", f'\n{again}\nserved_by "$WORK_DIR/data/public/bootstrap-ca.pem"\ncheck\n',
+                     f"\nplace console\n{again}\n{switched}\ncheck\n"):
+            self.assertIn(part, run[position:])
+            position = run.index(part, position) + 1
         self.assertEqual({"cert.pem", "key.pem", "ca.pem"}, set(re.findall(r"/data/tls/public/(\S+?)\"", run)))
         self.assertTrue(names.index(self.CONSOLE) < names.index(self.OFFICIAL) < names.index(self.ENGINE))
 
