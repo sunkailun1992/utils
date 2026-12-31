@@ -16,6 +16,7 @@ import json
 from pathlib import Path
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -26,6 +27,8 @@ DIRECTORY = Path(__file__).resolve().parent
 # 起草 compose.yaml 时占位的摘要，表示还没锁定。
 PLACEHOLDER = "sha256:" + "0" * 64
 PLATFORMS = ("linux/amd64", "linux/arm64")
+# 向镜像仓库查东西，连接断了隔这么久再问，秒。
+PAUSES = (2, 10)
 
 
 # ---------------------------------------------------------------- compose.yaml 与 images.lock
@@ -149,35 +152,44 @@ def _scheme(host):
 
 
 class Registry:
-    """镜像仓库的只读客户端，只取公开镜像。
+    """镜像仓库的只读客户端。logins 是 {主机: 用户名与口令的 Base64}，有这台主机的就带着它去领令牌，没有就匿名领。
 
     清单接口见 OCI distribution 规范；匿名令牌的流程见 https://distribution.github.io/distribution/spec/auth/token/ ：
     先不带令牌请求，401 的 WWW-Authenticate 写明去哪里领。Docker Hub、quay.io、ghcr.io 都是这一套。
     """
 
-    def __init__(self, opener=None, timeout=60):
+    def __init__(self, opener=None, timeout=60, logins=None):
         self.opener = opener or urllib.request.build_opener()
         self.timeout = timeout
+        self.logins = logins or {}
         self.tokens = {}
 
-    def _open(self, url, headers, method="GET", token=None):
+    def _open(self, url, headers, method="GET", authorization=None):
         request = urllib.request.Request(url, headers=dict(headers, **{"User-Agent": "image-lock/1"}), method=method)
-        if token:
+        if authorization:
             # 取 blob 会被转到对象存储，令牌只给仓库自己，不跟着重定向走。
-            request.add_unredirected_header("Authorization", "Bearer " + token)
-        with self.opener.open(request, timeout=self.timeout) as response:
-            return response.headers, response.read(_LIMIT)
+            request.add_unredirected_header("Authorization", authorization)
+        for pause in PAUSES + (None,):
+            try:
+                with self.opener.open(request, timeout=self.timeout) as response:
+                    return response.headers, response.read(_LIMIT)
+            except urllib.error.HTTPError:
+                raise  # 仓库给了答复，不是断了
+            except (OSError, http.client.HTTPException):
+                if pause is None:
+                    raise
+                time.sleep(pause)
 
     def _get(self, repository, path, method="GET"):
         """返回 (响应头, 正文)；仓库说没有时返回 None。"""
         host, name = endpoint(repository)
         url = "{}://{}/v2/{}/{}".format(_scheme(host), host, name, path)
-        # 不写明接受哪些类型，有的仓库（quay.io）会退回单平台的旧格式清单。
-        headers = {"Accept": ", ".join(_INDEXES + _MANIFESTS)}
+        # 不写明接受哪些类型，有的仓库（quay.io）会退回单平台的旧格式清单。标签列表是普通的 JSON。
+        headers = {"Accept": "application/json" if path.startswith("tags/") else ", ".join(_INDEXES + _MANIFESTS)}
         while True:
             token = self.tokens.get((host, name))
             try:
-                return self._open(url, headers, method, token)
+                return self._open(url, headers, method, "Bearer " + token if token else None)
             except urllib.error.HTTPError as error:
                 status, challenge = error.code, error.headers.get("WWW-Authenticate") or ""
                 error.close()
@@ -188,25 +200,27 @@ class Registry:
             if status != 401 or token:
                 raise ProvisionError("镜像仓库 {} 对 {} 返回 HTTP {}{}".format(
                     host, name, status, "，被限流，过一会儿再跑" if status == 429 else ""), 1)
-            self.tokens[host, name] = self._token(challenge, name)
+            self.tokens[host, name] = self._token(challenge, host, name)
 
-    def _token(self, challenge, name):
+    def _token(self, challenge, host, name):
         scheme, _, rest = challenge.partition(" ")
         fields = dict(re.findall(r'(\w+)="([^"]*)"', rest))
         realm = urllib.parse.urlsplit(fields.get("realm", ""))
         if scheme.lower() != "bearer" or not realm.hostname or realm.scheme != _scheme(realm.netloc):
-            raise ProvisionError("镜像仓库要求的登录方式不支持；只支持能匿名拉取的公开镜像", 1)
+            raise ProvisionError("镜像仓库 {} 要求的登录方式不支持".format(host), 1)
         query = {"scope": fields.get("scope") or "repository:{}:pull".format(name)}
         if fields.get("service"):
             query["service"] = fields["service"]
         url = fields["realm"] + ("&" if realm.query else "?") + urllib.parse.urlencode(query)
+        login = "Basic " + self.logins[host] if host in self.logins else None
         try:
-            payload = json.loads(self._open(url, {"Accept": "application/json"})[1].decode("utf-8"))
+            payload = json.loads(self._open(url, {"Accept": "application/json"}, authorization=login)[1].decode("utf-8"))
             token = payload.get("token") or payload.get("access_token")
         except (OSError, http.client.HTTPException, ValueError, AttributeError):
             token = None
         if not isinstance(token, str) or not token:
-            raise ProvisionError("向 {} 领匿名令牌没有成功".format(realm.netloc), 1)
+            raise ProvisionError("向 {} 领 {} 的令牌没有成功：没有这个镜像，或者它没有公开、{}".format(
+                realm.netloc, name, "这份登录看不到它" if login else "又没有登录"), 1)
         return token
 
     def _document(self, repository, kind, reference):
@@ -221,6 +235,22 @@ class Registry:
             return digest, json.loads(found[1].decode("utf-8"))
         except ValueError:
             raise ProvisionError("{} 返回的不是 JSON 清单".format(repository), 1) from None
+
+    def tags(self, repository):
+        """全部标签。一次给不完的，照响应头 Link 接着取；只认它的查询串，不跟着它去别的地址。"""
+        found, path, seen = [], "tags/list?n=1000", set()
+        while path and path not in seen:
+            seen.add(path)
+            answer = self._get(repository, path)
+            if answer is None:
+                raise ProvisionError("镜像仓库里没有 {}".format(repository), 1)
+            try:
+                found += json.loads(answer[1].decode("utf-8")).get("tags") or []
+            except (ValueError, AttributeError):
+                raise ProvisionError("{} 的标签列表不是认识的格式".format(repository), 1) from None
+            link = re.match(r'\s*<([^>]*)>\s*;\s*rel="?next"?', answer[0].get("Link") or "")
+            path = "tags/list?" + urllib.parse.urlsplit(link.group(1)).query if link else ""
+        return found
 
     def tag_digest(self, repository, tag):
         """标签现在指向的摘要；仓库里没有这个标签或没给摘要时返回空串。只发 HEAD，不占拉取配额。"""

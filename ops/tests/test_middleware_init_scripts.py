@@ -84,15 +84,14 @@ class InitScriptTests(unittest.TestCase):
 
 class ShellSyntaxTests(unittest.TestCase):
 
-    def test_scripts_parse_as_posix_sh(self):
-        """容器里都用 sh 执行，有的镜像里它是 dash，不认 bash 的写法。"""
-        scripts = [script for name in ("prepare", "postgres", "nacos", "rocketmq", "seata", "neo4j", "rustfs", "elasticsearch",
-                                     "observability")
-                   for script in sorted((INIT / name).glob("*.sh"))]
-        self.assertGreaterEqual(len(scripts), 10)
+    def test_scripts_parse_in_the_shell_that_runs_them(self):
+        """容器里都用 sh 执行，有的镜像里它是 dash，不认 bash 的写法。要用 bash 的，第一行写明。"""
+        scripts = sorted(INIT.rglob("*.sh"))
+        self.assertGreaterEqual(len(scripts), 15)
         for script in scripts:
+            shell = "bash" if script.read_text(encoding="utf-8").startswith("#!/bin/bash\n") else "sh"
             with self.subTest(script=str(script.relative_to(INIT))):
-                checked = subprocess.run(["sh", "-n", str(script)], capture_output=True, encoding="utf-8")
+                checked = subprocess.run([shell, "-n", str(script)], capture_output=True, encoding="utf-8")
                 self.assertEqual(checked.returncode, 0, checked.stderr)
 
 
@@ -515,8 +514,8 @@ acl demo-message Group:demo-message-* Sub
             credentials = Path(home, "conf/tools.yml").read_text()
             if options.get("n") != "rocketmq-namesrv:9876":
                 fail("no name server")
-            if command != "clusterList" and credentials != 'accessKey: "%s"\nsecretKey: "%s"\n' % (admin, admin_password):
-                fail("check signature failed")
+            if command != "clusterList" and not state["trusting"] and credentials != 'accessKey: "%s"\nsecretKey: "%s"\n' % (admin, admin_password):
+                fail(state["refusal"])
             if command in state["broken"]:
                 fail("refused on purpose")
 
@@ -545,6 +544,22 @@ acl demo-message Group:demo-message-* Sub
                 state["topics"].append(options["t"])
                 save()
                 print("create topic to %s success." % broker)
+            elif command in ("sendMessage", "consumeMessage") and state["unknown_for"]:
+                state["unknown_for"] -= 1
+                save()
+                fail("No route info of this topic: " + options["t"])
+            elif command == "sendMessage":
+                if state["keeps"]:
+                    state["messages"].append(options["p"])
+                    save()
+                for row in (("#Broker Name", "#QID", "#Send Result", "#MsgId"), ("broker-a", "0", "SEND_OK", "7F00000100011B28C6A8")):
+                    print("%-32s  %-4s  %-20s    %s" % row)
+            elif command == "consumeMessage":
+                if not options["s"].endswith("000") or len(options["s"]) != 13:
+                    fail("-s takes milliseconds")
+                print("Consume ok")
+                for text in state["messages"]:
+                    print("MSGID: 7F00000100011B28C6A8 MessageExt [topic=%s] BODY: %s" % (options["t"], text))
             elif command == "updateSubGroup":
                 if (options.get("m"), options.get("d")) != ("true", "true"):
                     fail("group differs from an automatically created one")
@@ -580,7 +595,8 @@ acl demo-message Group:demo-message-* Sub
                 sys.exit("The sub command %s not exist." % command)
             """)
         self.state = {"admin": self.ADMIN_PASSWORD, "users": {}, "topics": [], "groups": [], "acls": {}, "broken": [],
-                      "polls": 0, "registered_after": 0, "registered": "mw.example:10911"}
+                      "polls": 0, "registered_after": 0, "registered": "mw.example:10911", "trusting": False, "refusal": "check signature failed",
+                      "messages": ["fleet-check-from-an-earlier-run"], "keeps": True, "unknown_for": 0}
         self.variables = {"ROCKETMQ_HOME": "/opt/rocketmq", "NAMESRV_ADDR": "rocketmq-namesrv:9876",
                           "ROCKETMQ_BROKER_PORT": "10911", "ROCKETMQ_ADVERTISE_HOST": "mw.example",
                           "ROCKETMQ_ADMIN_USERNAME": "fleet-admin", "ROCKETMQ_ADMIN_PASSWORD": self.ADMIN_PASSWORD,
@@ -722,6 +738,31 @@ acl demo-message Group:demo-message-* Sub
         self.assertEqual(result.returncode, 1)
         self.assertIn("MW_ROCKETMQ_ADMIN_PASSWORD", result.stderr)
         self.assert_output_hides(result)
+
+    def check(self, **state):
+        self.change(**state)
+        result = self.run_script("rocketmq/check.sh", self.variables)
+        self.assert_output_hides(result)
+        return result
+
+    def test_a_message_goes_out_and_comes_back_through_the_registered_address(self):
+        """刚建的主题要过一会儿才查得到，所以会多试几次。"""
+        result = self.check(unknown_for=2)
+        self.assertEqual((0, 1), (result.returncode, len(result.stdout.splitlines())), result.stderr)
+        self.assertEqual((["fleet-check"], 2), (self.state["topics"], len(self.state["messages"])))
+        created, = [call for call in self.calls("java") if "updateTopic" in call]
+        self.assertEqual("mw.example:10911", created[created.index("-b") + 1])
+
+    def test_what_does_not_work_with_messages_is_named(self):
+        before = self.state
+        for state, message in (({"broken": ["updateTopic"]}, "连不上 broker"), ({"broken": ["sendMessage"]}, "消息发不出去"),
+                               ({"broken": ["consumeMessage"]}, "收不回来"), ({"keeps": False}, "收不回来"),
+                               ({"trusting": True}, "认证没有生效"), ({"refusal": "connect to mw.example:10911 failed"}, "别的错")):
+            with self.subTest(state=state):
+                self.state = before
+                result = self.check(**state)
+                self.assertEqual((1, ""), (result.returncode, result.stdout))
+                self.assertIn(message, result.stderr.splitlines()[-1])
 
 
 class SeataRunTests(InitScriptTests):

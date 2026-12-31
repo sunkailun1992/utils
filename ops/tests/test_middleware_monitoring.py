@@ -316,13 +316,14 @@ class MonitoringComposeTests(unittest.TestCase):
         """Collector 的镜像里只有它自己一个程序。旁边的容器从同一个网络里问它，所以端点要听在所有网卡上，并且真的启用了。"""
         self.assertEqual({"collector", "log-agent"}, set(bootstrap.PROBES))
         for service, config in self.collectors().items():
-            helper, address = bootstrap.PROBES[service]
-            port = re.fullmatch(rf"http://{service}:(\d+)/", address).group(1)
+            helper, command = bootstrap.PROBES[service]
+            port = re.fullmatch(rf"http://{service}:(\d+)/", command[-1]).group(1)
             with self.subTest(service=service):
                 self.assertEqual("0.0.0.0:" + port, config["extensions"]["health_check"]["endpoint"])
                 self.assertEqual(set(config["extensions"]), set(config["service"]["extensions"]))
                 self.assertNotIn("healthcheck", self.services[service])
                 self.assertEqual(self.services[service]["profiles"], self.services[helper]["profiles"])
+                self.assertEqual("wget", command[0])
                 self.assertIn("wget", self.services[helper]["healthcheck"]["test"], "替它问的那个镜像里要有 wget")
         waiting = [name for name, service in self.services.items() if set(bootstrap.PROBES) & set(service.get("depends_on", {}))]
         self.assertEqual([], waiting, "Compose 看不出它们健康没有，等它们就永远等不到")

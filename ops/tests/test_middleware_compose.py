@@ -258,17 +258,43 @@ class MiddlewareComposeTests(unittest.TestCase):
                       list(binds(self.services["rocketmq-broker"], self.host())))
         self.assertTrue((MIDDLEWARE / "init/rocketmq/apply.sh").is_file())
 
-    def test_every_group_check_runs_a_script_its_service_carries(self):
-        """bootstrap.py check 找的服务属于那个分组，脚本也真的挂在里面。"""
+    def test_the_dashboard_keeps_its_management_endpoints_closed(self):
+        """镜像里写死了一个账号，源码公开，能打开它的全部管理接口。这些接口用不着。"""
+        self.assertEqual("-1", self.services["rocketmq-dashboard"]["environment"]["MANAGEMENT_SERVER_PORT"])
+
+    def test_nothing_calls_its_vendor(self):
+        """上报使用统计、查新版本、从网上取插件与价目表，这些镜像缺省都开着。装在内网里用不着，断了网的机器上还会一遍遍地等。
+        Grafana 的开关多，在 test_middleware_monitoring.py 里。"""
+        switches = {
+            "qdrant": {"QDRANT__TELEMETRY_DISABLED": "true"},
+            "neo4j": {"NEO4J_dbms_usage__report_enabled": "false"},
+            "rustfs": {"RUSTFS_CHECK_UPDATE": "false"},
+            "litellm": {"LITELLM_LOCAL_MODEL_COST_MAP": "true", "LITELLM_TELEMETRY_DISABLED": "true", "CHECKPOINT_DISABLE": "1"},
+            "kibana": {"TELEMETRY_OPTIN": "false", "NEWSFEED_ENABLED": "false"},
+        }
+        for name, expected in switches.items():
+            with self.subTest(service=name):
+                given = environment(self.services[name])
+                self.assertEqual(expected, {key: given.get(key) for key in expected})
+        self.assertIn("--xpack.fleet.isAirGapped=true", self.services["kibana"]["command"])
+
+    def test_every_check_runs_a_script_its_service_can_read(self):
+        """bootstrap.py check 找的服务属于那个分组，核心服务的不写分组。脚本真的挂在里面；没有挂的写成 @路径，内容由它当参数带进去，
+        用哪个外壳跑看脚本的第一行。"""
         for group, title, command in bootstrap.CHECKS:
             service, = [word for word in command if word in self.services]
-            given = [word for word in command if word.startswith("/fleet-init/")]
-            script, = given or [word for word in self.services[service]["entrypoint"] if word.startswith("/fleet-init/")]
-            mounted = {target: source for source, target, _ in binds(self.services[service], self.host())}
             with self.subTest(check=title):
+                self.assertEqual(GROUP_OF.get(service, ""), group)
+                carried = [word[1:] for word in command if word.startswith("@")]
+                if carried:
+                    text = (MIDDLEWARE / carried[0]).read_text(encoding="utf-8")
+                    self.assertEqual(("#!/bin/" + command[-3], "-c"), (text.partition("\n")[0], command[-2]))
+                    continue
+                given = [word for word in command if word.startswith("/fleet-init/")]
+                script, = given or [word for word in self.services[service]["entrypoint"] if word.startswith("/fleet-init/")]
+                mounted = {target: source for source, target, _ in binds(self.services[service], self.host())}
                 if given and command[0] == "run":  # 不换掉入口，这个路径就成了服务自己那个脚本的参数
                     self.assertEqual("sh", command[command.index("--entrypoint") + 1])
-                self.assertEqual(GROUP_OF[service], group)
                 self.assertTrue((MIDDLEWARE / mounted[script.rpartition("/")[0]] / script.rpartition("/")[2]).is_file())
 
     def test_kibana_gets_its_private_values_through_a_file(self):
@@ -330,9 +356,11 @@ class MiddlewareComposeTests(unittest.TestCase):
                   | self.names(placeholder, "redis/redis.conf.template", "rocketmq/broker.conf.template",
                                *(path.relative_to(MIDDLEWARE / "init") for path in (MIDDLEWARE / "init/observability").rglob("*")
                                  if path.is_file())) - {"FLEET_LOG_STREAM", "FLEET_PUBLIC_HOST"},  # 这两个由 prepare.sh 自己算
-                  "postgres-init": self.names(required, "postgres/init.sh") | {"LITELLM_DB_PASSWORD"},
+                  "postgres-init": self.names(required, "postgres/init.sh", "postgres/check.sh") | {"LITELLM_DB_PASSWORD"},
+                  "redis": self.names(required, "redis/check.sh"),
+                  "rocketmq-dashboard": self.names(required, "console/check.sh"),
                   "nacos-init": self.names(required, "nacos/init.sh"),
-                  "rocketmq-init": self.names(required, "rocketmq/lib.sh", "rocketmq/init.sh"),
+                  "rocketmq-init": self.names(required, "rocketmq/lib.sh", "rocketmq/init.sh", "rocketmq/check.sh"),
                   "rocketmq-broker": self.names(required, "rocketmq/lib.sh"),
                   "neo4j": self.names(required, "neo4j/check.sh"),
                   "rustfs-init": self.names(required, "rustfs/init.sh"),

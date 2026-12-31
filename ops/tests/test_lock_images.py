@@ -2,6 +2,7 @@
 import contextlib
 import email.message
 import hashlib
+import http.client
 import io
 import json
 import sys
@@ -10,6 +11,7 @@ import unittest
 import urllib.error
 import urllib.parse
 from pathlib import Path
+from unittest import mock
 
 MIDDLEWARE = Path(__file__).resolve().parents[1] / "compose" / "middleware"
 sys.path.insert(0, str(MIDDLEWARE))
@@ -201,10 +203,11 @@ class Response(io.BytesIO):
 
 
 class FakeHub:
-    """按 OCI distribution 规范应答：没有令牌一律 401，令牌从 realm 匿名领。"""
+    """按 OCI distribution 规范应答：没有令牌一律 401，令牌从 realm 匿名领。links 是哪一页带着什么 Link 响应头。"""
 
-    def __init__(self, documents, realm="https://auth.example.test/token", scheme="Bearer", status=0):
+    def __init__(self, documents, realm="https://auth.example.test/token", scheme="Bearer", status=0, links=()):
         self.documents, self.realm, self.scheme, self.status, self.requests = documents, realm, scheme, status, []
+        self.links = dict(links)
 
     def open(self, request, timeout=None):
         url = urllib.parse.urlsplit(request.full_url)
@@ -216,10 +219,12 @@ class FakeHub:
             raise self.error(request, 401, {"WWW-Authenticate": challenge})
         if self.status:
             raise self.error(request, self.status)
-        body = self.documents.get(url.path.rpartition("/")[2])
+        place = url.path.rpartition("/")[2] + (url.query and "?" + url.query)
+        body = self.documents.get(place)
         if body is None:
             raise self.error(request, 404)
-        return Response(b"" if request.get_method() == "HEAD" else body, {"Docker-Content-Digest": digest(body)})
+        headers = {"Docker-Content-Digest": digest(body), **({"Link": self.links[place]} if place in self.links else {})}
+        return Response(b"" if request.get_method() == "HEAD" else body, headers)
 
     @staticmethod
     def error(request, code, headers=()):
@@ -237,6 +242,9 @@ def platform_image(architecture):
 
 class RegistryTests(unittest.TestCase):
     def setUp(self):
+        waiting = mock.patch.object(lock_images, "PAUSES", (0, 0))
+        waiting.start()
+        self.addCleanup(waiting.stop)
         self.images = {architecture: platform_image(architecture) for architecture in ("amd64", "arm64")}
         rows = [{"digest": digest(manifest), "platform": {"os": "linux", "architecture": architecture}}
                 for architecture, (_, manifest) in self.images.items()]
@@ -293,13 +301,57 @@ class RegistryTests(unittest.TestCase):
         self.assertIn("没有", self.failure(FakeHub({})))
 
     def test_rate_limits_and_refusals_are_named(self):
-        self.assertIn("限流", self.failure(FakeHub(self.documents, status=429)))
-        self.assertIn("HTTP 403", self.failure(FakeHub(self.documents, status=403)))
+        for status, word in ((429, "限流"), (403, "HTTP 403")):
+            hub = FakeHub(self.documents, status=status)
+            self.assertIn(word, self.failure(hub))
+            self.assertEqual(3, len(hub.requests))  # 不带令牌的、领令牌的、带着令牌的各一次
+
+    def test_a_connection_that_broke_off_is_made_again(self):
+        """要查的镜像有十几个，断一次就从头再来不值得。仓库明说了不行的（上面那两种）不是断了，不再问。"""
+        for times, expected in ((2, self.expected), (3, None)):
+            hub, answer = FakeHub(self.documents), FakeHub(self.documents).open
+            hub.open = mock.Mock(side_effect=[http.client.RemoteDisconnected("closed")] * times + [mock.DEFAULT] * 20, wraps=answer)
+            with self.subTest(times=times):
+                if expected:
+                    self.assertEqual(expected, Registry(hub).resolve("postgres:18.7", "18.7"))
+                else:
+                    self.assertIn("连不上", self.failure(hub))
+                    self.assertEqual(3, hub.open.call_count)
 
     def test_only_an_anonymous_token_over_https_is_asked_for(self):
         for hub in (FakeHub(self.documents, scheme="Basic"), FakeHub(self.documents, realm="http://auth.example.test/token")):
             self.assertIn("登录方式不支持", self.failure(hub))
             self.assertEqual(1, len(hub.requests))
+
+    def test_a_login_only_goes_where_tokens_are_handed_out(self):
+        """没有公开的镜像要带着登录去领令牌。登录只给领令牌的那个地址，不给镜像仓库，也不走明文。"""
+        logins = {"registry-1.docker.io": "dXNlcjpwYXNz", "ghcr.io": "b3RoZXI="}
+        hub = FakeHub(self.documents)
+        self.assertEqual(self.expected, Registry(hub, logins=logins).resolve("postgres:18.7", "18.7"))
+        self.assertEqual({("registry-1.docker.io", None), ("auth.example.test", "Basic dXNlcjpwYXNz"), ("registry-1.docker.io", "Bearer anonymous")},
+                         {(urllib.parse.urlsplit(request.full_url).netloc, request.get_header("Authorization")) for request in hub.requests})
+        for request in hub.requests:
+            self.assertNotIn("Authorization", request.headers)  # 不跟着重定向走
+        hub = FakeHub(self.documents, realm="http://auth.example.test/token")
+        with self.assertRaises(ProvisionError):
+            Registry(hub, logins=logins).resolve("postgres:18.7", "18.7")
+        self.assertEqual(1, len(hub.requests))
+
+    def test_every_tag_is_listed_however_many_pages_there_are(self):
+        """一次给不完的，响应头 Link 写着下一页。只取它的查询串：跟着它去别的主机，令牌也就带过去了。"""
+        hub = FakeHub({"list?n=1000": b'{"tags": ["1.9.0", "latest"]}', "list?last=latest&n=1000": b'{"tags": ["1.10.0"]}'},
+                      links={"list?n=1000": '<https://elsewhere.example.test/v2/x/tags/list?last=latest&n=1000>; rel="next"'})
+        self.assertEqual(["1.9.0", "latest", "1.10.0"], Registry(hub).tags("postgres"))
+        self.assertEqual("https://registry-1.docker.io/v2/library/postgres/tags/list?last=latest&n=1000", hub.requests[-1].full_url)
+        # 要清单时写的那几种类型它给不了，有的镜像仓库会因此拒绝。
+        self.assertEqual("application/json", hub.requests[-1].get_header("Accept"))
+        # 指回自己的不会没完没了；一个标签都没有时，有的镜像仓库给的是 null。
+        circle = FakeHub({"list?n=1000": b'{"tags": ["1.9.0"]}'}, links={"list?n=1000": '</v2/library/postgres/tags/list?n=1000>; rel="next"'})
+        self.assertEqual(["1.9.0"], Registry(circle).tags("postgres"))
+        self.assertEqual([], Registry(FakeHub({"list?n=1000": b'{"tags": null}'})).tags("postgres"))
+        with self.assertRaises(ProvisionError) as caught:
+            Registry(FakeHub({})).tags("postgres")
+        self.assertIn("没有 postgres", str(caught.exception))
 
     def test_repository_names_resolve_the_way_docker_resolves_them(self):
         for repository, expected in (("postgres", ("registry-1.docker.io", "library/postgres")),

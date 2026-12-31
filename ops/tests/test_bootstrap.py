@@ -183,6 +183,9 @@ def answer(out="", error="", code=0):
     sys.exit(code)
 
 
+for words, times in STATE["broken"]:  # 要拉镜像的那几条，头几次连接断掉
+    if has(WORDS, *words) and count(*words) <= times:
+        answer(error="failed to copy: EOF\n", code=1)
 if has(WORDS, "compose", "version"):
     if not STATE["compose"]:
         answer(error="docker: 'compose' is not a docker command.\n", code=1)
@@ -205,6 +208,8 @@ if has(WORDS, "ps", "--quiet"):
     answer("id-running\n" if STATE["started"] else "")
 if "{{.State.StartedAt}}" in WORDS:
     answer(STATE["started"] + "\n")
+if has(WORDS, "ps", "--filter"):
+    answer(STATE["others"])
 if has(WORDS, "ps", "--all", "--quiet") or has(WORDS, "inspect", "--type", "container"):
     found = STATE["rounds"][min(count("ps", "--all"), len(STATE["rounds"])) - 1]
     if "ps" in WORDS:
@@ -271,6 +276,8 @@ if "save" in WORDS:
             member = tarfile.TarInfo(path)
             member.size = len(data)
             archive.addfile(member, io.BytesIO(data))
+if has(WORDS, "image", "inspect", "--format", "{{json .RepoDigests}}"):
+    answer(json.dumps(STATE["published"]) + "\n")
 if has(WORDS, "image", "inspect"):
     # 读回导入的镜像：内容照镜像配置给，inspect 里写的项盖过去。
     document = json.loads(STATE["configs"].get(WORDS[-1]) or "{}")
@@ -604,9 +611,10 @@ class DockerCase(HostCase):
         script.write_text(FAKE_DOCKER, encoding="utf-8")
         self.edit(MW_DOCKER='"' + shlex.join([sys.executable, str(script)]) + '"')
         self.docker()
-        waiting = mock.patch.object(bootstrap, "POLL_SECONDS", 0.01)
-        waiting.start()
-        self.addCleanup(waiting.stop)
+        for name, value in (("POLL_SECONDS", 0.01), ("PULL_PAUSES", (0, 0))):
+            waiting = mock.patch.object(bootstrap, name, value)
+            waiting.start()
+            self.addCleanup(waiting.stop)
 
     def write_lock(self, images):
         (self.directory / "images.lock").write_text(json.dumps({"version": 1, "images": images}), encoding="utf-8")
@@ -616,7 +624,7 @@ class DockerCase(HostCase):
         defaults = {"compose": "2.39.1", "daemon": True, "skew": 0, "config": 0, "create": 0, "up": [0], "hang": 0, "exec": {},
                     "save_platform": True, "secret": self.server()["MW_REDIS_PASSWORD"], "rounds": list(rounds) or [HEALTHY],
                     "layout": "classic", "configs": {name: config_text(name) for name in (POSTGRES, KEYCLOAK)}, "extra": [],
-                    "inspect": {}, "architecture": "x86_64", "said": {}, "started": ""}
+                    "inspect": {}, "said": {}, "started": "", "architecture": "x86_64", "others": "", "published": [], "broken": []}
         (self.root / "state.json").write_text(json.dumps(dict(defaults, **state)), encoding="utf-8")
         (self.root / "calls.jsonl").write_text("", encoding="utf-8")
 
@@ -764,7 +772,19 @@ class UpTests(DockerCase):
     def test_an_image_that_cannot_be_pulled_stops_before_starting(self):
         self.docker(create=1)
         self.assertEqual(4, self.run_command("up")[0])
-        self.assertEqual([], self.calls("up", "-d"))
+        self.assertEqual((3, []), (len(self.calls("up", "--no-start")), self.calls("up", "-d")))
+
+    def test_a_download_that_broke_off_is_taken_up_again(self):
+        """一个镜像就有几百 MB，中途断一次很平常，新的 Docker 断了不会自己再试。任务自己说得出原因的不是断了，不再跑一遍。"""
+        for words in (["run", "--rm"], ["up", "--no-start"]):
+            with self.subTest(words=words):
+                self.docker(broken=[[words, 2]])
+                code, output = self.run_command("up")
+                self.assertEqual(0, code, output)
+                self.assertEqual(2, output.count("秒后再试：failed to copy: EOF"))
+        self.docker(exec={"prepare": 1}, said={"prepare": "prepare：用不了\n"})
+        self.assertEqual(4, self.run_command("up")[0])
+        self.assertEqual(1, len(self.calls("run", "--rm")))
 
     def test_a_host_that_is_not_ready_is_left_alone(self):
         for state, message in (({"compose": "2.2.3"}, "2.3.0 以上"), ({"compose": ""}, "Compose v2"),
@@ -963,13 +983,26 @@ class DockerCommandTests(DockerCase):
 
 
 class CheckTests(DockerCase):
-    """容器健康不等于能用：每个开了的分组各跑一次自己的核对脚本。"""
+    """容器健康不等于能用：核心服务与每个开了的分组各跑一次自己的核对脚本。"""
 
-    COMMANDS = [["exec", "--user", "0:0", "-T", "neo4j", "sh", "/fleet-init/neo4j/check.sh"],
-                ["run", "--rm", "-T", "--no-deps", "rustfs-init", "check"],
-                ["run", "--rm", "-T", "--no-deps", "elasticsearch-init", "check"],
-                ["run", "--rm", "-T", "--no-deps", "--entrypoint", "sh", "elasticsearch-init", "/fleet-init/observability/check.sh"],
-                ["run", "--rm", "-T", "--no-deps", "litellm-init", "check"]]
+    # 没有挂 init/ 的那几个容器，脚本的内容是当参数带进去的。
+    CORE = [["run", "--rm", "-T", "--no-deps", "--entrypoint", "sh", "postgres-init", "/fleet-init/postgres/check.sh"],
+            ["exec", "-T", "redis", "sh", "-c", "echo 'redis: 能用'\n"],
+            ["run", "--rm", "-T", "--no-deps", "--entrypoint", "sh", "rocketmq-init", "/fleet-init/rocketmq/check.sh"]]
+    GROUPS = [["exec", "-T", "qdrant", "bash", "-c", "echo 'qdrant: 能用'\n"],
+              ["exec", "-T", "rocketmq-dashboard", "bash", "-c", "echo 'console: 能用'\n"],
+              ["exec", "--user", "0:0", "-T", "neo4j", "sh", "/fleet-init/neo4j/check.sh"],
+              ["run", "--rm", "-T", "--no-deps", "rustfs-init", "check"],
+              ["run", "--rm", "-T", "--no-deps", "elasticsearch-init", "check"],
+              ["run", "--rm", "-T", "--no-deps", "--entrypoint", "sh", "elasticsearch-init", "/fleet-init/observability/check.sh"],
+              ["run", "--rm", "-T", "--no-deps", "litellm-init", "check"]]
+
+    def setUp(self):
+        super().setUp()
+        for name in ("redis", "qdrant", "console"):
+            script = self.directory / "init" / name / "check.sh"
+            script.parent.mkdir(parents=True)
+            script.write_text(f"echo '{name}: 能用'\n", encoding="utf-8")
 
     def check(self, groups, **state):
         """返回 (退出码, 输出, 依次跑的核对命令)。"""
@@ -980,21 +1013,16 @@ class CheckTests(DockerCase):
                     for word in ("exec", "run") if word in call["words"]]
         return code, output, commands
 
-    def test_every_group_that_is_on_is_checked(self):
+    def test_the_core_and_every_group_that_is_on_are_checked(self):
         code, output, commands = self.check("all")
-        self.assertEqual((0, self.COMMANDS), (code, commands), output)
+        self.assertEqual((0, self.CORE + self.GROUPS), (code, commands), output)
         self.assertIn("对象存储：checked rustfs-init with ***", output)
-        self.assertEqual((0, self.COMMANDS[1:2]), self.check("storage")[::2])
-
-    def test_it_says_so_when_there_is_nothing_to_check(self):
-        """什么都不打印就退出 0，会被当成核对过了。"""
-        code, output, commands = self.check("vector")
-        self.assertEqual((0, []), (code, commands))
-        self.assertIn("没有要核对的", output)
+        self.assertEqual((0, self.CORE + self.GROUPS[3:4]), self.check("storage")[::2])
+        self.assertEqual((0, self.CORE), self.check("")[::2])
 
     def test_one_failure_does_not_hide_the_others(self):
         code, output, commands = self.check("all", exec={"neo4j": 1, "elasticsearch-init": 1})
-        self.assertEqual((1, self.COMMANDS), (code, commands))
+        self.assertEqual((1, self.CORE + self.GROUPS), (code, commands))
         for word in ("图库：没有通过，complained about ***", "对象存储：checked", "日志库：没有通过", "监控：没有通过"):
             self.assertIn(word, output)
         log = self.directory / "last-check-failure.log"
@@ -1277,6 +1305,15 @@ class OfflineImageTests(DockerCase):
         self.docker(dict(loaded, postgres=dict(container(), image="sha256:" + "1" * 64)))
         self.assertEqual(5, self.run_command("status")[0])
 
+    def test_saving_goes_on_after_a_download_that_broke_off(self):
+        self.docker(broken=[[["pull"], 2]])
+        code, output, _ = self.save()
+        self.assertEqual(0, code, output)
+        self.docker(broken=[[["pull"], 3]])
+        code, output, _ = self.save()
+        self.assertEqual((1, 3), (code, len(self.calls("pull"))))
+        self.assertIn("拉取 postgres:18.7 没有成功：failed to copy: EOF", output)
+
     def test_an_archive_that_is_not_the_locked_image_is_not_loaded(self):
         out = self.save()[2]
         changed = json.loads(json.dumps(LOCK))
@@ -1289,6 +1326,15 @@ class OfflineImageTests(DockerCase):
         self.assertEqual([], self.calls("load"))
         self.assertFalse((self.directory / "compose.images.yaml").exists())
         self.assertEqual(1, self.save()[0])
+
+    def test_one_archive_that_is_wrong_keeps_the_others_out_too(self):
+        """核对完全部的包才开始导入：不对的排在后面时，前面的也不先换掉。"""
+        out = self.save()[2]
+        changed = json.loads(json.dumps(LOCK))
+        changed[KEYCLOAK]["platforms"]["linux/amd64"]["config"] = digest("something else")
+        self.write_lock(changed)
+        self.docker()
+        self.assertIn(KEYCLOAK, self.refused(out))
 
     def test_an_archive_carrying_a_second_image_under_the_tag_is_not_loaded(self):
         """包里除了锁定的镜像还带着别的镜像、标签指着那一个：核对只看“锁定的在不在包里”就会放行。"""
@@ -1551,12 +1597,14 @@ class OfflineImageTests(DockerCase):
         self.assertFalse((self.directory / "compose.images.yaml").exists())
         self.assertFalse((self.directory / "images" / "loaded.json").exists())
 
-    def test_a_missing_archive_is_named(self):
-        out = self.save()[2]
-        (out / "postgres_18.7.tar").unlink()
-        code, output = self.run_command("images", "load", "--from", out)
-        self.assertEqual(2, code)
-        self.assertIn("postgres_18.7.tar", output)
+    def test_every_missing_archive_is_named_before_anything_is_loaded(self):
+        out, archives = self.save()[2], ("postgres_18.7.tar", "quay.io_keycloak_keycloak_26.8.2.tar")
+        for name in archives:
+            (out / name).unlink()
+            code, output = self.run_command("images", "load", "--from", out)
+            self.assertEqual((2, []), (code, self.calls("load")))
+        for name in archives:
+            self.assertIn(name, output)
 
     def test_unlocked_images_are_not_saved(self):
         (self.directory / "compose.yaml").write_text(COMPOSE.replace(INDEX[POSTGRES], PLACEHOLDER), encoding="utf-8")

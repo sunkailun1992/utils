@@ -52,6 +52,8 @@ MINIMUM_COMPOSE = (2, 3, 0)
 INHERITED = ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT", "XDG_RUNTIME_DIR", "TMPDIR", "LANG", "LC_ALL")
 
 POLL_SECONDS = 3
+# 拉镜像断了，隔这么久接着拉，秒。老的 Docker 每一层自己会试 5 次；29 起缺省的镜像存储，连接断一次就放弃。
+PULL_PAUSES = (5, 20)
 
 
 def say(text):
@@ -234,8 +236,9 @@ WITHOUT_AGENT = {
     "rag-engine": "RAG 引擎对外的证书没有人签，rag 连不上它",
 }
 
-# 镜像里没有外壳、自己做不了健康检查的服务 -> (替它问的服务, 就绪端点)。替它问的那一个在同一个分组里，镜像带 wget。
-PROBES = {"collector": ("jaeger", "http://collector:13133/"), "log-agent": ("jaeger", "http://log-agent:13133/")}
+# 镜像里没有外壳、自己做不了健康检查的服务 -> (替它问的服务, 在那个容器里跑的命令)。替它问的那一个在同一个分组里，镜像带 wget。
+_WGET = ("wget", "-q", "-T", "5", "-O", "/dev/null")
+PROBES = {"collector": ("jaeger", (*_WGET, "http://collector:13133/")), "log-agent": ("jaeger", (*_WGET, "http://log-agent:13133/"))}
 
 
 def enrolled(values, agent):
@@ -423,6 +426,8 @@ def judge(service, container):
 class Docker:
     """这台机器上的 Docker 与这个 Compose 项目。"""
 
+    probes = PROBES
+
     def __init__(self, directory, values, offline=True, identity=True):
         self.directory = directory
         self.mask = masker(values)
@@ -468,6 +473,22 @@ class Docker:
             raise ProvisionError("{}没有成功：{}".format(what, self.last_line(result.err)), 1)
         return result.out
 
+    def pulling(self, command, explained=lambda result: False):
+        """跑一条要拉镜像的命令，没成功就隔一会儿再来：拉好的层不会重拉。explained 认得出原因不在拉镜像上的，不再试。返回最后一次的结果。"""
+        for pause in PULL_PAUSES:
+            result = self.run(command)
+            if result.code == 0 or explained(result):
+                return result
+            say("  没有成功，{} 秒后再试：{}".format(pause, self.last_line(result.err)))
+            time.sleep(pause)
+        return self.run(command)
+
+    def pull(self, reference, platform, what):
+        """按平台拉一个镜像，拉不下来就停。"""
+        result = self.pulling(self.command + ["pull", "--quiet", "--platform", platform, reference])
+        if result.code != 0:
+            raise ProvisionError("拉取 {} 没有成功：{}".format(what, self.last_line(result.err)), 1)
+
     def preflight(self):
         """核对 Compose 版本与守护进程，返回 (平台, 守护进程时钟减本机时钟的秒数)。"""
         result = self.run(self.command + ["compose", "version", "--short"], timeout=60)
@@ -504,10 +525,10 @@ class Docker:
                 container = json.loads(line) if line.strip() else {"oneoff": "True"}
                 if container["oneoff"] != "True":  # docker compose run 起的临时容器不算
                     containers[container["service"]] = container
-        for service, (helper, address) in PROBES.items():
+        for service, (helper, command) in self.probes.items():
             container = containers.get(service)
             if container and container["state"] == "running" and not container["health"]:
-                answer = self.run(self.compose + ["exec", "-T", helper, "wget", "-q", "-T", "5", "-O", "/dev/null", address], timeout=30)
+                answer = self.run(self.compose + ["exec", "-T", helper, *command], timeout=30)
                 container["health"] = "healthy" if answer.code == 0 else "没有应答"
         return [judge(service, containers.get(service)) for service in services]
 
@@ -616,9 +637,11 @@ def command_up(args, directory):
 
     say("核对参数、备好证书（第一次要先下载一个镜像）")
     for task in FIRST_TASKS:
-        attempt = docker.run(docker.compose + ["run", "--rm", "-T", "--no-deps", task])
-        # 写到标准错误里、以任务名开头的，是停下的原因或者要人留意的；别的行是 Compose 的进度。
-        said = [line for line in docker.mask(attempt.err).splitlines() if line.startswith(task + "：")]
+        def spoken(result, mark=task + "："):
+            """写到标准错误里、以任务名开头的，是停下的原因或者要人留意的；别的行是 Compose 的进度。"""
+            return [line for line in docker.mask(result.err).splitlines() if line.startswith(mark)]
+        attempt = docker.pulling(docker.compose + ["run", "--rm", "-T", "--no-deps", task], spoken)
+        said = spoken(attempt)
         if attempt.code != 0:
             reason = "；".join(said) or "{}：{}".format(task, docker.last_line(attempt.err))
             return _not_up(docker, reason + "。还没有动容器，正在跑的照旧", attempt, [])
@@ -627,8 +650,22 @@ def command_up(args, directory):
     if "rustfs" in services:
         stop_if_renamed(docker, values)
 
+    code = start(docker, services, timeout)
+    if code:
+        return code
+    blank = [key for group in chosen for key in GROUP_INPUTS.get(group, ()) if not values.get(key)]
+    if blank:
+        say("这几家上游的密钥空着，它们的模型还用不了（以前登记过的照用）：{}。填进 .env 再 up 一次".format("、".join(blank)))
+    if not args.skip_identity:
+        for note in unregistered(values):
+            say(note)
+    return 0
+
+
+def start(docker, services, timeout):
+    """拉镜像、建容器、启动，等到常驻服务全部健康、一次性任务全部以 0 退出；返回退出码。ops/scripts/deploy_services.py 起 9 个服务也用它。"""
     say("拉镜像、建容器（第一次要下载镜像，不算在时限里）")
-    attempt = docker.run(docker.compose + ["up", "--no-start", "--quiet-pull"])
+    attempt = docker.pulling(docker.compose + ["up", "--no-start", "--quiet-pull"])
     if attempt.code != 0:
         return _not_up(docker, "拉镜像或建容器没有成功", attempt, docker.rows(services))
 
@@ -646,12 +683,6 @@ def command_up(args, directory):
                 say("  " + _describe(row))
         if attempt.code == 0 and all(row.good for row in rows):
             say("全部就绪")
-            blank = [key for group in chosen for key in GROUP_INPUTS.get(group, ()) if not values.get(key)]
-            if blank:
-                say("这几家上游的密钥空着，它们的模型还用不了（以前登记过的照用）：{}。填进 .env 再 up 一次".format("、".join(blank)))
-            if not args.skip_identity:
-                for note in unregistered(values):
-                    say(note)
             return 0
         if any(row.failed for row in rows):
             return _not_up(docker, "有服务失败", attempt, rows)
@@ -663,7 +694,7 @@ def command_up(args, directory):
 
 
 def _not_up(docker, reason, attempt, rows):
-    """报出哪些服务没起来，日志留在私有文件里（遮掉 .env 的私有值），返回退出码 4。"""
+    """报出哪些服务没起来，日志留在私有文件里（遮掉参数文件的私有值），返回退出码 4。"""
     bad = [row for row in rows if not row.good]
     say("没有起来：" + reason)
     parts = ["== docker compose", attempt.out, attempt.err]
@@ -814,8 +845,14 @@ def command_provision(args, directory):
 
 # ---------------------------------------------------------------- check
 
-# (可选分组, 叫什么, 核对它的命令)。有初始化任务的借它再起一个临时容器，没有的在服务的容器里跑；都以 root 跑，才读得到绑进来的脚本。
+# (可选分组, 叫什么, 核对它的命令)。核心服务的不写分组，总要核对。有初始化任务的借它再起一个临时容器，没有的在服务的容器里跑；
+# 读绑进来的脚本要用 root。以 @ 开头的是这个目录里的脚本：容器没有挂它，就把内容当参数带进去。
 CHECKS = (
+    ("", "数据库", ("run", "--rm", "-T", "--no-deps", "--entrypoint", "sh", "postgres-init", "/fleet-init/postgres/check.sh")),
+    ("", "Redis", ("exec", "-T", "redis", "sh", "-c", "@init/redis/check.sh")),
+    ("", "消息队列", ("run", "--rm", "-T", "--no-deps", "--entrypoint", "sh", "rocketmq-init", "/fleet-init/rocketmq/check.sh")),
+    ("vector", "向量库", ("exec", "-T", "qdrant", "bash", "-c", "@init/qdrant/check.sh")),
+    ("console", "消息队列控制台", ("exec", "-T", "rocketmq-dashboard", "bash", "-c", "@init/console/check.sh")),
     ("graph", "图库", ("exec", "--user", "0:0", "-T", "neo4j", "sh", "/fleet-init/neo4j/check.sh")),
     ("storage", "对象存储", ("run", "--rm", "-T", "--no-deps", "rustfs-init", "check")),
     ("monitoring", "日志库", ("run", "--rm", "-T", "--no-deps", "elasticsearch-init", "check")),
@@ -827,19 +864,16 @@ CHECKS = (
 
 
 def command_check(args, directory):
-    """容器健康只说明它活着。这里给开了的分组各做一次真实读写，模型网关是把登记了的模型各真调一次，再确认越权的、没登录的
-    都被拒绝；一项没过不挡后面的。"""
+    """容器健康只说明它活着。这里给核心服务与开了的分组各做一次真实读写，模型网关是把登记了的模型各真调一次，再确认越权的、
+    没登录的都被拒绝；一项没过不挡后面的。Nacos、Keycloak、OpenBao 在安装的各步里真的写过、读回过，这里不重复。"""
     values = load_server(directory)
     check_offline(directory)
-    chosen = chosen_groups(values.get("MW_PROFILES", ""))
-    checks = [(title, command) for group, title, command in CHECKS if group in chosen]
-    if not checks:
-        say("没有要核对的：{}都没有开".format("、".join(title for _, title, _ in CHECKS)))
-        return 0
+    chosen = {"", *chosen_groups(values.get("MW_PROFILES", ""))}
     docker, details = Docker(directory, values), []
     docker.preflight()
-    for title, command in checks:
-        result = docker.run(docker.compose + list(command), timeout=300)
+    for title, command in [(title, command) for group, title, command in CHECKS if group in chosen]:
+        words = [(directory / word[1:]).read_text(encoding="utf-8") if word.startswith("@") else word for word in command]
+        result = docker.run(docker.compose + words, timeout=300)
         if result.code == 0:
             say("{}：{}".format(title, docker.last_line(result.out)))
             continue
@@ -863,11 +897,11 @@ def _by_image(directory):
     return found
 
 
-def _archive_name(name):
+def archive_name(name):
     return re.sub(r"[^A-Za-z0-9._-]+", "_", name) + ".tar"
 
 
-def _short_name(name):
+def short_name(name):
     """docker.io/library/postgres:18.7 与 postgres:18.7 是同一个名字。"""
     return re.sub(r"^docker\.io/(library/)?", "", name)
 
@@ -906,7 +940,7 @@ def _entry_names(annotations):
     names = [value for key, value in annotations.items() if key == _NAME or key.startswith(_NAME + ".")]
     if _NAME not in annotations and _REF_NAME in annotations:
         names.append(annotations[_REF_NAME])
-    return {_short_name(name) for name in names}
+    return {short_name(name) for name in names}
 
 
 def _is_evidence(blob, descriptor, images):
@@ -1023,7 +1057,7 @@ def _index_agrees(contents, name, expected, locked):
     return expected in contents.indexed and contents.indexed <= allowed and contents.named <= {name}
 
 
-def _loaded_identity(docker, name, config):
+def loaded_identity(docker, name, config):
     """docker load 之后再读一次这个标签下的镜像，返回它的镜像 ID；与包里核对过的镜像配置对不上就报错。
 
     两种镜像存储显示的镜像 ID 不一样（配置的摘要，或者清单、索引的摘要），跨存储导入时还会新生成清单，所以不比 ID，
@@ -1062,6 +1096,42 @@ def command_images_list(args, directory):
     return 0
 
 
+def write_archive(docker, name, platform, archive):
+    """docker save 一个标签下的镜像，返回包里有什么。"""
+    # 新的 Docker 本机可能存着几个平台，要指明存哪个；28 以前没有这个开关，也只会存着一个。
+    # 走标准输出，不用 --output：MW_DOCKER 带 sudo 时它写出的文件归 root，下面就读不了。
+    for options in (["--platform", platform], []):
+        with archive.open("wb") as stream:
+            saved = docker.run(docker.command + ["save"] + options + [name], out=stream)
+        if saved.code == 0:
+            return _archive_contents(archive)
+    raise ProvisionError("保存 {} 没有成功：{}".format(name, docker.last_line(saved.err)), 1)
+
+
+def save_image(docker, name, digest, locked, platform, archive):
+    """按摘要拉一个镜像、存成包，再核对存下来的就是锁定的那一个。ops/scripts/offline_images.py 存服务的镜像也用它。"""
+    expected, pinned = _locked_config(locked, name, platform), name.rpartition(":")[0] + "@" + digest
+    docker.pull(pinned, platform, name)
+    # 按摘要拉下来的镜像没有标签，打上版本标签，导入后才能按名字用。
+    docker.must(docker.command + ["tag", pinned, name], "给 {} 打标签".format(name))
+    contents = write_archive(docker, name, platform, archive)
+    if expected not in contents.configs:
+        raise ProvisionError("{} 存下来的不是 images.lock 锁定的 {} 镜像".format(name, platform), 1)
+    if not _index_agrees(contents, name, expected, locked):
+        raise ProvisionError("{0} 存下来的包里，index.json 指着的不只是 images.lock 锁定的这一个镜像：本机还存着它没登记的平台，"
+                             "或者同名的别的镜像。docker image rm {0} 后再存一次".format(name), 1)
+    say("{}：已保存 {}".format(name, archive.name))
+
+
+def checked_archive(archive, name, locked, platform):
+    """核对一个包里恰好就是锁定的那个镜像，manifest.json 与 index.json 两份都看。返回 (镜像配置, 它的摘要)。"""
+    expected, contents = _locked_config(locked, name, platform), _archive_contents(archive)
+    if (contents.configs != {expected} or {short_name(tag) for tag in contents.tags} != {name}
+            or not _index_agrees(contents, name, expected, locked)):
+        raise ProvisionError("{} 的内容不是 images.lock 锁定的 {}（{}），没有导入".format(archive.name, name, platform), 1)
+    return contents.config, expected
+
+
 def command_images_save(args, directory):
     """在能上网的机器上把全部镜像存成包。没有 .env 也能跑。"""
     path = directory / ".env"
@@ -1071,53 +1141,34 @@ def command_images_save(args, directory):
     for name, (digest, _) in _by_image(directory).items():
         if digest in ("", PLACEHOLDER):
             raise ProvisionError("compose.yaml 里 {} 还没有锁定摘要，先跑 lock_images.py".format(name))
-        expected, archive = _locked_config(locked, name, platform), out / _archive_name(name)
-        pinned, chosen = name.rpartition(":")[0] + "@" + digest, ["--platform", platform]
-        docker.must(docker.command + ["pull", "--quiet"] + chosen + [pinned], "拉取 {} ".format(name))
-        # 按摘要拉下来的镜像没有标签，打上版本标签，导入后才能按名字用。
-        docker.must(docker.command + ["tag", pinned, name], "给 {} 打标签".format(name))
-        # 新的 Docker 本机可能存着几个平台，要指明存哪个；28 以前没有这个开关，也只会存着一个。
-        # 走标准输出，不用 --output：MW_DOCKER 带 sudo 时它写出的文件归 root，下面就读不了。
-        for options in (chosen, []):
-            with archive.open("wb") as stream:
-                saved = docker.run(docker.command + ["save"] + options + [name], out=stream)
-            if saved.code == 0:
-                break
-        else:
-            raise ProvisionError("保存 {} 没有成功：{}".format(name, docker.last_line(saved.err)), 1)
-        contents = _archive_contents(archive)
-        if expected not in contents.configs:
-            raise ProvisionError("{} 存下来的不是 images.lock 锁定的 {} 镜像".format(name, platform), 1)
-        if not _index_agrees(contents, name, expected, locked):
-            raise ProvisionError("{0} 存下来的包里，index.json 指着的不只是 images.lock 锁定的这一个镜像：本机还存着它没登记的平台，"
-                                 "或者同名的别的镜像。docker image rm {0} 后再存一次".format(name), 1)
-        say("{}：已保存 {}".format(name, archive.name))
+        save_image(docker, name, digest, locked, platform, out / archive_name(name))
     write_private(out / "images.lock", (directory / "images.lock").read_text(encoding="utf-8"), 0o644)
     say("{} 的镜像都在 {}，整个目录拷到目标机器，再跑 images load --from".format(platform, out))
     return 0
 
 
 def command_images_load(args, directory):
-    """在不能上网的机器上导入：先按 images.lock 核对包的内容（manifest.json 与 index.json 两份都看），再 docker load，
-    读回标签下的镜像确实是核对过的那一个，最后让 Compose 按标签用、不去拉取。"""
+    """在不能上网的机器上导入：缺哪些包一次说全，按 images.lock 核对过全部的包才开始 docker load，读回标签下的镜像确实是
+    核对过的那一个，最后让 Compose 按标签用、不去拉取。"""
     values, source = load_server(directory), Path(args.source).resolve()
     docker = Docker(directory, values, offline=False)  # 旧的 compose.images.yaml 可能已经对不上，这里不用它
     platform, locked, enabled = docker.preflight()[0], read_lock(directory / "images.lock"), set(docker.services())
-    loaded, override = collections.OrderedDict(), []
+    present, missing = [], []
     for name, (_, images) in _by_image(directory).items():
         used = [image for image in images if not (image.variable and values.get(image.variable))]
-        archive = source / _archive_name(name)
-        if not archive.is_file():
-            if any(image.service in enabled for image in used):
-                raise ProvisionError("{} 里没有 {}（{}）".format(source, archive.name, name))
-            continue
-        expected, contents = _locked_config(locked, name, platform), _archive_contents(archive)
-        if (contents.configs != {expected} or {_short_name(tag) for tag in contents.tags} != {name}
-                or not _index_agrees(contents, name, expected, locked)):
-            raise ProvisionError("{} 的内容不是 images.lock 锁定的 {}（{}），没有导入".format(archive.name, name, platform), 1)
+        archive = source / archive_name(name)
+        if archive.is_file():
+            present.append((name, used, archive))
+        elif any(image.service in enabled for image in used):
+            missing.append(archive.name)
+    if missing:
+        raise ProvisionError("{} 里缺这几个包，一个都没有导入：{}".format(source, "、".join(missing)))
+    loaded, override = collections.OrderedDict(), []
+    checked = [(name, used, archive) + checked_archive(archive, name, locked, platform) for name, used, archive in present]
+    for name, used, archive, config, expected in checked:
         docker.must(docker.command + ["load", "--input", str(archive)], "导入 {} ".format(name))
         try:
-            loaded[name] = {"id": _loaded_identity(docker, name, contents.config), "config": expected}
+            loaded[name] = {"id": loaded_identity(docker, name, config), "config": expected}
         except ProvisionError as error:
             # 标签已经被 docker load 动过，却确认不了它指着核对过的镜像：关掉离线开关，up 就不会按标签用它。
             for stale in (directory / OFFLINE, directory / "images" / "loaded.json"):
@@ -1168,7 +1219,7 @@ def build_parser():
     status.add_argument("--json", action="store_true")
     status.set_defaults(run=command_status)
 
-    commands.add_parser("check", help="给开了的可选分组各做一次真实读写（模型网关是真的调一次模型），再确认越权的都被拒绝；要先 up").set_defaults(
+    commands.add_parser("check", help="给核心服务与开了的分组各做一次真实读写（模型网关是真的调一次模型），再确认越权的都被拒绝；要先 up").set_defaults(
         run=command_check)
 
     env_file = commands.add_parser("env-file", help="生成或刷新一个环境的参数文件")

@@ -574,6 +574,8 @@ services:
       ROCKETMQ_CONFIG_ACCESSKEY: *rocketmq-admin
       ROCKETMQ_CONFIG_SECRETKEY: ${MW_ROCKETMQ_ADMIN_PASSWORD:-}
       ROCKETMQ_CONFIG_DATAPATH: /data
+      # 镜像自带一个账号，口令写死在公开的源码里，打得开它的全部管理接口，内存转储里就有 broker 的管理口令。用不着这些接口，关掉。
+      MANAGEMENT_SERVER_PORT: "-1"
     ports:
       - "${MW_BIND_ADDRESS:-0.0.0.0}:${MW_ROCKETMQ_DASHBOARD_PORT:-8082}:8082"
     volumes:
@@ -659,6 +661,8 @@ services:
       # 证书文件换过就自己重读。
       RUSTFS_TLS_RELOAD_ENABLE: "1"
       RUSTFS_CONSOLE_ENABLE: "false"
+      # 不去网上查有没有新版本。
+      RUSTFS_CHECK_UPDATE: "false"
       # 留空时日志走标准输出，不往容器里写文件。
       RUSTFS_OBS_LOG_DIRECTORY: ""
     ports:
@@ -1034,8 +1038,9 @@ services:
     image: elastic/kibana:9.5.6@sha256:c7ed45da5c3cfea020fc6c99ce027f4d21d19dab330379c5115d5eb95f6ecebc
     restart: unless-stopped
     mem_limit: ${MW_KIBANA_MEMORY:-2048m}
-    # 给了 -c 就不读镜像自带的配置；私有值为什么在文件里引用，见 init/kibana/kibana.yml。
-    command: ["/usr/local/bin/kibana-docker", "-c", "/fleet-config/kibana.yml"]
+    # 给了 -c 就不读镜像自带的配置；私有值为什么在文件里引用，见 init/kibana/kibana.yml。最后一项是不去厂商的插件仓库取东西，
+    # 镜像不认识它对应的环境变量，只能写在这里。
+    command: ["/usr/local/bin/kibana-docker", "-c", "/fleet-config/kibana.yml", "--xpack.fleet.isAirGapped=true"]
     environment:
       TZ: ${MW_TZ:-Asia/Singapore}
       NODE_OPTIONS: --max-old-space-size=1024
