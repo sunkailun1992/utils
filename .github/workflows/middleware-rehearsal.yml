@@ -256,11 +256,14 @@ jobs:
               terraform -chdir="/opt/fleet/ops/$module/terraform" init -backend=false -input=false -no-color
             done'
 
+      # 有的执行器自带一个程序占着 127.0.0.2:443（actions/runner-images 的 issue 15496），在所有地址上开 443 就会报端口被占，碰上哪台看运气。所以管理
+      # 后台只开在这台机器自己的地址上，不去动它；占着没有，在这里打出来看。
       - name: Look up the address of this runner
         run: |
           address="$(ip -4 route get 192.0.2.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')"
           test -n "$address"
           echo "ADVERTISE_HOST=$address" >> "$GITHUB_ENV"
+          sudo ss --listening --tcp --numeric --processes 'sport = :443'
 
       # 忘了挂工作目录，装好的东西会跟着容器消失：动手之前就要停下，机器上什么都还没有。
       - name: Refuse to start without the work directory mounted
@@ -368,6 +371,7 @@ jobs:
           FLEET_GATEWAY_IMAGE=$registry/$GATEWAY_IMAGE
           FLEET_ADMIN_WEB_IMAGE=$registry/$ADMIN_WEB_IMAGE
           FLEET_WEB_TLS_DIR=$WORK_DIR/data/tls/web
+          FLEET_WEB_PUBLISH=$ADVERTISE_HOST:443
           FLEET_GATEWAY_PUBLISH=127.0.0.1:7100
           EOF
           sudo sh -euc 'cd "$1"; docker compose up --detach --no-deps --wait --wait-timeout 600 gateway admin-web' sh "$WORK_DIR/services"
@@ -538,6 +542,7 @@ jobs:
         if: failure()
         run: |
           df -h /
+          sudo ss --listening --tcp --numeric --processes
           sudo python3 ops/tests/rehearsal_checks.py collect --env "$FLEET_ENVIRONMENT" --work-dir "$WORK_DIR" \
             --output "$RUNNER_TEMP/diagnostics" --also fleet-services
           sudo chown -R "$(id -u)" "$RUNNER_TEMP/diagnostics"
@@ -583,6 +588,7 @@ jobs:
           address="$(ip -4 route get 192.0.2.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')"
           test -n "$address"
           echo "ADVERTISE_HOST=$address" >> "$GITHUB_ENV"
+          sudo ss --listening --tcp --numeric --processes 'sport = :443'
 
       # 镜像用自己的清单，按摘要钉住：别的仓库发布了新版本，这里的结果不跟着变。上游模型的密钥空着，装得完、登录得进去。
       - name: Install and start everything with one command
@@ -617,6 +623,9 @@ jobs:
           FLEET_RAG_OCR_IMAGE=$registry/$RAG_OCR_IMAGE
           FLEET_ADMIN_WEB_IMAGE=$registry/$ADMIN_WEB_IMAGE
           EOF
+          # 443 只开在这台机器自己的地址上，原因见上面那个任务。人先写在 services/.env 里的，安装程序照着用。
+          sudo mkdir "$WORK_DIR/services"
+          echo "FLEET_WEB_PUBLISH=$ADVERTISE_HOST:443" | sudo tee "$WORK_DIR/services/.env" > /dev/null
           $INSTALLER --work-dir "$WORK_DIR" --env "$FLEET_ENVIRONMENT" --host-type linux --advertise-host "$ADVERTISE_HOST" \
             --public-host "$PUBLIC_HOST" --profiles vector,graph,storage,ai,engine,web --images "$WORK_DIR/own-images.env" --admin "$ADMIN"
           free -m
@@ -660,6 +669,7 @@ jobs:
         run: |
           df -h /
           free -m
+          sudo ss --listening --tcp --numeric --processes
           sudo python3 ops/tests/rehearsal_checks.py collect --env "$FLEET_ENVIRONMENT" --work-dir "$WORK_DIR" \
             --output "$RUNNER_TEMP/diagnostics" --also fleet-services
           sudo chown -R "$(id -u)" "$RUNNER_TEMP/diagnostics"

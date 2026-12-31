@@ -974,6 +974,18 @@ class WorkflowTests(unittest.TestCase):
         for part in ('--public-host "$PUBLIC_HOST"', '--images "$WORK_DIR/own-images.env"', '--admin "$ADMIN"'):
             self.assertIn(part, run)
 
+    def test_port_443_is_only_opened_on_the_address_of_the_runner(self):
+        """有的执行器自带的程序占着 127.0.0.2:443：在所有地址上开 443 会报端口被占，换一台又好了。起后台的两处都只开在这台机器自己的地址上，
+        占着没有也先打出来看。"""
+        for name, start in ((self.CONSOLE, "docker compose up"), (self.ONE_COMMAND, "\n$INSTALLER --work-dir")):
+            with self.subTest(name=name):
+                run = self.steps[name]["run"]
+                self.assertLess(run.index("FLEET_WEB_PUBLISH=$ADVERTISE_HOST:443"), run.index(start))
+        for name in ("Look up the address of this runner", "Look up the address of this server"):
+            self.assertIn("sudo ss --listening --tcp --numeric --processes 'sport = :443'", self.steps[name]["run"])
+        for name in ("Collect redacted diagnostics of the installation", "Collect redacted diagnostics of everything"):
+            self.assertIn("sudo ss --listening --tcp --numeric --processes\n", self.steps[name]["run"])
+
     def test_the_first_administrator_signs_in_before_and_after_a_change(self):
         """没改东西的重跑一个容器都不重启；改了端口、加开一组以后，同一条命令把服务也换过去，人还登录得进去。"""
         names, login = list(self.steps), "ops/tests/rehearsal_login.py"
