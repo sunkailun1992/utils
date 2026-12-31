@@ -446,6 +446,14 @@ def wait_for(found, seconds, complaint):
         time.sleep(POLL_SECONDS)
 
 
+def traced_services(layout, parameters, trace):
+    """这个链路号，Jaeger 里由这个环境的哪些服务报过。"""
+    found = read_json(f"http://{required(parameters, 'MW_ADVERTISE_HOST')}:{required(parameters, 'MW_JAEGER_PORT')}/api/v3/traces/{trace}")
+    reported = [{item["key"]: item["value"].get("stringValue") for item in spans["resource"]["attributes"]}
+                for spans in found.get("result", {}).get("resourceSpans", [])]
+    return {item.get("service.name") for item in reported if item.get("deployment.environment.name") == layout.environment}
+
+
 def count_logs(layout, parameters, query):
     """日志库里对得上的有几条；还查不了的时候是 0。"""
     login = layout.environment + "-log-reader", required(parameters, "MW_ELASTICSEARCH_READER_PASSWORD")
@@ -468,19 +476,12 @@ REQUESTS = {
 
 def observe(layout, docker, project, parameters, service, seconds=180):
     """服务叠了 compose.monitoring.yaml 起来以后，带着定好的链路号请求它一次，再到三个地方各找一遍。"""
-    host, trace = "http://" + required(parameters, "MW_ADVERTISE_HOST"), secrets.token_hex(16)
+    trace = secrets.token_hex(16)
     status = docker("exec", one_container(docker, SERVICES_PROJECT, service)["id"],
                     *REQUESTS[service](f"00-{trace}-{secrets.token_hex(8)}-01")).strip()
     if status != "200":
         raise CheckFailed(f"{service} 的就绪端点没有回 200（HTTP {status}）")
-    whose = {"service.name": service, "deployment.environment.name": layout.environment}
-
-    def traced():
-        found = read_json(f"{host}:{required(parameters, 'MW_JAEGER_PORT')}/api/v3/traces/{trace}")
-        return any(whose.items() <= {item["key"]: item["value"].get("stringValue") for item in spans["resource"]["attributes"]}.items()
-                   for spans in found.get("result", {}).get("resourceSpans", []))
-
-    wanted = " AND ".join((*(f'Resource.{key}:"{value}"' for key, value in whose.items()),
+    wanted = " AND ".join((f'Resource.service.name:"{service}"', f'Resource.deployment.environment.name:"{layout.environment}"',
                            "_exists_:Resource.service.version", 'NOT Resource.service.version:"unknown"'))
     prometheus = one_container(docker, project, "prometheus")["id"]  # 它不发布端口，在它自己的容器里问
 
@@ -495,7 +496,8 @@ def observe(layout, docker, project, parameters, service, seconds=180):
         said = [target["lastError"] or target["health"] for target in asked(f"targets?state=active&scrapePool=fleet-{service}")["activeTargets"]]
         return f"Prometheus 抓不到 {service} 的指标：" + Redactor(private_only(parameters)).clean("；".join(said) or "它没有这个目标")
 
-    for found, complaint in ((traced, f"{service} 的那一次请求，Jaeger 里查不到，或者写的不是这个服务、这个环境"),
+    for found, complaint in ((lambda: service in traced_services(layout, parameters, trace),
+                              f"{service} 的那一次请求，Jaeger 里查不到，或者写的不是这个服务、这个环境"),
                              (lambda: count_logs(layout, parameters, wanted), f"日志库里没有 {service} 的日志，或者没有写明环境与版本"),
                              (scraped, unscraped)):
         wait_for(found, seconds, complaint)

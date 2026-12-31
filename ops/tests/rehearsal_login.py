@@ -8,8 +8,10 @@
 输出只有做到了什么，不带口令与令牌。退出码：0 都对；1 有一样不对；2 命令行写错。
 """
 import argparse
+import contextlib
 import html.parser
 import http.client
+import http.cookiejar
 import json
 from pathlib import Path
 import re
@@ -54,14 +56,19 @@ class Browser:
     """会记 Cookie、会跟着跳转，停在哪一页就记住哪一页。"""
 
     def __init__(self, context):
+        self.jar = http.cookiejar.CookieJar()
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context),
-                                                  urllib.request.HTTPCookieProcessor())
+                                                  urllib.request.HTTPCookieProcessor(self.jar))
         self.status, self.url, self.text = 0, "", ""
 
-    def open(self, url, form=None, headers=PAGE):
-        request = urllib.request.Request(url, None if form is None else urllib.parse.urlencode(form).encode(), headers)
+    def cookie(self, name):
+        return next((cookie.value for cookie in self.jar if cookie.name == name), "")
+
+    def open(self, url, body=None, headers=PAGE):
+        """给了 body 就是 POST。"""
+        request = urllib.request.Request(url, body, headers)
         try:
-            response = self.opener.open(request, timeout=60)
+            response = self.opener.open(request, timeout=120)
         except urllib.error.HTTPError as error:
             response = error
         except (OSError, http.client.HTTPException) as error:
@@ -75,7 +82,7 @@ class Browser:
 
     def fill(self, **answers):
         action, fields = self.asks_for(*answers)
-        self.open(urllib.parse.urljoin(self.url, action), {**fields, **answers})
+        self.open(urllib.parse.urljoin(self.url, action), urllib.parse.urlencode({**fields, **answers}).encode())
 
     def place(self):
         """停在哪里，不带查询串：里面有授权码。"""
@@ -95,15 +102,26 @@ def inside(browser, console):
     return browser.status == 200 and browser.place() == console + "/" and '<div id="root"' in browser.text
 
 
-def rehearse(args):
-    layout = args.work_dir.resolve()
-    server, values = server_settings(layout / "middleware"), read_environment(layout / "env" / f"{args.env}.env", args.env)
-    console, context = values["GITHUB_ADMIN_WEB_URL"], ssl.create_default_context(cafile=str(public_file(server, "bootstrap-ca.pem")))
-    temporary = re.search(r"^临时口令：(\S+)$", (layout / "admin" / f"{args.username}.txt").read_text(encoding="utf-8"), re.M).group(1)
-
-    # 演练用的域名在哪里都解析不到，像 curl --resolve 那样指到这台服务器，证书仍按域名核对。
+@contextlib.contextmanager
+def reachable(server):
+    """演练用的域名在哪里都解析不到，在这里面像 curl --resolve 那样指到这台服务器，证书仍按域名核对。"""
     name, address, resolve = public_host(server), server["MW_ADVERTISE_HOST"], socket.getaddrinfo
     with mock.patch.object(socket, "getaddrinfo", lambda host, *more, **options: resolve(address if host == name else host, *more, **options)):
+        yield
+
+
+def installed(work_dir, env):
+    """这套环境的服务器参数、管理后台的地址，以及核对它用的 CA。"""
+    server, values = server_settings(work_dir / "middleware"), read_environment(work_dir / "env" / f"{env}.env", env)
+    return server, values["GITHUB_ADMIN_WEB_URL"], ssl.create_default_context(cafile=str(public_file(server, "bootstrap-ca.pem")))
+
+
+def rehearse(args):
+    layout = args.work_dir.resolve()
+    server, console, context = installed(layout, args.env)
+    temporary = re.search(r"^临时口令：(\S+)$", (layout / "admin" / f"{args.username}.txt").read_text(encoding="utf-8"), re.M).group(1)
+
+    with reachable(server):
         if not args.password_file.exists():
             browser, fresh = sign_in(context, console, args.username, temporary), secrets.token_urlsafe(24)
             if not browser.asks_for("password-new", "password-confirm"):
