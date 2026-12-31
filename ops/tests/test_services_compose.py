@@ -17,11 +17,12 @@ OPS = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(OPS / 'scripts'), str(OPS / 'compose' / 'middleware')]
 import fleet_provision as provision
 from render_nacos import yaml_json
-from test_fleet_provision import ENGINE, GATEWAY, MONITORING, SERVER, certificate, compose_values
+from test_fleet_provision import ENGINE, GATEWAY, MONITORING, SERVER, WEB, certificate, compose_values
 
 COMPOSE = OPS / 'compose' / 'services' / 'compose.yaml'
 OVERLAY = OPS / 'compose' / 'services' / 'compose.monitoring.yaml'
 ENGINE_OVERLAY = OPS / 'compose' / 'services' / 'compose.engine.yaml'
+WEB_OVERLAY = OPS / 'compose' / 'services' / 'compose.web.yaml'
 
 # 服务名 → 健康检查打的端口。gateway 的主端口是明文的浏览器入口，打独立的管理端口；其余打主端口。
 HEALTH_PORTS = {
@@ -334,7 +335,7 @@ class EngineOverlayTests(unittest.TestCase):
 
     def test_addresses_and_secrets_only_come_from_service_env(self):
         """编排里写的会盖掉 env_file 里的，所以两边不能有同一个键；私有值与地址只在后一处。"""
-        server = {**SERVER, **GATEWAY, **MONITORING, **ENGINE, 'MW_RUSTFS_PORT': '18900', 'MW_PROFILES': 'all'}
+        server = {**SERVER, **GATEWAY, **MONITORING, **ENGINE, **WEB, 'MW_RUSTFS_PORT': '18900', 'MW_PROFILES': 'all'}
         values = provision.build_environment('demo-a', {}, provision.derived_values('demo-a', server), {}, '0')[0]
         given = provision.compose_service_files('demo-a', values, certificate(b'root'))
         for name, service in self.services.items():
@@ -399,6 +400,58 @@ class EngineOverlayTests(unittest.TestCase):
         """对外地址是个只在这里指定的域名时，9 个服务靠 FLEET_EXTRA_HOST；引擎与证书代理连的是同一个地址。"""
         for name in ('rag-engine', self.AGENT):
             self.assertEqual(self.services[name]['extra_hosts'], compose_services()['rag']['extra_hosts'], name)
+
+
+class WebOverlayTests(unittest.TestCase):
+    """compose.web.yaml：带上它，浏览器只打开管理后台，登录与接口由它转给网关。"""
+
+    @classmethod
+    def setUpClass(cls):
+        text = WEB_OVERLAY.read_text(encoding='utf-8')
+        cls.code = '\n'.join(line for line in text.splitlines() if not line.lstrip().startswith('#'))
+        cls.services = yaml_json(text)['services']
+        cls.web = cls.services['admin-web']
+
+    def test_it_adds_one_container_and_one_setting_of_the_gateway(self):
+        """网关只有前面站着后台时才能信它转来的来源地址；不带这一份的，客户端自己写的 X-Forwarded-* 不能算数。"""
+        self.assertEqual(set(self.services), {'admin-web', 'gateway'})
+        middleware = yaml_json((OPS / 'compose/middleware/compose.yaml').read_text(encoding='utf-8'))['services']
+        self.assertNotIn('admin-web', {**compose_services(), **middleware})
+        self.assertEqual(self.services['gateway'], {'environment': {'SERVER_FORWARDHEADERSSTRATEGY': 'native'}})
+        for file in (COMPOSE, OVERLAY, ENGINE_OVERLAY):
+            self.assertNotIn('FORWARDHEADERS', file.read_text(encoding='utf-8'))
+
+    def test_browsers_find_it_where_the_environment_file_says(self):
+        self.assertEqual(self.web['ports'], ['${FLEET_WEB_PUBLISH:-443}:8443'])
+        sample = (OPS / 'compose/middleware/hosts/linux.env.example').read_text(encoding='utf-8')
+        self.assertIn('\nMW_WEB_PORT=443\n', sample, '两边的缺省端口要相同')
+
+    def test_it_is_restricted_and_bounded(self):
+        self.assertIs(self.web['read_only'], True)
+        self.assertEqual((self.web['cap_drop'], self.web['security_opt'], self.web['restart']),
+                         (['ALL'], ['no-new-privileges:true'], 'unless-stopped'))
+        self.assertTrue(self.web['mem_limit'] and self.web['pids_limit'])
+        target, _, options = self.web['tmpfs'][0].partition(':')
+        self.assertEqual((1, '/tmp', True), (len(self.web['tmpfs']), target, 'size=' in options))
+        # 健康检查在镜像里，这里另写一份，两边迟早不一样。
+        self.assertNotIn('healthcheck', self.web)
+
+    def test_it_can_read_the_certificate_the_middleware_made_for_it(self):
+        """证书与私钥由 tls-init 放好，只给一个用户读。整个目录挂进去：换证书是换掉文件，挂单个文件看不见新的。"""
+        script = (OPS / 'compose/middleware/init/tls/init.sh').read_text(encoding='utf-8')
+        self.assertIn('\nWEB_OWNER=%s\n' % self.web['user'], script)
+        mount, = self.web['volumes']
+        self.assertEqual((mount['type'], mount['target'], mount['read_only'], mount['bind']),
+                         ('bind', '/etc/nginx/tls', True, {'create_host_path': False}))
+        self.assertRegex(mount['source'], r'^\$\{FLEET_WEB_TLS_DIR:\?[^{}]+\}$')
+
+    def test_it_does_not_wait_for_the_gateway_to_be_healthy(self):
+        """网关没好时页面照样打得开，接口回 502；反过来等它，一个服务起不来就连页面都没有。"""
+        self.assertEqual(self.web['depends_on'], {'gateway': {'condition': 'service_started'}})
+
+    def test_its_image_is_named_like_the_others(self):
+        self.assertRegex(self.web['image'], r'^\$\{FLEET_ADMIN_WEB_IMAGE:-\$\{FLEET_IMAGE_REGISTRY:\?[^{}]+\}/admin-web:\$\{FLEET_IMAGE_TAG:\?[^{}]+\}\}$')
+        self.assertNotRegex(self.code, r'\b\d{1,3}(?:\.\d{1,3}){3}\b|github-[a-z]|https?://')
 
 
 class StartGuardTests(unittest.TestCase):
@@ -525,6 +578,24 @@ class ComposeInterpolationTests(unittest.TestCase):
             result = self.config(files=(COMPOSE, ENGINE_OVERLAY), **{**ours, name: None})
             self.assertNotEqual(result.returncode, 0, name)
             self.assertIn(name, result.stderr)
+
+    def test_the_web_overlay_goes_with_every_other_one(self):
+        ours = {'FLEET_WEB_TLS_DIR': '/srv/fleet/data/tls/web', 'FLEET_GATEWAY_PUBLISH': '127.0.0.1:7100'}
+        others = {'FLEET_LOG_DIR': '/srv/fleet/data/service-logs', 'FLEET_RAG_ENGINE_AGENT_DIR': '/srv/fleet/data/agents/rag-engine',
+                  'FLEET_TRUST_BUNDLE_FILE': '/srv/fleet/data/public/trust-bundle.pem'}
+        engine = set(yaml_json(ENGINE_OVERLAY.read_text(encoding='utf-8'))['services'])
+        for files, more in (((COMPOSE, WEB_OVERLAY), set()), ((COMPOSE, WEB_OVERLAY, ENGINE_OVERLAY, OVERLAY), engine)):
+            result = self.config(files=files, **ours, **others)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            services = json.loads(result.stdout)['services']
+            self.assertEqual(set(services), set(HEALTH_PORTS) | {'admin-web'} | more)
+            gateway, web = services['gateway'], services['admin-web']
+            self.assertEqual((gateway['environment']['SERVER_FORWARDHEADERSSTRATEGY'], gateway['environment']['OWN_FILE']), ('native', 'gateway'))
+            self.assertEqual([(port['host_ip'], port['published']) for port in gateway['ports']], [('127.0.0.1', '7100')])
+            self.assertEqual((web['image'], [port['published'] for port in web['ports']]), ('registry.example/fleet/admin-web:check', ['443']))
+        missing = self.config(files=(COMPOSE, WEB_OVERLAY), **{**ours, 'FLEET_WEB_TLS_DIR': None})
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn('FLEET_WEB_TLS_DIR', missing.stderr)
 
     def test_each_required_setting_is_named_when_missing(self):
         for name in REQUIRED_SETTINGS:

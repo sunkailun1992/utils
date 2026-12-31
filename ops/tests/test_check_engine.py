@@ -18,6 +18,7 @@ from urllib.parse import parse_qs
 OPS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(OPS / "scripts"))
 import check_engine
+import check_support
 
 NAME, SECRET, TOKEN = "demo-a", "rag-client-secret", "issued-access-token"
 TOKEN_SECONDS = 60
@@ -41,15 +42,18 @@ def certificate(folder, name, extensions, issuer=None):
 
 
 class Server:
-    """本机的一个 HTTPS 服务，不给证书目录就是明文的：每个请求交给 answer(调用方身份, 路径, 头, 正文)，照它给的 (状态码, 正文) 回。"""
+    """本机的一个 HTTPS 服务，不给证书目录就是明文的：每个请求交给 answer(调用方身份, 路径, 头, 正文)，照它给的 (状态码, 正文) 回，
+    第三项是另外要带的响应头，可以不给。"""
 
     def __init__(self, folder, answer, callers=None, optional=False):
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
                 names = dict((self.connection.getpeercert() or {}).get("subjectAltName", ())) if folder else {}
-                status, text = answer(names.get("URI", "").rpartition("/")[2], self.path, self.headers, body)
+                status, text, *more = answer(names.get("URI", "").rpartition("/")[2], self.path, self.headers, body)
                 self.send_response(status)
+                for name, value in (more[0] if more else {}).items():
+                    self.send_header(name, value)
                 self.send_header("Content-Length", str(len(text)))
                 self.end_headers()
                 self.wfile.write(text)
@@ -97,7 +101,7 @@ class CheckEngineTests(unittest.TestCase):
         authority = ("basicConstraints=critical,CA:TRUE", "keyUsage=critical,keyCertSign")
         certificate(cls.root / "root", "root", authority)
         certificate(cls.root / "bootstrap", "bootstrap", authority)
-        certificate(cls.root / "keycloak", "keycloak", ["subjectAltName=IP:127.0.0.1"], cls.root / "bootstrap")
+        certificate(cls.root / "keycloak", "keycloak", ["subjectAltName=DNS:login.example.test"], cls.root / "bootstrap")
         for service in ("rag-engine", "rag", "user"):
             certificate(cls.root / "identity" / NAME / service, service,
                         [f"subjectAltName=URI:spiffe://{NAME}/{service},DNS:{service}.{NAME}.internal"], cls.root / "root")
@@ -108,7 +112,7 @@ class CheckEngineTests(unittest.TestCase):
     def setUp(self):
         self.now, self.requests = 0, []
         for name, value in (("monotonic", lambda: self.now), ("sleep", self.sleep)):
-            patcher = mock.patch.object(check_engine.time, name, value)
+            patcher = mock.patch.object(check_support.time, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
 
@@ -157,7 +161,8 @@ class CheckEngineTests(unittest.TestCase):
         self.addCleanup(qdrant.close) if storing else qdrant.close()
         path = self.root / "demo-a.env"
         path.write_text(f"GITHUB_NACOS_NAMESPACE={NAME}\nGITHUB_RAG_ENGINE_URL=https://127.0.0.1:{engine.port}\n"
-                        f"GITHUB_KEYCLOAK_ISSUER_URI=https://127.0.0.1:{keycloak.port}/realms/{NAME}\n"
+                        # 公开域名在服务器自己上可以解析不到：连的是这台机器的对外地址，只按域名核对证书。
+                        f"GITHUB_KEYCLOAK_ISSUER_URI=https://login.example.test:{keycloak.port}/realms/{NAME}\nGITHUB_POSTGRESQL_HOST=127.0.0.1\n"
                         f"GITHUB_KEYCLOAK_RAG_CLIENT_SECRET={SECRET}\n"
                         f"GITHUB_QDRANT_HOST=127.0.0.1\nGITHUB_QDRANT_PORT={qdrant.port}\n", encoding="utf-8")
         path.chmod(0o600)
@@ -176,11 +181,11 @@ class CheckEngineTests(unittest.TestCase):
 
     def test_an_engine_that_is_still_starting_is_waited_for(self):
         """图库连上之前引擎对图谱的回答是 503，OCR 载入模型之前也是。等得比令牌的有效期还久也行。"""
-        rounds = 2 * TOKEN_SECONDS // check_engine.POLL_SECONDS
+        rounds = 2 * TOKEN_SECONDS // check_support.POLL_SECONDS
         code, _, error = self.check(parses=[(503, {"error": {"code": "OCR_UNAVAILABLE"}}), self.RECOGNIZED],
                                     graphs=[(503, {"error": {"code": "GRAPH_WORKER_UNAVAILABLE"}})] * rounds + [self.EMPTY])
         self.assertEqual((0, ""), (code, error))
-        self.assertEqual((1 + rounds) * check_engine.POLL_SECONDS, self.now)
+        self.assertEqual((1 + rounds) * check_support.POLL_SECONDS, self.now)
 
     def test_each_broken_piece_is_named(self):
         for change, reason in (({"listening": False}, "连不上引擎的入口"), ({"identity": "user"}, "不是引擎的（Hostname mismatch"),

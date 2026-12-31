@@ -87,6 +87,8 @@ class DockerfileTests(unittest.TestCase):
         self.assertEqual("docker", environment["FLEET_DOCKER"])
         # 挂进来的登录文件里可能记着宿主机当前用的连接，容器里没有那一份；写明地址，docker 就不看它。
         self.assertEqual("unix:///var/run/docker.sock", environment["DOCKER_HOST"])
+        # 与宿主机共用网络时，Docker 给容器的也是一份副本：公开域名写进这里，不动服务器的。
+        self.assertEqual("/etc/hosts", environment["FLEET_HOSTS_FILE"])
         self.assertEqual(copied("nacos-sdk", "/") + "*", environment["FLEET_NACOS_CLASSPATH"])
         self.assertEqual(source + "installer/offline.tfrc", environment["TF_CLI_CONFIG_FILE"])
         self.assertEqual(("ENTRYPOINT", json.dumps(["tini", "-g", "--", "python3", source + "installer/entrypoint.py"])), stages()[""][-1])

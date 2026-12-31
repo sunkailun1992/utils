@@ -49,6 +49,8 @@
    FLEET_EXTRA_CA_FILE=/srv/fleet/bootstrap-ca.pem
    ```
 
+   中间件给了公开域名（`MW_PUBLIC_HOST`）的再加一行 `FLEET_EXTRA_HOST=<公开域名>:host-gateway`：服务按这个名字连 Keycloak 与对象存储，这样就走这台机器自己，不等域名解析，也不绕外网。中间件在别的机器上，或者它的 `MW_BIND_ADDRESS` 写了具体地址的，把 `host-gateway` 换成那个地址。
+
 5. 启动：
 
    ```bash
@@ -72,7 +74,7 @@ FLEET_AI_AGENT_IMAGE=ghcr.io/<属主>/ai-agent@sha256:<摘要>
 
 变量名是服务名转大写、连字符换成下划线。给了的服务用它，没给的仍按前缀加标签；9 个都给了，那两项就可以不写。摘要从哪里查、部署前怎么核对来源证明见 [服务镜像](../../image/README.md)。仓库是私有的时先 `docker login`。
 
-服务器连不到镜像仓库时，在能联网的机器上按摘要拉下来（架构与服务器不同要加 `--platform`），`docker tag` 成同一个前缀与标签，`docker save` 成文件带过去 `docker load`，`.env` 里写这个前缀与标签。这时不要按摘要引用：有的镜像存储在导入后不保留仓库摘要。带 RAG 引擎的还要多带四个：`rag-engine` 与 `rag-ocr` 照样 tag 成这个前缀与标签，不用另写变量；入口用的 Envoy 与证书代理用的 OpenBao，引用写在 `compose.engine.yaml` 里，导进去以后用 `FLEET_RAG_ENGINE_ENVOY_IMAGE`、`FLEET_RAG_ENGINE_AGENT_IMAGE` 按标签指过去。
+服务器连不到镜像仓库时，在能联网的机器上按摘要拉下来（架构与服务器不同要加 `--platform`），`docker tag` 成同一个前缀与标签，`docker save` 成文件带过去 `docker load`，`.env` 里写这个前缀与标签。这时不要按摘要引用：有的镜像存储在导入后不保留仓库摘要。带 RAG 引擎的还要多带四个：`rag-engine` 与 `rag-ocr` 照样 tag 成这个前缀与标签，不用另写变量；入口用的 Envoy 与证书代理用的 OpenBao，引用写在 `compose.engine.yaml` 里，导进去以后用 `FLEET_RAG_ENGINE_ENVOY_IMAGE`、`FLEET_RAG_ENGINE_AGENT_IMAGE` 按标签指过去。带管理后台的多带一个 `admin-web`，同样 tag 成这个前缀与标签。
 
 ## 带上监控
 
@@ -136,9 +138,40 @@ FLEET_LOG_DIR=<中间件数据根>/service-logs
 - `docker compose ps` 里 `rag-engine` 不健康，多半是图库连不上：检索与解析照常能用，图谱用不了，它自己会一直重试。
 - 引擎与 rag 各有各的版本，升级前先看 rag 仓库的 `engine/README.md`。升级引擎是改 `FLEET_RAG_ENGINE_IMAGE`，再跑不带服务名的 `up`：入口与证书代理的配置由引擎镜像写出来，只点名 `rag-engine` 的话，它们还是旧的。
 
+## 带上管理后台
+
+中间件开了分组 `web` 的，再叠一份 `compose.web.yaml`，在同一台机器上起管理后台。它是一个 nginx：给页面，把登录与接口转给网关。浏览器只打开它，走 https。内存上限 128 MB，x86_64 与 ARM 都有镜像。
+
+1. 在 `.env` 里加这几行。还要 RAG 引擎、监控的，`COMPOSE_FILE` 后面接着写；有 `compose.override.yaml` 的也接在最后，写了这一行，Compose 就不再自动叠它。摘要的查法见“选镜像”：
+
+   ```dotenv
+   COMPOSE_FILE=compose.yaml:compose.web.yaml
+   FLEET_ADMIN_WEB_IMAGE=ghcr.io/<属主>/admin-web@sha256:<摘要>
+   FLEET_WEB_TLS_DIR=<中间件数据根>/tls/web
+   FLEET_GATEWAY_PUBLISH=127.0.0.1:7100
+   ```
+
+   最后一行不能漏：叠上它以后，网关采信转来的来源地址，7100 还对外开着的话，绕过后台就能冒充任何来源。
+
+2. 再跑一次“第一次部署”第 5 步的 `up`，然后 `docker compose restart` 其余的服务：对外的地址变了，它们启动时才读。
+3. 核对。从对外的口走一遍浏览器会走的路，看页面与每个子应用打不打得开、没登录的接口放不放、点登录会不会到这个环境的登录页、网关自己的端口是不是关上了；不登录，不写数据，域名还没解析过来也能跑：
+
+   ```bash
+   sudo python3 ops/scripts/check_web.py --env "<环境名>" --env-file "<环境参数文件>" --public "<中间件数据根>/public"
+   ```
+
+   没有仓库检出的，用安装镜像跑，写法同上一节的第 4 步，程序换成 `check_web.py`。
+
+4. 打开环境参数文件里的 `GITHUB_ADMIN_WEB_URL`。第一次打开的电脑先导入 `<中间件数据根>/public/bootstrap-ca.pem`，或者[换成正式证书](../middleware/README.adjust.md#换成正式证书)。
+
+- 端口在中间件那边改过的（`MW_WEB_PORT`，NAS 缺省是 10443），`FLEET_WEB_PUBLISH` 写成同一个。
+- 换了证书不用重启它，每次握手现读。
+- 它与网关各有各的版本。升级改 `FLEET_ADMIN_WEB_IMAGE`，再跑“日常操作”里升级一个服务的那条命令，服务名是 `admin-web`。
+- 前面再放一层反向代理也打得开，但没登录的请求会全都算在那一层一个来源上限流：它只认直接连过来的地址。
+
 ## 对外提供服务
 
-网关的 7100 是明文 HTTP，登录令牌也从这里过，而登录 Cookie 只在 https 下生效（浏览器在服务器本机上用 `localhost` 打开时除外）。要给别的机器用，前面放一层终止 TLS 的反向代理：
+网关的 7100 是明文 HTTP，登录令牌也从这里过，而登录 Cookie 只在 https 下生效（浏览器在服务器本机上用 `localhost` 打开时除外）。要给别的机器用，前面要有一层终止 TLS 的。带上管理后台的，它就是这一层，下面的不用做；用自己的反向代理的：
 
 1. 代理把 `Forwarded` 与 `X-Forwarded-For`、`X-Forwarded-Proto`、`X-Forwarded-Host`、`X-Forwarded-Port` 都换成自己的值，不能在客户端带来的值后面追加：网关取的是第一个地址，客户端能自己写。上传接口单个文件最大 1 GiB、最长等 590 秒，代理的上限要放得下。
 2. 让网关采信代理写的头，缺省是不采信的。不开的话，登录回调会拼成 http 的内部地址，没登录的请求也全都算在代理一个来源上限流。写进 `compose.yaml` 旁边的 `compose.override.yaml`：
@@ -205,6 +238,7 @@ FLEET_LOG_DIR=<中间件数据根>/service-logs
 | Nacos 配置里的值：数据库、Redis、RocketMQ 的口令与各组件地址 | 重新渲染并发布，再 `docker compose restart`。连接在启动时建立，用到它的服务都要重启 |
 | 服务身份的凭据 | 重跑第 2 步并加 `--rotate`，不用重启。服务平时拿手里的证书续期，只有证书没了或过期才用到凭据 |
 | 额外信任的 CA | 换掉那个文件，再 `docker compose restart`。入口脚本每次启动都重新并入 |
+| 管理后台的证书 | 不用重启 |
 
 `docker compose up` 与 `docker compose restart` 都管不到灰度实例，有灰度实例在跑时要另外点名：
 
@@ -226,7 +260,10 @@ docker compose --profile canary restart <服务>-canary
 | `FLEET_MIDDLEWARE_NETWORK` | `fleet-mw_default` | 带监控时接进的那个网络，由中间件建 |
 | `FLEET_<服务>_IMAGE` | 无 | 某个服务的完整镜像引用，见上文 |
 | `FLEET_<服务>_CANARY_IMAGE` | 无 | 某个服务灰度实例的完整镜像引用，见“灰度”；不会退回正常实例的那一版 |
-| `FLEET_GATEWAY_PUBLISH` | `7100` | 网关在宿主机上的发布口，可以写成“绑定地址:端口” |
+| `FLEET_GATEWAY_PUBLISH` | `7100` | 网关在宿主机上的发布口，可以写成“绑定地址:端口”。带管理后台的要写成 `127.0.0.1:7100` |
+| `FLEET_WEB_TLS_DIR` | 带管理后台时必填 | 管理后台的证书与私钥所在的目录，中间件数据根下的 `tls/web`，绝对路径 |
+| `FLEET_ADMIN_WEB_IMAGE` | 无 | 管理后台的完整镜像引用；不给就按共同的前缀加标签 |
+| `FLEET_WEB_PUBLISH` | `443` | 管理后台在宿主机上的发布口，可以写成“绑定地址:端口”。端口要和中间件 `.env` 的 `MW_WEB_PORT` 相同 |
 | `FLEET_SERVICE_MEMORY` | `1536m` | 每个容器的内存上限，rag 以外的 8 个服务和它们的灰度实例都按它算。堆占一半，另一半要装得下元空间、代码缓存、线程栈与直接内存，估算共 702 MiB，所以不要低于 `1408m`。上限不是预留：端到端里起来几分钟、跑完一遍灰度，六套部署里各服务最多用到 472–754 MiB，只有 message 有一次到 879 MiB，之后随用量涨。带上监控时每个容器多一个链路代理，只量过 user：起来几分钟后用到 636–704 MiB；带着它就别低于缺省的 `1536m` |
 | `FLEET_TMP_SIZE` | `256m` | `/tmp` 内存盘的大小，用掉的部分算在内存上限里 |
 | `FLEET_RAG_MEMORY`、`FLEET_RAG_TMP_SIZE` | `1536m`、`256m` | rag 和它的灰度实例单独的两项，内存的下限同上。它收上传文件，临时副本写在 `/tmp`，单个文件最大 1 GiB，要收大文件时两个一起调大 |
@@ -236,7 +273,7 @@ docker compose --profile canary restart <服务>-canary
 | `FLEET_RAG_ENGINE_ENVOY_IMAGE`、`FLEET_RAG_ENGINE_AGENT_IMAGE` | 编排里写的，带摘要 | 入口用的 Envoy 与证书代理用的 OpenBao。镜像是导入的、只能按标签引用时才写，见“选镜像” |
 | `FLEET_RAG_ENGINE_PUBLISH` | `18091` | 引擎的入口在宿主机上的发布口，可以写成“绑定地址:端口”。端口要和中间件 `.env` 的 `MW_RAG_ENGINE_PORT` 相同 |
 | `FLEET_RAG_ENGINE_MEMORY`、`FLEET_RAG_OCR_MEMORY` | `1536m`、`2g` | 引擎与 OCR 的内存上限 |
-| `FLEET_EXTRA_HOST` | 无 | 把一个域名指到指定地址，写成“域名:地址”。容器里解析不了 Keycloak 等组件的域名，或要让它指到内网入口时用 |
+| `FLEET_EXTRA_HOST` | 无 | 把一个域名指到指定地址，写成“域名:地址”。容器里解析不了 Keycloak 等组件的域名，或要让它指到内网入口时用；中间件给了公开域名的就写它，见“第一次部署”第 4 步 |
 | `FLEET_TZ` | `Asia/Singapore` | 时区 |
 
 别的改动写进旁边的 `compose.override.yaml`，Compose 会自动叠加上去（`.env` 里写了 `COMPOSE_FILE` 的，要自己接在它后面）：多指几个域名、换 JVM 参数、把链路报给别处的采集器（变量见 [服务镜像](../../image/README.md)）。叠加按服务名对应，灰度实例是另一个服务 `<服务>-canary`，要它也用上就照样再写一份。
@@ -260,7 +297,8 @@ services:
 - 报 `monitoring.env` 找不到：叠了 `compose.monitoring.yaml`，中间件却没开分组 `monitoring`，或者开了以后没有重跑第 1 步。`rag-engine.env` 找不到也一样，看的是 `compose.engine.yaml` 与分组 `engine`。报找不到网络：中间件还没起，或者它的 `MW_PROJECT` 改过。
 - 说 `rag-engine-agent` 不健康：引擎的证书代理登录不上 OpenBao，照 [TLS 与身份](../middleware/README.identity.md)的“出了问题”重新登记。
 - 中间件在同一台机器上却连不上：宿主机的防火墙拦了从 Docker 网桥过来的连接，放行中间件的端口。
-- 登录后跳回 http 的内部地址，或者一登录就又变成没登录：见“对外提供服务”。
+- 登录后跳回 http 的内部地址，或者一登录就又变成没登录：带着管理后台的，跑一遍它那一节的核对；用自己的反向代理的，见“对外提供服务”。
+- 打开管理后台，页面有、接口都是 502：网关还没起来，看 `docker compose ps gateway`。
 
 ## 已知边界
 
@@ -268,7 +306,7 @@ services:
 - 9 个容器用同一个用户、挂同一个身份目录，其中一个被攻破就能读到其余 8 个的凭据。集群里没有这个问题，每个 Pod 只拿得到自己的身份。
 - 带上监控以后，9 个服务与中间件在同一个 Docker 网络里，也连得到那边没有发布、没有登录的端口，例如 Prometheus 的。
 - 同一个服务的正常实例与灰度实例共用一份身份。两边恰好同时续期时，磁盘上可能留下不成对的证书与私钥：正在跑的进程用的是内存里那份，不受影响；下次启动会发现对不上，用凭据重新取一份。
-- 经反向代理从外网登录这条路没有在 CI 里走过，CI 只在本机冒烟。
+- 管理后台在 CI 里走到登录页为止，没有登录进去；用自己的反向代理的那条路没有走过。
 - RAG 引擎在 CI 里只做到第 4 步的核对。传文件、检索、生成图谱要真的模型，没有在那里走过。
 - 宿主机重启后，容器各自拉起，不按依赖顺序；服务会自己重连，全部就绪比第一次启动慢一些。
 - 进程起不来或参数没给齐时，Docker 会一直重试，间隔逐渐拉长。

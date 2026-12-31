@@ -17,36 +17,26 @@ from pathlib import Path
 import re
 import ssl
 import sys
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "compose" / "middleware"))
+from check_support import SERVER_ADDRESS, CheckFailed, NotYet, patiently, request
 from fleet_provision import ProvisionError, derived_names, read_environment, required
 
 # 与 rag 仓库验收 OCR 用的是同一张：合成的标题与表格，没有真实资料。
 IMAGE = HERE / "check-engine.png"
 WORDS = ("知识库升级验收", "扫描文件")
 GRAPH = "/v1/graphs/queries"
-POLL_SECONDS = 5
-
-
-class CheckFailed(Exception):
-    """有一样不对，文字可以直接给人看。"""
-
-
-class NotYet(CheckFailed):
-    """这会儿不行，刚起来的过一会儿也许就行。"""
 
 
 class Engine:
     """按环境参数文件连引擎对外的口。目标多半是个 IP，证书里没有它，所以按引擎证书里的名字核对，和 Prometheus 抓它时一样。"""
 
     def __init__(self, name, values, identity_root, public):
-        address = urllib.parse.urlsplit(required(values, "GITHUB_RAG_ENGINE_URL"))
-        self.address, self.server = (address.hostname, address.port or 443), f"rag-engine.{name}.internal"
+        self.url, self.server = required(values, "GITHUB_RAG_ENGINE_URL"), f"rag-engine.{name}.internal"
         self.values, self.identities, self.public = values, identity_root / name, public
         self.collection = derived_names(name)["qdrantCollection"]
         for path in (public / "trust-bundle.pem", public / "bootstrap-ca.pem",
@@ -61,37 +51,32 @@ class Engine:
         headers = {"Content-Type": "application/json", "X-Tenant-Id": "fleet-check"}
         if token:
             headers["Authorization"] = "Bearer " + token
-        connection = http.client.HTTPConnection(*self.address, timeout=seconds)
         try:
-            connection.connect()
-            connection.sock = context.wrap_socket(connection.sock, server_hostname=self.server)
-            connection.request("POST", path, json.dumps(body or {}).encode(), headers)
-            response = connection.getresponse()
-            return response.status, response.read()
+            status, _, answer = request(self.url + path, context, server=self.server, method="POST",
+                                        body=json.dumps(body or {}).encode(), headers=headers, seconds=seconds)
+            return status, answer
         except ssl.SSLCertVerificationError as error:
             raise CheckFailed(f"GITHUB_RAG_ENGINE_URL 那头有应答，但它的证书不是引擎的（{error.verify_message}）") from None
         except (OSError, http.client.HTTPException) as error:
             raise NotYet(f"连不上引擎的入口（{getattr(error, 'reason', None) or type(error).__name__}）：看 rag-engine-envoy 与 "
                          "rag-engine-agent 起来没有；写着 CERTIFICATE_EXPIRED 的，是 rag 或 user 自己的证书过期了") from None
-        finally:
-            connection.close()
 
     def token(self):
         """用 rag 的客户端凭证现取一个访问令牌。它只有几分钟，等久了会过期，所以每次要用再取。"""
         context = ssl.create_default_context()
         context.load_verify_locations(str(self.public / "bootstrap-ca.pem"))
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context))
         form = {"grant_type": "client_credentials", "client_id": "github-rag",
                 "client_secret": required(self.values, "GITHUB_KEYCLOAK_RAG_CLIENT_SECRET")}
         address = required(self.values, "GITHUB_KEYCLOAK_ISSUER_URI") + "/protocol/openid-connect/token"
         try:
-            with opener.open(address, urllib.parse.urlencode(form).encode(), timeout=20) as response:
-                return json.load(response)["access_token"]
-        except urllib.error.HTTPError as error:
-            error.close()
-            raise CheckFailed(f"Keycloak 没有给 github-rag 令牌（状态码 {error.code}）") from None
-        except (OSError, ValueError, KeyError) as error:
+            status, _, answer = request(address, context, address=required(self.values, SERVER_ADDRESS), method="POST",
+                                        body=urllib.parse.urlencode(form).encode(),
+                                        headers={"Content-Type": "application/x-www-form-urlencoded"})
+            if status == 200:
+                return json.loads(answer)["access_token"]
+        except (OSError, http.client.HTTPException, ValueError, KeyError) as error:
             raise CheckFailed(f"向 Keycloak 取不到令牌（{type(error).__name__}）") from None
+        raise CheckFailed(f"Keycloak 没有给 github-rag 令牌（状态码 {status}）")
 
     def prepared(self):
         """rag 放文档的集合里有没有稀疏向量那一栏；还没传过文件，集合就不存在，返回 None。"""
@@ -120,18 +105,6 @@ def failed(what, hint, status, body):
         return NotYet("引擎核对不了 rag 的令牌：看 rag-engine 日志里的 rag_engine_auth_failed。JWKS_UNAVAILABLE 是它连不上 Keycloak，"
                       "或者不信 Keycloak 的证书；TOKEN_INVALID 多半是签发地址对不上")
     return NotYet(f"{what}（{said(status, body)}）：{hint}")
-
-
-def patiently(attempt, seconds):
-    """做到 attempt() 不再说“还不行”，最多等 seconds 秒。"""
-    deadline = time.monotonic() + seconds
-    while True:
-        try:
-            return attempt()
-        except NotYet:
-            if time.monotonic() >= deadline:
-                raise
-        time.sleep(POLL_SECONDS)
 
 
 def check(engine, seconds):

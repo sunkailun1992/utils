@@ -28,7 +28,7 @@
 | `GITHUB_RAG_QWEN_API_KEY` | 嵌入模型的密钥，可以与上一个相同 | 知识库算不了向量，上传的文档进不了库，也检索不了 | rag |
 | `GITHUB_MYBATIS_GRANT`、`GITHUB_MYBATIS_LICENSE` | mybatis-mate 的授权人与授权码 | 服务照常，它的增强能力不可用，现在没有代码用到 | gateway 以外的 8 个 |
 
-这几个已经写好，情况变了要自己改，不会跟着服务器参数文件变：
+这几个已经写好，情况变了要自己改，不会跟着服务器参数文件变。开了分组 `web` 的，头两个由它给，不用管：
 
 | 键 | 填什么 | 现在是什么 | 重启 |
 |---|---|---|---|
@@ -37,7 +37,7 @@
 | `GITHUB_REDIS_DATABASE` | Redis 逻辑库号 | 主环境是 `0`。同一套中间件上的第二个环境必须给一个没用过的 | 9 个 |
 | `GITHUB_FLEET_HTTP_ANONYMOUS_PROBES` | 存活、就绪探针不带客户端证书也放行，`true` 或 `false` | 第一次装时写成 `true`，分步装的是 `false`。服务跑在容器里就要 `true`，不然健康检查一直不过 | 不用 |
 
-其余的有缺省值，用得到再改。开了分组 `ai` 的，千问、DeepSeek 与嵌入模型的模型 ID 和接口基址也由模型网关给；开了 `monitoring` 的，`GITHUB_ACTUATOR_TOKEN` 由它给；开了 `engine` 的，`GITHUB_RAG_ENGINE_URL` 与 `GITHUB_RAG_HYBRID_WRITE_ENABLED` 由它给。这些改了会被盖掉：
+其余的有缺省值，用得到再改。开了分组 `ai` 的，千问、DeepSeek 与嵌入模型的模型 ID 和接口基址也由模型网关给；开了 `monitoring` 的，`GITHUB_ACTUATOR_TOKEN` 由它给；开了 `engine` 的，`GITHUB_RAG_ENGINE_URL` 与 `GITHUB_RAG_HYBRID_WRITE_ENABLED` 由它给；开了 `web` 的，上一张表的头两个由它给，都是管理后台的地址。这些改了会被盖掉：
 
 | 键 | 是什么 | 缺省 | 重启 |
 |---|---|---|---|
@@ -58,6 +58,8 @@
 | 键 | 填什么 | 要留意的 |
 |---|---|---|
 | `MW_ADVERTISE_HOST` | 服务和别的机器访问这台服务器用的主机名或 IPv4 地址（`--advertise-host`） | 以后可能换 IP 的，一开始就用主机名。主机名在容器里也要解析得到 |
+| `MW_PUBLIC_HOST` | 浏览器用的域名（`--public-host`）：登录页、管理后台与对象存储的地址用它，服务之间照旧用上面那个 | 只写域名，不收 IP；空着就都用上面那个。填了它，服务那边的 `.env` 要有 `FLEET_EXTRA_HOST=<域名>:host-gateway`，见[服务的编排](../services/README.md)的“第一次部署” |
+| `MW_PUBLIC_HOST_ADDRESS` | OpenBao 的容器按那个域名连 Keycloak 时去哪个地址 | 空着就是这台机器自己。只有 `MW_BIND_ADDRESS` 写了具体地址的才要填，写同一个；上一行的 `host-gateway` 也换成它 |
 | `MW_HOME_ENV` | 主环境的名字（`--env`） | 定了就不能改 |
 | `MW_DATA_ROOT` | 数据放在哪个目录（`--data-root`） | 用安装镜像或 `fresh_environment.py` 装的固定是 `<工作目录>/data` |
 | `MW_PROFILES` | 开哪些可选分组（`--profiles`） | 空着只装核心的，见下文“加一个可选分组” |
@@ -76,38 +78,40 @@
 | `infra-seata-host`、`infra-seata-port` | `MW_ADVERTISE_HOST`、`MW_SEATA_PORT` | 自动 |
 | `infra-rocketmq-host`、`infra-rocketmq-port` | `MW_ADVERTISE_HOST`、`MW_ROCKETMQ_NAMESRV_PORT` | 自动 |
 | `infra-qdrant-host`、`infra-qdrant-port` | `MW_ADVERTISE_HOST`、`MW_QDRANT_PORT` | 自动 |
-| `keycloak-issuer-uri` | `MW_ADVERTISE_HOST`、`MW_KEYCLOAK_PORT` 与环境名 | 自动 |
+| `keycloak-issuer-uri` | `MW_PUBLIC_HOST`（空着是 `MW_ADVERTISE_HOST`）、`MW_KEYCLOAK_PORT` 与环境名 | 自动 |
 | `openbao-uri` | `MW_ADVERTISE_HOST`、`MW_OPENBAO_PORT` | 自动 |
 | `dubbo-group` | 环境名 | 自动，换地址也不变 |
-| `gateway-public-url` | 环境参数文件的 `GITHUB_GATEWAY_PUBLIC_URL` | **换了 IP 或用了域名，要自己改** |
-| `admin-web-origins` | 环境参数文件的 `GITHUB_ADMIN_WEB_ORIGINS` | **换了 IP 或用了域名，要自己改** |
+| `gateway-public-url` | 开了分组 `web`：`MW_PUBLIC_HOST`（空着是 `MW_ADVERTISE_HOST`）、`MW_WEB_PORT`；没开：环境参数文件的 `GITHUB_GATEWAY_PUBLIC_URL` | 开了是自动；没开的，**换了 IP 或用了域名，要自己改** |
+| `admin-web-origins` | 同上，没开时是 `GITHUB_ADMIN_WEB_ORIGINS` | 同上 |
 | `rag-engine-url` | 开了分组 `engine`：`MW_ADVERTISE_HOST`、`MW_RAG_ENGINE_PORT`；没开：环境参数文件的 `GITHUB_RAG_ENGINE_URL` | 开了是自动；没开的，引擎在别的机器上才填 |
 | `rag-embedding-base-url` | 开了分组 `ai`：`MW_ADVERTISE_HOST`、`MW_LITELLM_PORT`；没开：环境参数文件的 `GITHUB_RAG_QWEN_BASE_URL` | 开了是自动；没开的，走别的模型网关才改 |
 | `model-deepseek-base-url` | 同上，没开时是 `GITHUB_DEEPSEEK_BASE_URL` | 同上 |
 | `model-qwen-base-url` | 同上，没开时是 `GITHUB_QWEN_BASE_URL` | 同上 |
 | `model-google-base-url` | 环境参数文件的 `GITHUB_GOOGLE_BASE_URL` | 走别的入口才改 |
 
-还有几个地址不在 Nacos 里，写在服务自己的环境变量里，也是自动算的：Nacos 的（`GITHUB_NACOS_SERVER_ADDR`）、RustFS 的（`GITHUB_RUSTFS_URL`）、后台模型目录读的模型网关（`GITHUB_AI_MODEL_CATALOG_URL`、`GITHUB_AI_MODEL_CONSOLE_URL`）和收链路的采集器（`GITHUB_OTLP_URL`）。开了分组 `engine` 的，RAG 引擎连图库、Qdrant、模型网关、Keycloak 与 OpenBao 的地址也一样，在它自己的三份环境变量里。
+还有几个地址不在 Nacos 里，写在服务自己的环境变量里，也是自动算的：Nacos 的（`GITHUB_NACOS_SERVER_ADDR`）、RustFS 的（`GITHUB_RUSTFS_URL`）、后台模型目录读的模型网关（`GITHUB_AI_MODEL_CATALOG_URL`、`GITHUB_AI_MODEL_CONSOLE_URL`）和收链路的采集器（`GITHUB_OTLP_URL`）。开了分组 `engine` 的，RAG 引擎连图库、Qdrant、模型网关、Keycloak 与 OpenBao 的地址也一样，在它自己的三份环境变量里。管理后台的地址是环境参数文件的 `GITHUB_ADMIN_WEB_URL`，也是自动算的，核对它的时候用。
 
 ## 换 IP、端口或域名
 
 1. 确认没有进行中的 Seata 全局事务：事务号里带着旧地址。
-2. 改服务器参数文件的 `MW_ADVERTISE_HOST` 或 `MW_*_PORT`。只换对外域名的不用动它。
-3. 环境参数文件的 `GITHUB_GATEWAY_PUBLIC_URL`、`GITHUB_ADMIN_WEB_ORIGINS` 里有旧地址的，改成新的。
+2. 改服务器参数文件：换这台机器的地址改 `MW_ADVERTISE_HOST`，换浏览器用的域名改 `MW_PUBLIC_HOST`（原来空着、现在要用域名的也是填它），换端口改 `MW_*_PORT`。
+3. 没开分组 `web` 的，环境参数文件的 `GITHUB_GATEWAY_PUBLIC_URL`、`GITHUB_ADMIN_WEB_ORIGINS` 里有旧地址的，改成新的。
 4. 重跑。中间件按新值重建，Nacos 里的地址、登录回调、服务的环境变量都换成新的。
 5. 重启 9 个服务：`docker compose up --detach --wait --force-recreate`，带着 RAG 引擎的它也一起重建。灰度实例不在里面，在跑的要另外点名重建，见[服务的编排](../services/README.md)。
 
-换了 `MW_ADVERTISE_HOST` 或 `MW_KEYCLOAK_PORT`，已经签出去的登录令牌全部失效，所有人要重新登录。证书不用管：重跑时按新地址重签，签发它们的 CA 不变，服务和浏览器都不用重新信任。
+登录页的地址变了，已经签出去的登录令牌就全部失效，所有人要重新登录：换 `MW_PUBLIC_HOST`、换 `MW_KEYCLOAK_PORT`，或者没有公开域名时换 `MW_ADVERTISE_HOST`，都是。证书不用管：重跑时按新地址重签，签发它们的 CA 不变，服务和浏览器都不用重新信任。用着正式证书的，先放好签给新域名的那一张再重跑，见下文“换成正式证书”。
 
 脚本改不到、要你自己改的：
 
 | 在哪里 | 什么时候要改 | 怎么改 |
 |---|---|---|
-| 后台“文件存储”里登记过的 RustFS | 换了主机地址或 `MW_RUSTFS_PORT` | 接口地址在后台改不了，在数据库里改，命令见下 |
+| 后台“文件存储”里登记过的 RustFS | 环境参数文件里的 `GITHUB_RUSTFS_URL` 变了：换了公开域名（没有的是主机地址）或 `MW_RUSTFS_PORT`，第一次用上公开域名也算 | 接口地址在后台改不了，在数据库里改，命令见下 |
 | 9 个服务仓库的 `application-prod.yml`，Nacos 的缺省地址 | 它写的就是这台机器 | 9 个一起改，或者在开发机上用变量 `GITHUB_NACOS_SERVER_ADDR` 覆盖。只有开发机直接启动时用它，用 Compose 或 chart 部署的服务不看 |
 | 服务那边 `.env` 的 `FLEET_RAG_ENGINE_PUBLISH` | 改了 `MW_RAG_ENGINE_PORT` | 写成同一个端口。没写过它的是 18091 |
+| 服务那边 `.env` 的 `FLEET_WEB_PUBLISH` | 改了 `MW_WEB_PORT` | 写成同一个端口。没写过它的是 443 |
+| 服务那边 `.env` 的 `FLEET_EXTRA_HOST` | 换了公开域名 | 换成新的域名，在第 5 步之前 |
 | 开发机上各服务的私有运行环境文件 | 里面有 `FLEET_SECURITY_IDENTITY_OPENBAO_URI` | 删掉或改掉，它会盖过 Nacos 里的 OpenBao 地址 |
-| 防火墙、域名解析、反向代理 | 换了端口或主机名 | 浏览器要连得到网关（7100，或它前面的代理）、Keycloak（`MW_KEYCLOAK_PORT`）和 RustFS（`MW_RUSTFS_PORT`）；模型网关与 Grafana 的网页界面（`MW_LITELLM_PORT`、`MW_GRAFANA_PORT`）只给管理员在内网打开，Jaeger 的（`MW_JAEGER_PORT`）没有登录，更要拦住别人；其余端口只给服务用，不对外开 |
+| 防火墙、域名解析、反向代理 | 换了端口或主机名 | 浏览器要连得到三处：管理后台（`MW_WEB_PORT`；没开分组 `web` 的是网关，7100 或它前面的代理）、Keycloak（`MW_KEYCLOAK_PORT`）和 RustFS（`MW_RUSTFS_PORT`），公开域名要解析到这台机器；模型网关与 Grafana 的网页界面（`MW_LITELLM_PORT`、`MW_GRAFANA_PORT`）只给管理员在内网打开，Jaeger 的（`MW_JAEGER_PORT`）没有登录，更要拦住别人；其余端口只给服务用，不对外开 |
 
 改登记过的 RustFS 地址，在服务器参数文件所在的目录里执行。库名是环境名把连字符换成下划线，再加 `_ai`；地址末尾不带斜杠：
 
@@ -124,7 +128,7 @@ SQL
 
 ## 加一个可选分组
 
-把名字写进服务器参数文件的 `MW_PROFILES`，几个用逗号分隔，再重跑。分步装的跑 `python3 bootstrap.py up`，开了 `storage`、`monitoring`、`ai` 或 `engine` 的每个环境再跑一次 `env-file` 与 `service-env`，后三个的还要渲染并发布 `DEFAULT_GROUP`；`monitoring` 的另外登记证书代理 `prometheus`，再跑一次 `up`；`engine` 的另外登记证书代理 `rag-engine`，再跑一次 Keycloak 的 `apply_env.py`。登记见 [TLS 与身份](README.identity.md)的“Terraform 与身份登记”。然后：
+把名字写进服务器参数文件的 `MW_PROFILES`，几个用逗号分隔，再重跑。分步装的跑 `python3 bootstrap.py up`，开了 `storage`、`monitoring`、`ai`、`engine` 或 `web` 的每个环境再跑一次 `env-file` 与 `service-env`，后四个的还要渲染并发布 `DEFAULT_GROUP`；`monitoring` 的另外登记证书代理 `prometheus`，再跑一次 `up`；`engine` 的另外登记证书代理 `rag-engine`；`engine` 与 `web` 的都再跑一次 Keycloak 的 `apply_env.py`。登记见 [TLS 与身份](README.identity.md)的“Terraform 与身份登记”。然后：
 
 | 分组 | 还要你做什么 |
 |---|---|
@@ -136,6 +140,7 @@ SQL
 | `kibana` | 不用。要和 `monitoring` 一起开 |
 | `ai` | **开之前**先把自己填过的上游密钥抄走，开了以后重启 ai、ai-agent、rag；关掉也有几步。都在下面 |
 | `engine` | 重跑只备好它的参数、密钥与身份。它的容器和 9 个服务在一起，**要你去起**，再重启 rag；要和 `vector`、`graph`、`ai` 一起开，机器要是 x86_64 的。都在下面 |
+| `web` | 重跑只备好它的地址与证书。它的容器和 9 个服务在一起，**要你去起**，再重启 9 个服务；打开它的电脑要信任它的证书。都在下面 |
 
 **开 `monitoring`**：
 
@@ -166,11 +171,42 @@ SQL
 
 **关 `engine`**：在服务那边执行 `docker compose rm --stop --force rag-engine-envoy rag-engine rag-ocr rag-engine-agent rag-engine-config`，再从 `.env` 的 `COMPOSE_FILE` 里去掉 `compose.engine.yaml`；然后从 `MW_PROFILES` 里去掉它、重跑，重启 rag。
 
+**开 `web`**：浏览器从此只打开管理后台，走 https，登录与接口由它转给网关，网关自己的端口不再对外。
+
+1. 环境参数文件里自己填过 `GITHUB_GATEWAY_PUBLIC_URL`、`GITHUB_ADMIN_WEB_ORIGINS` 的（装的时候自动写的不算），先清空它们：开了以后都是管理后台的地址。前面另有反向代理、还要接着用的，就别开这个分组。漏了，重跑会停下来点名，不会盖掉。
+2. 想让浏览器用域名，现在就填服务器参数文件的 `MW_PUBLIC_HOST`：以后再填也行，只是所有人要重新登录，登记过的 RustFS 地址也要改。
+3. 重跑，再照[服务的编排](../services/README.md)的“带上管理后台”把它起起来、跑一遍核对，最后重启其余的服务。
+4. 它的证书缺省由装的时候建的 CA 签，打开它的每台电脑要导入一次 `public/bootstrap-ca.pem`；不想导入，就照下面换成正式证书。
+
+Grafana、Nacos 控制台这些 http 的页面，用 `MW_ADVERTISE_HOST` 打开，别用公开域名：登录页会让浏览器记住那个域名只走 https。
+
+**关 `web`**：在服务那边执行 `docker compose rm --stop --force admin-web`，再从 `.env` 里去掉 `FLEET_GATEWAY_PUBLISH` 和 `COMPOSE_FILE` 里的 `compose.web.yaml`。然后从 `MW_PROFILES` 里去掉它，同时把环境参数文件的 `GITHUB_GATEWAY_PUBLIC_URL`、`GITHUB_ADMIN_WEB_ORIGINS` 写成新的对外地址，重跑，重启 9 个服务。这两个不写就会变成空的，登录回调登记不了。
+
+## 换成正式证书
+
+登录页、对象存储与管理后台是浏览器连的，它们的证书缺省由装的时候建的 CA 签，每台电脑要导入一次 `public/bootstrap-ca.pem`。有域名的可以换成公共 CA 或公司 CA 签的，三处一起换：
+
+1. 服务器参数文件的 `MW_PUBLIC_HOST` 写着证书里的那个域名。没写的先照“换 IP、端口或域名”换上。
+2. 用 root 把三个文件放进数据目录的 `tls/public/`：`cert.pem` 是自己那张，后面接着中间证书（Let's Encrypt 的 `fullchain.pem` 就是）；`key.pem` 是没有口令的私钥；`ca.pem` 是这条链的根证书，只放一张，从发证的那家的网站下载（Let's Encrypt 的在[这里](https://letsencrypt.org/certificates/)），服务靠它信任这张证书。
+3. 重跑。放得不对会停下来说原因，正在用的不动。
+4. 重启 9 个服务，开着 `engine` 的连同 `rag-engine`：它们启动时才读信任的 CA。
+
+续期不会自动做：到期之前把新的 `cert.pem`、`key.pem` 放进去，跑一次 `bootstrap.py up`（用安装镜像装的，怎么跑见[安装镜像](../../installer/README.md)的“装好以后”），登录页一分钟内换上，另外两处更快，都不用重启。开着 `monitoring` 的，剩不到 30 天时 Grafana 里会告警。换了一家 CA，就照上面四步再做一遍。
+
+要换回自己签的，删掉那三个文件，重跑，再照第 4 步重启。
+
 ## 每次升级要调整什么
 
 最新的在最上面，编号是[安装镜像](../../installer/README.md)的版本；用仓库检出的，看检出里 `ops/installer/VERSION` 写到哪一版。
 
 升级就是换上新的安装镜像或者更新仓库检出，然后重跑；分步装的换掉这个目录，跑 `init` 补上新增的键，再 `up`。参数文件里已有的值不动。配置变了的中间件会重建，那一会儿不可用。
+
+### 1.5.0（2026-12-31）：管理后台
+
+- 多了可选分组 `web`：管理后台与它的 https 入口，和 9 个服务起在同一台机器上，网关不再对外。另外，浏览器可以单独用一个域名，证书也可以换成正式的，不开这个分组也能用。
+- 自动补上的键：服务器参数文件里的 `MW_PUBLIC_HOST`、`MW_PUBLIC_HOST_ADDRESS`、`MW_WEB_PORT`，前两个空着，和以前一样；环境参数文件里的 `GITHUB_ADMIN_WEB_URL`，没开这个分组时是空的。
+- 要你做的：`MW_PROFILES` 没写 `all` 的，不用做什么，想要它就照上文“开 `web`”做。写的是 `all` 的，**重跑之前**先定下来：重跑以后，登录回调与网关许的来源都换成管理后台的地址，所以要接着把它起起来，占端口 443（NAS 是 10443）；不想要就先把 `all` 换成现在用的几个分组。自己填过 `GITHUB_GATEWAY_PUBLIC_URL`、`GITHUB_ADMIN_WEB_ORIGINS` 的，重跑会停下来点名，不会盖掉。以前用主机名打开过登录页、后来 Grafana 这类 http 页面打不开的浏览器，清掉它对这个主机名“只走 https”的记录（HSTS）就好：登录页与它们同名时，不再让浏览器记这一条。
+- 要重启的：Keycloak 与 OpenBao 的容器会各重建一次，那一会儿登录不了，几分钟内自己恢复。开了 `web` 的，9 个服务重启一次；没开的不用。
 
 ### 1.4.0（2026-12-31）：RAG 引擎
 

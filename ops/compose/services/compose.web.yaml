@@ -1,0 +1,46 @@
+# 带上管理后台：叠在 compose.yaml 后面，在同一台机器上起它（可选分组 web）。浏览器只打开它，登录与接口由它转给网关。
+#   docker compose -f compose.yaml -f compose.web.yaml up -d
+# 或者在 .env 里写 COMPOSE_FILE=compose.yaml:compose.web.yaml，以后的命令都带上它；还要 RAG 引擎、监控的，接着写
+# :compose.engine.yaml、:compose.monitoring.yaml；有 compose.override.yaml 的也要自己接在最后，写了这一行它就不再自动叠上。
+# 多要一个变量 FLEET_WEB_TLS_DIR。叠上它，网关就采信转来的来源地址，所以网关自己的端口不能再对外：.env 里一起写上
+# FLEET_GATEWAY_PUBLISH=127.0.0.1:7100。说明见 README.md“带上管理后台”。
+
+services:
+  # 网关在哪、健康检查都写在镜像里，见 admin-web 仓库的 Dockerfile。
+  admin-web:
+    image: "${FLEET_ADMIN_WEB_IMAGE:-${FLEET_IMAGE_REGISTRY:?镜像仓库前缀}/admin-web:${FLEET_IMAGE_TAG:?镜像标签}}"
+    restart: unless-stopped
+    # 证书的私钥只给这个用户读，由中间件的 init/tls/init.sh 设好。
+    user: "101:101"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 128m
+    environment:
+      TZ: "${FLEET_TZ:-Asia/Singapore}"
+    # 只放启动时写出来的两小份配置，上传与下载的文件不经过它。
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    ports:
+      # 中间件 .env 的 MW_WEB_PORT 要写成同一个端口：登录回调、网关许的来源都是照那边算的。
+      - "${FLEET_WEB_PUBLISH:-443}:8443"
+    volumes:
+      # 挂整个目录：换证书是换掉文件，只挂文件的话，容器里看到的一直是旧的。它每次握手现读，换了不用重启。
+      - type: bind
+        source: "${FLEET_WEB_TLS_DIR:?中间件数据根下 tls/web 的绝对路径}"
+        target: /etc/nginx/tls
+        read_only: true
+        bind:
+          create_host_path: false
+    depends_on:
+      # 不等它健康：网关还没好时，页面照样打得开，接口回 502。
+      gateway:
+        condition: service_started
+
+  gateway:
+    environment:
+      # 采信后台写的 X-Forwarded-*：登录回调才是浏览器用的地址，限流才按真正的来源算。
+      SERVER_FORWARDHEADERSSTRATEGY: native

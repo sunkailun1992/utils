@@ -34,7 +34,7 @@ kubectl label namespace <命名空间> pod-security.kubernetes.io/enforce=restri
 |---|---|
 | `GITHUB_FLEET_HTTP_ANONYMOUS_PROBES` | 必须是 `true`。kubelet 的探针带不了客户端证书，没打开时探针一直 403，Pod 永远不会就绪。改完重新发布 `FLEET_SECURITY` 分组，不用重启服务 |
 | `GITHUB_*_HOST`、`GITHUB_KEYCLOAK_ISSUER_URI`、`GITHUB_OPENBAO_URI` 等地址 | 要从 Pod 里连得上，不能是 `localhost`，也不能是只在中间件主机上才解析得了的名字 |
-| `GITHUB_GATEWAY_PUBLIC_URL` | 网关对外的地址，见“入口”。同样要从 Pod 里连得上：对话里带附件时，ai 按附件上的网关对外地址去取文件。`fresh_environment.py` 第一次生成时按中间件主机的 7100 填，装进集群时要用 `--set` 换掉 |
+| `GITHUB_GATEWAY_PUBLIC_URL` | 网关对外的地址，见“入口”。同样要从 Pod 里连得上：对话里带附件时，ai 按附件上的网关对外地址去取文件。`fresh_environment.py` 第一次生成时按中间件主机的 7100 填，装进集群时要用 `--set` 换掉。中间件别开分组 `web`：开了它，这个键和下一个都固定是那台机器上管理后台的地址 |
 | `GITHUB_ADMIN_WEB_ORIGINS` | 管理台的浏览器来源 |
 
 Nacos 除了主端口，还要放通“主端口加 1000”的 gRPC 口。

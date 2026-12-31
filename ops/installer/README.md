@@ -19,7 +19,7 @@ x86_64 与 ARM 的服务器都行。Docker 要 20.10.10 以上：更早的版本
 - `-v /var/run/docker.sock:/var/run/docker.sock`：起中间件用的就是这台机器的 Docker。
 - 工作目录从宿主机挂进来，里外写同一个路径：它里面的目录还要由 Docker 按宿主机的路径挂给中间件。目录不用先建，第一次会建好并设成只有 root 能进。
 
-`--advertise-host`、`--profiles`、`--set` 这些参数怎么写，装完以后工作目录里有什么，见[命令行工具与参数文件](../compose/middleware/README.tooling.md)的“第一次装”。之后起 9 个服务，见[服务的编排](../compose/services/README.md)。
+`--advertise-host`、`--public-host`、`--profiles`、`--set` 这些参数怎么写，装完以后工作目录里有什么，见[命令行工具与参数文件](../compose/middleware/README.tooling.md)的“第一次装”。之后起 9 个服务与管理后台，见[服务的编排](../compose/services/README.md)。
 
 ## 装好以后
 
@@ -57,7 +57,7 @@ docker run --rm --network host \
 docker build --file ops/installer/Dockerfile --tag fleet-installer:dev .
 ```
 
-`.github/workflows/middleware-rehearsal.yml` 在每个分支上，用 x86_64 与 ARM 的机器各做一遍：构建镜像，照上面的命令从零装，再跑一遍核对没有变更，给图库、对象存储与日志库各做一次真实读写，填上模型网关的上游密钥重跑一次、把每个模型各调一遍（上游是一个假的模型服务），带上监控真起一个服务（user）、把它的链路、日志与指标都查回来，x86_64 的再起 RAG 引擎、照 rag 走的路核对一遍，看 OpenBao 的监听证书自己续签，重启 Docker 看整套自己回来。还会弄坏证书代理的凭据，看重跑一次修不修得好。全部通过以后，`main` 上的那一次发布 `ghcr.io/<属主>/fleet-installer`，版本标签在签好来源证明、读回核对以后才指过去。标签、物料清单与来源证明的做法同[服务镜像](../image/README.md)的“发布与核对”，核对来源证明时签名的工作流是 `middleware-rehearsal.yml`。
+`.github/workflows/middleware-rehearsal.yml` 在每个分支上，用 x86_64 与 ARM 的机器各做一遍：构建镜像，照上面的命令从零装，再跑一遍核对没有变更，给图库、对象存储与日志库各做一次真实读写，填上模型网关的上游密钥重跑一次、把每个模型各调一遍（上游是一个假的模型服务），带上监控真起一个服务（user）、把它的链路、日志与指标都查回来，带上管理后台与网关、照浏览器的路打开一遍，再换一次正式证书，x86_64 的再起 RAG 引擎、照 rag 走的路核对一遍，看 OpenBao 的监听证书自己续签，重启 Docker 看整套自己回来。还会弄坏证书代理的凭据，看重跑一次修不修得好。全部通过以后，`main` 上的那一次发布 `ghcr.io/<属主>/fleet-installer`，版本标签在签好来源证明、读回核对以后才指过去。标签、物料清单与来源证明的做法同[服务镜像](../image/README.md)的“发布与核对”，核对来源证明时签名的工作流是 `middleware-rehearsal.yml`。
 
 `VERSION` 是镜像的版本号，用法变了（参数、可选分组、要挂什么、工作目录里的布局），或者已经装好的环境升级时要跟着调整什么，就升，同时在[装好以后要调整什么](../compose/middleware/README.adjust.md)的“每次升级要调整什么”写一条；没写，用例不过。
 
@@ -69,6 +69,6 @@ docker build --file ops/installer/Dockerfile --tag fleet-installer:dev .
 ## 已知边界
 
 - 挂了 docker.sock 的容器等于有这台机器的 root。只用自己仓库发布的镜像，装之前核对来源证明。
-- 只装到“服务可以起了”为止，9 个服务与 RAG 引擎要另外起。
+- 只装到“服务可以起了”为止，9 个服务、RAG 引擎与管理后台要另外起。
 - 不能上网的服务器还没有一条命令的装法：中间件的镜像要先导入。
 - 不支持 rootless Docker 与 Podman。

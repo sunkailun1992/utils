@@ -42,7 +42,9 @@ class AdjustmentsPageTests(unittest.TestCase):
                 row = self.row(name)
                 for placeholder in re.findall(r"\$\{(\w+)", value):
                     if placeholder in derived:
-                        sources = re.findall(r"\{(MW_\w+)\}", derived[placeholder])
+                        # 给浏览器的地址用公开域名，没给就用主机地址：两个来源都要写
+                        template = derived[placeholder].replace("{PUBLIC_HOST}", "{MW_PUBLIC_HOST}{MW_ADVERTISE_HOST}")
+                        sources = re.findall(r"\{(MW_\w+)\}", template)
                     else:
                         sources = [placeholder] if placeholder in provision.EXTERNAL_KEYS else []
                     self.assertTrue(sources or "环境名" in row, placeholder)
