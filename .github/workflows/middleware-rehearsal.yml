@@ -1,8 +1,9 @@
 # 中间件从零演练：全新的执行器上只用仓库里的文件装一整套中间件、置备一个环境、发布全部配置；同一条命令再跑一遍必须
-# 无变更；然后用应用账号逐份读回。它证明“换一台 Linux 服务器直接初始化”这条路，不起业务服务，也不带集群
-# （那两条在 kellen-workspace 的 e2e.yml）。
+# 无变更；然后用应用账号逐份读回。它证明“换一台 Linux 服务器直接初始化”这条路，不带集群，也不走业务
+# （那两样在 kellen-workspace 的 e2e.yml）。
 #
-# 装法有两种，各演练一遍：用仓库检出直接跑脚本（rehearsal，普通用户）；只用 Docker 与安装镜像（installer，root）。
+# 装法有两种，各演练一遍：用仓库检出直接跑脚本（rehearsal，普通用户）；只用 Docker 与安装镜像（root）。后一种分在两个任务里：
+# installer 开全部可选分组，逐样弄坏、换证书、重启；one-command 一条命令连 9 个服务一起起，再登录进去。
 # 全部通过以后，主干上的这一次把安装镜像发布到 GHCR。
 #
 # 不用任何仓库密文：口令与密钥都在执行器上随机生成，跟着机器一起销毁。
@@ -27,6 +28,7 @@ on:
       - ops/tests/fake_model_api.py
       - ops/tests/offline_images_rehearsal.py
       - ops/tests/rehearsal_checks.py
+      - ops/tests/rehearsal_login.py
       - ops/tools/nacos-sync/**
   workflow_dispatch:
 
@@ -548,10 +550,132 @@ jobs:
           path: ${{ runner.temp }}/diagnostics
           retention-days: 7
 
+  # 一条命令装到能登录，照 ops/installer/README.md 开头那一条：给了 --images 与 --admin，9 个服务、RAG 引擎与管理后台也由它起，第一个管理员也由它
+  # 建，最后自己核对一遍。再拿这个管理员照浏览器的走法登录进去。监控与 Kibana 不开：和 9 个服务一起，执行器的内存放不下，它们在上面那个任务里。
+  one-command:
+    name: Everything with one command
+    runs-on: ubuntu-26.04
+    timeout-minutes: 170
+    env:
+      FLEET_ENVIRONMENT: github-ci
+      PUBLIC_HOST: fleet.example.test
+      WORK_DIR: /srv/fleet
+      ADMIN: alice
+      INSTALLER: >-
+        docker run --rm --network host -v /var/run/docker.sock:/var/run/docker.sock -v /srv/fleet:/srv/fleet
+        fleet-installer:rehearsal
+
+    steps:
+      - name: Check out the installer
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # 别的镜像在哪里，构建时写进去；属主名要全小写。
+      - name: Build an installer that knows where the other images are
+        timeout-minutes: 20
+        env:
+          MAVEN_CENTRAL_MIRROR: ${{ vars.MAVEN_CENTRAL_MIRROR }}
+        run: |
+          docker build --file ops/installer/Dockerfile --build-arg MAVEN_CENTRAL_MIRROR \
+            --build-arg FLEET_IMAGE_REGISTRY="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}" --tag fleet-installer:rehearsal .
+
+      - name: Look up the address of this server
+        run: |
+          address="$(ip -4 route get 192.0.2.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')"
+          test -n "$address"
+          echo "ADVERTISE_HOST=$address" >> "$GITHUB_ENV"
+
+      # 镜像用自己的清单，按摘要钉住：别的仓库发布了新版本，这里的结果不跟着变。上游模型的密钥空着，装得完、登录得进去。
+      - name: Install and start everything with one command
+        timeout-minutes: 45
+        env:
+          USER_IMAGE: user@sha256:7eb00075aa1bb91f8bc9ef1c56631ffc13a71a5b10869893dc94aead6666f1e4
+          MESSAGE_IMAGE: message@sha256:097ddedcaf6953c7a53b12ba764d1bbde376fbed4b465be22006e30c660b3a4d
+          REPORT_IMAGE: report@sha256:4703d8f5ac584f98a60f66d13d4b111197b595f150460dbffb6d18622f4b2714
+          MCP_IMAGE: mcp@sha256:c0056a26d31ba509af06842eb778052ace9dd9e6437250066e44fca65c409456
+          AI_MEMORY_IMAGE: ai-memory@sha256:9f12d4eea11d734b08d933b2b0b6b4b88e39daf8e5000c1c7a069a762520a056
+          RAG_IMAGE: rag@sha256:994790ddf1b6883977d55af612d81a6a091621151e4c0683ad2dc54102eaf69e
+          AI_AGENT_IMAGE: ai-agent@sha256:c91f77edee9d78cf6e1d4af50d26bbe3058fa617674d5918b5b08e8ed3d7cac9
+          AI_IMAGE: ai@sha256:c917a2f4aa874372285f57237aaa759a87c0bc6e20e971ffe48119be5fda22b9
+          GATEWAY_IMAGE: gateway@sha256:bdfa4e38187c0de135eaef5f659c9ffcec66569624a6c17adba4fc1654d31ec7
+          RAG_ENGINE_IMAGE: rag-engine@sha256:83e32692bd3280f6f4deed31621514bd8ceff79b7f5536f7fada21f7a8613b68
+          RAG_OCR_IMAGE: rag-ocr@sha256:cf306d85456fe73e242ca264437a075f64cc376ce7b02b5d88b530f4e9a95e13
+          ADMIN_WEB_IMAGE: admin-web@sha256:aba986ea13b461f08cff830cce0272db43de16f47728315fe5882e4ec6e7345e
+        run: |
+          registry="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}"
+          sudo mkdir -m 700 "$WORK_DIR"
+          sudo tee "$WORK_DIR/own-images.env" > /dev/null <<EOF
+          FLEET_USER_IMAGE=$registry/$USER_IMAGE
+          FLEET_MESSAGE_IMAGE=$registry/$MESSAGE_IMAGE
+          FLEET_REPORT_IMAGE=$registry/$REPORT_IMAGE
+          FLEET_MCP_IMAGE=$registry/$MCP_IMAGE
+          FLEET_AI_MEMORY_IMAGE=$registry/$AI_MEMORY_IMAGE
+          FLEET_RAG_IMAGE=$registry/$RAG_IMAGE
+          FLEET_AI_AGENT_IMAGE=$registry/$AI_AGENT_IMAGE
+          FLEET_AI_IMAGE=$registry/$AI_IMAGE
+          FLEET_GATEWAY_IMAGE=$registry/$GATEWAY_IMAGE
+          FLEET_RAG_ENGINE_IMAGE=$registry/$RAG_ENGINE_IMAGE
+          FLEET_RAG_OCR_IMAGE=$registry/$RAG_OCR_IMAGE
+          FLEET_ADMIN_WEB_IMAGE=$registry/$ADMIN_WEB_IMAGE
+          EOF
+          $INSTALLER --work-dir "$WORK_DIR" --env "$FLEET_ENVIRONMENT" --host-type linux --advertise-host "$ADVERTISE_HOST" \
+            --public-host "$PUBLIC_HOST" --profiles vector,graph,storage,ai,engine,web --images "$WORK_DIR/own-images.env" --admin "$ADMIN"
+          free -m
+
+      # 临时口令只能用一次：要先改掉，才回得到后台。改好的那个留给后面再登录时用。
+      - name: Sign in as the first administrator
+        timeout-minutes: 10
+        run: |
+          sudo python3 ops/tests/rehearsal_login.py --env "$FLEET_ENVIRONMENT" --work-dir "$WORK_DIR" --username "$ADMIN" \
+            --password-file "$RUNNER_TEMP/administrator/password"
+
+      # 什么都没改：在跑的容器一个都不能重建、重启。
+      - name: Run the one command again and find nothing restarted
+        timeout-minutes: 20
+        run: |
+          running() { docker ps --quiet | xargs docker inspect --format '{{.Name}} {{.Id}} {{.State.StartedAt}}' | sort; }
+          running > "$RUNNER_TEMP/before.txt"
+          $INSTALLER --work-dir "$WORK_DIR"
+          running | diff "$RUNNER_TEMP/before.txt" -
+
+      # 照 ops/compose/middleware/README.adjust.md 换一个端口、加开一组：改 .env，再跑同一条命令。服务要跟着换过去：登录的会话存在 Redis 里，
+      # 还连着旧端口的话进不去。
+      - name: Change a port, open another group and run it again
+        timeout-minutes: 30
+        run: |
+          sudo sed -i -E -e 's/^(MW_REDIS_PORT)=.*/\1=16379/' -e 's/^(MW_PROFILES)=(.*)/\1=\2,console/' "$WORK_DIR/middleware/.env"
+          $INSTALLER --work-dir "$WORK_DIR"
+          sudo python3 ops/tests/rehearsal_login.py --env "$FLEET_ENVIRONMENT" --work-dir "$WORK_DIR" --username "$ADMIN" \
+            --password-file "$RUNNER_TEMP/administrator/password"
+          free -m
+
+      # 上面用的是钉住的镜像。--images latest 另外看一眼：每个都查得到、都有摘要，只查不装。
+      - name: Look up the latest images without installing them
+        timeout-minutes: 5
+        run: |
+          docker run --rm -v "$WORK_DIR:$WORK_DIR:ro" --entrypoint python3 fleet-installer:rehearsal \
+            /opt/fleet/ops/scripts/service_images.py --middleware-dir "$WORK_DIR/middleware" --out /tmp/images.env --images latest
+
+      - name: Collect redacted diagnostics of everything
+        if: failure()
+        run: |
+          df -h /
+          free -m
+          sudo python3 ops/tests/rehearsal_checks.py collect --env "$FLEET_ENVIRONMENT" --work-dir "$WORK_DIR" \
+            --output "$RUNNER_TEMP/diagnostics" --also fleet-services
+          sudo chown -R "$(id -u)" "$RUNNER_TEMP/diagnostics"
+
+      - name: Upload redacted diagnostics of everything
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: one-command-diagnostics
+          path: ${{ runner.temp }}/diagnostics
+          retention-days: 7
+
   # 只有这个任务能写软件包。仓库里的脚本只在构建镜像的容器里跑，拿不到它的令牌。
   publish-installer:
     name: Publish the installer image
-    needs: [rehearsal, offline-images, installer]
+    needs: [rehearsal, offline-images, installer, one-command]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-26.04
     timeout-minutes: 45
@@ -588,6 +712,7 @@ jobs:
       - name: Resolve image name and version
         id: image
         run: |
+          echo "registry=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
           echo "name=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/fleet-installer" >> "$GITHUB_OUTPUT"
           echo "version=$(cat ops/installer/VERSION)" >> "$GITHUB_OUTPUT"
 
@@ -601,6 +726,7 @@ jobs:
           push: true
           build-args: |
             MAVEN_CENTRAL_MIRROR=${{ vars.MAVEN_CENTRAL_MIRROR }}
+            FLEET_IMAGE_REGISTRY=${{ steps.image.outputs.registry }}
           tags: ${{ steps.image.outputs.name }}:sha-${{ github.sha }}
           # 不写的话会沿用基础镜像的标签，版本显示成 Ubuntu 的版本号。
           labels: |
@@ -625,6 +751,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           IMAGE: ${{ steps.image.outputs.name }}@${{ steps.build.outputs.digest }}
+          REGISTRY: ${{ steps.image.outputs.registry }}
           VERSION: ${{ steps.image.outputs.version }}
         run: |
           printf '### fleet-installer %s\n\n`%s`\n' "$VERSION" "$IMAGE" >> "$GITHUB_STEP_SUMMARY"
@@ -634,6 +761,7 @@ jobs:
           gh attestation verify "oci://$IMAGE" --repo "$GITHUB_REPOSITORY" \
             --signer-workflow "$GITHUB_REPOSITORY_OWNER/utils/.github/workflows/middleware-rehearsal.yml"
           docker run --rm "$IMAGE" --help > /dev/null
+          test "$(docker run --rm --entrypoint printenv "$IMAGE" FLEET_IMAGE_REGISTRY)" = "$REGISTRY"
 
       # 版本标签最后才指过来：照说明里的版本号拉到的，一定是上面都通过了的那一份。
       - name: Point the version tag at the published image

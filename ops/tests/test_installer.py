@@ -20,7 +20,7 @@ from render_nacos import yaml_json
 
 INSTALLER = OPS / "installer"
 WORKFLOW = OPS.parent / ".github" / "workflows" / "middleware-rehearsal.yml"
-CONTAINER = "3f" * 32
+CONTAINER, IMAGE = "3f" * 32, "sha256:" + "4e" * 32
 
 
 def instructions():
@@ -89,6 +89,9 @@ class DockerfileTests(unittest.TestCase):
         self.assertEqual("unix:///var/run/docker.sock", environment["DOCKER_HOST"])
         # 与宿主机共用网络时，Docker 给容器的也是一份副本：公开域名写进这里，不动服务器的。
         self.assertEqual("/etc/hosts", environment["FLEET_HOSTS_FILE"])
+        # 9 个服务的镜像和它自己在同一个镜像仓库里，由构建的人写明；仓库里不写死属主。
+        self.assertEqual("${FLEET_IMAGE_REGISTRY}", environment["FLEET_IMAGE_REGISTRY"])
+        self.assertIn(("ARG", 'FLEET_IMAGE_REGISTRY=""'), stages()[""])
         self.assertEqual(copied("nacos-sdk", "/") + "*", environment["FLEET_NACOS_CLASSPATH"])
         self.assertEqual(source + "installer/offline.tfrc", environment["TF_CLI_CONFIG_FILE"])
         self.assertEqual(("ENTRYPOINT", json.dumps(["tini", "-g", "--", "python3", source + "installer/entrypoint.py"])), stages()[""][-1])
@@ -146,15 +149,30 @@ class WorkflowTests(unittest.TestCase):
 
     def setUp(self):
         self.jobs = workflow()["jobs"]
-        self.installer, self.publish = self.jobs["installer"], self.jobs["publish-installer"]
+        self.installer, self.complete, self.publish = (self.jobs[name] for name in ("installer", "one-command", "publish-installer"))
 
     def test_the_server_needs_nothing_but_docker(self):
         """装的那几步只许调安装镜像；执行器上自带的 Python 只用来核对结果。"""
-        actions = {step["uses"].partition("@")[0].rpartition("/")[2] for step in self.installer["steps"] if "uses" in step}
-        self.assertEqual({"checkout", "upload-artifact"}, actions)
-        for step in self.installer["steps"]:
-            self.assertNotRegex(step.get("run", ""), r"fresh_environment\.py|bootstrap\.py|gradlew|apply_env\.py")
-        self.assertTrue(self.installer["env"]["INSTALLER"].startswith("docker run --rm "))
+        for job in (self.installer, self.complete):
+            actions = {step["uses"].partition("@")[0].rpartition("/")[2] for step in job["steps"] if "uses" in step}
+            self.assertEqual({"checkout", "upload-artifact"}, actions)
+            for step in job["steps"]:
+                self.assertNotRegex(step.get("run", ""), r"fresh_environment\.py|bootstrap\.py|gradlew|apply_env\.py")
+            self.assertTrue(job["env"]["INSTALLER"].startswith("docker run --rm "))
+        # 9 个服务、引擎与后台也由它起，不另外敲命令
+        self.assertNotIn("docker compose", "".join(step.get("run", "") for step in self.complete["steps"]))
+
+    def test_the_image_knows_where_the_others_are(self):
+        """9 个服务的镜像与它在同一个镜像仓库：演练的、发布的，构建时都写进去；发布以后再读一遍。"""
+        build, = [step["run"] for step in self.complete["steps"] if "docker build" in step.get("run", "")]
+        self.assertIn('--build-arg FLEET_IMAGE_REGISTRY="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}"', build)
+        names, = [step["run"] for step in self.publish["steps"] if step.get("id") == "image"]
+        self.assertIn('echo "registry=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"', names)
+        pushed, = [step["with"]["build-args"] for step in self.publish["steps"] if "build-args" in step.get("with", {})]
+        self.assertIn("FLEET_IMAGE_REGISTRY=${{ steps.image.outputs.registry }}", pushed.splitlines())
+        read, = [step for step in self.publish["steps"] if "gh attestation verify" in step.get("run", "")]
+        self.assertEqual("${{ steps.image.outputs.registry }}", read["env"]["REGISTRY"])
+        self.assertIn('test "$(docker run --rm --entrypoint printenv "$IMAGE" FLEET_IMAGE_REGISTRY)" = "$REGISTRY"', read["run"])
 
     def test_the_second_run_needs_only_the_work_directory(self):
         runs = [step["run"].strip() for step in self.installer["steps"] if step.get("run", "").strip().startswith("$INSTALLER --work-dir")]
@@ -232,8 +250,9 @@ class EntrypointTests(unittest.TestCase):
         return {"Type": "bind", "Source": str(source), "Destination": str(destination), "RW": writable}
 
     def fake_docker(self, command, **options):
-        self.assertEqual(["docker", "container", "inspect", "--format", "{{json .Mounts}}", CONTAINER], command)
-        self.docker.stdout = json.dumps(self.mounts)
+        *asked, field, container = command
+        self.assertEqual((["docker", "container", "inspect", "--format"], CONTAINER), (asked, container))
+        self.docker.stdout = {"{{json .Mounts}}": json.dumps(self.mounts), "{{.Image}}": IMAGE}[field] + "\n"
         return self.docker
 
     def run_command(self, *arguments):
@@ -268,6 +287,21 @@ class EntrypointTests(unittest.TestCase):
         code, output = self.run_command("middleware", "--work-dir", self.work, "status")
         self.assertEqual((2, []), (code, self.done))
         self.assertIn("没有装过", output)
+
+    def test_everything_for_a_server_without_the_network_is_saved(self):
+        """存的安装镜像就是正在跑的这一份，所以把它的 ID 交过去。只是往这个目录里写，里外不用是同一个路径；不是挂进来的不行。"""
+        out, script = self.root / "offline", str(OPS / "scripts" / "offline_images.py")
+        self.mounts.append(self.bind("/home/alice/offline", out))
+        self.assertEqual(5, self.run_command("images", "save", "--out", out)[0])
+        self.assertEqual(5, self.run_command("images", "save", "--out", out, "--platform", "linux/amd64", "--images", self.work / "own.env")[0])
+        common = [sys.executable, script, "save", "--out", str(out), "--installer", IMAGE]
+        self.assertEqual([common, [*common, "--platform", "linux/amd64", "--images", str(self.work / "own.env")]], self.done)
+        self.done.clear()
+        self.mounts.pop()
+        self.assertIn(f"-v {out}:{out}", self.refused("images", "save", "--out", out))
+        code, output = self.run_command("images", "save", "--out", "offline")
+        self.assertEqual((2, []), (code, self.done))
+        self.assertIn("--out 要写绝对路径", output)
 
     def test_help_needs_no_docker(self):
         self.docker.returncode = 1

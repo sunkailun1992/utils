@@ -23,6 +23,7 @@ import rehearsal_checks as checks
 from fleet_provision import GROUP_PLATFORMS, GROUPS
 from rehearsal_checks import CheckFailed
 from render_nacos import yaml_json
+from service_images import IMAGES
 
 ENVIRONMENT = "github-ci"
 OPS = Path(__file__).resolve().parents[1]
@@ -960,6 +961,31 @@ class WorkflowTests(unittest.TestCase):
         order = [list(self.steps).index(name) for name in ("Run one service with the monitoring overlay and find what it reports", away,
                                                            "Restart Docker and wait for everything to come back")]
         self.assertEqual(order, sorted(order))
+
+    ONE_COMMAND = "Install and start everything with one command"
+
+    def test_one_command_brings_up_everything_there_is_room_for(self):
+        """监控与 Kibana 和 9 个服务一起，执行器的内存放不下，它们在另一个任务里；控制台留到后面才开。别的分组、每一个镜像，一个都不能少。"""
+        step = self.steps[self.ONE_COMMAND]
+        run = step["run"]
+        self.assertEqual(set(GROUPS) - {"monitoring", "kibana", "console"}, set(re.search(r"--profiles (\S+)", run).group(1).split(",")))
+        self.assertEqual({name for name, _ in IMAGES.values()}, self.pinned(step))
+        self.assertEqual(set(IMAGES), set(re.findall(r"(?m)^(FLEET_\w+)=", run)))
+        for part in ('--public-host "$PUBLIC_HOST"', '--images "$WORK_DIR/own-images.env"', '--admin "$ADMIN"'):
+            self.assertIn(part, run)
+
+    def test_the_first_administrator_signs_in_before_and_after_a_change(self):
+        """没改东西的重跑一个容器都不重启；改了端口、加开一组以后，同一条命令把服务也换过去，人还登录得进去。"""
+        names, login = list(self.steps), "ops/tests/rehearsal_login.py"
+        order = [names.index(name) for name in (self.ONE_COMMAND, "Sign in as the first administrator", "Run the one command again and find nothing restarted",
+                                                "Change a port, open another group and run it again")]
+        self.assertEqual(order, sorted(order))
+        first, again, changed = (self.steps[names[number]]["run"] for number in order[1:])
+        self.assertIn(login, first)
+        self.assertLess(again.index('$INSTALLER --work-dir "$WORK_DIR"\n'), again.index("diff "))
+        parts = [changed.index(part) for part in ("MW_REDIS_PORT", "MW_PROFILES", '$INSTALLER --work-dir "$WORK_DIR"\n', login)]
+        self.assertEqual(parts, sorted(parts))
+        self.assertIn(login, self.triggers["push"]["paths"])
 
     def test_actions_are_pinned_to_full_commits(self):
         for reference in re.findall(r"^\s*(?:- )?uses: (\S+)", self.text, re.M):
