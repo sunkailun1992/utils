@@ -4,6 +4,7 @@ import io
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -21,8 +22,8 @@ BOOTSTRAP, ENVIRONMENT = "W/middleware/bootstrap.py", ["--env", "github-ci", "--
 SYNC, ENROLL = "R/ops/scripts/sync_nacos.py", "R/ops/openbao/enroll_service.py"
 FIRST_TIME = ("--env", "github-ci", "--host-type", "linux", "--advertise-host", "192.0.2.10")
 SERVICES = ("gateway", "user", "message", "report", "ai", "ai-agent", "ai-memory", "rag", "mcp")
-DEFAULTS = ("GITHUB_GATEWAY_PUBLIC_URL=http://192.0.2.10:7100", "GITHUB_ADMIN_WEB_ORIGINS=http://192.0.2.10:7100",
-            "GITHUB_FLEET_HTTP_ANONYMOUS_PROBES=true")
+PROBES = "GITHUB_FLEET_HTTP_ANONYMOUS_PROBES=true"
+DEFAULTS = ("GITHUB_GATEWAY_PUBLIC_URL=http://192.0.2.10:7100", "GITHUB_ADMIN_WEB_ORIGINS=http://192.0.2.10:7100", PROBES)
 
 
 def rendered(group):
@@ -152,14 +153,14 @@ class FreshEnvironmentTests(unittest.TestCase):
 
     def test_a_run_that_broke_off_early_is_finished_without_arguments(self):
         """第一次多半停在起中间件（镜像没拉完）：那时给的设置已经记进环境参数文件，重跑不用再给。"""
-        self.codes, given = {"up": 4}, "GITHUB_NACOS_PASSWORD=given-only-once"
-        self.assertEqual(4, self.run_command(*FIRST_TIME, "--profiles", "all", "--set", given)[0])
-        self.assertEqual([[BOOTSTRAP, "init", *FIRST_TIME, "--data-root", "W/data", "--profiles", "all"],
+        self.codes, given, groups = {"up": 4}, "GITHUB_NACOS_PASSWORD=given-only-once", "vector,graph,monitoring,ai,engine"
+        self.assertEqual(4, self.run_command(*FIRST_TIME, "--profiles", groups, "--set", given)[0])
+        self.assertEqual([[BOOTSTRAP, "init", *FIRST_TIME, "--data-root", "W/data", "--profiles", groups],
                           [BOOTSTRAP, "env-file", "--env", "github-ci", "--out", "W/env/github-ci.env",
                            *(part for item in (*DEFAULTS, given) for part in ("--set", item))]], self.commands[:2])
         self.commands, self.codes = [], {}
         self.assertEqual(0, self.run_command()[0])
-        agents = ("openbao", "prometheus", "rag-engine")  # 记下的分组是 all，监控与引擎要的代理也登记
+        agents = ("openbao", "prometheus", "rag-engine")  # 记下的分组里有监控与引擎，它们要的代理也登记
         self.assertEqual(self.expected(given=("--env", "github-ci"), agents=agents), self.commands)
         # 停得更早，环境参数文件还没有：网关地址按记下的对外地址补。
         (self.work / "env" / "github-ci.env").unlink()
@@ -185,6 +186,48 @@ class FreshEnvironmentTests(unittest.TestCase):
         self.commands.clear()
         self.assertEqual(0, self.run_command(*arguments)[0])
         self.assertEqual(self.expected(given, previous=True), self.commands)
+
+    def test_the_admin_web_gives_the_addresses_people_open(self):
+        """开了分组 web，网关对外的地址与管理台的来源由它给，--set 会被拒：第一次装时就不能再替人补这两项。"""
+        self.assertEqual(0, self.run_command(*FIRST_TIME, "--profiles", "web")[0])
+        self.assertEqual([BOOTSTRAP, "env-file", "--env", "github-ci", "--out", "W/env/github-ci.env", "--set", PROBES], self.commands[1])
+
+    def test_the_address_filled_in_is_spelt_the_way_browsers_send_it(self):
+        """浏览器把主机名一律变成小写，Keycloak 逐字比对回调地址。"""
+        self.server(MW_ADVERTISE_HOST="DiskStation")
+        self.assertEqual(0, self.run_command()[0])
+        self.assertLessEqual({"GITHUB_GATEWAY_PUBLIC_URL=http://diskstation:7100", "GITHUB_ADMIN_WEB_ORIGINS=http://diskstation:7100"},
+                             set(self.commands[1]))
+
+    def test_a_public_name_has_to_be_reachable_from_here(self):
+        """Terraform 按公开域名连 Keycloak。解析不到，要走到配置 Keycloak 那一步才失败，前面已经装了一半。"""
+        given = (*FIRST_TIME, "--public-host", "fleet.example.test")
+        with mock.patch.object(socket, "getaddrinfo", side_effect=socket.gaierror):
+            code, output = self.run_command(*given)
+            self.assertEqual((3, []), (code, self.commands))
+            for word in ("fleet.example.test", "/etc/hosts"):
+                self.assertIn(word, output)
+            self.assertFalse(self.work.exists())
+            self.assertEqual((2, []), (self.run_command(*FIRST_TIME, "--public-host", "Fleet.example.test")[0], self.commands))
+        with mock.patch.object(socket, "getaddrinfo", return_value=[]):
+            self.assertEqual(0, self.run_command(*given)[0])
+        self.assertEqual(self.expected(DEFAULTS, given=given), self.commands)
+        # 重跑时不带参数，按记下的核对。
+        self.server(MW_PUBLIC_HOST="fleet.example.test")
+        self.commands.clear()
+        with mock.patch.object(socket, "getaddrinfo", side_effect=socket.gaierror):
+            self.assertEqual((3, []), (self.run_command()[0], self.commands))
+
+    def test_the_installer_points_the_public_name_at_this_machine(self):
+        """安装镜像里的 hosts 文件是那个容器自己的，写进去不动服务器。写在最前面：服务器上那份也许把它指到了别处。端口只开在一个地址上的，
+        指到那个地址。"""
+        hosts = self.root / "hosts"
+        for bound, address in (("0.0.0.0", "127.0.0.1"), ("", "127.0.0.1"), ("192.0.2.10", "192.0.2.10")):
+            self.server(MW_PUBLIC_HOST="fleet.example.test", MW_PUBLIC_HOST_ADDRESS=bound, MW_BIND_ADDRESS=bound)
+            hosts.write_text("198.51.100.7 fleet.example.test")
+            with self.subTest(bound=bound), mock.patch.dict(os.environ, {"FLEET_HOSTS_FILE": str(hosts)}):
+                self.assertEqual(0, self.run_command()[0])
+                self.assertEqual(f"{address} fleet.example.test\n198.51.100.7 fleet.example.test", hosts.read_text())
 
     def test_a_failure_stops_there_and_names_the_step(self):
         self.codes = {"up": 4}

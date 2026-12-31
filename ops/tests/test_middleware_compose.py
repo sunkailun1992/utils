@@ -27,11 +27,12 @@ KEYS_FOR_BOOTSTRAP = {
     "MW_DOCKER": "bootstrap.py 调 Docker 的命令",
     "MW_START_TIMEOUT_SECONDS": "bootstrap.py up 的等待上限",
     "MW_RAG_ENGINE_PORT": "服务目录里的 RAG 引擎对外的端口，环境参数里它的地址由这个拼",
+    "MW_WEB_PORT": "服务目录里的管理后台对外的端口，环境参数里它的地址由这个拼",
 }
 # 不进这个分组任何容器的环境变量、由 prepare 写成文件给服务读的私有值。
 THROUGH_FILES = {"monitoring": {"MW_ACTUATOR_TOKEN"}, "engine": {"MW_KEYCLOAK_PROMETHEUS_SECRET"}}
 # 容器在服务目录里的分组，它发布的端口。
-PORTS_ELSEWHERE = {"engine": {"MW_RAG_ENGINE_PORT"}}
+PORTS_ELSEWHERE = {"engine": {"MW_RAG_ENGINE_PORT"}, "web": {"MW_WEB_PORT"}}
 GENERATED = {"password", "base64-32", "hex-32"}
 PRIVATE_KEY = re.compile(r"(?:PASSWORD|SECRET|TOKEN|IDENTITY_KEY|IDENTITY_VALUE)$")
 # 由人填的私有值：init 不替它生成，样例里空着。
@@ -45,7 +46,7 @@ FILLED = {"MW_DATA_ROOT": "/data-root", "MW_ADVERTISE_HOST": "mw.example", "MW_H
 
 
 def interpolate(text, values):
-    """按 Compose 的规则代入：空值等同没给，:- 取缺省值，:? 报错。"""
+    """按 Compose 的规则代入：空值等同没给，:- 取缺省值，:? 报错。缺省值里还可以再套一个，从里往外代。"""
     def replace(match):
         key, operator, argument = match.groups()
         if values.get(key):
@@ -53,7 +54,10 @@ def interpolate(text, values):
         if operator == ":?":
             raise AssertionError(f"必填的 {key} 没有值")
         return argument or ""
-    return INTERPOLATION.sub(replace, str(text))
+    text = str(text)
+    while INTERPOLATION.search(text):
+        text = INTERPOLATION.sub(replace, text)
+    return text
 
 
 def read_sample(path):
@@ -325,7 +329,7 @@ class MiddlewareComposeTests(unittest.TestCase):
         needed = {"prepare": self.names(r"\bMW_[A-Z0-9_]+", "prepare/prepare.sh")
                   | self.names(placeholder, "redis/redis.conf.template", "rocketmq/broker.conf.template",
                                *(path.relative_to(MIDDLEWARE / "init") for path in (MIDDLEWARE / "init/observability").rglob("*")
-                                 if path.is_file())) - {"FLEET_LOG_STREAM"},  # 这一个由 prepare.sh 自己算
+                                 if path.is_file())) - {"FLEET_LOG_STREAM", "FLEET_PUBLIC_HOST"},  # 这两个由 prepare.sh 自己算
                   "postgres-init": self.names(required, "postgres/init.sh") | {"LITELLM_DB_PASSWORD"},
                   "nacos-init": self.names(required, "nacos/init.sh"),
                   "rocketmq-init": self.names(required, "rocketmq/lib.sh", "rocketmq/init.sh"),
@@ -377,8 +381,8 @@ class MiddlewareComposeTests(unittest.TestCase):
     def test_samples_share_keys_and_leave_private_values_to_init(self):
         """两份样例键与顺序相同；私有值全部留空并标生成种类，别的键不标；要人给的几项留空，不猜。"""
         self.assertEqual(list(self.samples["linux"]), list(self.samples["nas"]))
-        blank = {"linux": {"MW_ADVERTISE_HOST", "MW_HOME_ENV", "MW_PROFILES", "MW_KEYCLOAK_IMAGE",
-                           "MW_QWEN_API_KEY", "MW_DEEPSEEK_API_KEY"}}
+        blank = {"linux": {"MW_ADVERTISE_HOST", "MW_PUBLIC_HOST", "MW_PUBLIC_HOST_ADDRESS", "MW_HOME_ENV", "MW_PROFILES",
+                           "MW_KEYCLOAK_IMAGE", "MW_QWEN_API_KEY", "MW_DEEPSEEK_API_KEY"}}
         blank["nas"] = blank["linux"] | {"MW_DATA_ROOT"}
         for kind, entries in self.samples.items():
             for key, (value, generate) in entries.items():
@@ -445,7 +449,7 @@ class MiddlewareComposeTests(unittest.TestCase):
                 "litellm": {14000: 4000}}.items():
             with self.subTest(service=name):
                 self.assertEqual(self.ports(name, values), expected)
-        self.assertEqual((values["MW_KEYCLOAK_PORT"], values["MW_OPENBAO_PORT"]), ("18443", "18200"))
+        self.assertEqual((values["MW_KEYCLOAK_PORT"], values["MW_OPENBAO_PORT"], values["MW_WEB_PORT"]), ("18443", "18200", "10443"))
 
     def test_heaps_leave_room_inside_the_container_limit(self):
         """堆、直接内存或 Redis 数据上限加起来，比容器上限至少小 200 MB（元空间、线程栈、fork 时复制的页），

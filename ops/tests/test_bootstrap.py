@@ -34,6 +34,10 @@ MW_DOCKER=docker
 MW_DATA_ROOT=/srv/fleet
 # 服务访问这台机器用的地址。
 MW_ADVERTISE_HOST=
+MW_BIND_ADDRESS=0.0.0.0
+# 浏览器用的域名。
+MW_PUBLIC_HOST=
+MW_PUBLIC_HOST_ADDRESS=
 MW_HOME_ENV=
 MW_PROFILES=
 MW_START_TIMEOUT_SECONDS=600
@@ -50,6 +54,7 @@ MW_QDRANT_PORT=6333
 MW_LITELLM_PORT=4000
 MW_OTLP_PORT=4318
 MW_RAG_ENGINE_PORT=18091
+MW_WEB_PORT=10443
 
 # 上游模型的密钥，由人填。
 MW_QWEN_API_KEY=
@@ -320,9 +325,9 @@ class HostCase(unittest.TestCase):
                     found.add(value)
         return found
 
-    def init(self, host="192.0.2.10"):
+    def init(self, host="192.0.2.10", *more):
         return self.run_command("init", "--host-type", "linux", "--advertise-host", host, "--env", "github-test",
-                                "--data-root", self.root / "data")
+                                "--data-root", self.root / "data", *more)
 
     def server(self):
         return bootstrap.parse_server_env((self.directory / ".env").read_text(encoding="utf-8"))
@@ -406,6 +411,25 @@ class InitTests(HostCase):
                 self.assertEqual(2, self.init(host)[0])
                 self.assertFalse((self.directory / ".env").exists())
         self.assertEqual(0, self.init("mw-1.example.test")[0])
+
+    def test_the_public_name_must_be_a_name_in_lower_case(self):
+        """IP 就是对外地址，不用另写。浏览器把主机名一律变成小写，Keycloak 逐字比对回调地址。"""
+        for name in ("192.0.2.20", "localhost", "::1", "https://fleet.example.test", "fleet.example.test:443", "Fleet.example.test"):
+            with self.subTest(name=name):
+                code, output = self.init("192.0.2.10", "--public-host", name)
+                self.assertEqual(2, code)
+                self.assertIn("MW_PUBLIC_HOST", output)
+                self.assertFalse((self.directory / ".env").exists())
+        self.assertEqual(0, self.init("192.0.2.10", "--public-host", "fleet.example.test")[0])
+        self.assertEqual("fleet.example.test", self.server()["MW_PUBLIC_HOST"])
+
+    def test_the_public_name_can_be_added_later_but_not_replaced(self):
+        self.init()
+        before = self.server()
+        for name, expected in (("fleet.example.test", 0), ("fleet.example.test", 0), ("other.example.test", 2)):
+            with self.subTest(name=name, expected=expected):
+                self.assertEqual(expected, self.run_command("init", "--public-host", name)[0])
+                self.assertEqual({**before, "MW_PUBLIC_HOST": "fleet.example.test"}, dict(self.server()))
 
     def test_an_unknown_kind_of_value_is_an_error_not_an_empty_secret(self):
         self.example.write_text(EXAMPLE + "MW_OTHER_PASSWORD= # generate:uuid\n", encoding="utf-8")
@@ -525,6 +549,16 @@ class ServerFileTests(HostCase):
         code, output = self.run_command("env-file", "--env", "github-test")
         self.assertEqual(3, code)
         self.assertIn("MW_POSTGRES_PORT、MW_QDRANT_PORT", output)
+
+    def test_ports_on_a_single_address_have_to_say_how_containers_reach_the_public_name(self):
+        """容器缺省走 Docker 网关连公开域名，端口只开在一个地址上时那条路不通：OpenBao 取不到 Keycloak 的公钥，要到配置它时才失败。"""
+        for name, bound, address, expected in (("fleet.example.test", "192.0.2.10", "", 2), ("fleet.example.test", "192.0.2.10", "192.0.2.10", 0),
+                                               ("fleet.example.test", "0.0.0.0", "", 0), ("fleet.example.test", "", "", 0), ("", "192.0.2.10", "", 0)):
+            self.edit(MW_PUBLIC_HOST=name, MW_BIND_ADDRESS=bound, MW_PUBLIC_HOST_ADDRESS=address)
+            with self.subTest(name=name, bound=bound, address=address):
+                code, output = self.run_command("env-file", "--env", "github-test")
+                self.assertEqual(expected, code, output)
+                self.assertEqual(bool(expected), "MW_PUBLIC_HOST_ADDRESS" in output)
 
     def test_spellings_that_compose_reads_differently_are_refused(self):
         for raw in ("a$b", '"a$b"', "a\\b", "'a\\b'", "  # 只有注释"):
@@ -751,11 +785,11 @@ class DockerCommandTests(DockerCase):
         return found.pop()
 
     def test_all_stands_for_every_group(self):
-        """engine 的容器在服务目录里，这份 compose.yaml 没有它：不交给 Compose。"""
+        """engine 与 web 的容器在服务目录里，这份 compose.yaml 没有它们：不交给 Compose。"""
         self.assertEqual((), self.groups())
         self.edit(MW_PROFILES="all")
-        self.assertEqual(tuple(group for group in bootstrap.GROUPS if group != "engine"), self.groups())
-        self.assertIn("engine", bootstrap.GROUPS)
+        self.assertEqual(tuple(group for group in bootstrap.GROUPS if group not in ("engine", "web")), self.groups())
+        self.assertLessEqual({"engine", "web"}, set(bootstrap.GROUPS))
         self.edit(MW_PROFILES="console")
         self.assertEqual(("console",), self.groups())
 
@@ -832,7 +866,7 @@ class DockerCommandTests(DockerCase):
             document = json.loads(self.run_command("status", "--json")[1])
             with self.subTest(groups=groups, enrolled=enrolled, command="status --json"):
                 self.assertEqual((True, [], len(missing)), (document["ok"], document["problems"], len(document.get("notes", ()))))
-        self.assertEqual({agent for _, agent, _ in bootstrap.IDENTITY_GROUPS} | set(provision.SERVICE_GROUPS.values()), set(bootstrap.WITHOUT_AGENT))
+        self.assertEqual({agent for _, agent, _ in bootstrap.IDENTITY_GROUPS} | set(filter(None, provision.SERVICE_GROUPS.values())), set(bootstrap.WITHOUT_AGENT))
 
     def test_up_can_leave_the_certificate_agents_out(self):
         """登记之前的那次 up 不带它们：凭据失效时它们起不来，不能挡住后面重新登记的那一步。"""
@@ -1033,6 +1067,21 @@ class EnvironmentFileTests(DockerCase):
         code, output = self.run_command(*command)
         self.assertEqual(0, code, output)
         self.assertEqual("sk-" + self.server()["MW_LITELLM_AGENT_SECRET"], self.environment()["GITHUB_QWEN_API_KEY"])
+
+    def test_opening_the_admin_web_takes_over_the_address_people_open(self):
+        """手填过别的入口就先停下，一个字不改；清空以后再跑，就换成后台的地址。"""
+        command, path = ("env-file", "--env", "github-test"), self.directory / "env" / "github-test.env"
+        self.run_command(*command, "--set", "GITHUB_GATEWAY_PUBLIC_URL=https://app.example.test")
+        before = self.environment()
+        self.edit(MW_PROFILES="web")
+        code, output = self.run_command(*command)
+        self.assertEqual((2, before), (code, self.environment()), output)
+        self.assertIn("GITHUB_GATEWAY_PUBLIC_URL", output)
+        provision.write_private(path, path.read_text(encoding="utf-8").replace("=https://app.example.test\n", "=\n"))
+        code, output = self.run_command(*command)
+        self.assertEqual(0, code, output)
+        self.assertEqual({"https://192.0.2.10:10443"}, {self.environment()[key] for key in (
+            "GITHUB_ADMIN_WEB_URL", "GITHUB_GATEWAY_PUBLIC_URL", "GITHUB_ADMIN_WEB_ORIGINS")})
 
     def test_a_second_environment_needs_a_redis_database_of_its_own(self):
         self.run_command("env-file", "--env", "github-test")

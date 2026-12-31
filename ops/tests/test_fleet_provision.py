@@ -37,6 +37,8 @@ MONITORING = {"MW_OTLP_PORT": "14318", "MW_OTLP_TOKEN": "otlp-secret", "MW_ACTUA
 # 开了分组 engine 才要的；它离不开的 ai 另外还要 GATEWAY。
 ENGINE = {"MW_RAG_ENGINE_PORT": "18091", "MW_NEO4J_BOLT_PORT": "17687", "MW_NEO4J_PASSWORD": "neo4j-secret",
           "MW_LITELLM_RAG_ENGINE_SECRET": "engine-secret", "MW_KEYCLOAK_PROMETHEUS_SECRET": "scrape-secret"}
+# 开了分组 web 才要的。
+WEB = {"MW_WEB_PORT": "10443"}
 PLACEHOLDER = re.compile(r"\$\{(GITHUB_[A-Z0-9_]+)(?::([^{}]*))?\}")
 TEMPLATES = {file.name: file.read_text(encoding="utf-8")
              for group in GROUPS for file in sorted((OPS / "nacos" / group).iterdir())}
@@ -50,6 +52,11 @@ def filled(name="github-test", **settings):
 def generated(values):
     """随机生成的那些私有值。"""
     return [values[key] for key, how, _ in provision.OWN if how.startswith("random:")]
+
+
+def take_over(existing, server):
+    """与 bootstrap.py env-file 一样：先照服务器参数算出派生键，再看手填的会不会被换掉。"""
+    provision.check_taken_over(existing, server, provision.derived_values("github-test", server))
 
 
 def certificate(content):
@@ -139,7 +146,7 @@ class KeyTableTests(unittest.TestCase):
         """没开对象存储就没有它的地址：键留空，也不提醒去填。老的 .env 里还没有那个端口键，不能因此报错。"""
         key, address = "GITHUB_RUSTFS_URL", "https://192.0.2.10:18900"
         for profiles, more, expected in (("", {}, ""), ("vector,graph", {}, ""), ("storage", {"MW_RUSTFS_PORT": "18900"}, address),
-                                         ("all", {"MW_RUSTFS_PORT": "18900", **GATEWAY, **MONITORING, **ENGINE}, address)):
+                                         ("all", {"MW_RUSTFS_PORT": "18900", **GATEWAY, **MONITORING, **ENGINE, **WEB}, address)):
             with self.subTest(profiles=profiles):
                 self.assertEqual(expected, provision.derived_values("github-test", dict(SERVER, MW_PROFILES=profiles, **more))[key])
         report = provision.build_environment("github-test", {}, provision.derived_values("github-test", SERVER))[1]
@@ -147,6 +154,18 @@ class KeyTableTests(unittest.TestCase):
         self.assertIn(key, report.blank)
         with self.assertRaisesRegex(provision.ProvisionError, "MW_RUSTFS_PORT"):
             provision.derived_values("github-test", dict(SERVER, MW_PROFILES="storage"))
+
+    def test_only_what_a_browser_opens_uses_the_public_name(self):
+        """服务连数据库这些仍走内网地址。登录页、对象存储与后台浏览器也要打开，有公开域名就用它。"""
+        server = {**SERVER, **GATEWAY, **MONITORING, **ENGINE, **WEB, "MW_RUSTFS_PORT": "18900", "MW_PROFILES": "all"}
+        before = provision.derived_values("github-test", server)
+        self.assertEqual(before, provision.derived_values("github-test", {**server, "MW_PUBLIC_HOST": ""}))
+        after = provision.derived_values("github-test", {**server, "MW_PUBLIC_HOST": "fleet.example.test"})
+        web = "https://fleet.example.test:10443"
+        self.assertEqual({"GITHUB_KEYCLOAK_ISSUER_URI": "https://fleet.example.test:8443/realms/github-test",
+                          "GITHUB_RUSTFS_URL": "https://fleet.example.test:18900",
+                          "GITHUB_ADMIN_WEB_URL": web, "GITHUB_GATEWAY_PUBLIC_URL": web, "GITHUB_ADMIN_WEB_ORIGINS": web},
+                         {key: value for key, value in after.items() if value != before[key]})
 
 
 class ModelGatewayTests(unittest.TestCase):
@@ -239,7 +258,7 @@ class ModelGatewayTests(unittest.TestCase):
                 ("两处的千问密钥不是同一把", copied, {"GITHUB_RAG_QWEN_API_KEY"})):
             with self.subTest(title):
                 with self.assertRaises(provision.ProvisionError) as caught:
-                    provision.check_taken_over(existing, {**self.OPEN, **server})
+                    take_over(existing, {**self.OPEN, **server})
                 message = str(caught.exception)
                 self.assertEqual(named, set(re.findall(r"GITHUB_[A-Z_]+", message)))
                 self.assertEqual({provision.TAKEN_OVER[key] for key in named}, set(re.findall(r"MW_[A-Z_]+", message)))
@@ -251,7 +270,7 @@ class ModelGatewayTests(unittest.TestCase):
                 ("自己没填过，.env 里换了地域", self.build(self.CLOSED)[0], {**self.OPEN, "MW_QWEN_BASE_URL": "https://abroad.example/v1"}),
                 ("第一次装", {}, self.OPEN)):
             with self.subTest(title):
-                provision.check_taken_over(existing, server)
+                take_over(existing, server)
 
     def test_everything_taken_over_has_a_place_to_copy_it_to(self):
         """两边的缺省也要一样：不然没动过的人开了分组，请求就换了一个入口。"""
@@ -300,10 +319,10 @@ class MonitoringTests(unittest.TestCase):
         """换掉它，拿着旧令牌的脚本就进不去了。抄到 .env 就接着用同一个。"""
         typed = {**self.build(self.CLOSED)[0], "GITHUB_ACTUATOR_TOKEN": "typed-by-hand"}
         with self.assertRaises(provision.ProvisionError) as caught:
-            provision.check_taken_over(typed, self.OPEN)
+            take_over(typed, self.OPEN)
         self.assertIn("GITHUB_ACTUATOR_TOKEN（MW_ACTUATOR_TOKEN）", str(caught.exception))
         self.assertNotIn("typed-by-hand", str(caught.exception))
-        provision.check_taken_over(typed, {**self.OPEN, "MW_ACTUATOR_TOKEN": "typed-by-hand"})
+        take_over(typed, {**self.OPEN, "MW_ACTUATOR_TOKEN": "typed-by-hand"})
         for host in ("linux", "nas"):
             sample = (OPS / "compose/middleware/hosts" / (host + ".env.example")).read_text(encoding="utf-8")
             self.assertIn("\nMW_ACTUATOR_TOKEN= # generate:password\n", sample)
@@ -377,7 +396,7 @@ class EngineTests(unittest.TestCase):
         own = "https://engine.example.test:18091"
         typed = {**self.build(self.CLOSED)[0], "GITHUB_RAG_ENGINE_URL": own, "GITHUB_RAG_HYBRID_WRITE_ENABLED": "true"}
         with self.assertRaises(provision.ProvisionError) as caught:
-            provision.check_taken_over(typed, self.OPEN)
+            take_over(typed, self.OPEN)
         message = str(caught.exception)
         self.assertEqual(({"GITHUB_RAG_ENGINE_URL"}, {"MW_PROFILES"}),
                          (set(re.findall(r"GITHUB_[A-Z_]+", message)), set(re.findall(r"MW_[A-Z_]+", message))))
@@ -386,7 +405,7 @@ class EngineTests(unittest.TestCase):
         for title, existing in (("清空了", {**typed, "GITHUB_RAG_ENGINE_URL": ""}), ("填的就是这台机器上的", {**typed, **self.TYPED_BY_HAND}),
                                 ("上次就开着，这次换了主机", moved), ("第一次装", {})):
             with self.subTest(title):
-                provision.check_taken_over(existing, self.OPEN)
+                take_over(existing, self.OPEN)
 
     def test_the_file_says_which_keys_the_engine_fills_in(self):
         lines = provision.environment_text("github-test", self.build(self.CLOSED)[0]).splitlines()
@@ -394,6 +413,69 @@ class EngineTests(unittest.TestCase):
             index, = [number for number, line in enumerate(lines) if line.startswith(key + "=")]
             with self.subTest(key=key):
                 self.assertIn("分组 engine", lines[index - 1])
+
+
+class WebTests(unittest.TestCase):
+    """开了分组 web，浏览器只打开管理后台：网关对外的地址与管理台的来源都是它，不再由人填。"""
+
+    OPEN, CLOSED = {**SERVER, **WEB, "MW_PROFILES": "web"}, {**SERVER, **WEB, "MW_PROFILES": ""}
+    ITS_OWN, GIVEN = "GITHUB_ADMIN_WEB_URL", ("GITHUB_GATEWAY_PUBLIC_URL", "GITHUB_ADMIN_WEB_ORIGINS")
+
+    def build(self, server, existing=None, **settings):
+        existing = provision.without_closed_groups(existing or {}, server)[0]
+        return provision.build_environment("github-test", existing, provision.derived_values("github-test", server), settings, "0")
+
+    def test_the_addresses_are_spelt_the_way_browsers_send_them(self):
+        """浏览器把主机名一律变成小写，也不带缺省端口；网关核对来源、Keycloak 核对回调都是逐字比对。"""
+        for changes, address in (({}, "https://192.0.2.10:10443"), ({"MW_WEB_PORT": "443"}, "https://192.0.2.10"),
+                                 ({"MW_WEB_PORT": "8443"}, "https://192.0.2.10:8443"),
+                                 ({"MW_ADVERTISE_HOST": "DiskStation"}, "https://diskstation:10443"),
+                                 ({"MW_PUBLIC_HOST": "fleet.example.test", "MW_WEB_PORT": "443"}, "https://fleet.example.test")):
+            with self.subTest(changes=changes):
+                values, report = self.build({**self.OPEN, **changes})
+                self.assertEqual({address}, {values[key] for key in (self.ITS_OWN, *self.GIVEN)})
+                self.assertEqual(set(), {self.ITS_OWN, *self.GIVEN} & {*report.needed, *report.blank})
+
+    def test_closing_the_group_asks_for_the_addresses_again(self):
+        closed, report = self.build(self.CLOSED, self.build(self.OPEN)[0])
+        self.assertEqual({""}, {closed[key] for key in (self.ITS_OWN, *self.GIVEN)})
+        self.assertLessEqual(set(self.GIVEN), set(report.needed))
+        self.assertNotIn(self.ITS_OWN, report.needed)
+
+    def test_the_addresses_cannot_be_set_and_need_the_port(self):
+        for key in self.GIVEN:
+            with self.subTest(key=key), self.assertRaisesRegex(provision.ProvisionError, key) as caught:
+                self.build(self.OPEN, **{key: "https://typed.example.test"})
+            self.assertNotIn("typed.example.test", str(caught.exception))
+        with self.assertRaisesRegex(provision.ProvisionError, "MW_WEB_PORT"):
+            provision.derived_values("github-test", dict(SERVER, MW_PROFILES="web"))
+
+    def test_an_entrance_of_ones_own_is_not_replaced_silently(self):
+        """换掉它，登录回调就登记到别处去了。一键安装替人填的那个不算手填的，同一次里换了主机也认得出来。"""
+        before = self.build(self.CLOSED)[0]
+        own = {**before, "GITHUB_GATEWAY_PUBLIC_URL": "https://app.example.test", "GITHUB_ADMIN_WEB_ORIGINS": "https://admin.example.test"}
+        with self.assertRaises(provision.ProvisionError) as caught:
+            take_over(own, self.OPEN)
+        message = str(caught.exception)
+        self.assertEqual((set(self.GIVEN), {"MW_PROFILES"}),
+                         (set(re.findall(r"GITHUB_[A-Z_]+", message)), set(re.findall(r"MW_[A-Z_]+", message))))
+        self.assertNotIn("example.test", message)
+        typed = {title: {**before, **dict.fromkeys(self.GIVEN, address)}
+                 for title, address in (("后台", "https://192.0.2.10:10443"), ("替人填的", provision.gateway_address("192.0.2.10")))}
+        for title, existing, server in (
+                ("第一次装", {}, self.OPEN), ("清空了", before, self.OPEN), ("填的就是后台", typed["后台"], self.OPEN),
+                ("替人填的", typed["替人填的"], self.OPEN),
+                ("替人填的，还换了主机", typed["替人填的"], {**self.OPEN, "MW_ADVERTISE_HOST": "192.0.2.99"}),
+                ("上次就开着，这次换了端口", self.build(self.OPEN)[0], {**self.OPEN, "MW_WEB_PORT": "443"})):
+            with self.subTest(title):
+                take_over(existing, server)
+
+    def test_the_file_says_which_keys_the_group_fills_in(self):
+        lines = provision.environment_text("github-test", self.build(self.CLOSED)[0]).splitlines()
+        for key in self.GIVEN:
+            index, = [number for number, line in enumerate(lines) if line.startswith(key + "=")]
+            with self.subTest(key=key):
+                self.assertIn("分组 web", lines[index - 1])
 
 
 class EnvironmentFileTests(unittest.TestCase):
@@ -581,6 +663,9 @@ class SharedInfrastructureTests(unittest.TestCase):
         different = {key for key in derived if derived[key] != source[key]}
         self.assertEqual({"GITHUB_NACOS_NAMESPACE", "GITHUB_KEYCLOAK_ISSUER_URI"}, different)
         self.assertEqual("https://192.0.2.10:8443/realms/github-test", derived["GITHUB_KEYCLOAK_ISSUER_URI"])
+        # 管理后台一个环境一个，不是共用的中间件。
+        source["GITHUB_ADMIN_WEB_URL"] = "https://192.0.2.10:10443"
+        self.assertEqual("", provision.shared_values("github-test", source)["GITHUB_ADMIN_WEB_URL"])
 
     def test_an_issuer_that_cannot_be_rewritten_is_left_for_the_operator(self):
         source = dict(filled("github-dev"), GITHUB_KEYCLOAK_ISSUER_URI="https://login.example.test/realms/company")
@@ -999,7 +1084,7 @@ class ServiceEnvironmentTests(unittest.TestCase):
 
     def open_everything(self, **changes):
         """分组全开的一台机器上，这个环境的参数文件。"""
-        server = {**SERVER, **GATEWAY, **MONITORING, **ENGINE, "MW_RUSTFS_PORT": "18900", "MW_PROFILES": "all", **changes}
+        server = {**SERVER, **GATEWAY, **MONITORING, **ENGINE, **WEB, "MW_RUSTFS_PORT": "18900", "MW_PROFILES": "all", **changes}
         return provision.build_environment("github-test", {}, provision.derived_values("github-test", server), {}, "0")[0]
 
     def test_the_engine_its_ocr_and_its_agent_get_a_file_each(self):

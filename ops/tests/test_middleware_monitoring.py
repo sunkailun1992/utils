@@ -150,8 +150,8 @@ class RenderedMonitoringTests(PrepareCase):
         self.assertIn("""tr - _)_runtime_log\"""", (INIT / "elasticsearch/init.sh").read_text(encoding="utf-8"))
 
     def test_prometheus_scrapes_the_services_the_way_the_existing_one_does(self):
-        """与 ops/observability/render.py 渲染给现网的逐项相同，只是目标换成编排里的名字。这里的 Keycloak 用引导 CA 签的证书，所以取
-        令牌的那条连接多写一项信哪个 CA。"""
+        """与 ops/observability/render.py 渲染给现网的逐项相同，只是目标换成编排里的名字。取令牌的那条连接多写两项：信哪个 CA、按哪个
+        名字核对，见下一条。"""
         config = yaml_json(self.files(environment="github-dev")["prometheus/config/prometheus.yml"])
         wanted = existing.render({
             "environment": "github-dev", "engine": "rag-engine-envoy:8443", "http_mtls": True,
@@ -159,10 +159,18 @@ class RenderedMonitoringTests(PrepareCase):
             "services": {name: f"{name}:{port}" for name, port in HEALTH_PORTS.items()}})
         jobs = {job["job_name"]: job for job in config["scrape_configs"]}
         self.assertEqual(len(jobs), len(config["scrape_configs"]))
-        self.assertEqual({"ca_file": "/public/bootstrap-ca.pem"}, jobs["fleet-rag-engine"]["oauth2"].pop("tls_config"))
+        jobs["fleet-rag-engine"]["oauth2"].pop("tls_config")
         self.assertEqual({job["job_name"]: job for job in wanted["scrape_configs"]},
                          {name: job for name, job in jobs.items() if name != "fleet-litellm"})
         self.assertEqual(wanted["global"], config["global"])
+
+    def test_keycloak_is_checked_by_the_name_every_certificate_of_it_carries(self):
+        """取令牌走容器名，正式证书里却只有公开域名：按浏览器用的那个名字核对，换不换证书都对得上。"""
+        for public, name in (("", "mw.example"), ("fleet.example", "fleet.example")):
+            jobs = yaml_json(self.files(MW_PUBLIC_HOST=public)["prometheus/config/prometheus.yml"])["scrape_configs"]
+            with self.subTest(public=public):
+                self.assertEqual([{"ca_file": "/public/bootstrap-ca.pem", "server_name": name}],
+                                 [job["oauth2"]["tls_config"] for job in jobs if "oauth2" in job])
 
     def test_the_model_gateway_is_scraped_when_it_is_there(self):
         """照 ops/ai-gateway 给现网的那份模板：只留点名的指标。没开分组 ai 就没有这个任务，不然它一直是抓不到。"""

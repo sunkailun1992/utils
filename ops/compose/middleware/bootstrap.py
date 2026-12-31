@@ -164,18 +164,34 @@ def grpc_port(values):
     return str(int(port) + 1000) if re.fullmatch(r"[0-9]{1,5}", port) else ""
 
 
+def _is_host_name(value):
+    return value != "localhost" and not re.fullmatch(r"[0-9.]+", value) \
+        and bool(re.fullmatch(r"(?!-)[A-Za-z0-9-]{1,63}(?<!-)(?:\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))*", value))
+
+
 def check_host(value):
     """对外地址：别的机器和容器都要能用它连回来，所以不收回环地址；IPv6 字面量在各组件里写法不一，用主机名代替。"""
     try:
         address = ipaddress.ip_address(value)
     except ValueError:
-        if value != "localhost" and not re.fullmatch(r"[0-9.]+", value) \
-                and re.fullmatch(r"(?!-)[A-Za-z0-9-]{1,63}(?<!-)(?:\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))*", value):
+        if _is_host_name(value):
             return value
     else:
         if address.version == 4 and not (address.is_loopback or address.is_unspecified or address.is_multicast):
             return value
     raise ProvisionError("对外地址要是主机名或 IPv4 地址，不带协议和端口，也不能是 localhost、127.*、0.0.0.0")
+
+
+def check_public_host(values):
+    """公开域名：登录页、管理后台、对象存储和它们的证书都用它，没给就用对外地址。"""
+    name = values.get("MW_PUBLIC_HOST", "")
+    if not name:
+        return
+    if not _is_host_name(name) or name != name.lower():  # 浏览器发来的一律是小写，Keycloak 逐字比对回调地址
+        raise ProvisionError("公开域名（MW_PUBLIC_HOST）要是小写的域名，不带协议和端口，不能是 IP 地址")
+    if values.get("MW_BIND_ADDRESS", "") not in ("", "0.0.0.0") and not values.get("MW_PUBLIC_HOST_ADDRESS"):
+        raise ProvisionError("端口只开在 MW_BIND_ADDRESS 那一个地址上，容器走 Docker 网关连不到公开域名：给 MW_PUBLIC_HOST_ADDRESS "
+                             "写上容器连它用的地址，一般就是同一个")
 
 
 # 可选分组 -> 开了它就必须有值的私有键。compose.yaml 里可选的服务不写必填插值，缺了值会拿着空口令起来，所以在这里核对。
@@ -204,6 +220,7 @@ GROUP_PORTS = {
     "kibana": ("MW_KIBANA_PORT",),
     "ai": ("MW_LITELLM_PORT",),
     "engine": ("MW_RAG_ENGINE_PORT",),
+    "web": ("MW_WEB_PORT",),
 }
 
 # 要证书代理的服务自成一组：(compose.yaml 里的分组, 代理的名字, 跟着哪个可选分组，空串是一直跟着)。不由人写，登记过代理才
@@ -238,7 +255,7 @@ def expected_agents(values):
     """这台机器上该有的证书代理：中间件自己的，加上容器在服务目录里的那些分组的。"""
     chosen = chosen_groups(values.get("MW_PROFILES", ""))
     return [agent for _, agent, follows in IDENTITY_GROUPS if not follows or follows in chosen] + [
-        SERVICE_GROUPS[group] for group in chosen if group in SERVICE_GROUPS]
+        SERVICE_GROUPS[group] for group in chosen if SERVICE_GROUPS.get(group)]
 
 
 def unregistered(values):
@@ -261,6 +278,7 @@ def check_server(values):
     if missing:
         raise ProvisionError(".env 里这些键必须有值：" + "、".join(missing))
     check_host(values["MW_ADVERTISE_HOST"])
+    check_public_host(values)
     environment_names(values["MW_HOME_ENV"])
     chosen = chosen_groups(values.get("MW_PROFILES", ""))
     for group in chosen:
@@ -315,8 +333,8 @@ def command_init(args, directory):
     current = parse_server_env(text)
     # .env 已经在时，命令行上没给的以它为准。
     given = collections.OrderedDict((key, value) for key, value in (
-        ("MW_HOST_TYPE", args.host_type), ("MW_ADVERTISE_HOST", args.advertise_host), ("MW_HOME_ENV", args.env),
-        ("MW_DATA_ROOT", args.data_root), ("MW_PROFILES", args.profiles)) if value is not None)
+        ("MW_HOST_TYPE", args.host_type), ("MW_ADVERTISE_HOST", args.advertise_host), ("MW_PUBLIC_HOST", args.public_host),
+        ("MW_HOME_ENV", args.env), ("MW_DATA_ROOT", args.data_root), ("MW_PROFILES", args.profiles)) if value is not None)
     if fresh:
         missing = [flag for flag, value in (("--host-type", args.host_type), ("--advertise-host", args.advertise_host),
                                             ("--env", args.env)) if value is None]
@@ -696,12 +714,13 @@ def command_env_file(args, directory):
     path = Path(args.out) if args.out else directory / "env" / (args.env + ".env")
     text = private_text(path) if path.exists() or path.is_symlink() else None
     existing, kept = without_closed_groups(parse_environment(text, path.name) if text else {}, server)
-    check_taken_over(existing, server)
+    derived = derived_values(args.env, server)
+    check_taken_over(existing, server, derived)
     settings = parse_settings(args.set, OWN_KEYS + EXTERNAL_KEYS)
     home = args.env == server["MW_HOME_ENV"]
     if not home and not (settings.get("GITHUB_REDIS_DATABASE") or existing.get("GITHUB_REDIS_DATABASE")):
         raise ProvisionError("{} 不是这台机器的主环境，要给它单独的 Redis 逻辑库号：--set GITHUB_REDIS_DATABASE=<号>".format(args.env))
-    values, report = build_environment(args.env, existing, derived_values(args.env, server), settings, "0" if home else "")
+    values, report = build_environment(args.env, existing, derived, settings, "0" if home else "")
     other = _same_database(path, args.env, values["GITHUB_REDIS_DATABASE"])
     if other:
         raise ProvisionError("GITHUB_REDIS_DATABASE 与 {} 相同，两个环境会读写同一份缓存；换一个号".format(other))
@@ -1090,6 +1109,7 @@ def build_parser():
                                description="生成 .env。第一次要给前三个参数；.env 已经在时都可以省，以它为准，给了又不同就拒绝。")
     init.add_argument("--host-type", choices=HOST_TYPES)
     init.add_argument("--advertise-host", metavar="主机", help="服务与别的机器访问这台机器用的主机名或 IPv4 地址")
+    init.add_argument("--public-host", metavar="域名", help="浏览器打开这台机器用的域名，不能是 IP；不给就和 --advertise-host 相同")
     init.add_argument("--env", metavar="主环境", help="这台机器的主环境名，OpenBao 的信任域跟它走")
     init.add_argument("--data-root", metavar="目录", help="数据根目录，绝对路径；不给就用样例里的")
     init.add_argument("--profiles", metavar="分组", help="启用的可选分组，逗号分隔：{}；all 是全部".format("、".join(GROUPS)))

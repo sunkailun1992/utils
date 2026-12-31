@@ -24,6 +24,7 @@ services:
     environment:
       TZ: ${MW_TZ:-Asia/Singapore}
       MW_ADVERTISE_HOST: ${MW_ADVERTISE_HOST:?先运行 bootstrap.py init}
+      MW_PUBLIC_HOST: ${MW_PUBLIC_HOST:-}
       MW_ROCKETMQ_BROKER_PORT: ${MW_ROCKETMQ_BROKER_PORT:-10911}
       ROCKETMQ_ADMIN_USERNAME: *rocketmq-admin
       # Redis、RocketMQ 的口令与监控的令牌会写进文件，其余在这里只核对字符与长度，免得服务起来之后才发现口令用不了。
@@ -326,8 +327,8 @@ services:
       start_period: 300s
     logging: *logging
 
-  # 一次性任务：建引导 CA，给 Keycloak、OpenBao 与 RustFS 签证书，建主环境的身份根与中间 CA，生成封印密钥与 OpenBao 配置，
-  # 导出公开材料。已有的不重建，证书只在名字变了、快到期或对不上时重签。
+  # 一次性任务：建引导 CA，给 Keycloak、OpenBao、RustFS 与管理后台签证书，建主环境的身份根与中间 CA，生成封印密钥与 OpenBao
+  # 配置，导出公开材料。已有的不重建，证书只在名字变了、快到期或对不上时重签；放了正式证书的，浏览器连的三处换成它。
   tls-init:
     image: postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
     restart: "no"
@@ -337,6 +338,7 @@ services:
       TZ: ${MW_TZ:-Asia/Singapore}
       MW_HOME_ENV: ${MW_HOME_ENV:?先运行 bootstrap.py init}
       MW_ADVERTISE_HOST: ${MW_ADVERTISE_HOST:?先运行 bootstrap.py init}
+      MW_PUBLIC_HOST: ${MW_PUBLIC_HOST:-}
     volumes:
       - ${MW_DATA_ROOT:?先运行 bootstrap.py init}:/fleet-data
       - ./init/tls:/fleet-init/tls:ro
@@ -364,11 +366,13 @@ services:
       KC_DB_USERNAME: keycloak
       KC_DB_PASSWORD: ${MW_KEYCLOAK_DB_PASSWORD:?先运行 bootstrap.py init}
       KC_DB_POOL_MAX_SIZE: "20"
-      # 令牌的签发方是它加 /realms/<环境名>；换主机名、地址或端口后，已签出的令牌全部失效。
-      KC_HOSTNAME: https://${MW_ADVERTISE_HOST:?先运行 bootstrap.py init}:${MW_KEYCLOAK_PORT:-8443}
+      # 令牌的签发方是它加 /realms/<环境名>；换主机名、地址或端口后，已签出的令牌全部失效。给了公开域名就用它，浏览器要打开这里。
+      KC_HOSTNAME: https://${MW_PUBLIC_HOST:-${MW_ADVERTISE_HOST:?先运行 bootstrap.py init}}:${MW_KEYCLOAK_PORT:-8443}
       KC_HTTP_ENABLED: "false"
       KC_HTTPS_CERTIFICATE_FILE: /opt/keycloak/conf/tls/server.pem
       KC_HTTPS_CERTIFICATE_KEY_FILE: /opt/keycloak/conf/tls/server.key
+      # 证书换了多久用上，缺省是一小时。
+      KC_HTTPS_CERTIFICATES_RELOAD_PERIOD: 1m
       # 健康检查在管理端口 9000，不发布；走明文，因为镜像里没有 curl，bash 又做不了 TLS。
       KC_HEALTH_ENABLED: "true"
       KC_HTTP_MANAGEMENT_SCHEME: http
@@ -422,6 +426,9 @@ services:
       BAO_ADDR: https://127.0.0.1:8200
       BAO_CACERT: /openbao/tls/ca.pem
       BAO_TLS_SERVER_NAME: openbao.${MW_HOME_ENV:?先运行 bootstrap.py init}.internal
+    # 维护者登录时它要按公开域名连 Keycloak：指到这台机器自己，不靠域名解析，也不绕外网。没给公开域名时，前一个名字没有人用。
+    extra_hosts:
+      - "${MW_PUBLIC_HOST:-host.docker.internal}:${MW_PUBLIC_HOST_ADDRESS:-host-gateway}"
     ports:
       - "${MW_BIND_ADDRESS:-0.0.0.0}:${MW_OPENBAO_PORT:-8200}:8200"
     volumes:

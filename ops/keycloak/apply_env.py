@@ -11,7 +11,7 @@ import sys
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from terraform_env import (environment_settings, public_file, required, run_terraform, server_settings, service_url,
+from terraform_env import (environment_settings, public_file, public_host, required, run_terraform, server_settings, service_url,
                            terraform_command, terraform_environment)
 
 MODULE = Path(__file__).resolve().parent / "terraform"
@@ -52,13 +52,14 @@ def login_origins(values):
 
 
 def terraform_variables(name, server, values):
-    keycloak = service_url(server, "MW_KEYCLOAK_PORT", "8443")
+    public = public_host(server)
+    keycloak = service_url(server, "MW_KEYCLOAK_PORT", "8443", public)
     if required(values, "GITHUB_KEYCLOAK_ISSUER_URI") != f"{keycloak}/realms/{name}":
         raise ValueError("环境参数文件的 GITHUB_KEYCLOAK_ISSUER_URI 与服务器参数文件对不上：先用 bootstrap.py env-file 刷新")
     origins = login_origins(values)
     secrets = {client: required(values, key) for client, key in CLIENT_SECRETS.items()}
     secrets.update({client: values[key] for client, key in OPTIONAL_CLIENT_SECRETS.items() if values.get(key)})
-    return {
+    variables = {
         "keycloak_url": keycloak,
         "openbao_url": service_url(server, "MW_OPENBAO_PORT", "8200"),
         "root_ca_file": str(public_file(server, "bootstrap-ca.pem")),
@@ -70,6 +71,11 @@ def terraform_variables(name, server, values):
         "gateway_post_logout_redirect_uris": [f"{origin}/" for origin in origins],
         "client_secrets": secrets,
     }
+    # HSTS 按主机名生效，不分端口，缺省还连着子域名。Grafana 与几个控制台是对外地址上的 http 页面，浏览器记住以后就打不开它们了。
+    # 主机名不分大小写，对外地址可以写成大写的。
+    if f".{server['MW_ADVERTISE_HOST']}".lower().endswith(f".{public}".lower()):
+        variables["strict_transport_security"] = ""
+    return variables
 
 
 def main(arguments=None):
@@ -87,7 +93,7 @@ def main(arguments=None):
         command = terraform_command()
     except (ValueError, OSError) as error:
         parser.error(str(error))
-    environment = terraform_environment(args.state_dir, variables, {}, server["MW_ADVERTISE_HOST"])
+    environment = terraform_environment(args.state_dir, variables, {}, public_host(server))
     return run_terraform(f"Keycloak {args.env}", MODULE, args.state_dir, command, environment, args.plan_only)
 
 

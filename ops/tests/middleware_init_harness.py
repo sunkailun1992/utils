@@ -84,11 +84,10 @@ class Host:
         return run_openssl("verify", "-x509_strict", "-CAfile", self.data / ca, *options, self.data / certificate,
                            check=False).returncode == 0
 
-    def sign(self, certificate, key, ca, ca_key, names, days):
-        """用一个 CA 给已有的一把钥签证书；days 给 -1 就是已经过期的。路径相对数据根，也可以给绝对路径。"""
+    def sign(self, certificate, key, ca, ca_key, names, days, issuer="keyid"):
+        """用一个 CA 给已有的一把钥签证书；days 给 -1 就是已经过期的，issuer 给 none 就不写是谁签的。路径相对数据根，也可以给绝对路径。"""
         request, extensions = self.work / "leaf.csr", self.work / "leaf.cnf"
-        extensions.write_text("subjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid\n"
-                              f"subjectAltName = {names}\n")
+        extensions.write_text(f"subjectKeyIdentifier = hash\nauthorityKeyIdentifier = {issuer}\nsubjectAltName = {names}\n")
         run_openssl("req", "-new", "-key", self.data / key, "-subj", "/CN=leaf", "-out", request)
         run_openssl("x509", "-req", "-in", request, "-CA", self.data / ca, "-CAkey", self.data / ca_key, "-set_serial", "1",
                     "-days", max(days, 0), "-extfile", extensions, "-out", self.data / certificate)

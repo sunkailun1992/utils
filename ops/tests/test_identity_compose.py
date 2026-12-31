@@ -60,12 +60,24 @@ class IdentityComposeTests(unittest.TestCase):
                     "MW_KEYCLOAK_BOOTSTRAP_CLIENT_SECRET", "MW_OPENBAO_DB_PASSWORD"):
             self.assertIn("${" + key + ":?", text, key)
 
-    def test_the_advertised_address_reaches_keycloak_and_its_certificate_from_the_same_key(self):
+    def test_the_address_browsers_use_reaches_keycloak_and_its_certificate_from_the_same_keys(self):
+        """公开域名优先，没有就是对外地址。"""
         keycloak, tls = self.services["keycloak"], self.services["tls-init"]
         self.assertRegex(keycloak["environment"]["KC_HOSTNAME"],
-                         r"^https://\$\{MW_ADVERTISE_HOST:\?[^}]*\}:\$\{MW_KEYCLOAK_PORT:-8443\}$")
+                         r"^https://\$\{MW_PUBLIC_HOST:-\$\{MW_ADVERTISE_HOST:\?[^}]*\}\}:\$\{MW_KEYCLOAK_PORT:-8443\}$")
         self.assertRegex(tls["environment"]["MW_ADVERTISE_HOST"], r"^\$\{MW_ADVERTISE_HOST:\?[^}]*\}$")
+        self.assertEqual(tls["environment"]["MW_PUBLIC_HOST"], "${MW_PUBLIC_HOST:-}")
         self.assertEqual(keycloak["ports"], ["${MW_BIND_ADDRESS:-0.0.0.0}:${MW_KEYCLOAK_PORT:-8443}:8443"])
+
+    def test_openbao_finds_the_public_name_on_this_machine(self):
+        """开维护者登录时 OpenBao 自己去 Keycloak 取公钥，用的是公开域名：直接指到这台机器，不靠 DNS，也不到外网绕一圈。"""
+        self.assertEqual(self.services["openbao"]["extra_hosts"],
+                         ["${MW_PUBLIC_HOST:-host.docker.internal}:${MW_PUBLIC_HOST_ADDRESS:-host-gateway}"])
+
+    def test_a_replaced_certificate_is_picked_up_without_a_restart(self):
+        """放好正式证书、重跑一次就换上。Keycloak 缺省一小时才重读，等那么久会以为没换成；它不收 30 秒以下的。"""
+        self.assertEqual("1m", self.services["keycloak"]["environment"]["KC_HTTPS_CERTIFICATES_RELOAD_PERIOD"])
+        self.assertEqual("1", self.services["rustfs"]["environment"]["RUSTFS_TLS_RELOAD_ENABLE"])
 
     def test_passwords_only_travel_as_environment_variables(self):
         for name in SERVICES:

@@ -148,6 +148,32 @@ class ApplyEnvTests(unittest.TestCase):
         self.assertEqual(given["TF_VAR_manage_master"], "false")
         self.assertEqual(json.loads(given["TF_VAR_client_secrets"]), {client: f"{client}-value" for client in SECRETS})
 
+    def test_keycloak_is_reached_by_its_public_name_and_openbao_by_the_internal_one(self):
+        """签发地址、证书都用公开域名；OpenBao 只有维护者与服务连，照旧走内网地址。"""
+        self.server["MW_PUBLIC_HOST"] = "fleet.example.test"
+        self.values["GITHUB_KEYCLOAK_ISSUER_URI"] = "https://fleet.example.test:8443/realms/prod-a"
+        given = self.given("keycloak", NO_PROXY="localhost")
+        self.assertEqual(("https://fleet.example.test:8443", "https://mw.example.test:8200", "localhost,fleet.example.test"),
+                         (given["TF_VAR_keycloak_url"], given["TF_VAR_openbao_url"], given["NO_PROXY"]))
+        given = self.given("openbao")
+        self.assertEqual(("https://mw.example.test:8200", "https://fleet.example.test:8443/realms/prod-a"),
+                         (given["VAULT_ADDR"], given["TF_VAR_keycloak_issuer"]))
+        self.values["GITHUB_KEYCLOAK_ISSUER_URI"] = "https://mw.example.test:8443/realms/prod-a"
+        self.refuse("keycloak", "先用 bootstrap.py env-file 刷新")
+
+    def test_browsers_are_not_told_to_insist_on_https_where_http_pages_share_the_name(self):
+        """HSTS 按主机名生效，不分端口，缺省还连着子域名：Grafana 与几个控制台是这台主机上的 http 页面，浏览器记住以后就打不开它们了。"""
+        for advertised, public, expected in (("mw.example.test", "", ""), ("mw.example.test", "mw.example.test", ""),
+                                             ("nas.example.test", "example.test", ""), ("192.0.2.10", "", ""),
+                                             ("MW.example.test", "", ""), ("MW.example.test", "mw.example.test", ""),
+                                             ("nas.Example.Test", "example.test", ""),
+                                             ("mw.example.test", "fleet.example.test", None), ("nas-example.test", "example.test", None),
+                                             ("192.0.2.10", "fleet.example.test", None)):
+            with self.subTest(advertised=advertised, public=public):
+                self.server.update(MW_ADVERTISE_HOST=advertised, MW_PUBLIC_HOST=public)
+                self.values["GITHUB_KEYCLOAK_ISSUER_URI"] = f"https://{public or advertised}:8443/realms/prod-a"
+                self.assertEqual(expected, self.given("keycloak").get("TF_VAR_strict_transport_security"))
+
     def test_login_callbacks_follow_the_origins_in_the_environment_file(self):
         self.values["GITHUB_ADMIN_WEB_ORIGINS"] = "https://admin.example.test/,https://app.example.test"
         given = self.given("keycloak")

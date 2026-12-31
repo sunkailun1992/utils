@@ -10,6 +10,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import middleware_init_harness
 from middleware_init_harness import Host, openssl, run_openssl
+from test_check_engine import certificate
 
 FILES = """
 openbao/config/openbao.hcl
@@ -39,6 +40,9 @@ tls/openbao/server.pem
 tls/rustfs/rustfs_cert.pem
 tls/rustfs/rustfs_key.pem
 tls/rustfs/san.txt
+tls/web/cert.pem
+tls/web/key.pem
+tls/web/san.txt
 """.split()
 
 
@@ -53,15 +57,15 @@ class HarnessTests(unittest.TestCase):
 
 
 @unittest.skipIf(openssl() is None, "没有 openssl")
-class TlsInitTests(unittest.TestCase):
+class TlsInitCase(unittest.TestCase):
     def setUp(self):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
         self.host = Host(work.name)
         self.data = self.host.data
 
-    def start(self, home="prod-a", host="mw.example.test"):
-        return self.host.run("tls/init.sh", home=home, MW_ADVERTISE_HOST=host)
+    def start(self, home="prod-a", host="mw.example.test", public=""):
+        return self.host.run("tls/init.sh", home=home, MW_ADVERTISE_HOST=host, MW_PUBLIC_HOST=public)
 
     def succeed(self, **options):
         result = self.start(**options)
@@ -76,12 +80,14 @@ class TlsInitTests(unittest.TestCase):
         self.assertIn(reason, result.stderr)
         self.assertEqual(self.host.snapshot(), before)
 
+
+class TlsInitTests(TlsInitCase):
     def test_first_run_creates_everything_and_shows_no_key(self):
         output = self.succeed()
         files = self.host.snapshot()
         self.assertEqual(sorted(files), FILES)
         for name, (_, _, mode) in files.items():
-            if name.endswith((".key", "_key.pem")):
+            if name.endswith((".key", "key.pem")):
                 self.assertEqual(mode, 0o600, name)
         for name in ("openbao/audit", "openbao/plugins", "openbao/state"):
             self.assertTrue((self.data / name).is_dir(), name)
@@ -91,7 +97,8 @@ class TlsInitTests(unittest.TestCase):
         self.succeed()
         for certificate, names in (("tls/keycloak/server.pem", ("keycloak", "localhost", "mw.example.test")),
                                    ("tls/openbao/server.pem", ("openbao", "openbao.prod-a.internal", "mw.example.test")),
-                                   ("tls/rustfs/rustfs_cert.pem", ("rustfs", "localhost", "mw.example.test"))):
+                                   ("tls/rustfs/rustfs_cert.pem", ("rustfs", "localhost", "mw.example.test")),
+                                   ("tls/web/cert.pem", ("admin-web", "localhost", "mw.example.test"))):
             for name in names:
                 self.assertTrue(self.host.verifies(certificate, "public/bootstrap-ca.pem", "-verify_hostname", name), name)
             self.assertFalse(self.host.verifies(certificate, "public/bootstrap-ca.pem", "-verify_hostname", "other.test"))
@@ -99,6 +106,20 @@ class TlsInitTests(unittest.TestCase):
     def test_an_ipv4_address_is_written_as_an_ip_name(self):
         self.succeed(host="192.0.2.10")
         self.assertTrue(self.host.verifies("tls/keycloak/server.pem", "public/bootstrap-ca.pem", "-verify_ip", "192.0.2.10"))
+
+    def test_the_public_name_is_added_where_browsers_connect(self):
+        """登录页、对象存储与管理后台，内网地址与公开域名都打得开。OpenBao 只有服务连，证书不动；域名就是对外地址的，也不用重签。"""
+        self.succeed()
+        before = self.host.snapshot()
+        self.succeed(public="mw.example.test")
+        self.assertEqual(before, self.host.snapshot())
+        self.succeed(public="fleet.example.test")
+        after = self.host.snapshot()
+        self.assertEqual({"keycloak", "rustfs", "web"}, {name.split("/")[1] for name in after if after[name] != before[name]})
+        for path in ("tls/keycloak/server.pem", "tls/rustfs/rustfs_cert.pem", "tls/web/cert.pem"):
+            for name in ("mw.example.test", "fleet.example.test"):
+                with self.subTest(certificate=path, name=name):
+                    self.assertTrue(self.host.verifies(path, "public/bootstrap-ca.pem", "-verify_hostname", name))
 
     def test_the_intermediate_can_only_issue_names_of_the_home_environment(self):
         self.succeed()
@@ -146,7 +167,8 @@ class TlsInitTests(unittest.TestCase):
                             "openbao/config/openbao.hcl": "0:1000", "openbao/run": "0:1000", "openbao/run/serve.sh": "0:1000",
                             "openbao/run/agent.hcl": "0:1000", "tls/bootstrap-ca.key": "0:0",
                             "tls/identity/intermediate.key": "0:0", "tls/rustfs": "10001:10001",
-                            "tls/rustfs/rustfs_key.pem": "10001:10001"}.items():
+                            "tls/rustfs/rustfs_key.pem": "10001:10001", "tls/web": "101:101", "tls/web/key.pem": "101:101",
+                            "tls/public": "0:0"}.items():
             self.assertEqual(self.host.owner(name), owner, name)
 
     def test_the_output_for_the_operator_belongs_to_whoever_deployed(self):
@@ -175,16 +197,20 @@ class TlsInitTests(unittest.TestCase):
         self.assertEqual(sorted(name for name in after if after[name] != before[name]),
                          [f"tls/{name}/{file}" for name in ("keycloak", "openbao")
                           for file in ("san.txt", "server.key", "server.pem")]
-                         + [f"tls/rustfs/{file}" for file in ("rustfs_cert.pem", "rustfs_key.pem", "san.txt")])
+                         + [f"tls/rustfs/{file}" for file in ("rustfs_cert.pem", "rustfs_key.pem", "san.txt")]
+                         + [f"tls/web/{file}" for file in ("cert.pem", "key.pem", "san.txt")])
 
     def test_a_bootstrap_certificate_is_reissued_before_it_expires(self):
+        """停了很久、已经过期的也一样，说的原因也是到期。"""
         self.succeed()
-        self.host.sign("tls/keycloak/server.pem", "tls/keycloak/server.key", "tls/bootstrap-ca.pem", "tls/bootstrap-ca.key",
-                       "DNS:keycloak", 59)
-        self.assertIn("60 天内到期", self.succeed())
-        self.assertTrue(self.host.verifies("tls/keycloak/server.pem", "public/bootstrap-ca.pem",
-                                           "-verify_hostname", "mw.example.test"))
-        self.assertIn("keycloak 的引导证书不用换", self.succeed())
+        for days in (59, -1):
+            with self.subTest(days=days):
+                self.host.sign("tls/keycloak/server.pem", "tls/keycloak/server.key", "tls/bootstrap-ca.pem", "tls/bootstrap-ca.key",
+                               "DNS:keycloak", days)
+                self.assertIn("60 天内到期", self.succeed())
+                self.assertTrue(self.host.verifies("tls/keycloak/server.pem", "public/bootstrap-ca.pem",
+                                                   "-verify_hostname", "mw.example.test"))
+                self.assertIn("keycloak 的引导证书不用换", self.succeed())
 
     def test_a_lost_bootstrap_ca_key_stops_until_the_operator_decides(self):
         self.succeed()
@@ -205,6 +231,8 @@ class TlsInitTests(unittest.TestCase):
             self.refuse("MW_HOME_ENV", home=home)
         for host in ("", "2001:db8::1", "mw.example.test:8443", "https://mw.example.test", "mw example"):
             self.refuse("MW_ADVERTISE_HOST", host=host)
+        for public in ("https://fleet.example.test", "fleet.example.test:443", "fleet example"):
+            self.refuse("MW_PUBLIC_HOST", public=public)
         self.assertEqual(list(self.data.iterdir()), [])
 
     def test_an_edited_openbao_config_is_kept_and_its_seal_key_must_exist(self):
@@ -256,6 +284,146 @@ class TlsInitTests(unittest.TestCase):
         for name in ("agent.hcl", "serve.sh"):
             self.assertEqual((self.data / "openbao/run" / name).read_bytes(),
                              (middleware_init_harness.INIT / "openbao" / name).read_bytes(), name)
+
+
+class OfficialCertificateTests(TlsInitCase):
+    """放进 tls/public 的正式证书：登录页、对象存储与管理后台换成它，拿走就退回自己签的。
+
+    镜像里可能自带一批公共 CA，所以这里的几个根证书都放进系统信任的目录：核对时只能认给它的那一张。"""
+
+    NAME = "fleet.example.test"
+    CERTIFICATES = ("tls/keycloak/server.pem", "tls/web/cert.pem", f"tls/rustfs/{NAME}/rustfs_cert.pem")
+    KEYS = {"tls/keycloak/server.key": "1000:0", "tls/web/key.pem": "101:101", f"tls/rustfs/{NAME}/rustfs_key.pem": "10001:10001"}
+
+    @classmethod
+    def setUpClass(cls):
+        folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(folder.cleanup)
+        cls.issued, cls.trusted = Path(folder.name) / "issued", Path(folder.name) / "trusted"
+        authority = ("basicConstraints=critical,CA:TRUE", "keyUsage=critical,keyCertSign")
+        for name, issuer in (("root", None), ("middle", "root"), ("other", None)):
+            certificate(cls.issued / name, "official " + name, authority, issuer and cls.issued / issuer)
+        for name, names, purpose, issuer in (
+                ("leaf", "DNS:" + cls.NAME, "serverAuth", "middle"), ("wildcard", "DNS:*.example.test", "serverAuth", "middle"),
+                ("direct", "DNS:" + cls.NAME, "serverAuth", "root"), ("stranger", "DNS:other.example.test", "serverAuth", "middle"),
+                ("client", "DNS:" + cls.NAME, "clientAuth", "middle")):
+            certificate(cls.issued / name, name, ("subjectAltName=" + names, "extendedKeyUsage=" + purpose), cls.issued / issuer)
+        cls.trusted.mkdir()
+        for name in ("root", "other"):
+            (cls.trusted / (name + ".pem")).write_text(cls.text(name))
+        run_openssl("rehash", cls.trusted)
+
+    @classmethod
+    def text(cls, name, part="cert.pem"):
+        return (cls.issued / name / part).read_text()
+
+    def start(self, home="prod-a", host="mw.example.test", public=""):
+        return self.host.run("tls/init.sh", home=home, MW_ADVERTISE_HOST=host, MW_PUBLIC_HOST=public, SSL_CERT_DIR=str(self.trusted))
+
+    def place(self, leaf="leaf", chain=("middle",), ca="root", key=None):
+        """照发证机构给的样子放好：证书后面跟着中间证书，根证书另放一个文件。"""
+        for name, text in (("cert.pem", "".join(map(self.text, (leaf, *chain)))), ("key.pem", key or self.text(leaf, "key.pem")),
+                           ("ca.pem", self.text(ca))):
+            (self.data / "tls/public" / name).write_text(text)
+
+    def take_away(self):
+        for path in (self.data / "tls/public").iterdir():
+            path.unlink()
+
+    def test_it_is_used_where_browsers_connect_and_nowhere_else(self):
+        self.succeed(public=self.NAME)
+        before = self.host.snapshot()
+        self.place()
+        placed = {name for name in self.host.snapshot() if name.startswith("tls/public/")}
+        output = self.succeed(public=self.NAME)
+        after = self.host.snapshot()
+        self.assertEqual({*self.CERTIFICATES, *self.KEYS, f"tls/rustfs/{self.NAME}/.tls-init", "public/bootstrap-ca.pem", *placed},
+                         {name for name in after if after[name] != before.get(name)})
+        for name in self.CERTIFICATES:
+            self.assertEqual((self.data / "tls/public/cert.pem").read_text(), (self.data / name).read_text(), name)
+        for name, owner in self.KEYS.items():
+            self.assertEqual((0o600, owner), (after[name][2], self.host.owner(name)), name)
+        # 两个 CA 都信：没换证书的内部连接、换回来的那一会儿，也都连得上。
+        self.assertEqual((self.data / "tls/bootstrap-ca.pem").read_text() + self.text("root"), (self.data / "public/bootstrap-ca.pem").read_text())
+        self.assertTrue(self.host.verifies("tls/web/cert.pem", "public/bootstrap-ca.pem", "-untrusted", self.data / "tls/web/cert.pem",
+                                           "-verify_hostname", self.NAME))
+        self.assertNotIn("PRIVATE KEY", output)
+        self.succeed(public=self.NAME)
+        self.assertEqual(after, self.host.snapshot())
+
+    def test_a_key_with_its_parameters_in_front_is_written_the_usual_way(self):
+        """有的工具给的 EC 私钥是老写法，前面还带一段参数。组件各有各认得的写法，统一成 PKCS#8。"""
+        key = self.issued / "leaf/key.pem"
+        old = run_openssl("ecparam", "-name", "prime256v1").stdout + run_openssl("pkey", "-in", key, "-traditional").stdout
+        self.assertIn("BEGIN EC PRIVATE KEY", old)
+        self.succeed(public=self.NAME)
+        self.place(key=old)
+        self.succeed(public=self.NAME)
+        for name in self.KEYS:
+            self.assertEqual("-----BEGIN PRIVATE KEY-----", (self.data / name).read_text().splitlines()[0], name)
+            self.assertEqual(1, (self.data / name).read_text().count("BEGIN "), name)
+
+    def test_taking_it_away_goes_back_to_the_ones_signed_here(self):
+        """直接由根证书签的那种也一样：系统信任那个根，不等于它是自己签的。"""
+        for leaf, chain in (("leaf", ("middle",)), ("direct", ())):
+            with self.subTest(leaf=leaf):
+                self.succeed(public=self.NAME)
+                before = (self.data / "public/bootstrap-ca.pem").read_text()
+                self.place(leaf, chain)
+                self.succeed(public=self.NAME)
+                self.take_away()
+                self.assertEqual(2, self.succeed(public=self.NAME).count("不是当前引导 CA 签的"))
+                self.assertEqual(before, (self.data / "public/bootstrap-ca.pem").read_text())
+                for name in ("tls/keycloak/server.pem", "tls/web/cert.pem", "tls/rustfs/rustfs_cert.pem"):
+                    self.assertTrue(self.host.verifies(name, "tls/bootstrap-ca.pem", "-verify_hostname", self.NAME), name)
+                self.assertFalse((self.data / "tls/rustfs" / self.NAME).exists())
+
+    def test_the_directory_of_a_former_name_does_not_stay_behind(self):
+        """RustFS 把每个子目录当一个域名，有一对不对就整份不换：换了域名，旧的那个要跟着清掉。有人自己放的不碰。"""
+        self.succeed(public=self.NAME)
+        by_hand = self.data / "tls/rustfs/files.example.test"
+        by_hand.mkdir()
+        (by_hand / "rustfs_key.pem").write_text("放在这里的人自己管\n", encoding="utf-8")
+        self.place("wildcard")
+        self.succeed(public=self.NAME)
+        self.succeed(public="login.example.test")
+        self.assertEqual(["files.example.test", "login.example.test"],
+                         sorted(path.name for path in (self.data / "tls/rustfs").iterdir() if path.is_dir()))
+
+    def test_one_that_would_not_work_changes_nothing_and_says_why(self):
+        """换上才发现不对，登录页就打不开了。"""
+        encrypted = run_openssl("pkey", "-in", self.issued / "leaf/key.pem", "-aes256", "-passout", "pass:secret").stdout
+        self.succeed(public=self.NAME)
+        for change, reason in (
+                ({"key": encrypted}, "口令"), ({"key": self.text("other", "key.pem")}, "不是一对"), ({"chain": ()}, "unable to get local issuer"),
+                ({"ca": "other"}, "unable to get local issuer"), ({"ca": "middle", "chain": ()}, "unable to get issuer"),
+                ({"leaf": "stranger"}, "hostname mismatch"), ({"leaf": "client"}, "purpose")):
+            with self.subTest(change=sorted(change), reason=reason):
+                self.place(**change)
+                self.refuse(reason, public=self.NAME)
+        self.place()
+        self.refuse("MW_PUBLIC_HOST")
+        authorities = self.data / "tls/public/ca.pem"
+        authorities.write_text(self.text("root") + self.text("other"))
+        self.refuse("只放一张", public=self.NAME)
+        authorities.unlink()
+        self.refuse("cert.pem key.pem", public=self.NAME)
+
+    def test_an_expired_one_and_incomplete_ones_are_refused(self):
+        self.succeed(public=self.NAME)
+        self.place()
+        # 没写是谁签的：平时的核对不管，引擎与核对脚本用的 Python 不收。
+        for options, reason in (({"days": -1}, "expired"), ({"days": 2, "issuer": "none"}, "Authority Key Identifier")):
+            with self.subTest(reason=reason):
+                self.host.sign("tls/public/cert.pem", self.issued / "leaf/key.pem", self.issued / "root/cert.pem", self.issued / "root/key.pem",
+                               "DNS:" + self.NAME, **options)
+                self.refuse(reason, public=self.NAME)
+        # JVM 的入口脚本拿 CN 当别名并入信任库。
+        nameless = self.host.work / "nameless.key"
+        run_openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-subj", "/O=official", "-days", "2",
+                    "-keyout", nameless, "-out", self.data / "tls/public/ca.pem")
+        self.host.sign("tls/public/cert.pem", self.issued / "leaf/key.pem", "tls/public/ca.pem", nameless, "DNS:" + self.NAME, 2)
+        self.refuse("CN", public=self.NAME)
 
 
 if __name__ == "__main__":

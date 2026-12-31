@@ -86,9 +86,10 @@ def derived_names(name):
 # ---------------------------------------------------------------- 中间件的可选分组
 
 # 服务器参数文件的 MW_PROFILES 里能写的，bootstrap.py 按这个顺序交给 Compose。
-GROUPS = ("vector", "console", "graph", "storage", "monitoring", "kibana", "ai", "engine")
-# 其中容器在服务目录（ops/compose/services）里的：分组 -> 它的证书代理登记成哪个名字。中间件的编排里没有它们，不交给它的 Compose。
-SERVICE_GROUPS = {"engine": "rag-engine"}
+GROUPS = ("vector", "console", "graph", "storage", "monitoring", "kibana", "ai", "engine", "web")
+# 其中容器在服务目录（ops/compose/services）里的：分组 -> 它的证书代理登记成哪个名字，空串是没有代理。中间件的编排里没有它们，
+# 不交给它的 Compose。
+SERVICE_GROUPS = {"engine": "rag-engine", "web": ""}
 # 分组 -> 它离不开的分组。
 GROUP_NEEDS = {"kibana": ("monitoring",), "engine": ("vector", "graph", "ai")}
 # 分组 -> 只有哪个平台的镜像。没列出来的，amd64 与 arm64 都有。
@@ -110,11 +111,24 @@ def chosen_groups(text):
     return chosen
 
 
+# ---------------------------------------------------------------- 浏览器用的地址
+
+def public_host(server):
+    """浏览器打开这台机器用的主机名：Keycloak、对象存储与管理后台的地址都用它。没另外给，就是服务用的那个对外地址。"""
+    return server.get("MW_PUBLIC_HOST") or server.get("MW_ADVERTISE_HOST", "")
+
+
+def gateway_address(host):
+    """没开分组 web 时，浏览器直接打开网关的地址；一键安装第一次替人填的就是它。浏览器发来的主机名一律是小写，Keycloak 逐字比对。"""
+    return "http://{}:7100".format(host.lower())
+
+
 # ---------------------------------------------------------------- 环境参数文件的逐键表
 # 三类键（README 有同一张表）：派生键每次刷新；环境自己的账号与私有值首次生成、之后保留；外部输入首次写缺省、之后保留。
 # ops/nacos/** 模板里的 ${GITHUB_*} 占位符都要在这三张表里，由 test_fleet_provision.py 核对。
 
-# (键, 怎么由服务器参数文件拼出来, 没有服务器参数文件时的缺省, 说明)。{MW_*} 是服务器参数文件里的键，{E} 是环境名。
+# (键, 怎么由服务器参数文件拼出来, 没有服务器参数文件时的缺省, 说明)。{MW_*} 是服务器参数文件里的键，{E} 是环境名，
+# {PUBLIC_HOST} 是浏览器用的主机名，见 public_host。
 DERIVED = (
     ("GITHUB_NACOS_SERVER_ADDR", "{MW_ADVERTISE_HOST}:{MW_NACOS_PORT}", "",
      "Nacos 的 SDK 地址，主机:端口，不带协议；gRPC 端口固定是它加 1000"),
@@ -132,10 +146,10 @@ DERIVED = (
     ("GITHUB_ROCKETMQ_PORT", "{MW_ROCKETMQ_NAMESRV_PORT}", "9876", "RocketMQ NameServer 端口"),
     ("GITHUB_QDRANT_HOST", "{MW_ADVERTISE_HOST}", "", "Qdrant 主机；没启用这个可选分组时也要有值，模板要用它拼地址"),
     ("GITHUB_QDRANT_PORT", "{MW_QDRANT_PORT}", "6333", "Qdrant 的 HTTP 端口"),
-    ("GITHUB_KEYCLOAK_ISSUER_URI", "https://{MW_ADVERTISE_HOST}:{MW_KEYCLOAK_PORT}/realms/{E}", "",
+    ("GITHUB_KEYCLOAK_ISSUER_URI", "https://{PUBLIC_HOST}:{MW_KEYCLOAK_PORT}/realms/{E}", "",
      "Keycloak 签发地址；换地址后已签出去的令牌全部失效"),
     ("GITHUB_OPENBAO_URI", "https://{MW_ADVERTISE_HOST}:{MW_OPENBAO_PORT}", "", "OpenBao 的 https 基址"),
-    ("GITHUB_RUSTFS_URL", "https://{MW_ADVERTISE_HOST}:{MW_RUSTFS_PORT}", "",
+    ("GITHUB_RUSTFS_URL", "https://{PUBLIC_HOST}:{MW_RUSTFS_PORT}", "",
      "对象存储 RustFS 的地址，存储控制台许填它；没开分组 storage 就是空的"),
     ("GITHUB_AI_MODEL_CATALOG_URL", "http://{MW_ADVERTISE_HOST}:{MW_LITELLM_PORT}", "",
      "模型网关的地址，后台的模型目录从它读；没开分组 ai 就是空的"),
@@ -150,11 +164,13 @@ DERIVED = (
      "图库的地址，RAG 引擎连它；没开分组 engine 就是空的"),
     ("GITHUB_NEO4J_PASSWORD", "{MW_NEO4J_PASSWORD}", "", "图库的口令，账号是 neo4j；只给 RAG 引擎"),
     ("GITHUB_RAG_ENGINE_MODEL_KEY", "sk-{MW_LITELLM_RAG_ENGINE_SECRET}", "", "RAG 引擎调模型网关的访问密钥；只给 RAG 引擎"),
+    ("GITHUB_ADMIN_WEB_URL", "https://{PUBLIC_HOST}:{MW_WEB_PORT}", "", "管理后台的地址，浏览器打开它；没开分组 web 就是空的"),
 )
 # 跟着可选分组走的派生键：没开那个分组就是空的，也不提醒去填。
 DERIVED_GROUPS = {"GITHUB_RUSTFS_URL": "storage", "GITHUB_AI_MODEL_CATALOG_URL": "ai", "GITHUB_AI_MODEL_CATALOG_KEY": "ai",
                   "GITHUB_AI_MODEL_CONSOLE_URL": "ai", "GITHUB_OTLP_URL": "monitoring", "GITHUB_OTLP_TOKEN": "monitoring",
-                  "GITHUB_NEO4J_URL": "engine", "GITHUB_NEO4J_PASSWORD": "engine", "GITHUB_RAG_ENGINE_MODEL_KEY": "engine"}
+                  "GITHUB_NEO4J_URL": "engine", "GITHUB_NEO4J_PASSWORD": "engine", "GITHUB_RAG_ENGINE_MODEL_KEY": "engine",
+                  "GITHUB_ADMIN_WEB_URL": "web"}
 
 # 可选分组 -> 开了它就由它给、不再由人填或随机生成的：(键, 怎么拼出来)。关掉以后照原来的来。
 # {MW_*} 是服务器参数文件里的键，{GITHUB_*} 是跟着这个分组走的派生键。访问密钥与模型名要和 init/litellm/init.py 登记的对得上。
@@ -176,12 +192,17 @@ SUPPLIED = {"ai": (
     ("GITHUB_RAG_HYBRID_WRITE_ENABLED", "true"),
     # 两头要一样：Prometheus 拿它向 Keycloak 取令牌，再去抓引擎。
     ("GITHUB_KEYCLOAK_PROMETHEUS_CLIENT_SECRET", "{MW_KEYCLOAK_PROMETHEUS_SECRET}"),
+), "web": (
+    # 浏览器只打开管理后台，接口与登录由它转给网关：网关对外的地址、允许的来源都是它。
+    ("GITHUB_GATEWAY_PUBLIC_URL", "{GITHUB_ADMIN_WEB_URL}"),
+    ("GITHUB_ADMIN_WEB_ORIGINS", "{GITHUB_ADMIN_WEB_URL}"),
 )}
 # 其中人填过就不能丢的 -> 开了分组以后，改填到服务器参数文件的哪个键。空串是没有地方可抄：要接着用手填的，就别开那个分组。
 TAKEN_OVER = {"GITHUB_DEEPSEEK_API_KEY": "MW_DEEPSEEK_API_KEY", "GITHUB_DEEPSEEK_BASE_URL": "MW_DEEPSEEK_BASE_URL",
               "GITHUB_QWEN_API_KEY": "MW_QWEN_API_KEY", "GITHUB_QWEN_BASE_URL": "MW_QWEN_BASE_URL",
               "GITHUB_RAG_QWEN_API_KEY": "MW_QWEN_API_KEY", "GITHUB_RAG_QWEN_BASE_URL": "MW_QWEN_BASE_URL",
-              "GITHUB_ACTUATOR_TOKEN": "MW_ACTUATOR_TOKEN", "GITHUB_RAG_ENGINE_URL": ""}
+              "GITHUB_ACTUATOR_TOKEN": "MW_ACTUATOR_TOKEN", "GITHUB_RAG_ENGINE_URL": "",
+              "GITHUB_GATEWAY_PUBLIC_URL": "", "GITHUB_ADMIN_WEB_ORIGINS": ""}
 
 # (键, 怎么来, 说明)。name:<写法> 是账号名，{E} 环境名、{U} 下划线写法；random:<种类> 见 random_value。
 OWN = (
@@ -217,8 +238,9 @@ OWN = (
 # (键, 首次写入的值, 空着要不要提醒, 说明)
 EXTERNAL = (
     ("GITHUB_GATEWAY_PUBLIC_URL", "", True,
-     "网关对调用方公开的基址，http(s)://主机:端口；登录回调、mcp 与 ai-agent 登记的调用地址由它拼出"),
-    ("GITHUB_ADMIN_WEB_ORIGINS", "", True, "管理台的浏览器来源，写全协议、主机、端口，多个用逗号分隔，不能用通配符"),
+     "网关对调用方公开的基址，http(s)://主机:端口；登录回调、mcp 与 ai-agent 登记的调用地址由它拼出。开了分组 web 由它给"),
+    ("GITHUB_ADMIN_WEB_ORIGINS", "", True,
+     "管理台的浏览器来源，写全协议、主机、端口，多个用逗号分隔，不能用通配符。开了分组 web 由它给"),
     ("GITHUB_REDIS_DATABASE", "", True, "Redis 逻辑库号；几个环境共用一个实例时各用不同的号"),
     ("GITHUB_MYBATIS_GRANT", "", True,
      "mybatis-mate 授权人；与授权码没给全时 service-env 让服务排除它的自动配置，增强能力不可用"),
@@ -451,8 +473,10 @@ def derived_values(name, server):
     missing = [key for key in sorted(set(wanted)) if not server.get(key)]
     if missing:
         raise ProvisionError("服务器参数文件里这些键没有值：" + "、".join(missing))
-    context = dict(server, E=name)
+    context = dict(server, E=name, PUBLIC_HOST=public_host(server))
     values = collections.OrderedDict((key, template.format_map(context)) for key, template in templates.items())
+    # 浏览器发来的地址，主机名一律小写、不带缺省端口；网关核对来源、Keycloak 核对回调都是逐字比对。
+    values["GITHUB_ADMIN_WEB_URL"] = re.sub(r":443$", "", values["GITHUB_ADMIN_WEB_URL"].lower())
     context.update(values)
     values.update((key, template.format_map(context)) for key, template in supplied)
     return values
@@ -482,19 +506,21 @@ def without_closed_groups(existing, server):
     return rest, kept
 
 
-def check_taken_over(existing, server):
-    """分组刚打开时，手填的上游密钥、接口地址与运维令牌会换成它给的。和服务器参数文件里的不一样就停下：直接换掉，手填的就没了。"""
-    context = collections.defaultdict(str, server)
+def check_taken_over(existing, server, derived):
+    """分组刚打开时，手填的上游密钥、接口地址、网关地址与运维令牌会换成它给的（在 derived 里）。和服务器参数文件里的不一样就停下：
+    直接换掉，手填的就没了。"""
+    # 一键安装替人填的网关地址不算手填的。主机按上次刷新时的认：开分组和换主机可以是同一次。
+    filled_in = gateway_address(existing.get("GITHUB_POSTGRESQL_HOST", ""))
     for group in chosen_groups(server.get("MW_PROFILES", "")):
         if _was_open(group, existing):  # 文件里的已经是它给的
             continue
-        typed = [(key, template) for key, template in SUPPLIED.get(group, ())
-                 if key in TAKEN_OVER and existing.get(key) not in (None, "", FIRST[key])]
-        replaced = [key for key, template in typed if not TAKEN_OVER[key] and existing[key] != template.format_map(context)]
+        typed = [key for key, _ in SUPPLIED.get(group, ())
+                 if key in TAKEN_OVER and existing.get(key) not in (None, "", FIRST[key], filled_in)]
+        replaced = [key for key in typed if not TAKEN_OVER[key] and existing[key] != derived[key]]
         if replaced:
             raise ProvisionError("分组 {0} 刚打开，环境参数文件里手填的 {1} 会换成这台机器上的。要接着用手填的，就从 .env 的 MW_PROFILES 里"
                                  "去掉 {0}（写的是 all 就改成逐个写）；要换，就先在环境参数文件里清空它。然后重跑".format(group, "、".join(replaced)))
-        waiting = ["{}（{}）".format(key, TAKEN_OVER[key]) for key, _ in typed
+        waiting = ["{}（{}）".format(key, TAKEN_OVER[key]) for key in typed
                    if TAKEN_OVER[key] and existing[key] != server.get(TAKEN_OVER[key])]
         if waiting:
             raise ProvisionError("分组 {} 刚打开，环境参数文件里手填的这几项会换成它给的，可是和 .env 里对应的键（括号里的）不一样：{}。"
@@ -533,6 +559,7 @@ def shared_values(name, source):
     issuer = values["GITHUB_KEYCLOAK_ISSUER_URI"]
     # 对方的签发地址不是约定写法就换不出新环境的，留空让操作者填，不带着别的环境的域往下走。
     values["GITHUB_KEYCLOAK_ISSUER_URI"] = issuer[:-len(origin)] + name if issuer.endswith("/realms/" + origin) else ""
+    values["GITHUB_ADMIN_WEB_URL"] = ""  # 管理后台一个环境一个，不是共用的中间件
     return values
 
 

@@ -89,6 +89,10 @@ class KeycloakTerraformTests(unittest.TestCase):
         self.assertEqual(attr(realm, 'sso_session_max_lifespan'), '"10h"')
         self.assertEqual(attr(realm, 'default_locale'), '"zh-CN"')
         self.assertRegex(realm, r'brute_force_detection\s*\{')
+        # 没给值就不写 headers：几个安全响应头都用 Keycloak 自己的缺省值，已有的环境没有差异。
+        self.assertRegex(realm, r'dynamic "headers" \{\s+for_each = var\.strict_transport_security == null \? '
+                                r'\[\] : \[var\.strict_transport_security\]\s+content \{\s+strict_transport_security = headers\.value\s+\}\s+\}')
+        self.assertRegex(source(), r'(?ms)^variable "strict_transport_security" \{\n[^}]*?^  default +=\s*null$')
         # 管理员在 user 服务改用户名要同步到 Keycloak；用户自己能否改由用户档案的 edit 权限决定（只许管理员）。
         self.assertEqual(attr(realm, 'edit_username_allowed'), 'true')
 

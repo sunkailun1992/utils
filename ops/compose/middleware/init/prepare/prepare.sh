@@ -72,6 +72,9 @@ case "$host" in
 esac
 # broker 与 Seata 在容器里也要解析它。只写在宿主机 hosts 文件里的名字，容器里解析不到。
 getent ahosts "$host" >/dev/null || fail "容器里解析不了 MW_ADVERTISE_HOST，改用 IPv4 地址或 DNS 里有的名字"
+case "${MW_PUBLIC_HOST:-}" in
+    *[!A-Za-z0-9.-]*) fail "MW_PUBLIC_HOST 只写域名，不带协议与端口" ;;
+esac
 
 port="${MW_ROCKETMQ_BROKER_PORT:-}"
 case "$port" in
@@ -88,7 +91,9 @@ unreadable=$(find "$init_root/rocketmq" \( -type f ! -perm -004 \) -o \( -type d
 FLEET_GROUPS=",$(printf '%s' "${MW_PROFILES:-}" | tr -d ' \t'),"
 # 运行日志的数据流，写法与 init/elasticsearch/init.sh 的相同。
 FLEET_LOG_STREAM="$(printf '%s' "${MW_HOME_ENV:-}" | tr - _)_runtime_log"
-export FLEET_GROUPS FLEET_LOG_STREAM
+# 浏览器用的主机名，Keycloak 的证书里一定有它，换不换正式证书都一样。
+FLEET_PUBLIC_HOST="${MW_PUBLIC_HOST:-$host}"
+export FLEET_GROUPS FLEET_LOG_STREAM FLEET_PUBLIC_HOST
 
 opened() { # 这个可选分组开着没有
     case "$FLEET_GROUPS" in

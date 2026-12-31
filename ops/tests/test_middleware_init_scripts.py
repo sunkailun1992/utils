@@ -254,6 +254,7 @@ class PrepareTests(PrepareCase):
                            ("MW_ADVERTISE_HOST", "0.0.0.0"),
                            ("MW_ADVERTISE_HOST", "http://mw.example"),
                            ("MW_ADVERTISE_HOST", "unknown.example"),
+                           ("MW_PUBLIC_HOST", "https://fleet.example"),
                            ("MW_ROCKETMQ_BROKER_PORT", "10911/tcp"),
                            ("MW_ROCKETMQ_BROKER_PORT", "1025"),
                            ("MW_ROCKETMQ_BROKER_PORT", "65001")):

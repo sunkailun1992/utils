@@ -24,7 +24,7 @@ sudo python3 ops/scripts/fresh_environment.py --env "<环境名>" --host-type li
 
 用 root 是为了登记身份：凭据要归容器里的用户。不用 root 也能跑，先建好工作目录并归自己所有（`sudo install -d -m 0700 -o "$(id -un)" /srv/fleet-work`）；登记那步会跳过，之后按 [TLS 与身份](README.identity.md) 的“Terraform 与身份登记”单独做。第一次用哪个用户跑，以后也用哪个：工作目录里的文件归它。
 
-`--advertise-host` 是服务和别的机器访问这台服务器用的主机名或 IPv4 地址，容器里也要连得上，所以不收 `localhost`。服务引导配置里已经写着这个环境的 Nacos 口令时，再加 `--set GITHUB_NACOS_PASSWORD=<那个口令>`（它随仓库公开，写在命令行里没关系），原因见“两份参数文件”。要开可选分组就加 `--profiles`，写法同下面的 `init`。哪一步失败就停在哪一步，修好后重跑；重跑只要 `--work-dir`，别的参数以 `middleware/.env` 为准，给了又不同会停下。开着 OpenBao 的 Kubernetes 认证时，那几个参数每次还要给，漏了也会停下来说明。
+`--advertise-host` 是服务和别的机器访问这台服务器用的主机名或 IPv4 地址，容器里也要连得上，所以不收 `localhost`。服务引导配置里已经写着这个环境的 Nacos 口令时，再加 `--set GITHUB_NACOS_PASSWORD=<那个口令>`（它随仓库公开，写在命令行里没关系），原因见“两份参数文件”。浏览器要用域名打开的，加 `--public-host "<域名>"`：登录页、管理后台与对象存储的地址用它，服务之间照旧用 `--advertise-host`。域名还没解析过来也能先装；直接跑脚本的，这台服务器自己要解析得到它，解析不到会停下来，在 `/etc/hosts` 里指到自己就行，用安装镜像的不用。要开可选分组就加 `--profiles`，写法同下面的 `init`。哪一步失败就停在哪一步，修好后重跑；重跑只要 `--work-dir`，别的参数以 `middleware/.env` 为准，给了又不同会停下。开着 OpenBao 的 Kubernetes 认证时，那几个参数每次还要给，漏了也会停下来说明。
 
 跑完以后工作目录里有这些：
 
@@ -49,7 +49,7 @@ python3 bootstrap.py provision --env "<环境名>"
 
 | 子命令 | 说明 |
 |---|---|
-| `init --host-type {linux,nas} --advertise-host <主机> --env <主环境> [--data-root <目录>] [--profiles <分组,…>]` | 从 `hosts/<类型>.env.example` 生成 `.env`，私有值随机生成。文件已经在时，参数都可以省，只补样例里新增的键和被清空的私有值；给了参数又与已有的值不同就拒绝，不改。不需要 Docker |
+| `init --host-type {linux,nas} --advertise-host <主机> --env <主环境> [--public-host <域名>] [--data-root <目录>] [--profiles <分组,…>]` | 从 `hosts/<类型>.env.example` 生成 `.env`，私有值随机生成。文件已经在时，参数都可以省，只补样例里新增的键和被清空的私有值；给了参数又与已有的值不同就拒绝，不改。不需要 Docker |
 | `up [--timeout 秒] [--skip-identity]` | 启动，等到常驻服务全部通过健康检查、一次性任务全部以 0 退出。下载镜像不算在时限里。改了 `.env` 以后也是跑它，配置变了的容器会重建。该登记还没登记的证书代理，最后会点名并说少了什么：没有 `openbao` 的，OpenBao 的监听证书只在这时续签，每周至少跑一次；没有 `prometheus` 的，Prometheus 不会起；没有 `rag-engine` 的，RAG 引擎的入口没有证书，rag 连不上它。登记过的代理缺省都带上；它们的凭据失效、要重新登记时，先加 `--skip-identity` 把别的起来 |
 | `status [--json]` | 每个服务的状态、实际镜像与 `images.lock` 是否一致、与 Docker 主机的时钟差；还没登记的证书代理也点名，只提醒，不算问题。只读 |
 | `check` | 开了图库、对象存储、日志库的，给它们各做一次真实的写、读、删，用过的探针当场删掉；开了监控的，再给采集器报一条日志与一条链路、查回来，看 Prometheus 与 Grafana 的三个数据源通不通，最后说 9 个服务里几个抓得到指标、几个最近一小时有日志进库，开了 `engine` 的还说 RAG 引擎抓不抓得到（只说出来，不算没过）；开了模型网关的，把登记了的模型各真调一次，会花很少的一点上游费用，还没填密钥的只列出来，不算没过。再确认越权的、口令不对的都被拒绝。一个都没开就说没有要核对的。要先 `up` |
@@ -92,7 +92,7 @@ python3 bootstrap.py provision --env "<环境名>"
 
 环境参数文件的键分三类，逐键表在 `fleet_provision.py`，`ops/nacos` 的模板用到的占位符都在表里（有用例核对）。
 
-**派生键**：每次执行 `env-file` 都按 `.env` 刷新，手改会被盖掉。
+**派生键**：每次执行 `env-file` 都按 `.env` 刷新，手改会被盖掉。表里的“公开域名”是 `MW_PUBLIC_HOST`，空着就是 `MW_ADVERTISE_HOST`。
 
 | 键 | 来自 `.env` 的 |
 |---|---|
@@ -104,12 +104,13 @@ python3 bootstrap.py provision --env "<环境名>"
 | `GITHUB_SEATA_HOST`、`GITHUB_SEATA_PORT` | `MW_ADVERTISE_HOST`、`MW_SEATA_PORT` |
 | `GITHUB_ROCKETMQ_HOST`、`GITHUB_ROCKETMQ_PORT` | `MW_ADVERTISE_HOST`、`MW_ROCKETMQ_NAMESRV_PORT` |
 | `GITHUB_QDRANT_HOST`、`GITHUB_QDRANT_PORT` | `MW_ADVERTISE_HOST`、`MW_QDRANT_PORT`；没启用 Qdrant 时也要有值，模板要用它拼地址 |
-| `GITHUB_KEYCLOAK_ISSUER_URI` | `https://<MW_ADVERTISE_HOST>:<MW_KEYCLOAK_PORT>/realms/<环境名>` |
+| `GITHUB_KEYCLOAK_ISSUER_URI` | `https://<公开域名>:<MW_KEYCLOAK_PORT>/realms/<环境名>` |
 | `GITHUB_OPENBAO_URI` | `https://<MW_ADVERTISE_HOST>:<MW_OPENBAO_PORT>` |
-| `GITHUB_RUSTFS_URL` | `https://<MW_ADVERTISE_HOST>:<MW_RUSTFS_PORT>`；`MW_PROFILES` 里没有 `storage` 时是空的。ai 只许连允许过的 S3 兼容存储，这个地址会自动加进去 |
+| `GITHUB_RUSTFS_URL` | `https://<公开域名>:<MW_RUSTFS_PORT>`；`MW_PROFILES` 里没有 `storage` 时是空的。ai 只许连允许过的 S3 兼容存储，这个地址会自动加进去 |
 | `GITHUB_AI_MODEL_CATALOG_URL`、`GITHUB_AI_MODEL_CONSOLE_URL`、`GITHUB_AI_MODEL_CATALOG_KEY` | `http://<MW_ADVERTISE_HOST>:<MW_LITELLM_PORT>`、前一个加 `/ui`、`sk-` 加 `MW_LITELLM_CATALOG_SECRET`；`MW_PROFILES` 里没有 `ai` 时都是空的。后台的模型目录从这里读，只进 ai 的进程环境 |
 | `GITHUB_OTLP_URL`、`GITHUB_OTLP_TOKEN` | `http://<MW_ADVERTISE_HOST>:<MW_OTLP_PORT>`、`MW_OTLP_TOKEN`；`MW_PROFILES` 里没有 `monitoring` 时都是空的。服务往这里报链路，`service-env` 把它们单独写进 `monitoring.env`，Kubernetes 的是 Secret `fleet-otel` |
 | `GITHUB_NEO4J_URL`、`GITHUB_NEO4J_PASSWORD`、`GITHUB_RAG_ENGINE_MODEL_KEY` | `bolt://<MW_ADVERTISE_HOST>:<MW_NEO4J_BOLT_PORT>`、`MW_NEO4J_PASSWORD`、`sk-` 加 `MW_LITELLM_RAG_ENGINE_SECRET`；`MW_PROFILES` 里没有 `engine` 时都是空的。只给 RAG 引擎，`service-env` 把它们写进 `rag-engine.env` |
+| `GITHUB_ADMIN_WEB_URL` | `https://<公开域名>:<MW_WEB_PORT>`，全小写，443 不写；`MW_PROFILES` 里没有 `web` 时是空的。不进服务，核对管理后台时用 |
 
 **环境自己的账号与私有值**：首次生成，之后保留。清空一个私有值再跑一次 `env-file`，就重新生成。
 
@@ -127,7 +128,7 @@ python3 bootstrap.py provision --env "<环境名>"
 
 各服务的引导配置（`application-prod.yml`）给 Nacos 的地址、命名空间、账号、口令带缺省值，开发机上不给变量直接启动用的就是它们，指的是哪个环境见 [环境配置入口规范](../../../docs/ai-coding/ENVIRONMENT_CONFIG_SPEC.md)。建的正是那个环境时，`GITHUB_NACOS_PASSWORD` 不能用随机生成的：`env-file` 之后、`provision` 之前改成引导配置里的口令；已经建好的，改完再跑一次 `provision`。用 Compose 或 chart 部署的服务不看缺省值，这四项由 `service-env` 的产物显式给。
 
-**外部输入**：首次写空值或缺省值，之后保留，直接在文件里改。例外是开了分组 `ai` 的：千问、DeepSeek 与嵌入模型的地址、密钥和模型名（`GITHUB_DEEPSEEK_*`、`GITHUB_QWEN_*`、`GITHUB_RAG_QWEN_*` 八个）由模型网关给，和派生键一样每次刷新，手改会被盖掉，也不收 `--set`；分组关掉以后退回首次的值，重新由你填。开了 `monitoring` 的，`GITHUB_ACTUATOR_TOKEN` 也是这样，由 `MW_ACTUATOR_TOKEN` 给；开了 `engine` 的，`GITHUB_RAG_ENGINE_URL` 与 `GITHUB_RAG_HYBRID_WRITE_ENABLED` 也是。开、关它们之前要先做什么，见[装好以后要调整什么](README.adjust.md)的“加一个可选分组”。`env-file` 每次都会列出还空着、要你填的。每个键填什么、空着会怎样、改完重启谁，见同一页的“要你填的”。
+**外部输入**：首次写空值或缺省值，之后保留，直接在文件里改。例外是开了分组 `ai` 的：千问、DeepSeek 与嵌入模型的地址、密钥和模型名（`GITHUB_DEEPSEEK_*`、`GITHUB_QWEN_*`、`GITHUB_RAG_QWEN_*` 八个）由模型网关给，和派生键一样每次刷新，手改会被盖掉，也不收 `--set`；分组关掉以后退回首次的值，重新由你填。开了 `monitoring` 的，`GITHUB_ACTUATOR_TOKEN` 也是这样，由 `MW_ACTUATOR_TOKEN` 给；开了 `engine` 的，`GITHUB_RAG_ENGINE_URL` 与 `GITHUB_RAG_HYBRID_WRITE_ENABLED` 也是；开了 `web` 的，`GITHUB_GATEWAY_PUBLIC_URL` 与 `GITHUB_ADMIN_WEB_ORIGINS` 也是，都等于 `GITHUB_ADMIN_WEB_URL`。开、关它们之前要先做什么，见[装好以后要调整什么](README.adjust.md)的“加一个可选分组”。`env-file` 每次都会列出还空着、要你填的。每个键填什么、空着会怎样、改完重启谁，见同一页的“要你填的”。
 
 真实密钥直接写进文件，不用 `--set`：命令行参数会留在 shell 历史和进程列表里。
 
@@ -204,9 +205,9 @@ python3 bootstrap.py images load --from "<目录>"
 
 哪些要改、哪些自动跟着变，先看[装好以后要调整什么](README.adjust.md)的“换 IP、端口或域名”；这里是分步装的逐条命令。
 
-1. 改 `.env` 的 `MW_ADVERTISE_HOST` 或 `MW_*_PORT`，只改这一处。Nacos 的 gRPC 端口固定是主端口加 1000，`up` 会算好写回。
+1. 改 `.env` 的 `MW_ADVERTISE_HOST`、`MW_PUBLIC_HOST` 或 `MW_*_PORT`，只改这一处。Nacos 的 gRPC 端口固定是主端口加 1000，`up` 会算好写回。
 2. `python3 bootstrap.py up`。配置变了的容器重建，Keycloak 的服务器证书按新地址重签。
-3. 每个环境跑一次 `python3 bootstrap.py env-file --env "<环境名>"`，派生键跟着刷新。`GITHUB_GATEWAY_PUBLIC_URL`、`GITHUB_ADMIN_WEB_ORIGINS` 不是派生键，含旧地址的话自己改。
+3. 每个环境跑一次 `python3 bootstrap.py env-file --env "<环境名>"`，派生键跟着刷新。没开分组 `web` 的，`GITHUB_GATEWAY_PUBLIC_URL`、`GITHUB_ADMIN_WEB_ORIGINS` 不会跟着变，含旧地址的话自己改。
 4. 在仓库检出里，每个环境依次执行（OpenBao 那条只对主环境）：
 
    ```bash
@@ -231,9 +232,9 @@ python3 bootstrap.py images load --from "<目录>"
 6. 服务引导配置里的 Nacos 缺省地址指的就是这台机器时，9 个服务一起改成新地址，或者在开发机上用 `GITHUB_NACOS_SERVER_ADDR` 覆盖。
 7. 后台“文件存储”里登记过这套 RustFS 的，接口地址另外改，命令在上面说的那一节。
 
-换了 `MW_ADVERTISE_HOST` 或 `MW_KEYCLOAK_PORT`，Keycloak 的签发地址就变了，已经签出去的令牌全部失效，用户要重新登录。
+公开域名（没有的是 `MW_ADVERTISE_HOST`）或 `MW_KEYCLOAK_PORT` 换了，Keycloak 的签发地址就变了，已经签出去的令牌全部失效，用户要重新登录。
 
-用 `fresh_environment.py` 搭的环境，先改 `<工作目录>/middleware/.env`，网关地址与管理台来源含旧地址的话再改 `<工作目录>/env/<环境名>.env`，然后只带 `--work-dir` 重跑，剩下的只有重启服务。
+用 `fresh_environment.py` 搭的环境，先改 `<工作目录>/middleware/.env`，没开分组 `web`、网关地址与管理台来源又含旧地址的话再改 `<工作目录>/env/<环境名>.env`，然后只带 `--work-dir` 重跑，剩下的只有重启服务。
 
 ## 换私有值
 

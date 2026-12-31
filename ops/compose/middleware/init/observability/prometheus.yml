@@ -112,6 +112,8 @@ scrape_configs:
       token_url: https://keycloak:8443/realms/@MW_HOME_ENV@/protocol/openid-connect/token
       tls_config:
         ca_file: /public/bootstrap-ca.pem
+        # 换成正式证书以后，它的证书里没有 keycloak 这个名字。
+        server_name: "@FLEET_PUBLIC_HOST@"
     tls_config: {<<: *tls, server_name: rag-engine.@MW_HOME_ENV@.internal}
     static_configs:
       - targets: ["rag-engine-envoy:8443"]

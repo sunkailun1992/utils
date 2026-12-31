@@ -73,6 +73,12 @@ variable "client_secrets" {
   }
 }
 
+variable "strict_transport_security" {
+  description = "登录页带的 Strict-Transport-Security（HSTS）；不给就用 Keycloak 的缺省值，空串是不发。它按主机名生效、不分端口，同一个主机名上还有 http 页面时要给空串"
+  type        = string
+  default     = null
+}
+
 variable "manage_master" {
   description = "管 master 域：建 terraform-admin 服务账号与人工管理员；关着时一直用引导管理客户端"
   type        = bool

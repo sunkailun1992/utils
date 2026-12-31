@@ -1,6 +1,6 @@
 # 中间件（一台主机一套）
 
-核心中间件的 Compose 部署文件：PostgreSQL、Redis、Nacos、RocketMQ、Seata、Keycloak、OpenBao，外加七个可选分组（Qdrant、RocketMQ 控制台、Neo4j、RustFS、监控、Kibana、模型网关 LiteLLM）；第八个是 RAG 引擎，它的容器和 9 个服务在一起。NAS 与普通 Linux 共用一份 `compose.yaml`，差别只在每台机器自己的 `.env`。把这个目录拷到新机器上，`init` 生成参数，`up` 起来并等到全部健康；换 IP、换端口只改 `.env`。这个目录里没有地址、环境名和口令。9 个服务自己的编排在 [ops/compose/services](../services/README.md)。要从空机器一条命令装到 Nacos 配置都发布好，用[安装镜像](../../installer/README.md)。
+核心中间件的 Compose 部署文件：PostgreSQL、Redis、Nacos、RocketMQ、Seata、Keycloak、OpenBao，外加七个可选分组（Qdrant、RocketMQ 控制台、Neo4j、RustFS、监控、Kibana、模型网关 LiteLLM）；另外两个分组是 RAG 引擎与管理后台，它们的容器和 9 个服务在一起。NAS 与普通 Linux 共用一份 `compose.yaml`，差别只在每台机器自己的 `.env`。把这个目录拷到新机器上，`init` 生成参数，`up` 起来并等到全部健康；换 IP、换端口只改 `.env`。这个目录里没有地址、环境名和口令。9 个服务自己的编排在 [ops/compose/services](../services/README.md)。要从空机器一条命令装到 Nacos 配置都发布好，用[安装镜像](../../installer/README.md)。
 
 NAS 上现在跑的那一套（容器名 `orb-*`）不归这份编排管，不要在那台机器上用它重建。两边差在哪，见「与 NAS 现网对照」。
 
@@ -48,7 +48,7 @@ NAS 上现在跑的那一套（容器名 `orb-*`）不归这份编排管，不�
    python3 bootstrap.py init --host-type linux --advertise-host <主机名或地址> --env <环境名>
    ```
 
-   NAS 写 `--host-type nas`，并且必须加 `--data-root <数据卷上的目录>`。要可选分组就加 `--profiles`，几个用逗号分隔，例如 `--profiles vector,graph`，`all` 是全部；有哪些见「可选分组登记表」。口令全部随机生成，只写进 `.env`；另存一份到密码管理器，搬数据、换口令时要用到当时的值。
+   NAS 写 `--host-type nas`，并且必须加 `--data-root <数据卷上的目录>`。浏览器要用域名打开的加 `--public-host <域名>`。要可选分组就加 `--profiles`，几个用逗号分隔，例如 `--profiles vector,graph`，`all` 是全部；有哪些见「可选分组登记表」。口令全部随机生成，只写进 `.env`；另存一份到密码管理器，搬数据、换口令时要用到当时的值。
 
 3. **启动。** 等常驻服务全部健康、一次性任务全部成功才返回：
 
@@ -103,7 +103,7 @@ docker compose logs <服务名>
 - `.env` 已经存在时 `init` 不覆盖，只补新增的键。这时参数都可以省，给了又与 `.env` 不同就拒绝。
 - 直接敲 `docker compose` 时，shell 里同名的 `MW_*` 变量会盖过 `.env`；`bootstrap.py` 调用前会清掉它们。可选分组也只有 `bootstrap.py` 会按 `MW_PROFILES` 带上，直接敲要自己加 `--profile`。
 - 有两个分组不写进 `MW_PROFILES`，登记过证书代理才由 `bootstrap.py` 自动带上，没登记就不起：`identity` 里是续签监听证书的 `openbao-agent`；`monitoring-identity` 里是 `prometheus` 与替它取证书的 `prometheus-agent`，还要开着 `monitoring`。
-- 分组 `engine` 写进 `MW_PROFILES`，这边只给它备好参数、密钥与证书代理的凭据；容器由[服务的编排](../services/README.md)起，`up`、`status`、`down` 都不管它们。
+- 分组 `engine` 与 `web` 写进 `MW_PROFILES`，这边只给它们备好参数、密钥与证书；容器由[服务的编排](../services/README.md)起，`up`、`status`、`down` 都不管它们。
 
 ### 端口
 
@@ -129,22 +129,23 @@ docker compose logs <服务名>
 | Kibana（可选） | `MW_KIBANA_PORT` | 5601 | 5601 | 浏览器 |
 | LiteLLM（可选） | `MW_LITELLM_PORT` | 4000 | 14000 | ai、ai-agent、rag、RAG 引擎、管理员的浏览器 |
 | RAG 引擎（可选，容器在服务那边） | `MW_RAG_ENGINE_PORT` | 18091 | 18091 | rag |
+| 管理后台（可选，容器在服务那边） | `MW_WEB_PORT` | 443 | 10443 | 浏览器 |
 
 - broker 与 Seata 的宿主端口、容器端口、监听端口三者同号：它们把“对外主机:监听端口”告诉客户端，客户端照着连。
 - Nacos 客户端自己把主端口加 1000 去连 gRPC，所以 `MW_NACOS_GRPC_PORT` 固定等于 `MW_NACOS_PORT` 加 1000，由 `bootstrap.py` 算出写回，不要单独改。
 - broker 的端口要在 1026 到 65000 之间，它还占用这个端口加 1 与减 2 的两个口（只在容器里）。
-- `MW_RAG_ENGINE_PORT` 只用来算 rag 连哪里。端口由[服务的编排](../services/README.md)的 `FLEET_RAG_ENGINE_PUBLISH` 发布，改的时候两边写成一样。
+- `MW_RAG_ENGINE_PORT` 只用来算 rag 连哪里。端口由[服务的编排](../services/README.md)的 `FLEET_RAG_ENGINE_PUBLISH` 发布，改的时候两边写成一样。`MW_WEB_PORT` 也是，那边是 `FLEET_WEB_PUBLISH`。
 
 ### 改了之后要做什么
 
 | 改的键 | 接着做什么 |
 |---|---|
-| `MW_ADVERTISE_HOST`、`MW_*_PORT` | 见「换 IP 或端口」 |
+| `MW_ADVERTISE_HOST`、`MW_PUBLIC_HOST`、`MW_*_PORT` | 见「换 IP 或端口」 |
 | 口令、令牌、密钥 | 见「换口令」 |
 | `MW_*_MEMORY`、`MW_*_HEAP`、`MW_NEO4J_PAGECACHE`、`MW_REDIS_MAXMEMORY`、`MW_POSTGRES_MAX_CONNECTIONS`、`MW_LOG_RETENTION_DAYS`、`MW_BIND_ADDRESS`、`MW_TZ`、`MW_KEYCLOAK_IMAGE` | `up`，只重建改到的容器，期间那个中间件短暂不可用 |
 | `MW_PROFILES` 加一个分组 | `up`；名字写错会停下来报错。服务那边要不要跟着动，见[装好以后要调整什么](README.adjust.md)的“加一个可选分组” |
 | `MW_PROFILES` 去掉一个分组 | 先 `down`，再改，再 `up`。先改的话 Compose 看不见那个分组，它的容器会留着继续跑 |
-| `MW_DATA_ROOT` | 先 `down`，把整个目录连同属主、权限搬过去，再改，再 `up`。服务的 `.env` 里 `FLEET_EXTRA_CA_FILE`、`FLEET_LOG_DIR` 指着旧目录的也跟着改，重建服务；后一个漏了，服务照常跑，日志却进不了日志库 |
+| `MW_DATA_ROOT` | 先 `down`，把整个目录连同属主、权限搬过去，再改，再 `up`。服务的 `.env` 里指着旧目录的也跟着改（`FLEET_EXTRA_CA_FILE`、`FLEET_LOG_DIR`、`FLEET_WEB_TLS_DIR`、`FLEET_RAG_ENGINE_AGENT_DIR`、`FLEET_TRUST_BUNDLE_FILE`），重建服务；`FLEET_LOG_DIR` 漏了，服务照常跑，日志却进不了日志库 |
 | `MW_PROJECT` | 先 `down`，再改，再 `up`；先改的话旧容器还占着端口。带上监控的服务，`.env` 里的 `FLEET_MIDDLEWARE_NETWORK` 也改成 `<MW_PROJECT>_default`，重建服务 |
 | `MW_HOME_ENV` | 不能改：OpenBao 的信任域与首套 PKI 在第一次 `up` 时就按它定了 |
 | `init/` 下的模板或脚本 | `down` 再 `up`：Compose 看不出绑进来的文件内容变了，不会重建容器 |
@@ -206,7 +207,7 @@ docker compose logs <服务名>
 
 ### Keycloak 26.8.2 与 OpenBao 2.7.4（`tls-init`、`keycloak`、`openbao`、`openbao-init`、`openbao-agent`）
 
-- 配置：Keycloak 用官方镜像的生产模式，库在 PostgreSQL，HTTPS 证书由 `tls-init` 建的引导 CA 签。新建容器后第一次启动会先做一次构建，启动会慢一些；嫌慢就用 `MW_KEYCLOAK_IMAGE` 换成预构建的镜像。OpenBao 也存在 PostgreSQL，静态封印，重启后自己解封；服务端配置第一次由模板生成，之后不覆盖。
+- 配置：Keycloak 用官方镜像的生产模式，库在 PostgreSQL，HTTPS 证书由 `tls-init` 建的引导 CA 签，也可以换成正式的。新建容器后第一次启动会先做一次构建，启动会慢一些；嫌慢就用 `MW_KEYCLOAK_IMAGE` 换成预构建的镜像。OpenBao 也存在 PostgreSQL，静态封印，重启后自己解封；服务端配置第一次由模板生成，之后不覆盖。
 - 初始化：`tls-init` 建引导 CA、主环境的身份根与中间 CA、封印密钥，把公开材料放进 `${MW_DATA_ROOT}/public/`。Keycloak 在空库里建引导管理客户端 `fleet-bootstrap`，域与客户端由 `ops/keycloak/apply_env.py` 建。`openbao-init` 初始化 OpenBao、核对审计已打开、把中间 CA 导进 PKI，再把监听证书换成 PKI 签的；策略与认证方式由 `ops/openbao/apply_env.py` 建。
 - **监听证书续签**：OpenBao 的监听证书只有 30 天，过期以后服务续不了自己的证书，一天之内服务之间的调用会全断。登记过证书代理的主机由 `openbao-agent` 自己续；没登记的只在跑 `up` 时续签（剩不到 10 天就换），每周至少跑一次 `up`。怎么登记见 [TLS 与身份](README.identity.md) 的“Terraform 与身份登记”。
 - 判健康：Keycloak 读管理端口 9000 的 `/health/ready`，镜像里没有 curl，用 bash 的 `/dev/tcp` 发请求。OpenBao 用 `bao status`：已解封、或还没初始化都算健康，初始化过却封着、连不上都不算；它不核对证书，证书过期从这里看不出来。
@@ -236,8 +237,8 @@ docker compose logs <服务名>
 
 - 配置：S3 兼容的对象存储，给后台的“文件存储”用。走 HTTPS，证书由 `tls-init` 用引导 CA 签；重签以后它自己重读，不用重启。网页控制台关着。根账号 `fleet-root` 每次启动从 `.env` 取口令，只给初始化用，不给业务。
 - 初始化：`rustfs-init` 建主环境的桶 `<主环境>-files`、只限这一个桶的策略，和应用账号 `<主环境>-ai`，它的口令是 `MW_RUSTFS_APP_PASSWORD`。
-- 接进后台，只做一次：“文件存储”里点“新增存储”，供应商类型选 S3 兼容存储，接口地址写 `https://<MW_ADVERTISE_HOST>:<MW_RUSTFS_PORT>`，存储桶与访问密钥就是上面那两个名字，私有密钥是 `MW_RUSTFS_APP_PASSWORD`，区域留空；保存后跑一次“读写探测”。这个地址 ai 已经许连，不用另外配。它保存以后在后台改不了：以后可能换 IP 的，先把 `MW_ADVERTISE_HOST` 定成主机名再登记；已经登记了的，改法见[装好以后要调整什么](README.adjust.md)的“换 IP、端口或域名”。先不要设成默认平台：浏览器直接上传还不支持 S3 兼容存储，见 [ops/rustfs](../../rustfs/README.md)。
-- 文件由浏览器直接从它下载，所以打开后台的电脑也要信任 `public/bootstrap-ca.pem`。
+- 接进后台，只做一次：“文件存储”里点“新增存储”，供应商类型选 S3 兼容存储，接口地址写环境参数文件里的 `GITHUB_RUSTFS_URL`，存储桶与访问密钥就是上面那两个名字，私有密钥是 `MW_RUSTFS_APP_PASSWORD`，区域留空；保存后跑一次“读写探测”。这个地址 ai 已经许连，不用另外配。它保存以后在后台改不了：以后可能换 IP 的，先定下公开域名（`MW_PUBLIC_HOST`），或者把 `MW_ADVERTISE_HOST` 定成主机名，再登记；已经登记了的，改法见[装好以后要调整什么](README.adjust.md)的“换 IP、端口或域名”。先不要设成默认平台：浏览器直接上传还不支持 S3 兼容存储，见 [ops/rustfs](../../rustfs/README.md)。
+- 文件由浏览器直接从它下载，所以打开后台的电脑也要信任 `public/bootstrap-ca.pem`，换成正式证书的不用。
 - 判健康：`GET /health`。
 - 出处：[官方文档](https://docs.rustfs.com/en)、[源码](https://github.com/rustfs/rustfs/tree/1.0.7)、[命令行工具 `rc`](https://github.com/rustfs/cli)。
 
@@ -301,7 +302,7 @@ docker compose logs <服务名>
 
 要动哪几处、哪些自动跟着变、哪些得自己改，见[装好以后要调整什么](README.adjust.md)的“换 IP、端口或域名”；分步装的逐条命令见[命令行工具与参数文件](README.tooling.md)的“换地址或端口”。
 
-OpenBao 的监听证书不用换：它由主环境的 PKI 签，名字是 `openbao.<主环境>.internal` 与 `spiffe://<主环境>/openbao`，没有机器的地址。按新地址重签的只有三张引导证书（Keycloak、OpenBao、RustFS），`up` 时由 `tls-init` 做；引导 CA 不变，各服务不用换信任。
+OpenBao 的监听证书不用换：它由主环境的 PKI 签，名字是 `openbao.<主环境>.internal` 与 `spiffe://<主环境>/openbao`，没有机器的地址。按新地址重签的只有四张引导证书（Keycloak、OpenBao、RustFS、管理后台），`up` 时由 `tls-init` 做；引导 CA 不变，各服务不用换信任。
 
 ### 换口令
 
@@ -477,7 +478,7 @@ Keycloak 与 OpenBao 要赶在新机器第一次 `up` 之前搬，已经 `up` �
 
 ## 可选分组登记表
 
-写进 `.env` 的 `MW_PROFILES` 再 `up`，几个用逗号分隔，`all` 是全部，不用先准备什么。前七个的容器在本目录，最后一个的要到[服务的编排](../services/README.md)那边起。开了以后还要做什么，见[装好以后要调整什么](README.adjust.md)的“加一个可选分组”：
+写进 `.env` 的 `MW_PROFILES` 再 `up`，几个用逗号分隔，`all` 是全部，不用先准备什么。前七个的容器在本目录，最后两个的要到[服务的编排](../services/README.md)那边起。开了以后还要做什么，见[装好以后要调整什么](README.adjust.md)的“加一个可选分组”：
 
 | 分组 | 是什么 | 内存上限 |
 |---|---|---|
@@ -489,6 +490,7 @@ Keycloak 与 OpenBao 要赶在新机器第一次 `up` 之前搬，已经 `up` �
 | `kibana` | Elasticsearch 的网页界面，要和 `monitoring` 一起开 | 2 GB |
 | `ai` | LiteLLM，模型网关，千问与 DeepSeek 都经过它 | 1.5 GB |
 | `engine` | RAG 引擎、它的文字识别（OCR）与入口，要和 `vector`、`graph`、`ai` 一起开。只有 x86_64 的镜像，所以 ARM 的机器写不了 `all` | 3.75 GB |
+| `web` | 管理后台，浏览器的 https 入口，登录与接口由它转给网关 | 0.13 GB |
 
 上限不是预留。核心服务加上前七个分组，再起一个 user，在流水线那两台 16 GB 的机器上，刚装好时整台机器用到 10.5–11 GB。x86_64 的那台再起 rag 和 `engine` 那一组，到 11.6 GB；这时引擎与 OCR 都闲着，两个容器一共不到 0.5 GB，识别大文件、抽图谱时要用多少没有量过。
 
@@ -496,17 +498,19 @@ Keycloak 与 OpenBao 要赶在新机器第一次 `up` 之前搬，已经 `up` �
 
 RAG 引擎在 x86_64 的那台机器上，照[服务的编排](../services/README.md)和 rag 一起起一遍：核对只有 rag 进得去，认一张图片里的字，查一次空知识库的图谱，把一个没有引擎时那样的集合照说明补好，再把引擎自己的链路、日志与指标都查回来；重启 Docker 以后再核对一遍。传文件、检索与生成图谱要真的模型，没有在那里走过。
 
+管理后台在两台机器上都和网关一起真起一遍：从对外的口打开页面与每个子应用、调一次没登录的接口、走到登录页，用的是一个哪里都解析不到的域名；再另建一个 CA 当正式的，照[装好以后要调整什么](README.adjust.md)换一次证书；重启 Docker 以后再核对一遍。登录进去以后的事没有在那里走过。
+
 现网还有 Conductor（见 [运维说明](../../../docs/conductor-operations.md)）等几个容器，9 个服务的配置里没有连它们的键，所以不在这份编排里，也没有登记。
 
 ## 已知边界
 
-- **只能放在内网。** 除 Keycloak、OpenBao 与 RustFS 外都是明文协议。Docker 发布的端口不经过 ufw 这类防火墙的规则（[说明](https://docs.docker.com/engine/network/packet-filtering-firewalls/)），要靠 `MW_BIND_ADDRESS` 只绑内网网卡，或者在 `DOCKER-USER` 链里限制来源（[做法](https://docs.docker.com/engine/network/firewall-iptables/)）。
+- **只能放在内网。** 除 Keycloak、OpenBao、RustFS 与管理后台外都是明文协议。Docker 发布的端口不经过 ufw 这类防火墙的规则（[说明](https://docs.docker.com/engine/network/packet-filtering-firewalls/)），要靠 `MW_BIND_ADDRESS` 只绑内网网卡，或者在 `DOCKER-USER` 链里限制来源（[做法](https://docs.docker.com/engine/network/firewall-iptables/)）。
 - **单机，没有副本，也没有自动备份。** RocketMQ 异步刷盘，Redis 每秒落盘一次，断电会丢最近的一小段。备份要另外安排。
 - **共用实例上的第二个环境还用不了 OpenBao。** 监听证书由主环境的 PKI 签，别的环境的服务只信自己的身份根，验不过这张证书。这一轮没有解决。
 - **桶、日志流和它们的账号只给主环境建，监控只看主环境，RAG 引擎也只认主环境的服务。** 同一台机器上的第二个环境要用对象存储或日志库，得自己另建。
 - **监控还看不到这些。** 跑在集群里的服务，只有链路报得进来，日志与指标收不到；灰度实例的指标没有抓；用 Compose 起的服务，链路里没有写版本（日志里有）。
 - **日志库停得久了，会缺一段日志。** 它停着的时候服务照常写，采集器攒着、隔几秒再试：五分钟以内回来的，会自己补齐；更久的可能缺一段，原样还在各服务自己的 JSON 日志里（`<数据根>/service-logs/`，留三天）。链路最多再试 15 秒，Jaeger 停着的那一段补不回来。
-- **对外地址只支持主机名与 IPv4。** 主机名要在容器里也解析得到，只写在宿主机 hosts 文件里的不行。同一台机器上的容器也用这个地址连中间件，宿主防火墙拦了从容器网桥来的连接就会失败。
+- **对外地址只支持主机名与 IPv4。** 主机名要在容器里也解析得到，只写在宿主机 hosts 文件里的不行；公开域名不用，容器里另外指到了这台机器。同一台机器上的容器也用这个地址连中间件，宿主防火墙拦了从容器网桥来的连接就会失败。
 - **没有加 SELinux 标签。** 开着强制模式的发行版要自己给数据根与 `init/` 打容器可读写的标签。没有在 rootless Docker 与 Podman 上试过。
 - **RocketMQ 收不到停止信号。** 官方启动脚本不把信号转给 Java，`down` 时等 10 秒后被强制结束，下次启动会走一遍恢复。
 - **数据所在的分区用到九成，broker 就拒绝写入。** 这是 RocketMQ 的缺省保护，算的是整个分区，不只是它自己的数据。Elasticsearch 也有：用到 90%（大的分区是剩不到 150 GB），新索引放不下去，它变成不健康；用到 95%（剩不到 100 GB），整个写不进去。腾出空间、回到 90% 以下以后自己恢复。

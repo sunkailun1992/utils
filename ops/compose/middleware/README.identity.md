@@ -11,16 +11,18 @@
 
 | 根 | 签什么 | 谁信任它 | 私钥在哪 |
 |---|---|---|---|
-| 引导 CA，`public/bootstrap-ca.pem`，10 年 | Keycloak 与 RustFS 的 HTTPS 证书，OpenBao 第一次启动用的证书（825 天，剩 60 天内跑 `up` 会重签） | 各服务的 JVM，OpenBao（读 Keycloak 的发现文档时），Terraform | 留在服务器：`tls/bootstrap-ca.key` |
+| 引导 CA，`public/bootstrap-ca.pem`，10 年 | Keycloak、RustFS 与管理后台的 HTTPS 证书，OpenBao 第一次启动用的证书（825 天，剩 60 天内跑 `up` 会重签） | 各服务的 JVM，OpenBao（读 Keycloak 的发现文档时），Terraform | 留在服务器：`tls/bootstrap-ca.key` |
 | 身份根，`public/trust-bundle.pem`，10 年 | 中间 CA（5 年）；中间 CA 在 OpenBao 的 `pki` 挂载里，签各服务的证书、OpenBao 的监听证书、RAG 引擎入口的证书和 Prometheus 的客户端证书 | 各服务（按信任包和它的指纹核对），访问 OpenBao 的工具 | 交给操作者：`openbao/operator/identity-root.key` |
 
 信任域就是 `MW_HOME_ENV`：服务的身份是 `spiffe://<主环境>/<服务>`，OpenBao 自己是 `spiffe://<主环境>/openbao`。中间 CA 的名字约束只许 `<主环境>.internal` 的 DNS 名与 `<主环境>` 的 URI，签不出别的环境的身份。
 
-Keycloak 每小时、RustFS 每 30 秒看一次证书文件，重签后不用重启它们。
+Keycloak 每分钟、RustFS 每 15 秒看一次证书文件，管理后台每次握手现读，重签后都不用重启。
+
+浏览器连的三处（Keycloak、RustFS、管理后台）可以换成正式证书，做法见[装好以后要调整什么](README.adjust.md)的“换成正式证书”。换上以后，它的根证书接在 `public/bootstrap-ca.pem` 后面，两张都信；RustFS 在容器之间仍用引导 CA 签的那一张，按客户端要的名字选。OpenBao 不换，浏览器不连它。
 
 ## 第一次 `up` 做了什么
 
-1. `tls-init` 建引导 CA，给 Keycloak、OpenBao 与 RustFS 各签一张证书；建身份根与中间 CA；生成 OpenBao 的封印密钥与配置；把公开材料放进 `public/`。
+1. `tls-init` 建引导 CA，给 Keycloak、OpenBao、RustFS 与管理后台各签一张证书；建身份根与中间 CA；生成 OpenBao 的封印密钥与配置；把公开材料放进 `public/`。
 2. Keycloak 与 OpenBao 启动。Keycloak 在空库里建 master 域和引导管理客户端 `fleet-bootstrap`。
 3. `openbao-init` 初始化 OpenBao（静态封印，之后重启自己解封），核对审计已打开，把中间 CA 导进 PKI 并删掉它的私钥文件，再把监听证书换成 PKI 签的，发 SIGHUP 让 OpenBao 重读，不重启。
 
@@ -31,7 +33,8 @@ Keycloak 每小时、RustFS 每 30 秒看一次证书文件，重签后不用重
 | 路径 | 内容 | 属主与权限 |
 |---|---|---|
 | `tls/bootstrap-ca.key`、`tls/bootstrap-ca.pem` | 引导 CA | root，目录 0700 |
-| `tls/keycloak/`、`tls/openbao/`、`tls/rustfs/` | 引导 CA 签的三张证书；没开对象存储也先签好 | 1000:0、root 与 10001:10001，0700 |
+| `tls/keycloak/`、`tls/openbao/`、`tls/rustfs/`、`tls/web/` | 正在用的四张证书；没开对象存储、管理后台也先签好。换了正式证书的，它在 `tls/rustfs/` 里多一个以域名为名的目录 | 1000:0、root、10001:10001 与 101:101，0700 |
+| `tls/public/` | 由你放正式证书的地方：`cert.pem`、`key.pem`、`ca.pem`，缺省是空的 | root，0700 |
 | `tls/identity/` | 中间 CA 与身份根的证书、主环境名 | root，0700 |
 | `openbao/config/openbao.hcl` | 服务端配置，第一次由 `init/openbao/openbao.hcl.template` 生成，之后不覆盖 | 0:1000，0750 |
 | `openbao/run/` | OpenBao 的启动脚本与 `openbao-agent` 的配置，每次 `up` 照 `init/openbao/` 更新，两个容器重启以后才用上新的 | 0:1000，0750 |
@@ -77,7 +80,7 @@ python3 ops/openbao/apply_env.py --env "<主环境>" --env-file "<参数文件>"
 - 状态目录每次都用同一个，里面有客户端密钥，别丢。换成空目录，Terraform 会当成新环境再建一遍，撞上已有的就失败。
 - 地址、凭据与密钥取自 `.env`、`public/`、`openbao/operator/root-token` 和环境参数文件，不用另外给。root token 已经吊销时，用环境变量 `BAO_TOKEN` 给一个管理员令牌。
 - 加 `--plan-only` 只看有没有变更。退出码：0 成功或没有变更，1 Terraform 失败，2 参数或参数文件有问题，3 `--plan-only` 时有变更。细节在状态目录的 `terraform.log`。
-- `env-file` 会生成 `GITHUB_KEYCLOAK_OPENBAO_CLIENT_SECRET`，所以维护者登录缺省开着。这时 OpenBao 要读 Keycloak 的发现文档，它的容器得能经 `MW_ADVERTISE_HOST` 连回本机的 Keycloak 端口。参数文件里没有这个键就不开。
+- `env-file` 会生成 `GITHUB_KEYCLOAK_OPENBAO_CLIENT_SECRET`，所以维护者登录缺省开着。这时 OpenBao 要读 Keycloak 的发现文档，它的容器得能连回本机的 Keycloak 端口：给了公开域名的，编排已经把它指到这台机器自己；没给的走 `MW_ADVERTISE_HOST`。参数文件里没有这个键就不开。
 
 维护者登录要有一个在 `openbao-admin` 组里的 Keycloak 账号（在控制台里加进组），在装了 `bao` 的机器上：
 
@@ -139,7 +142,7 @@ sudo python3 ops/openbao/enroll_service.py --trust-domain "<主环境>" \
 
 步骤见 [README.tooling.md](README.tooling.md) 的“换地址或端口”。这几个服务会发生的事：
 
-- 引导 CA 不变，三张引导证书在 `up` 时按新名字重签，各服务的 JVM 不用换信任。
+- 引导 CA 不变，四张引导证书在 `up` 时按新名字重签，各服务的 JVM 不用换信任。
 - Keycloak 容器重建，签发方地址变成新的。之前签出的令牌全部失效，所有人要重新登录；服务在拿到新的签发方地址之前，校验不过新令牌。
 - OpenBao 的监听证书里没有机器的地址，不用换；已签出的服务证书继续有效。只改 `MW_OPENBAO_PORT` 也会让 OpenBao 容器重建，它自己解封。
 

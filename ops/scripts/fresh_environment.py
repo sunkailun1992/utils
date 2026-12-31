@@ -17,12 +17,13 @@
 每一步都可重复执行，整条再跑一遍不改变任何东西。哪一步失败就停在哪一步，修好后重跑；重跑只要 --work-dir，别的参数以
 middleware/.env 为准（开着 Kubernetes 认证的，那几个参数还要给，漏了会说）。只打印步骤名与状态，以及子工具自己的输出（名字、键名
 与路径，不含值）。
-退出码：0 全部完成；2 参数有问题；3 缺工具；130 被 Ctrl-C 中断；其余沿用失败的那条子命令的退出码。
+退出码：0 全部完成；2 参数有问题；3 缺工具，或者这台机器解析不到公开域名；130 被 Ctrl-C 中断；其余沿用失败的那条子命令的退出码。
 """
 import argparse
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -31,8 +32,8 @@ from nacos_groups import GROUPS
 from provision_env import ProvisionError, derived_names, outside_git, write_private
 from terraform_env import interrupts_deferred, kubernetes_choice, server_settings, service_url
 # 这两个在 compose/middleware 里，路径由 provision_env 加好
-from bootstrap import chosen_groups, enrolled, expected_agents, unregistered
-from fleet_provision import SERVICES
+from bootstrap import check_public_host, chosen_groups, enrolled, expected_agents, unregistered
+from fleet_provision import SERVICES, gateway_address
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 COMPOSE = REPOSITORY / "ops" / "compose"
@@ -88,7 +89,7 @@ class FreshEnvironment:
 
     def init(self):
         given = (("--env", self.args.env), ("--host-type", self.args.host_type), ("--advertise-host", self.args.advertise_host),
-                 ("--data-root", str(self.data)), ("--profiles", self.args.profiles))
+                 ("--public-host", self.args.public_host), ("--data-root", str(self.data)), ("--profiles", self.args.profiles))
         return [self.bootstrap("init", *(part for flag, value in given if value is not None for part in (flag, value)))]
 
     def up(self):
@@ -102,14 +103,13 @@ class FreshEnvironment:
                                *(part for item in settings for part in ("--set", item)))]
 
     def first_settings(self):
-        """环境参数文件第一次生成时补三项，免得还要人先填一轮才能登记登录回调、通过健康检查；之后以文件为准。"""
-        given = dict(item.partition("=")[::2] for item in self.args.set)
-        gateway = given.get("GITHUB_GATEWAY_PUBLIC_URL") or f"http://{self.server()['MW_ADVERTISE_HOST']}:7100"
-        defaults = {
-            "GITHUB_GATEWAY_PUBLIC_URL": gateway,
-            "GITHUB_ADMIN_WEB_ORIGINS": gateway,           # 没有单独的管理台，来源就是网关自己
-            "GITHUB_FLEET_HTTP_ANONYMOUS_PROBES": "true",  # 裁出的环境变量都是给容器用的
-        }
+        """环境参数文件第一次生成时补上这几项，免得还要人先填一轮才能登记登录回调、通过健康检查；之后以文件为准。"""
+        given, server = dict(item.partition("=")[::2] for item in self.args.set), self.server()
+        defaults = {"GITHUB_FLEET_HTTP_ANONYMOUS_PROBES": "true"}  # 裁出的环境变量都是给容器用的
+        if "web" not in chosen_groups(server.get("MW_PROFILES", "")):  # 开了它，这两个地址由它给，不许另外写
+            gateway = given.get("GITHUB_GATEWAY_PUBLIC_URL") or gateway_address(server["MW_ADVERTISE_HOST"])
+            # 没有单独的管理台，来源就是网关自己
+            defaults = {"GITHUB_GATEWAY_PUBLIC_URL": gateway, "GITHUB_ADMIN_WEB_ORIGINS": gateway, **defaults}
         missing = [f"{key}={value}" for key, value in defaults.items() if key not in given]
         if missing:
             print("第一次生成，这几项先按这台机器补上，要改就直接改环境参数文件："
@@ -239,6 +239,21 @@ def remembered(middleware):
     return server_settings(middleware)
 
 
+def reach_public_host(name, bound):
+    """跑这个脚本的地方要连得到公开域名：Terraform 按它连 Keycloak。安装镜像用 FLEET_HOSTS_FILE 指明容器自己的 hosts 文件，直接写进去，
+    写在最前面，盖过 DNS 与从服务器带来的那几行；从仓库检出跑的不改这台机器的，解析不到就停下。"""
+    hosts = os.environ.get("FLEET_HOSTS_FILE")
+    if hosts:
+        address = "127.0.0.1" if bound in (None, "", "0.0.0.0") else bound  # 端口只开在一个地址上时，回环地址连不上
+        text = Path(hosts).read_text(encoding="utf-8")
+        Path(hosts).write_text(f"{address} {name}\n{text}", encoding="utf-8")
+        return
+    try:
+        socket.getaddrinfo(name, None)
+    except OSError:
+        raise ProvisionError(f"这台机器解析不到公开域名 {name}。DNS 还没配好的，先在 /etc/hosts 里把它指到这台机器自己的地址", 3) from None
+
+
 def check_arguments(args):
     """动手之前就能看出来的参数问题都在这里拦住；返回工作目录的绝对路径。"""
     work = outside_git(args.work_dir).resolve()
@@ -251,6 +266,10 @@ def check_arguments(args):
     args.env = known["MW_HOME_ENV"] if args.env is None else args.env
     derived_names(args.env)
     chosen_groups(args.profiles or "")
+    public = args.public_host or known.get("MW_PUBLIC_HOST")
+    if public:
+        check_public_host({**known, "MW_PUBLIC_HOST": public})
+        reach_public_host(public, known.get("MW_BIND_ADDRESS"))
     cluster = {"--kubernetes-host": args.kubernetes_host, "--kubernetes-ca-file": args.kubernetes_ca_file,
                "--token-reviewer-jwt-file": args.token_reviewer_jwt_file, "--kubernetes-namespace": args.kubernetes_namespace}
     missing = [name for name, value in cluster.items() if not value]
@@ -275,6 +294,8 @@ def build_parser():
     first.add_argument("--host-type", choices=("linux", "nas"))
     first.add_argument("--advertise-host", metavar="主机",
                        help="服务与别的机器访问这台机器用的主机名或 IPv4 地址；容器里也要连得上")
+    first.add_argument("--public-host", metavar="域名",
+                       help="浏览器打开登录页、管理后台与对象存储用的域名，不能是 IP；不给就和 --advertise-host 相同")
     first.add_argument("--profiles", metavar="分组", help="启用的可选分组，写法同 bootstrap.py init")
     cluster = parser.add_argument_group("Kubernetes 认证（原样交给 ops/openbao/apply_env.py；开过之后每次都要写明是接着开还是关掉）")
     cluster.add_argument("--kubernetes-auth", action=argparse.BooleanOptionalAction)

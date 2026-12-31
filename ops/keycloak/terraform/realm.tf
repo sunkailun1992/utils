@@ -22,6 +22,12 @@ resource "keycloak_realm" "this" {
   }
 
   security_defenses {
+    dynamic "headers" {
+      for_each = var.strict_transport_security == null ? [] : [var.strict_transport_security]
+      content {
+        strict_transport_security = headers.value
+      }
+    }
     brute_force_detection {
       permanent_lockout          = false
       max_login_failures         = 5

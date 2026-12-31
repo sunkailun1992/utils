@@ -57,9 +57,14 @@ def required(values, key):
     return values[key]
 
 
-def service_url(server, port_key, default_port):
-    """服务与工具访问这台机器上某个组件的 https 基址。"""
-    return f"https://{required(server, 'MW_ADVERTISE_HOST')}:{server.get(port_key) or default_port}"
+def public_host(server):
+    """浏览器打开这台机器用的主机名，没另外给就是对外地址；与 fleet_provision.public_host 是同一个。"""
+    return server.get("MW_PUBLIC_HOST") or required(server, "MW_ADVERTISE_HOST")
+
+
+def service_url(server, port_key, default_port, host=None):
+    """这台机器上某个组件的 https 基址。host 不给就是对外地址，服务与工具都用它。"""
+    return f"https://{host or required(server, 'MW_ADVERTISE_HOST')}:{server.get(port_key) or default_port}"
 
 
 def public_file(server, name):

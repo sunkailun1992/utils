@@ -93,7 +93,7 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "引导CA签的证书剩不到30天（哪一张见server）：跑一次 bootstrap.py up 就会重签"
+          summary: "登录页或对象存储的证书剩不到30天（哪一张见server）：跑一次 bootstrap.py up 就会重签；用正式证书的，先把新的放进 tls/public 再重跑"
       - alert: MiddlewareCertificateUnmeasured
         expr: >-
           absent(tlscheck_time_left_seconds{server="openbao"}) or absent(tlscheck_time_left_seconds{server="keycloak"})
