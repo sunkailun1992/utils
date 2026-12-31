@@ -235,7 +235,7 @@ docker compose logs <服务名>
 
 ### RustFS 1.0.7（`rustfs`、`rustfs-init`，分组 `storage`）
 
-- 配置：S3 兼容的对象存储，给后台的“文件存储”用。走 HTTPS，证书由 `tls-init` 用引导 CA 签；重签以后它自己重读，不用重启。网页控制台关着。根账号 `fleet-root` 每次启动从 `.env` 取口令，只给初始化用，不给业务。
+- 配置：S3 兼容的对象存储，给后台的“文件存储”用。走 HTTPS，证书由 `tls-init` 用引导 CA 签；到期重签的它自己重读，名字变了的 `up` 会重启它一次。网页控制台关着。根账号 `fleet-root` 每次启动从 `.env` 取口令，只给初始化用，不给业务。
 - 初始化：`rustfs-init` 建主环境的桶 `<主环境>-files`、只限这一个桶的策略，和应用账号 `<主环境>-ai`，它的口令是 `MW_RUSTFS_APP_PASSWORD`。
 - 接进后台，只做一次：“文件存储”里点“新增存储”，供应商类型选 S3 兼容存储，接口地址写环境参数文件里的 `GITHUB_RUSTFS_URL`，存储桶与访问密钥就是上面那两个名字，私有密钥是 `MW_RUSTFS_APP_PASSWORD`，区域留空；保存后跑一次“读写探测”。这个地址 ai 已经许连，不用另外配。它保存以后在后台改不了：以后可能换 IP 的，先定下公开域名（`MW_PUBLIC_HOST`），或者把 `MW_ADVERTISE_HOST` 定成主机名，再登记；已经登记了的，改法见[装好以后要调整什么](README.adjust.md)的“换 IP、端口或域名”。先不要设成默认平台：浏览器直接上传还不支持 S3 兼容存储，见 [ops/rustfs](../../rustfs/README.md)。
 - 文件由浏览器直接从它下载，所以打开后台的电脑也要信任 `public/bootstrap-ca.pem`，换成正式证书的不用。

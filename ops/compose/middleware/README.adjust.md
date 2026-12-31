@@ -208,7 +208,7 @@ Grafana、Nacos 控制台这些 http 的页面照旧用 `MW_ADVERTISE_HOST` 打�
 - 多了可选分组 `web`：管理后台与它的 https 入口，和 9 个服务起在同一台机器上，网关不再对外。另外，浏览器可以单独用一个域名，证书也可以换成正式的，不开这个分组也能用。
 - 自动补上的键：服务器参数文件里的 `MW_PUBLIC_HOST`、`MW_PUBLIC_HOST_ADDRESS`、`MW_WEB_PORT`，前两个空着，和以前一样；环境参数文件里的 `GITHUB_ADMIN_WEB_URL`，没开这个分组时是空的。
 - 要你做的：`MW_PROFILES` 没写 `all` 的，不用做什么，想要它就照上文“开 `web`”做。写的是 `all` 的，**重跑之前**先定下来：重跑以后，登录回调与网关许的来源都换成管理后台的地址，所以要接着把它起起来，占端口 443（NAS 是 10443）；不想要就先把 `all` 换成现在用的几个分组。自己填过 `GITHUB_GATEWAY_PUBLIC_URL`、`GITHUB_ADMIN_WEB_ORIGINS` 的，重跑会停下来点名，不会盖掉。
-- 要重启的：Keycloak 与 OpenBao 的容器会各重建一次，那一会儿登录不了，几分钟内自己恢复；开着监控的，Prometheus 也重建一次。开了 `web` 的，9 个服务重启一次；没开的不用。
+- 要重启的：Keycloak 与 OpenBao 的容器会各重建一次，那一会儿登录不了，几分钟内自己恢复；开着监控的，Prometheus 也重建一次；开着 `storage` 的，RustFS 重启一次。开了 `web` 的，9 个服务重启一次；没开的不用。以前换过这台机器的地址、又开着 `storage` 的，RustFS 用的还是写着旧地址的证书，这次也一起换上。
 
 ### 1.4.0（2026-12-31）：RAG 引擎
 

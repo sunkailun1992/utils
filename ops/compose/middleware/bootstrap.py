@@ -511,6 +511,14 @@ class Docker:
                 container["health"] = "healthy" if answer.code == 0 else "没有应答"
         return [judge(service, containers.get(service)) for service in services]
 
+    def started(self, service):
+        """服务的容器是什么时候起来的，从 1970 年起的秒数；没在跑的返回 None。"""
+        found = self.run(self.compose + ["ps", "--quiet", service], timeout=60).out.split()
+        if not found:
+            return None
+        shown = self.run(self.command + ["inspect", "--type", "container", "--format", "{{.State.StartedAt}}", found[0]], timeout=60)
+        return _timestamp(shown.out.strip()) if shown.code == 0 else None
+
 
 def _timestamp(text):
     """RFC 3339 时刻转成秒；守护进程给的小数有 9 位，3.8 的 fromisoformat 读不了。"""
@@ -565,6 +573,22 @@ def start_timeout(values):
 FIRST_TASKS = ("prepare", "tls-init")
 
 
+def stop_if_renamed(docker, values):
+    """RustFS 自己重读证书时，不收少了名字的（换了地址或域名、拿走了正式证书），会一直用着旧的：先停掉，让后面的 up 重新起。
+    名字变没变由 init/tls/init.sh 记在一个文件里，变了才重写，所以比容器新就是还没换上。"""
+    started, names = docker.started("rustfs"), Path(values["MW_DATA_ROOT"]) / "public" / "rustfs-names.txt"
+    if started is None:
+        return
+    try:
+        changed = names.stat().st_mtime > started
+    except OSError:
+        say("  看不到 {}：对象存储的证书要是换了名字，自己重启一次 rustfs".format(names))
+        return
+    if changed:
+        say("  对象存储的证书换了名字，它自己重读时不收，先停一下再起")
+        docker.must(docker.compose + ["stop", "rustfs"], "停对象存储 ")
+
+
 def _describe(row):
     return "{}：{}".format(row.service, "，".join(part for part in (row.state, row.health) if part))
 
@@ -600,6 +624,8 @@ def command_up(args, directory):
             return _not_up(docker, reason + "。还没有动容器，正在跑的照旧", attempt, [])
         for line in said:
             say("  " + line)
+    if "rustfs" in services:
+        stop_if_renamed(docker, values)
 
     say("拉镜像、建容器（第一次要下载镜像，不算在时限里）")
     attempt = docker.run(docker.compose + ["up", "--no-start", "--quiet-pull"])

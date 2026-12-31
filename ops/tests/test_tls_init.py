@@ -24,6 +24,7 @@ openbao/tls/ca.pem
 openbao/tls/server.key
 openbao/tls/server.pem
 public/bootstrap-ca.pem
+public/rustfs-names.txt
 public/trust-bundle.pem
 public/trust-bundle.sha256
 tls/bootstrap-ca.key
@@ -116,7 +117,7 @@ class TlsInitTests(TlsInitCase):
         self.assertEqual(before, self.host.snapshot())
         self.succeed(public="fleet.example.test")
         after = self.host.snapshot()
-        self.assertEqual({"keycloak", "rustfs", "web"}, {name.split("/")[1] for name in after if after[name] != before[name]})
+        self.assertEqual({"keycloak", "rustfs", "rustfs-names.txt", "web"}, {name.split("/")[1] for name in after if after[name] != before[name]})
         for path in ("tls/keycloak/server.pem", "tls/rustfs/rustfs_cert.pem", "tls/web/cert.pem"):
             for name in ("mw.example.test", "fleet.example.test"):
                 with self.subTest(certificate=path, name=name):
@@ -196,7 +197,8 @@ class TlsInitTests(TlsInitCase):
         self.succeed(host="192.0.2.10")
         after = self.host.snapshot()
         self.assertEqual(sorted(name for name in after if after[name] != before[name]),
-                         [f"tls/{name}/{file}" for name in ("keycloak", "openbao")
+                         ["public/rustfs-names.txt"]
+                         + [f"tls/{name}/{file}" for name in ("keycloak", "openbao")
                           for file in ("san.txt", "server.key", "server.pem")]
                          + [f"tls/rustfs/{file}" for file in ("rustfs_cert.pem", "rustfs_key.pem", "san.txt")]
                          + [f"tls/web/{file}" for file in ("cert.pem", "key.pem", "san.txt")])
@@ -340,8 +342,8 @@ class OfficialCertificateTests(TlsInitCase):
         placed = {name for name in self.host.snapshot() if name.startswith("tls/public/")}
         output = self.succeed(public=self.NAME)
         after = self.host.snapshot()
-        self.assertEqual({*self.CERTIFICATES, *self.KEYS, f"tls/rustfs/{self.NAME}/.tls-init", "public/bootstrap-ca.pem", *placed},
-                         {name for name in after if after[name] != before.get(name)})
+        self.assertEqual({*self.CERTIFICATES, *self.KEYS, f"tls/rustfs/{self.NAME}/.tls-init", "public/bootstrap-ca.pem", "public/rustfs-names.txt",
+                          *placed}, {name for name in after if after[name] != before.get(name)})
         for name in self.CERTIFICATES:
             self.assertEqual((self.data / "tls/public/cert.pem").read_text(), (self.data / name).read_text(), name)
         for name, owner in self.KEYS.items():
@@ -380,6 +382,31 @@ class OfficialCertificateTests(TlsInitCase):
                 for name in ("tls/keycloak/server.pem", "tls/web/cert.pem", "tls/rustfs/rustfs_cert.pem"):
                     self.assertTrue(self.host.verifies(name, "tls/bootstrap-ca.pem", "-verify_hostname", self.NAME), name)
                 self.assertFalse((self.data / "tls/rustfs" / self.NAME).exists())
+
+    def test_the_names_object_storage_answers_to_are_written_down_when_they_change(self):
+        """RustFS 自己重读时不收少了名字的证书，bootstrap.py 看这个文件是不是比容器新，决定要不要重启它。续期的名字没变，不用重启。"""
+        def written():
+            return self.host.snapshot()["public/rustfs-names.txt"], (self.data / "public/rustfs-names.txt").read_text()
+
+        self.succeed(public=self.NAME)
+        alone = written()
+        self.assertIn("DNS:" + self.NAME, alone[1])
+        self.host.sign("tls/rustfs/rustfs_cert.pem", "tls/rustfs/rustfs_key.pem", "tls/bootstrap-ca.pem", "tls/bootstrap-ca.key", "DNS:rustfs", 59)
+        self.assertIn("60 天内到期", self.succeed(public=self.NAME))
+        self.assertEqual(alone, written())
+        self.place()
+        self.succeed(public=self.NAME)
+        official = written()
+        self.assertEqual(alone[1] + f"{self.NAME}/rustfs_cert.pem\n", official[1][:official[1].rindex("X509v3")])
+        self.place("direct", ())
+        self.succeed(public=self.NAME)
+        self.assertEqual(official, written())
+        self.place("wildcard")
+        self.succeed(public=self.NAME)
+        self.assertNotEqual(official[1], written()[1])
+        self.take_away()
+        self.succeed(public=self.NAME)
+        self.assertEqual(alone[1], written()[1])
 
     def test_the_directory_of_a_former_name_does_not_stay_behind(self):
         """RustFS 把每个子目录当一个域名，有一对不对就整份不换：换了域名，旧的那个要跟着清掉。有人自己放的不碰。"""

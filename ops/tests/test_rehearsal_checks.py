@@ -907,6 +907,7 @@ class WorkflowTests(unittest.TestCase):
         sample = (OPS / "compose/middleware/hosts/linux.env.example").read_text(encoding="utf-8")
         ports = [re.search(rf"^MW_{name}_PORT=(\d+)", sample, re.M).group(1) for name in ("KEYCLOAK", "RUSTFS", "WEB")]
         self.assertIn(f"for port in {' '.join(ports)}; do", run)
+        self.assertIn("五分钟了还没有换上", run)  # 有一处换不上就停下来说是哪一处，不等到整步超时
         again, switched, position = '$INSTALLER --work-dir "$WORK_DIR"', 'served_by "$certificates/authority.pem"', 0
         for part in ("\nplace stranger\n", "s/^MW_KEYCLOAK_MEMORY=", f"\nif {again}; then exit 1; fi\ncheck\n", "/middleware/.env.before",
                      f"\nplace console\n{again}\n{switched}\n", "docker compose restart user gateway", "\ncheck\n",

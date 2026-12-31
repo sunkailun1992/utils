@@ -201,6 +201,10 @@ if has(WORDS, "up", "--no-start"):
 if has(WORDS, "up", "-d"):
     time.sleep(STATE["hang"])
     answer(error="starting with " + STATE["secret"] + "\n", code=STATE["up"][min(count("up", "-d"), len(STATE["up"])) - 1])
+if has(WORDS, "ps", "--quiet"):
+    answer("id-running\n" if STATE["started"] else "")
+if "{{.State.StartedAt}}" in WORDS:
+    answer(STATE["started"] + "\n")
 if has(WORDS, "ps", "--all", "--quiet") or has(WORDS, "inspect", "--type", "container"):
     found = STATE["rounds"][min(count("ps", "--all"), len(STATE["rounds"])) - 1]
     if "ps" in WORDS:
@@ -612,7 +616,7 @@ class DockerCase(HostCase):
         defaults = {"compose": "2.39.1", "daemon": True, "skew": 0, "config": 0, "create": 0, "up": [0], "hang": 0, "exec": {},
                     "save_platform": True, "secret": self.server()["MW_REDIS_PASSWORD"], "rounds": list(rounds) or [HEALTHY],
                     "layout": "classic", "configs": {name: config_text(name) for name in (POSTGRES, KEYCLOAK)}, "extra": [],
-                    "inspect": {}, "architecture": "x86_64", "said": {}}
+                    "inspect": {}, "architecture": "x86_64", "said": {}, "started": ""}
         (self.root / "state.json").write_text(json.dumps(dict(defaults, **state)), encoding="utf-8")
         (self.root / "calls.jsonl").write_text("", encoding="utf-8")
 
@@ -684,6 +688,29 @@ class UpTests(DockerCase):
                           ["up", "--no-start", "--quiet-pull"], ["up", "-d", "--quiet-pull"]],
                          [call["words"][call["words"].index(word):] for call in self.calls("--project-name")
                           for word in ("run", "up") if word in call["words"]])
+
+    def test_object_storage_starts_again_when_the_names_in_its_certificates_changed(self):
+        """它自己重读时不收少了名字的证书，会一直用着旧的。tls-init 只在名字变了时重写那个文件，比容器新就是还没换上；续期、没开、没在跑的都不用停。"""
+        names = self.root / "data/public/rustfs-names.txt"
+        names.parent.mkdir(parents=True)
+        names.write_text("rustfs_cert.pem\n", encoding="utf-8")
+        os.utime(names, (1800000000, 1800000000))  # 2027-01-15 08:00:00 UTC
+        storage = dict(HEALTHY, rustfs=container())
+        for rounds, started, stopped in ((storage, "2027-01-15T07:59:59.500000000Z", 1), (storage, "2027-01-15T08:00:01.000000001Z", 0),
+                                         (storage, "", 0), (HEALTHY, "2027-01-15T07:59:59.500000000Z", 0)):
+            with self.subTest(started=started, storage="rustfs" in rounds):
+                self.docker(rounds, started=started)
+                code, output = self.run_command("up")
+                self.assertEqual(0, code, output)
+                self.assertEqual(stopped, output.count("对象存储的证书换了名字"))
+                order = [word for call in self.calls("--project-name") for word in ("tls-init", "stop", "--no-start") if word in call["words"]]
+                self.assertEqual(["tls-init", *["stop"] * stopped, "--no-start"], order)
+                self.assertEqual(stopped, len(self.calls("stop", "rustfs")))
+        names.unlink()  # 看不到它，就说清楚要自己来
+        self.docker(storage, started="2027-01-15T07:59:59.500000000Z")
+        code, output = self.run_command("up")
+        self.assertEqual((0, []), (code, self.calls("stop")))
+        self.assertIn("rustfs-names.txt", output)
 
     def test_a_service_without_a_health_check_is_never_ready(self):
         self.docker(dict(HEALTHY, postgres=container(health="")))

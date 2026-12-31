@@ -278,6 +278,14 @@ if [ -n "$official" ]; then
   put "$WORK/official.key" "$directory/rustfs_key.pem" "$RUSTFS_OWNER" 0600
   put "$OFFICIAL/cert.pem" "$directory/rustfs_cert.pem" "$RUSTFS_OWNER" 0644
 fi
+# 它自己重读时，每个目录里的新证书要带着旧证书的全部名字，少一个就整份不收、一直用旧的，重启才换得上。所以把名字记下来：续期时名字没变，
+# 这个文件就不动；它比容器新，bootstrap.py up 就先停掉 RustFS 再起。
+for certificate in "$DATA/tls/rustfs"/rustfs_cert.pem "$DATA/tls/rustfs"/*/rustfs_cert.pem; do
+  [ -f "$certificate" ] || continue
+  printf '%s\n' "${certificate#"$DATA/tls/rustfs/"}"
+  openssl x509 -in "$certificate" -noout -ext subjectAltName 2>/dev/null || :
+done >"$WORK/rustfs-names.txt"
+put "$WORK/rustfs-names.txt" "$DATA/public/rustfs-names.txt" 0:0 0644
 
 # 身份根与中间 CA：根的私钥交给操作者保管，中间 CA 的私钥由 openbao-init 导进 OpenBao 后删掉。
 # 根证书最后写，有它就算建好了，之后绝不重建：各服务只信这一张根。

@@ -401,8 +401,12 @@ jobs:
           }
           served_by() { # 根证书：等到登录页、对象存储、管理后台都拿得出它签的证书
             for port in 8443 9000 443; do
+              local deadline=$((SECONDS + 300))
               until sudo openssl s_client -connect "$ADVERTISE_HOST:$port" -servername "$PUBLIC_HOST" -verify_hostname "$PUBLIC_HOST" \
-                -CAfile "$1" -no-CApath -no-CAstore -verify_return_error < /dev/null > /dev/null 2>&1; do sleep 5; done
+                -CAfile "$1" -no-CApath -no-CAstore -verify_return_error < /dev/null > /dev/null 2>&1; do
+                if [ "$SECONDS" -ge "$deadline" ]; then echo "$port 五分钟了还没有换上"; exit 1; fi
+                sleep 5
+              done
               echo "$port 换上了"
             done
           }

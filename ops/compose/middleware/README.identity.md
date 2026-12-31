@@ -16,7 +16,7 @@
 
 信任域就是 `MW_HOME_ENV`：服务的身份是 `spiffe://<主环境>/<服务>`，OpenBao 自己是 `spiffe://<主环境>/openbao`。中间 CA 的名字约束只许 `<主环境>.internal` 的 DNS 名与 `<主环境>` 的 URI，签不出别的环境的身份。
 
-Keycloak 每分钟、RustFS 每 15 秒看一次证书文件，管理后台每次握手现读，重签后都不用重启。
+Keycloak 每分钟、RustFS 每 15 秒看一次证书文件，管理后台每次握手现读，到期重签后都不用重启。证书里的名字变了（换地址、换域名，放上或拿走正式证书），RustFS 自己重读时不收，`up` 会先停掉它再起，那几秒对象存储不可用。
 
 浏览器连的三处（Keycloak、RustFS、管理后台）可以换成正式证书，做法见[装好以后要调整什么](README.adjust.md)的“换成正式证书”。换上以后，它的根证书接在 `public/bootstrap-ca.pem` 后面，两张都信；RustFS 在容器之间仍用引导 CA 签的那一张，按客户端要的名字选。OpenBao 不换，浏览器不连它。
 
@@ -44,7 +44,7 @@ Keycloak 每分钟、RustFS 每 15 秒看一次证书文件，管理后台每次
 | `openbao/operator/` | 给操作者的产出，见下一节 | 操作者，0700 |
 | `openbao/state/` | 续签监听证书用的令牌；证书剩不到 10 天时还有一个记号 | root，0700 |
 | `agents/<名字>/` | 证书代理登录 OpenBao 的凭据，登记时由 `enroll_service.py` 写 | 100:1000，0700 |
-| `public/` | `bootstrap-ca.pem`、`trust-bundle.pem`、`trust-bundle.sha256` | root，0755 |
+| `public/` | `bootstrap-ca.pem`、`trust-bundle.pem`、`trust-bundle.sha256`；`rustfs-names.txt` 记着 RustFS 的证书里有哪些名字，`up` 看它决定要不要重启 RustFS | root，0755 |
 
 操作者是数据根的属主；数据根归 root 时，是部署目录的属主。`trust-bundle.sha256` 是身份根证书 DER 的 SHA-256，也就是各服务的 `FLEET_SECURITY_IDENTITY_BUNDLE_SHA256`。
 
