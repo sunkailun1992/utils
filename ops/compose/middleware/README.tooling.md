@@ -1,12 +1,13 @@
 # 命令行工具与参数文件
 
-六条命令，都可以重复执行：已经做好的不动，只补差的。除了明说要交给管道的两处，输出只有名字、状态、键名与路径，没有口令。
+七条命令，都可以重复执行：已经做好的不动，只补差的。除了明说要交给管道的两处，输出只有名字、状态、键名与路径，没有口令。
 
 | 命令 | 在哪里跑 | 做什么 |
 |---|---|---|
 | `bootstrap.py` | 服务器上，拷过来的这个目录里 | 生成参数文件，起停与核对中间件，给每个环境建库、建消息账号、建 Nacos 命名空间。只要 Python 3.8 以上与 Docker（带 Compose 插件，2.3.0 以上） |
 | [安装镜像](../../installer/README.md) `fleet-installer` | 只装了 Docker 的服务器上 | 与下一行做的事一样，要用的工具都在镜像里 |
-| `ops/scripts/fresh_environment.py` | 服务器上的仓库检出里，用 root | 从空机器到“Nacos 里有这个环境的全部配置、各服务的环境变量与身份都备好”，把下面各步串成一条 |
+| `ops/scripts/fresh_environment.py` | 服务器上的仓库检出里，用 root | 从空机器到“Nacos 里有这个环境的全部配置、各服务的环境变量与身份都备好”，把下面各步串成一条。加上 `--images`，9 个服务也一起起好 |
+| `ops/scripts/self_check.py` | 同上 | 每个组件真的用一遍，再列出开着的端口、内存与还要你调整的。上一行的最后一步就是它，也可以单独跑，参数是 `--env`、`--env-file`、`--work-dir` |
 | `ops/scripts/provision_env.py` | 仓库检出里 | 只置备一个环境，中间件可以是任意一套；也负责裁出各服务进程的环境变量 |
 | `ops/openbao/enroll_service.py` | 仓库检出里，用 root | 给 OpenBao 的证书代理、直接跑在服务器上的服务登记身份，写好它们登录用的凭据。服务跑在集群里时只登记代理 |
 | `lock_images.py` | 仓库检出里，能上网 | 升级镜像版本时更新 `compose.yaml` 里的摘要与 `images.lock` |
@@ -26,11 +27,19 @@ sudo python3 ops/scripts/fresh_environment.py --env "<环境名>" --host-type li
 
 `--advertise-host` 是服务和别的机器访问这台服务器用的主机名或 IPv4 地址，容器里也要连得上，所以不收 `localhost`。服务引导配置里已经写着这个环境的 Nacos 口令时，再加 `--set GITHUB_NACOS_PASSWORD=<那个口令>`（它随仓库公开，写在命令行里没关系），原因见“两份参数文件”。浏览器要用域名打开的，加 `--public-host "<域名>"`：登录页、管理后台与对象存储的地址用它，服务之间照旧用 `--advertise-host`。域名还没解析过来也能先装；直接跑脚本的，这台服务器自己要解析得到它，解析不到会停下来，在 `/etc/hosts` 里指到自己就行，用安装镜像的不用。要开可选分组就加 `--profiles`，写法同下面的 `init`。哪一步失败就停在哪一步，修好后重跑；重跑只要 `--work-dir`，别的参数以 `middleware/.env` 为准，给了又不同会停下。开着 OpenBao 的 Kubernetes 认证时，那几个参数每次还要给，漏了也会停下来说明。
 
+再加上 `--images latest --admin "<登录名>"`，就连 9 个服务、RAG 引擎与管理后台一起起好，并且建第一个管理员；第一次就带上，或者以后重跑时再带都行，怎么写见[安装镜像](../../installer/README.md)的“装”。它们要用 root，不能和 OpenBao 的 Kubernetes 认证一起用。直接跑脚本的，还要告诉它镜像在哪个仓库，例如以后再带：
+
+```bash
+sudo FLEET_IMAGE_REGISTRY="ghcr.io/<属主>" python3 ops/scripts/fresh_environment.py --work-dir /srv/fleet-work \
+  --images latest --admin "<登录名>"
+```
+
 跑完以后工作目录里有这些：
 
 - `middleware/` 是这个目录的副本，日常操作在那里跑 `bootstrap.py`；`data/` 是数据根目录。
 - `services/` 是[服务编排](../services/README.md)的副本，`service-env/compose/` 与 `identity/` 是起服务要的环境变量与凭据。
 - `tf/` 是 Terraform 状态，`published/` 是最近一次发布的配置，两个都要保留。
+- `images.env` 记着 9 个服务、RAG 引擎与管理后台各用哪个镜像，`admin/` 里是第一个管理员的临时口令；给过 `--images`、`--admin` 才有。
 
 服务器上只放这个目录时：
 
@@ -50,9 +59,9 @@ python3 bootstrap.py provision --env "<环境名>"
 | 子命令 | 说明 |
 |---|---|
 | `init --host-type {linux,nas} --advertise-host <主机> --env <主环境> [--public-host <域名>] [--data-root <目录>] [--profiles <分组,…>]` | 从 `hosts/<类型>.env.example` 生成 `.env`，私有值随机生成。文件已经在时，参数都可以省，只补样例里新增的键和被清空的私有值；给了参数又与已有的值不同就拒绝，不改。不需要 Docker |
-| `up [--timeout 秒] [--skip-identity]` | 先核对参数、备好证书，有一样不对就停下，不动正在跑的；再启动，等到常驻服务全部通过健康检查、一次性任务全部以 0 退出。下载镜像不算在时限里。改了 `.env` 以后也是跑它，配置变了的容器会重建。该登记还没登记的证书代理，最后会点名并说少了什么：没有 `openbao` 的，OpenBao 的监听证书只在这时续签，每周至少跑一次；没有 `prometheus` 的，Prometheus 不会起；没有 `rag-engine` 的，RAG 引擎的入口没有证书，rag 连不上它。登记过的代理缺省都带上；它们的凭据失效、要重新登记时，先加 `--skip-identity` 把别的起来 |
+| `up [--timeout 秒] [--skip-identity]` | 先核对参数、备好证书，有一样不对就停下，不动正在跑的；再启动，等到常驻服务全部通过健康检查、一次性任务全部以 0 退出。下载镜像不算在时限里；中途断了会隔一会儿接着拉，三次都不成才停。改了 `.env` 以后也是跑它，配置变了的容器会重建。该登记还没登记的证书代理，最后会点名并说少了什么：没有 `openbao` 的，OpenBao 的监听证书只在这时续签，每周至少跑一次；没有 `prometheus` 的，Prometheus 不会起；没有 `rag-engine` 的，RAG 引擎的入口没有证书，rag 连不上它。登记过的代理缺省都带上；它们的凭据失效、要重新登记时，先加 `--skip-identity` 把别的起来 |
 | `status [--json]` | 每个服务的状态、实际镜像与 `images.lock` 是否一致、与 Docker 主机的时钟差；还没登记的证书代理也点名，只提醒，不算问题。只读 |
-| `check` | 开了图库、对象存储、日志库的，给它们各做一次真实的写、读、删，用过的探针当场删掉；开了监控的，再给采集器报一条日志与一条链路、查回来，看 Prometheus 与 Grafana 的三个数据源通不通，最后说 9 个服务里几个抓得到指标、几个最近一小时有日志进库，开了 `engine` 的还说 RAG 引擎抓不抓得到（只说出来，不算没过）；开了模型网关的，把登记了的模型各真调一次，会花很少的一点上游费用，还没填密钥的只列出来，不算没过。再确认越权的、口令不对的都被拒绝。一个都没开就说没有要核对的。要先 `up` |
+| `check` | 给数据库、Redis、消息队列各做一次真实的写、读、删，开了向量库、图库、对象存储、日志库的也是，开了控制台的登录进去看一眼；用过的探针当场删掉，只有消息队列留着一个专用的主题 `fleet-check`。开了监控的，再给采集器报一条日志与一条链路、查回来，看 Prometheus 与 Grafana 的三个数据源通不通，最后说 9 个服务里几个抓得到指标、几个最近一小时有日志进库，开了 `engine` 的还说 RAG 引擎抓不抓得到（只说出来，不算没过）；开了模型网关的，把登记了的模型各真调一次，会花很少的一点上游费用，还没填密钥的只列出来，不算没过。再确认越权的、口令不对的都被拒绝。Nacos、Keycloak 与 OpenBao 不在里面：装的时候每一步都真的写过、读回过。要先 `up` |
 | `env-file --env <环境> [--out <文件>] [--set 键=值]` | 生成或刷新一个环境的参数文件，缺省 `env/<环境>.env`。不需要 Docker |
 | `provision --env <环境> [--env-file <文件>] [--dry-run]` | 建库与角色、RocketMQ 主题与账号、Nacos 命名空间与应用账号。已有的不动，口令改成参数文件里的 |
 | `images list`、`images save`、`images load` | 离线镜像，见下文 |
@@ -78,6 +87,7 @@ python3 bootstrap.py provision --env "<环境名>"
 | `up` | 这个目录的 `last-up-failure.log`，没起来的服务各 200 行 |
 | `check` | 这个目录的 `last-check-failure.log` |
 | `provision` 的 PostgreSQL、RocketMQ | 这个目录的 `last-provision-failure.log` |
+| 起 9 个服务、RAG 引擎与管理后台 | `<工作目录>/services/last-up-failure.log`，没起来的各 200 行 |
 | 配置 Keycloak、OpenBao | 状态目录里的 `terraform.log` |
 | 发布或核对 Nacos 配置 | 环境参数文件旁边的 `last-nacos-sync.log` |
 
@@ -199,7 +209,7 @@ python3 bootstrap.py images load --from "<目录>"
 - 导入后多一份 `compose.images.yaml`，让 Compose 按版本标签用已导入的镜像、不去拉取；`images/loaded.json` 记下导入后的镜像 ID，`status` 靠它核对。
 - 两种镜像存储之间可以互相导入。`.github/workflows/middleware-rehearsal.yml` 的 `offline-images` 任务每次用真的 Docker 把四种组合各走一遍：存包、清掉本机镜像、导入、`up`、`status`。
 - 升级了镜像版本，或者新版多了服务，都要重新存、重新导入；没做的话 `up` 与 `status` 都以 3 退出，不会悄悄去网上拉。要改回在线拉取，删掉 `compose.images.yaml`。
-- 只包含中间件。9 个服务与 RAG 引擎的镜像另外带，见[服务的编排](../services/README.md)的“选镜像”。[安装镜像](../../installer/README.md)自己不联网取东西；在仓库检出里直接跑 `fresh_environment.py` 的，第一次还要下载 Gradle、Nacos SDK 与 Terraform 的 provider，完全不能上网的话要先备好带过来：SDK 的 jar 用环境变量 `FLEET_NACOS_CLASSPATH` 指过去（可以写 `<目录>/*`），就用不到 Gradle；provider 用 `TF_CLI_CONFIG_FILE` 指到本地的镜像目录。
+- 这里只管中间件。9 个服务也要带过去的，照[安装镜像](../../installer/README.md)的“不能上网的服务器”做，中间件的包也在它存的目录里；自己起服务的，它们的镜像怎么带见[服务的编排](../services/README.md)的“选镜像”。在仓库检出里直接跑 `fresh_environment.py` 的，第一次还要下载 Gradle、Nacos SDK 与 Terraform 的 provider，完全不能上网的话要先备好带过来：SDK 的 jar 用环境变量 `FLEET_NACOS_CLASSPATH` 指过去（可以写 `<目录>/*`），就用不到 Gradle；provider 用 `TF_CLI_CONFIG_FILE` 指到本地的镜像目录。
 
 ## 换地址或端口
 
@@ -234,11 +244,11 @@ python3 bootstrap.py images load --from "<目录>"
 
 公开域名（没有的是 `MW_ADVERTISE_HOST`）或 `MW_KEYCLOAK_PORT` 换了，Keycloak 的签发地址就变了，已经签出去的令牌全部失效，用户要重新登录。
 
-用 `fresh_environment.py` 搭的环境，先改 `<工作目录>/middleware/.env`，没开分组 `web`、网关地址与管理台来源又含旧地址的话再改 `<工作目录>/env/<环境名>.env`，然后只带 `--work-dir` 重跑，剩下的只有重启服务。
+用 `fresh_environment.py` 搭的环境，改 `<工作目录>/middleware/.env`，再只带 `--work-dir` 重跑就行。装的时候自动写的网关地址与管理台来源会跟着换，自己改过的先在 `<工作目录>/env/<环境名>.env` 里改好。9 个服务由它起的一起换上，自己起的要重启。
 
 ## 换私有值
 
-环境参数文件里的随机值：清空它，跑 `env-file` 重新生成，再做表里的步骤。用 `fresh_environment.py` 搭的环境，清空之后只带 `--work-dir` 重跑，剩下的只有重启服务。要重启的服务有灰度实例在跑时，灰度实例也要重启，它用的是同一份值。
+环境参数文件里的随机值：清空它，跑 `env-file` 重新生成，再做表里的步骤。用 `fresh_environment.py` 搭的环境，清空之后只带 `--work-dir` 重跑：9 个服务由它起的，用到新值的自己重建；自己起的，照最后一列重启。要重启的服务有灰度实例在跑时，灰度实例也要重启，它用的是同一份值。
 
 | 换什么 | 生成之后还要做 | 重启哪些服务 |
 |---|---|---|

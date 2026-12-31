@@ -1,6 +1,6 @@
 # 中间件（一台主机一套）
 
-核心中间件的 Compose 部署文件：PostgreSQL、Redis、Nacos、RocketMQ、Seata、Keycloak、OpenBao，外加七个可选分组（Qdrant、RocketMQ 控制台、Neo4j、RustFS、监控、Kibana、模型网关 LiteLLM）；另外两个分组是 RAG 引擎与管理后台，它们的容器和 9 个服务在一起。NAS 与普通 Linux 共用一份 `compose.yaml`，差别只在每台机器自己的 `.env`。把这个目录拷到新机器上，`init` 生成参数，`up` 起来并等到全部健康；换 IP、换端口只改 `.env`。这个目录里没有地址、环境名和口令。9 个服务自己的编排在 [ops/compose/services](../services/README.md)。要从空机器一条命令装到 Nacos 配置都发布好，用[安装镜像](../../installer/README.md)。
+核心中间件的 Compose 部署文件：PostgreSQL、Redis、Nacos、RocketMQ、Seata、Keycloak、OpenBao，外加七个可选分组（Qdrant、RocketMQ 控制台、Neo4j、RustFS、监控、Kibana、模型网关 LiteLLM）；另外两个分组是 RAG 引擎与管理后台，它们的容器和 9 个服务在一起。NAS 与普通 Linux 共用一份 `compose.yaml`，差别只在每台机器自己的 `.env`。把这个目录拷到新机器上，`init` 生成参数，`up` 起来并等到全部健康；换 IP、换端口只改 `.env`。这个目录里没有地址、环境名和口令。9 个服务自己的编排在 [ops/compose/services](../services/README.md)。要从空机器一条命令装到能登录后台，用[安装镜像](../../installer/README.md)。
 
 NAS 上现在跑的那一套（容器名 `orb-*`）不归这份编排管，不要在那台机器上用它重建。两边差在哪，见「与 NAS 现网对照」。
 
@@ -11,7 +11,7 @@ NAS 上现在跑的那一套（容器名 `orb-*`）不归这份编排管，不�
 | `compose.yaml` | 全部服务，镜像写成“仓库:版本@摘要” |
 | `hosts/linux.env.example`、`hosts/nas.env.example` | 两种主机的参数样例，键相同、值不同；`init` 照它生成 `.env` |
 | `init/` | 各一次性任务的脚本与配置模板，分目录放，只读绑进容器 |
-| `bootstrap.py` | 操作入口：生成参数、启动并等健康、核对可选组件、置备环境、导出与导入镜像 |
+| `bootstrap.py` | 操作入口：生成参数、启动并等健康、核对各组件、置备环境、导出与导入镜像 |
 | `fleet_provision.py` | 按环境置备的逻辑，`bootstrap.py` 与 `ops/scripts/provision_env.py` 共用 |
 | `images.lock`、`lock_images.py` | 镜像版本与多架构摘要，以及更新它们的脚本 |
 | `README.adjust.md`、`README.tooling.md`、`README.identity.md` | 装好以后要调整什么；命令行工具与参数文件；TLS 与身份 |
@@ -57,7 +57,7 @@ NAS 上现在跑的那一套（容器名 `orb-*`）不归这份编排管，不�
    python3 bootstrap.py status
    ```
 
-   开了图库、对象存储、监控或模型网关的，再跑一次 `python3 bootstrap.py check`：健康检查只说明容器活着，`check` 给图库、对象存储与日志库各做一次真实的写、读、删，给采集器报一条日志与一条链路再查回来，数一数几个服务的指标与日志真的进来了，把模型网关里登记了的模型各真调一次，并确认越权的、口令不对的都被拒绝。
+   再跑一次 `python3 bootstrap.py check`：健康检查只说明容器活着，`check` 给数据库、Redis、消息队列和开了的向量库、图库、对象存储、日志库各做一次真实的写、读、删。开了监控的，给采集器报一条日志与一条链路再查回来，数一数几个服务的指标与日志真的进来了；开了模型网关的，把登记了的模型各真调一次。并确认越权的、口令不对的都被拒绝。
 
    这台机器拉不到镜像时，先在拉得到的机器上运行 `python3 bootstrap.py images save --out <目录>`，把目录拷过来，运行 `python3 bootstrap.py images load --from <目录>`，再 `up`。
 
@@ -72,7 +72,7 @@ NAS 上现在跑的那一套（容器名 `orb-*`）不归这份编排管，不�
 
 5. **其余在仓库检出里做。** Keycloak 与 OpenBao 的配置由 Terraform 管（`ops/keycloak/apply_env.py`、`ops/openbao/apply_env.py`，用 `--middleware-dir` 指到这个目录）；Nacos 配置的渲染与发布见 [ops/nacos/README.md](../../nacos/README.md)。
 
-全新的机器上如果有仓库检出，可以不走上面五步，用一条命令从零做到 Nacos 里有这个环境的全部配置、服务的环境变量与身份都备好。它把本目录拷一份到工作目录里再执行，数据也放在工作目录下，所以不要和手工做的五步混用：
+全新的机器上如果有仓库检出，可以不走上面五步，用一条命令从零做到 Nacos 里有这个环境的全部配置、服务的环境变量与身份都备好；要连 9 个服务一起起，见[命令行工具与参数文件](README.tooling.md)的“第一次装”。它把本目录拷一份到工作目录里再执行，数据也放在工作目录下，所以不要和手工做的五步混用：
 
 ```bash
 sudo python3 ops/scripts/fresh_environment.py --env <环境名> --host-type linux --advertise-host <主机名或地址> --work-dir <工作目录>
@@ -192,7 +192,7 @@ docker compose logs <服务名>
 ### RocketMQ 5.5.0（`rocketmq-namesrv`、`rocketmq-broker`、`rocketmq-init`）
 
 - 配置：模板是 `init/rocketmq/broker.conf.template`。单 broker、异步刷盘、消息留 48 小时；不自动建主题，消费组可以自动建；开属性过滤（按 SQL92 订阅要用）；ACL 2.0 的认证与授权都开。`HEAP_OPTS` 会整段替换镜像缺省的堆参数，所以直接内存上限也写在里面。
-- 初始化：broker 第一次启动时按 `initAuthenticationUser` 建超级用户 `fleet-admin`，账号已存在就跳过。`rocketmq-init` 只读不写，核对 broker 已按对外地址登记、管理员凭据可用。主题、消费组、应用账号与授权由 `provision` 在 broker 容器里执行 `init/rocketmq/apply.sh` 落下去：只写缺的或不同的，多出来的不删。
+- 初始化：broker 第一次启动时按 `initAuthenticationUser` 建超级用户 `fleet-admin`，账号已存在就跳过。`rocketmq-init` 只读不写，核对 broker 已按对外地址登记、管理员凭据可用。主题、消费组、应用账号与授权由 `provision` 在 broker 容器里执行 `init/rocketmq/apply.sh` 落下去：只写缺的或不同的，多出来的不删。`check` 另有一个专用的主题 `fleet-check`，没有应用账号用得了它。
 - `mqadmin` 的两个坑：凭据只从 `<rocketmq.home.dir>/conf/tools.yml` 读，脚本临时写一份、用完删掉；执行中抛异常时它仍以 0 退出，所以脚本按成功时打印的文字判断。
 - 判健康：没有 HTTP 健康接口，用 bash 的 `/dev/tcp` 连监听端口。
 - 出处：[容器部署](https://rocketmq.apache.org/docs/quickStart/02quickstartWithDocker/)、[访问控制](https://rocketmq.apache.org/docs/bestPractice/06access/)、[镜像源码](https://github.com/apache/rocketmq-docker/tree/master/image-build)、[服务端源码](https://github.com/apache/rocketmq/tree/rocketmq-all-5.5.0)。
@@ -478,7 +478,7 @@ Keycloak 与 OpenBao 要赶在新机器第一次 `up` 之前搬，已经 `up` �
 
 ## 可选分组登记表
 
-写进 `.env` 的 `MW_PROFILES` 再 `up`，几个用逗号分隔，`all` 是全部，不用先准备什么。前七个的容器在本目录，最后两个的要到[服务的编排](../services/README.md)那边起。开了以后还要做什么，见[装好以后要调整什么](README.adjust.md)的“加一个可选分组”：
+写进 `.env` 的 `MW_PROFILES` 再 `up`，几个用逗号分隔，`all` 是全部，不用先准备什么。前七个的容器在本目录，最后两个的在[服务的编排](../services/README.md)那边，和 9 个服务一起起。开了以后还要做什么，见[装好以后要调整什么](README.adjust.md)的“加一个可选分组”：
 
 | 分组 | 是什么 | 内存上限 |
 |---|---|---|
@@ -492,13 +492,20 @@ Keycloak 与 OpenBao 要赶在新机器第一次 `up` 之前搬，已经 `up` �
 | `engine` | RAG 引擎、它的文字识别（OCR）与入口，要和 `vector`、`graph`、`ai` 一起开。只有 x86_64 的镜像，所以 ARM 的机器写不了 `all` | 3.75 GB |
 | `web` | 管理后台，浏览器的 https 入口，登录与接口由它转给网关 | 0.13 GB |
 
-上限不是预留。核心服务加上前七个分组，再起一个 user，在流水线那两台 16 GB 的机器上，刚装好时整台机器用到 10.5–11 GB，再起网关与 `web` 多约 0.6 GB。x86_64 的那台不起 `web`、再起 rag 和 `engine` 那一组，到 11.6 GB；这时引擎与 OCR 都闲着，两个容器一共不到 0.5 GB，识别大文件、抽图谱时要用多少没有量过。
+上限不是预留，刚装好时用不到那么多。连 9 个服务一起起，在流水线那种 16 GB、x86_64 的机器上量到的：
+
+| 开着的分组 | 容器一共 | 整台机器 |
+|---|---|---|
+| `vector`、`graph`、`storage`、`ai`、`engine`、`web` | 10.3–10.7 GB | 约 12 GB |
+| `console`、`storage`、`monitoring`、`kibana`、`web` | 13.1 GB | 14.1 GB |
+
+所以 16 GB 的机器别写 `all`，挑用得到的。全开没有在一台机器上量过，照上面两行推算，整台要 17 GB 左右，准备 24 GB 以上的。带上监控，9 个服务自己也多用约 1 GB。这些都是没有人在用时的数，识别大文件、抽图谱时 RAG 引擎与 OCR 还要多用多少没有量过。
 
 核心服务与前七个分组，由 `.github/workflows/middleware-rehearsal.yml` 在全新的机器上从零跑一遍，再跑一遍核对没有变更，图库、对象存储与日志库还各做一次真实读写；监控除了自己报一条日志与一条链路，还真起了一个服务（user），把它的链路、日志与指标都查回来，再停掉日志库一会儿，看这时写的日志事后一条不少地补进去。模型网关在那里接的是一个假的上游：登记、转发、各把访问密钥的权限都是真的走过的，真的千问与 DeepSeek 没有在流水线里调过，填好密钥以后跑一次 `check` 才知道。
 
 RAG 引擎在 x86_64 的那台机器上，照[服务的编排](../services/README.md)和 rag 一起起一遍：核对只有 rag 进得去，认一张图片里的字，查一次空知识库的图谱，把一个没有引擎时那样的集合照说明补好，再把引擎自己的链路、日志与指标都查回来；重启 Docker 以后再核对一遍。传文件、检索与生成图谱要真的模型，没有在那里走过。
 
-管理后台在两台机器上都和网关一起真起一遍：从对外的口打开页面与每个子应用、调一次没登录的接口、走到登录页，用的是一个哪里都解析不到的域名；再另建一个 CA 当正式的，照[装好以后要调整什么](README.adjust.md)换上、拿走各一次，放错了的要在动容器之前停下；重启 Docker 以后再核对一遍。登录进去以后的事没有在那里走过。
+管理后台在两台机器上都和网关一起真起一遍：从对外的口打开页面与每个子应用、调一次没登录的接口、走到登录页，用的是一个哪里都解析不到的域名；再另建一个 CA 当正式的，照[装好以后要调整什么](README.adjust.md)换上、拿走各一次，放错了的要在动容器之前停下；重启 Docker 以后再核对一遍。登录在另一个任务里走：一条命令把 9 个服务、RAG 引擎与它一起装好，用第一个管理员登录进去、改掉临时口令，换过端口以后再登录一次；里面的页面没有逐个打开。
 
 现网还有 Conductor（见 [运维说明](../../../docs/conductor-operations.md)）等几个容器，9 个服务的配置里没有连它们的键，所以不在这份编排里，也没有登记。
 

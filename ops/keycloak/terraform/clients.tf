@@ -194,7 +194,7 @@ resource "keycloak_openid_group_membership_protocol_mapper" "openbao_groups" {
   add_to_userinfo     = true
 }
 
-# OpenBao 管理员组。成员由维护者在 Keycloak 管理台加入，不归 Terraform 管（账号由 user 服务建）。
+# OpenBao 管理员组。成员不归 Terraform 管：装的时候建的第一个管理员由 ops/scripts/first_admin.py 放进来，别的由维护者在 Keycloak 管理台加入。
 resource "keycloak_group" "openbao_admin" {
   realm_id = keycloak_realm.this.id
   name     = "openbao-admin"

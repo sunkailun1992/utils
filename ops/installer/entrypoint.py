@@ -11,6 +11,11 @@
 
     docker run <同上> <安装镜像> middleware --work-dir /srv/fleet status
 
+给不能上网的服务器，在能上网的机器上把整套镜像存成一个目录：
+
+    docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v /srv/fleet-offline:/srv/fleet-offline \\
+      <安装镜像> images save --out /srv/fleet-offline
+
 退出码：3 容器的启动方式不对，什么都没动；其余与 ops/scripts/fresh_environment.py、bootstrap.py 相同。
 """
 import argparse
@@ -21,7 +26,8 @@ import re
 import subprocess
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+sys.path.insert(0, str(SCRIPTS))
 import fresh_environment
 from provision_env import ProvisionError
 
@@ -39,22 +45,24 @@ def own_container():
     return found.group(1)
 
 
-def own_mounts():
-    result = subprocess.run(["docker", "container", "inspect", "--format", "{{json .Mounts}}", own_container()],
+def own(field):
+    """自己这个容器的一项信息，field 是 docker inspect 的写法。"""
+    result = subprocess.run(["docker", "container", "inspect", "--format", field, own_container()],
                             stdin=subprocess.DEVNULL, capture_output=True, text=True)
     if result.returncode:
         raise ProvisionError(f"用不了这台机器的 Docker：{result.stderr.strip()}\n启动时要带 -v {SOCKET}:{SOCKET}", 3)
-    return json.loads(result.stdout)
+    return result.stdout.strip()
 
 
-def check_mounts(work, mounts):
+def check_mounts(work, mounts, same):
+    """same 是里外要不要同一个路径。"""
     wanted = f"启动时要带 -v {work}:{work}"
     around = [mount for mount in mounts if Path(mount["Destination"]) in (work, *work.parents)]
     nearest = max(around, key=lambda mount: len(Path(mount["Destination"]).parts), default=None)
     if nearest is None or nearest["Type"] != "bind":
-        raise ProvisionError(f"{work} 不是从宿主机挂进来的目录，装好的东西会跟着这个容器一起消失。{wanted}", 3)
+        raise ProvisionError(f"{work} 不是从宿主机挂进来的目录，写进去的东西会跟着这个容器一起消失。{wanted}", 3)
     source = Path(nearest["Source"]) / work.relative_to(nearest["Destination"])
-    if source != work:
+    if same and source != work:
         raise ProvisionError(f"{work} 在宿主机上是 {source}。两边要同一个路径：它里面的目录还要由 Docker 挂给中间件。{wanted}", 3)
     if not nearest["RW"]:
         raise ProvisionError(f"{work} 挂成了只读。{wanted}", 3)
@@ -69,12 +77,12 @@ def check_login():
         raise ProvisionError(f"{path} 把口令交给了凭据助手 {'、'.join(sorted(helpers))}，这个容器里没有它。换一份只有 auths 的登录文件", 3)
 
 
-def checked(work):
-    """启动方式的问题都在动手之前拦住；返回工作目录。"""
+def checked(work, option="--work-dir", same=True):
+    """启动方式的问题都在动手之前拦住；返回这个目录。"""
     if not work.is_absolute():
-        raise ProvisionError(f"--work-dir 要写绝对路径：{work}")
+        raise ProvisionError(f"{option} 要写绝对路径：{work}")
     work = Path(os.path.normpath(work))
-    check_mounts(work, own_mounts())
+    check_mounts(work, json.loads(own("{{json .Mounts}}")), same)
     check_login()
     return work
 
@@ -98,10 +106,27 @@ def middleware(arguments):
     return fresh_environment.run([sys.executable, str(script), *command])
 
 
+def images(arguments):
+    """整套镜像存成一个目录，连同正在跑的这个安装镜像。"""
+    parser = argparse.ArgumentParser(prog=f"{NAME} images", allow_abbrev=False)
+    save = parser.add_subparsers(dest="action", required=True, metavar="动作").add_parser(
+        "save", allow_abbrev=False, help="给不能上网的服务器，把整套镜像存成一个目录")
+    save.add_argument("--out", required=True, type=Path, metavar="目录", help="从宿主机挂进来的目录，写容器里的绝对路径")
+    save.add_argument("--platform", metavar="平台", help="那台服务器的平台，例如 linux/amd64；缺省与这台机器的 Docker 相同")
+    save.add_argument("--images", type=Path, metavar="文件", help="自己给的镜像清单；不给就取镜像仓库里最新的")
+    args = parser.parse_args(arguments)
+    out = checked(args.out, "--out", same=False)
+    command = [sys.executable, str(SCRIPTS / "offline_images.py"), "save", "--out", str(out), "--installer", own("{{.Image}}")]
+    for flag, value in (("--platform", args.platform), ("--images", args.images and args.images.resolve())):
+        command += [flag, str(value)] if value else []
+    return fresh_environment.run(command)
+
+
 def main(arguments=None):
     arguments = sys.argv[1:] if arguments is None else arguments
+    action = {"middleware": middleware, "images": images}.get(arguments[0]) if arguments else None
     try:
-        return middleware(arguments[1:]) if arguments[:1] == ["middleware"] else install(arguments)
+        return action(arguments[1:]) if action else install(arguments)
     except KeyboardInterrupt:
         return 130
     except ValueError as error:  # ProvisionError 也是它，自带退出码

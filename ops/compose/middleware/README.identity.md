@@ -16,7 +16,7 @@
 
 信任域就是 `MW_HOME_ENV`：服务的身份是 `spiffe://<主环境>/<服务>`，OpenBao 自己是 `spiffe://<主环境>/openbao`。中间 CA 的名字约束只许 `<主环境>.internal` 的 DNS 名与 `<主环境>` 的 URI，签不出别的环境的身份。
 
-Keycloak 每分钟、RustFS 每 15 秒看一次证书文件，管理后台每次握手现读，到期重签后都不用重启。证书里的名字变了（换地址、换域名，放上或拿走正式证书），RustFS 自己重读时不收，`up` 会先停掉它再起，那几秒对象存储不可用。
+Keycloak 每分钟、RustFS 每 30 秒看一次证书文件，管理后台每次握手现读，到期重签后都不用重启。证书里的名字变了（换地址、换域名，放上或拿走正式证书），RustFS 自己重读时不收，`up` 会先停掉它再起，那几秒对象存储不可用。
 
 浏览器连的三处（Keycloak、RustFS、管理后台）可以换成正式证书，做法见[装好以后要调整什么](README.adjust.md)的“换成正式证书”。换上以后，它的根证书接在 `public/bootstrap-ca.pem` 后面，两张都信；RustFS 在容器之间仍用引导 CA 签的那一张，按客户端要的名字选。OpenBao 不换，浏览器不连它。
 
@@ -83,7 +83,7 @@ python3 ops/openbao/apply_env.py --env "<主环境>" --env-file "<参数文件>"
 - 加 `--plan-only` 只看有没有变更。退出码：0 成功或没有变更，1 Terraform 失败，2 参数或参数文件有问题，3 `--plan-only` 时有变更。细节在状态目录的 `terraform.log`。
 - `env-file` 会生成 `GITHUB_KEYCLOAK_OPENBAO_CLIENT_SECRET`，所以维护者登录缺省开着。这时 OpenBao 要读 Keycloak 的发现文档，它的容器得能连回本机的 Keycloak 端口：给了公开域名的，编排已经把它指到这台机器自己；没给的走 `MW_ADVERTISE_HOST`。参数文件里没有这个键就不开。
 
-维护者登录要有一个在 `openbao-admin` 组里的 Keycloak 账号（在控制台里加进组），在装了 `bao` 的机器上：
+维护者登录要有一个在 `openbao-admin` 组里的 Keycloak 账号：安装命令的 `--admin` 建的第一个管理员已经在里面，别的账号在 Keycloak 控制台里加进组。在装了 `bao` 的机器上：
 
 ```bash
 export BAO_ADDR="https://<主机>:8200" BAO_CACERT="<信任包>" BAO_TLS_SERVER_NAME="openbao.<主环境>.internal"

@@ -59,11 +59,11 @@ AI 上传策略、完成登记和展示下载都调用统一门面；小程序�
 
 ## 从零搭一套
 
-中间件的编排、初始化与命令行工具在 [`compose/middleware`](compose/middleware/README.md)：把那个目录拷到一台 NAS 或 Linux 服务器，`bootstrap.py` 生成参数文件、起好中间件，再给每个环境建业务库、消息账号与 Nacos 命名空间。要一条命令做到“Nacos 里有这个环境的全部配置，服务的环境变量与身份都备好”：只装了 Docker 的服务器用[安装镜像](installer/README.md)，服务器上有本仓库的检出时用 `scripts/fresh_environment.py`，两种做的事一样。中间件不归那份编排管时，用 `scripts/provision_env.py` 只置备环境。参数文件的键、换私有值的步骤见[命令行工具与参数文件](compose/middleware/README.tooling.md)；装好以后哪些要你填、换地址时动哪几处、升级时跟着做什么，见[装好以后要调整什么](compose/middleware/README.adjust.md)。
+中间件的编排、初始化与命令行工具在 [`compose/middleware`](compose/middleware/README.md)：把那个目录拷到一台 NAS 或 Linux 服务器，`bootstrap.py` 生成参数文件、起好中间件，再给每个环境建业务库、消息账号与 Nacos 命名空间。要一条命令装到能登录后台，或者只装到“Nacos 里有这个环境的全部配置，服务的环境变量与身份都备好”：只装了 Docker 的服务器用[安装镜像](installer/README.md)，服务器上有本仓库的检出时用 `scripts/fresh_environment.py`，两种做的事一样。中间件不归那份编排管时，用 `scripts/provision_env.py` 只置备环境。参数文件的键、换私有值的步骤见[命令行工具与参数文件](compose/middleware/README.tooling.md)；装好以后哪些要你填、换地址时动哪几处、升级时跟着做什么，见[装好以后要调整什么](compose/middleware/README.adjust.md)。
 
 服务引导配置里的缺省值是 `github-dev` 的账号与口令。在新服务器上重建 `github-dev` 本身时，参数文件的 `GITHUB_NACOS_PASSWORD` 要用那个值，不能用随机生成的：用 `fresh_environment.py` 时第一次就带上 `--set GITHUB_NACOS_PASSWORD=<那个口令>`（它本来就随仓库公开）；分步做时先在参数文件里改好，再建 Nacos 账号（`bootstrap.py provision` 或 `provision_env.py nacos`）。另起名字的环境不用管它，口令随机生成，五个变量都由部署给。这几个工具都不去读服务仓库。
 
-环境建好以后部署 9 个服务：集群见下面的[部署到 Kubernetes](#部署到-kubernetes)，一台服务器上用 Compose 见 [`compose/services`](compose/services/README.md)，镜像从哪里来见 [`image`](image/README.md)。
+环境建好以后部署 9 个服务：集群见下面的[部署到 Kubernetes](#部署到-kubernetes)，一台服务器上用 Compose 见 [`compose/services`](compose/services/README.md)，由安装命令一起起好的不用再做，镜像从哪里来见 [`image`](image/README.md)。
 
 ## 校验、渲染与发布
 

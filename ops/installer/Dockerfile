@@ -43,7 +43,9 @@ COPY --from=terraform /bin/terraform /usr/local/bin/
 COPY --from=providers /providers/ /opt/terraform/providers/
 COPY --from=nacos-sdk /build/ops/tools/nacos-sync/build/nacos-sdk/ /opt/nacos-sdk/
 COPY ops/ /opt/fleet/ops/
+# 9 个服务、RAG 引擎与管理后台的镜像在哪里，写成 镜像仓库/属主，全小写。
+ARG FLEET_IMAGE_REGISTRY=""
 # 容器里已经是 root，调 Docker 不用 sudo（NAS 的样例缺省带着它）。/etc/hosts 是容器自己的一份副本，公开域名写在这里指到服务器。
-ENV FLEET_DOCKER=docker DOCKER_HOST=unix:///var/run/docker.sock FLEET_NACOS_CLASSPATH=/opt/nacos-sdk/* TF_CLI_CONFIG_FILE=/opt/fleet/ops/installer/offline.tfrc FLEET_HOSTS_FILE=/etc/hosts
+ENV FLEET_DOCKER=docker DOCKER_HOST=unix:///var/run/docker.sock FLEET_NACOS_CLASSPATH=/opt/nacos-sdk/* TF_CLI_CONFIG_FILE=/opt/fleet/ops/installer/offline.tfrc FLEET_HOSTS_FILE=/etc/hosts FLEET_IMAGE_REGISTRY=${FLEET_IMAGE_REGISTRY}
 # docker run 只把 Ctrl-C 转给 1 号进程。tini -g 转给整个进程组，与在终端里直接跑一样：terraform 做完手上的、写好状态再退。
 ENTRYPOINT ["tini", "-g", "--", "python3", "/opt/fleet/ops/installer/entrypoint.py"]

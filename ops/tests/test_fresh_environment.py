@@ -20,10 +20,17 @@ from nacos_groups import GROUPS
 
 BOOTSTRAP, ENVIRONMENT = "W/middleware/bootstrap.py", ["--env", "github-ci", "--env-file", "W/env/github-ci.env"]
 SYNC, ENROLL = "R/ops/scripts/sync_nacos.py", "R/ops/openbao/enroll_service.py"
+IMAGES, OFFLINE = "R/ops/scripts/service_images.py", "R/ops/scripts/offline_images.py"
+CHECK = ["R/ops/scripts/self_check.py", *ENVIRONMENT, "--work-dir", "W"]
+ADDRESSES = ("GITHUB_GATEWAY_PUBLIC_URL", "GITHUB_ADMIN_WEB_ORIGINS")
 FIRST_TIME = ("--env", "github-ci", "--host-type", "linux", "--advertise-host", "192.0.2.10")
 SERVICES = ("gateway", "user", "message", "report", "ai", "ai-agent", "ai-memory", "rag", "mcp")
 PROBES = "GITHUB_FLEET_HTTP_ANONYMOUS_PROBES=true"
 DEFAULTS = ("GITHUB_GATEWAY_PUBLIC_URL=http://192.0.2.10:7100", "GITHUB_ADMIN_WEB_ORIGINS=http://192.0.2.10:7100", PROBES)
+
+
+def read_settings(path):
+    return dict(line.split("=", 1) for line in path.read_text().splitlines())
 
 
 def rendered(group):
@@ -56,9 +63,10 @@ class FreshEnvironmentTests(unittest.TestCase):
         if words[1] == "init" and not (self.work / "middleware" / ".env").exists():
             self.server(MW_PROFILES=words[words.index("--profiles") + 1] if "--profiles" in words else "")
         if words[1] == "env-file":
-            path = Path(command[command.index("--out") + 1])
-            path.parent.mkdir(exist_ok=True)
-            path.write_text("GITHUB_A=1\n")
+            self.environment(Path(command[command.index("--out") + 1]),
+                             dict(item.split("=", 1) for flag, item in zip(command, command[1:]) if flag == "--set"))
+        if words[0] == IMAGES:
+            (self.work / "images.env").touch()
         if words[0].endswith("render_nacos.py"):
             output = Path(command[command.index("--output") + 1])
             output.mkdir(parents=True, exist_ok=True)
@@ -68,6 +76,18 @@ class FreshEnvironmentTests(unittest.TestCase):
             for name in words[words.index("--agent") + 1:words.index("--agent-root")]:
                 (self.work / "data" / "agents" / name).mkdir(parents=True, exist_ok=True)
         return subprocess.CompletedProcess(command, code)
+
+    def environment(self, path, given):
+        """env-file 写出来的环境参数文件，只有后面要读的几个键：开着管理后台，两个地址由它给；关掉了就是空的，除非人另外给。"""
+        server, path_exists = read_settings(self.work / "middleware" / ".env"), path.exists()
+        values, web = read_settings(path) if path_exists else {}, "web" in server["MW_PROFILES"]
+        before, console = values.get("GITHUB_ADMIN_WEB_URL", ""), f"https://{server['MW_ADVERTISE_HOST']}" if web else ""
+        for key in ADDRESSES:
+            values[key] = console if web or values.get(key) == before else values.get(key, "")
+        path.parent.mkdir(exist_ok=True)
+        values.update(GITHUB_NACOS_NAMESPACE="github-ci", GITHUB_POSTGRESQL_HOST=server["MW_ADVERTISE_HOST"], GITHUB_ADMIN_WEB_URL=console, **given)
+        path.write_text("".join(f"{key}={value}\n" for key, value in values.items()))
+        path.chmod(0o600)
 
     def server(self, **changes):
         """这台机器的服务器参数文件。"""
@@ -85,13 +105,16 @@ class FreshEnvironmentTests(unittest.TestCase):
         return code, out.getvalue() + error.getvalue()
 
     def expected(self, settings=(), previous=False, given=FIRST_TIME, agents=("openbao",), enrolled=("--service", *SERVICES, "--identity-root", "W/identity",
-                                                                            "--owner", "10001:10001")):
-        """整条从头到尾的命令。given 是交给 init 的参数，agents 是登记哪些证书代理，enrolled 是登记哪些服务。"""
+                                                                            "--owner", "10001:10001"),
+                 images=None, admins=()):
+        """整条从头到尾的命令。given 是交给 init 的参数，agents 是登记哪些证书代理，enrolled 是登记哪些服务；images 是交给镜像清单那一步的
+        参数，只装到中间件与配置的是 None；admins 是要建的管理员。"""
         settings = [part for item in settings for part in ("--set", item)]
         service = ["R/ops/scripts/provision_env.py", "service-env", *ENVIRONMENT, "--trust-bundle",
                    "W/data/public/trust-bundle.pem", "--extra-ca", "W/data/public/bootstrap-ca.pem"]
         return [
             [BOOTSTRAP, "init", *given, "--data-root", "W/data"],
+            *([] if images is None else [[IMAGES, "--middleware-dir", "W/middleware", "--out", "W/images.env", *images]]),
             [BOOTSTRAP, "env-file", "--env", "github-ci", "--out", "W/env/github-ci.env", *settings],
             [BOOTSTRAP, "up", "--skip-identity"],
             [BOOTSTRAP, "provision", *ENVIRONMENT],
@@ -105,6 +128,10 @@ class FreshEnvironmentTests(unittest.TestCase):
             [ENROLL, "--trust-domain", "github-ci", "--addr", "https://192.0.2.10:18200", "--ca-file", "W/data/public/trust-bundle.pem",
              "--agent", *agents, "--agent-root", "W/data/agents", "--agent-owner", "100:1000", *enrolled],
             [BOOTSTRAP, "up"],
+            *([] if images is None else [["R/ops/scripts/deploy_services.py", *ENVIRONMENT, "--work-dir", "W"]]),
+            *(["R/ops/scripts/first_admin.py", *ENVIRONMENT, "--middleware-dir", "W/middleware", "--username", name,
+               "--password-file", f"W/admin/{name}.txt"] for name in admins),
+            CHECK,
         ]
 
     def test_the_whole_run_and_the_run_after_it(self):
@@ -122,6 +149,77 @@ class FreshEnvironmentTests(unittest.TestCase):
             self.commands.clear()
             self.assertEqual(0, self.run_command(*given)[0])
             self.assertEqual(self.expected(previous=True, given=("--env", "github-ci", *given[2:])), self.commands)
+
+    def test_with_images_the_services_come_up_as_well(self):
+        """给过一次就记住：以后只带工作目录重跑，服务照记着的镜像起，管理员照记着的登录名建。"""
+        code, output = self.run_command(*FIRST_TIME, "--images", "latest", "--admin", "alice")
+        self.assertEqual(0, code, output)
+        self.assertEqual(self.expected(DEFAULTS, images=("--images", "latest"), admins=("alice",)), self.commands)
+        file = self.work / "admin" / "alice.txt"
+        self.assertEqual(("", 0o600), (file.read_text(), file.stat().st_mode & 0o777))
+        file.write_text("# 建好了\n")
+        for given, images, admins in (((), (), ("alice",)), (("--admin", "alice"), (), ("alice",)),
+                                      (("--upgrade", "--admin", "bob"), ("--upgrade",), ("alice", "bob"))):
+            with self.subTest(given=given):
+                self.commands.clear()
+                self.assertEqual(0, self.run_command(*given)[0])
+                self.assertEqual(self.expected(previous=True, given=("--env", "github-ci"), images=images, admins=admins), self.commands)
+        self.assertEqual("# 建好了\n", file.read_text())
+
+    def test_without_images_it_says_what_is_left(self):
+        code, output = self.run_command(*FIRST_TIME)
+        self.assertEqual(0, code)
+        for word in ("--images latest", "--admin", str(self.work / "services" / "README.md")):
+            self.assertIn(word, output)
+
+    def test_a_set_saved_elsewhere_is_imported_before_anything_is_started(self):
+        saved = self.root / "offline"
+        saved.mkdir()
+        self.assertEqual(0, self.run_command(*FIRST_TIME, "--images", os.path.relpath(saved))[0])
+        self.assertEqual([[OFFLINE, "load", "--from", str(saved), "--work-dir", "W"], [BOOTSTRAP, "images", "load", "--from", str(saved / "middleware")],
+                          [BOOTSTRAP, "up", "--skip-identity"]], self.commands[3:6])
+        self.assertEqual(self.expected(DEFAULTS, images=("--images", str(saved))), [words for words in self.commands if "load" not in words])
+        # 已经在这台机器上了，重跑不带它就不再导。自己给的清单也不用导。
+        for given in ((), ("--images", saved / "images.env")):
+            self.commands.clear()
+            self.assertEqual(0, self.run_command(*given)[0])
+            self.assertNotIn(OFFLINE, [words[0] for words in self.commands])
+
+    def test_services_are_only_started_by_root_on_a_server_of_their_own(self):
+        cluster = ("--kubernetes-auth", "--kubernetes-host", "https://192.0.2.10:6443", "--kubernetes-ca-file", self.root / "ca.crt",
+                   "--token-reviewer-jwt-file", self.root / "reviewer.jwt", "--kubernetes-namespace", "fleet")
+        for user, given, said in ((1000, ("--images", "latest"), "root"), (0, ("--images", "latest", *cluster), "集群"), (0, ("--admin", "alice"), "--images"),
+                                  (0, ("--images", "latest", "--admin", "Alice"), "登录名")):
+            with self.subTest(given=given[:3]):
+                self.user = user
+                code, output = self.run_command(*FIRST_TIME, *given)
+                self.assertEqual((2, []), (code, self.commands))
+                self.assertIn(said, output)
+                self.assertFalse(self.work.exists())
+        self.assertEqual(0, self.run_command(*FIRST_TIME, "--images", "latest")[0])
+        self.commands, self.user = [], 1000  # 记着镜像清单的，重跑也要用 root
+        self.assertEqual((2, []), (self.run_command()[0], self.commands))
+
+    def test_addresses_filled_in_for_people_follow_the_server(self):
+        """网关对外的地址、允许的来源，人没给时是安装程序按服务器地址填的：服务器换了地址，它们跟着换。人自己填的不动。"""
+        def moved(host, **changes):
+            self.server(MW_ADVERTISE_HOST=host, **changes)
+            self.commands.clear()
+            code, output = self.run_command()
+            self.assertEqual(0, code, output)
+            return [word for word in self.commands[1][6:] if word != "--set"], output
+        self.assertEqual(0, self.run_command(*FIRST_TIME)[0])
+        path = self.work / "env" / "github-ci.env"
+        settings, output = moved("192.0.2.20")
+        self.assertEqual([f"{key}=http://192.0.2.20:7100" for key in ADDRESSES], settings)
+        self.assertIn("GITHUB_GATEWAY_PUBLIC_URL", output)
+        self.assertEqual([], moved("192.0.2.20")[0])
+        # 只有一个是自己填的
+        path.write_text(path.read_text().replace("GITHUB_GATEWAY_PUBLIC_URL=http://192.0.2.20:7100", "GITHUB_GATEWAY_PUBLIC_URL=https://gateway.example.test"))
+        self.assertEqual(["GITHUB_ADMIN_WEB_ORIGINS=http://192.0.2.30:7100"], moved("192.0.2.30")[0])
+        # 开着管理后台时由它给，这里再给就会被拒绝；关掉以后回到网关自己的地址，不会留空。
+        self.assertEqual([], moved("192.0.2.40", MW_PROFILES="web")[0])
+        self.assertEqual([f"{key}=http://192.0.2.40:7100" for key in ADDRESSES], moved("192.0.2.40")[0])
 
     def test_an_empty_work_directory_is_made_private(self):
         """挂载点不存在时 Docker 会先建好它，权限是 0755。已经有东西的目录不动：可能是给错了，也可能别人在用。"""
@@ -251,14 +349,14 @@ class FreshEnvironmentTests(unittest.TestCase):
         self.user = 1000
         code, output = self.run_command(*FIRST_TIME)
         self.assertEqual(0, code, output)
-        self.assertEqual(self.expected(DEFAULTS)[:-2], self.commands)
+        self.assertEqual([*self.expected(DEFAULTS)[:-3], CHECK], self.commands)
         for word in ("root", "enroll_service.py", "每周"):
             self.assertIn(word, output)
         (self.work / "data" / "agents" / "openbao").mkdir(parents=True)
         self.commands.clear()
         code, output = self.run_command()
         self.assertEqual(0, code)
-        self.assertEqual([[BOOTSTRAP, "up"]], self.commands[-1:])
+        self.assertEqual([[BOOTSTRAP, "up"], CHECK], self.commands[-2:])
         self.assertNotIn(ENROLL, [words[0] for words in self.commands])
         self.assertNotIn("每周", output)
 
@@ -296,7 +394,7 @@ class FreshEnvironmentTests(unittest.TestCase):
         self.assertEqual("R/ops/openbao/apply_env.py", carried[0])
         self.assertEqual(["--kubernetes-auth", *cluster], carried[-9:])
         # 服务在集群里凭 ServiceAccount 取证，服务器上不留它们的凭据；证书代理照样登记。
-        self.assertEqual(self.expected(enrolled=())[-2:], self.commands[-2:])
+        self.assertEqual(self.expected(enrolled=())[-3:], self.commands[-3:])
 
     def test_a_rerun_that_would_switch_the_cluster_login_off_has_to_say_so(self):
         """只带 --work-dir 重跑，不能把集群里全部服务的登录方式悄悄删掉。"""

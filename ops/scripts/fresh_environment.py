@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""在一台有仓库检出的新机器上，从零到“中间件都起来了、Nacos 里有这个环境的全部配置、各服务的环境变量与身份都备好”。
+"""在一台有仓库检出的新机器上，从零到“中间件都起来了、Nacos 里有这个环境的全部配置、各服务的环境变量与身份都备好”。给了 --images，
+就连 9 个服务、RAG 引擎与管理后台一起起好，再给 --admin 就建好第一个管理员。最后自检：每个组件真的用一遍，列出还要人调整的。
 
 要有 Python 3.9 以上、Docker（带 Compose 插件，2.3.0 以上）、Java 17 以上、ruby 与 terraform 1.14 以上。登记身份那一步要 root：
 凭据得归容器里的用户；不是 root 就跳过它，别的照做。工作目录在 Git 仓库外，整个是私有的：
@@ -13,11 +14,13 @@
     published/<环境>/<分组>      最近一次发布成功的那份，下次发布按它核对远端有没有被别人改过
     service-env/{compose,k8s}/   各服务进程的环境变量
     identity/<环境>/<服务>/      各服务向 OpenBao 取证用的凭据
+    images.env                   9 个服务、RAG 引擎与管理后台各用哪个镜像，给过 --images 才有
+    admin/<登录名>.txt           要建的管理员与他的临时口令，给过 --admin 才有
 
 每一步都可重复执行，整条再跑一遍不改变任何东西。哪一步失败就停在哪一步，修好后重跑；重跑只要 --work-dir，别的参数以
 middleware/.env 为准（开着 Kubernetes 认证的，那几个参数还要给，漏了会说）。只打印步骤名与状态，以及子工具自己的输出（名字、键名
 与路径，不含值）。
-退出码：0 全部完成；2 参数有问题；3 缺工具，或者这台机器解析不到公开域名；130 被 Ctrl-C 中断；其余沿用失败的那条子命令的退出码。
+退出码：0 全部完成；1 自检有没过的；2 参数有问题；3 缺工具，或者这台机器解析不到公开域名；130 被 Ctrl-C 中断；其余沿用失败的那条子命令的退出码。
 """
 import argparse
 import os
@@ -28,8 +31,9 @@ import subprocess
 import sys
 import time
 
+from first_admin import check_username
 from nacos_groups import GROUPS
-from provision_env import ProvisionError, derived_names, outside_git, write_private
+from provision_env import ProvisionError, derived_names, outside_git, read_environment, write_private
 from terraform_env import interrupts_deferred, kubernetes_choice, server_settings, service_url
 # 这两个在 compose/middleware 里，路径由 provision_env 加好
 from bootstrap import check_public_host, chosen_groups, enrolled, expected_agents, unregistered
@@ -66,7 +70,7 @@ class FreshEnvironment:
     def __init__(self, args, work):
         self.args, self.work = args, work
         self.middleware, self.data = work / "middleware", work / "data"
-        self.env_file = work / "env" / f"{args.env}.env"
+        self.env_file, self.images = work / "env" / f"{args.env}.env", work / "images.env"
 
     def bootstrap(self, *arguments):
         return [sys.executable, str(self.middleware / "bootstrap.py"), *arguments]
@@ -85,19 +89,31 @@ class FreshEnvironment:
     def copy(self):
         copy_deployment("middleware", self.middleware)
         copy_deployment("services", self.work / "services")
+        if self.args.admin:  # 先记下要建谁：中间停了，重跑不用再给
+            file = self.work / "admin" / f"{self.args.admin}.txt"
+            if not file.exists():
+                write_private(file, "")
         return []
 
     def init(self):
         given = (("--env", self.args.env), ("--host-type", self.args.host_type), ("--advertise-host", self.args.advertise_host),
                  ("--public-host", self.args.public_host), ("--data-root", str(self.data)), ("--profiles", self.args.profiles))
-        return [self.bootstrap("init", *(part for flag, value in given if value is not None for part in (flag, value)))]
+        commands = [self.bootstrap("init", *(part for flag, value in given if value is not None for part in (flag, value)))]
+        if self.args.images or self.args.upgrade or self.images.exists():
+            commands.append([sys.executable, str(REPOSITORY / "ops/scripts/service_images.py"), "--middleware-dir", str(self.middleware), "--out", str(self.images),
+                             *(["--images", self.args.images] if self.args.images else []), *(["--upgrade"] if self.args.upgrade else [])])
+        return commands
 
     def up(self):
+        saved, commands = Path(self.args.images or ""), []
+        if self.args.images and saved.is_dir():
+            commands = [[sys.executable, str(REPOSITORY / "ops/scripts/offline_images.py"), "load", "--from", str(saved), "--work-dir", str(self.work)],
+                        self.bootstrap("images", "load", "--from", str(saved / "middleware"))]
         # 证书代理留到登记之后再起：凭据失效时它们起不来，会让这一步失败，就走不到重新登记了。
-        return [self.bootstrap("up", "--skip-identity")]
+        return [*commands, self.bootstrap("up", "--skip-identity")]
 
     def environment_file(self):
-        settings = [] if self.env_file.exists() else self.first_settings()
+        settings = self.followed_settings() if self.env_file.exists() else self.first_settings()
         settings += self.args.set
         return [self.bootstrap("env-file", "--env", self.args.env, "--out", str(self.env_file),
                                *(part for item in settings for part in ("--set", item)))]
@@ -115,6 +131,20 @@ class FreshEnvironment:
             print("第一次生成，这几项先按这台机器补上，要改就直接改环境参数文件："
                   + "、".join(item.partition("=")[0] for item in missing), flush=True)
         return missing
+
+    def followed_settings(self):
+        """两个对外地址里，安装程序替人填的跟着这台机器走：换了服务器的地址、关掉了管理后台，都换成网关现在的地址。人自己填的不动。"""
+        given, server = dict(item.partition("=")[::2] for item in self.args.set), self.server()
+        if "web" in chosen_groups(server.get("MW_PROFILES", "")):
+            return []
+        values = read_environment(self.env_file, self.args.env)
+        filled = {"", gateway_address(values.get("GITHUB_POSTGRESQL_HOST", "")), values.get("GITHUB_ADMIN_WEB_URL", "")}
+        gateway = given.get("GITHUB_GATEWAY_PUBLIC_URL") or gateway_address(server["MW_ADVERTISE_HOST"])
+        followed = [f"{key}={gateway}" for key in ("GITHUB_GATEWAY_PUBLIC_URL", "GITHUB_ADMIN_WEB_ORIGINS")
+                    if key not in given and values.get(key, "") in filled - {gateway}]
+        if followed:
+            print(f"跟着换成 {gateway}：" + "、".join(item.partition("=")[0] for item in followed), flush=True)
+        return followed
 
     def provision(self):
         return [self.bootstrap("provision", "--env", self.args.env, "--env-file", str(self.env_file))]
@@ -194,6 +224,22 @@ class FreshEnvironment:
         server = self.server()
         return [self.bootstrap("up")] if any(enrolled(server, agent) for agent in expected_agents(server)) else []
 
+    def deploy(self):
+        if not self.images.exists():
+            print(f"没有给过 --images，不起。要起就加 --images latest 重跑，或者照 {self.work / 'services' / 'README.md'} 自己起", flush=True)
+            return []
+        return [self.script("scripts/deploy_services.py", "--work-dir", str(self.work))]
+
+    def administrators(self):
+        files = sorted((self.work / "admin").glob("*.txt"))
+        if not files:
+            print("没有给过 --admin，不建。要建就加 --admin <登录名> 重跑", flush=True)
+        return [self.script("scripts/first_admin.py", "--middleware-dir", str(self.middleware), "--username", file.stem, "--password-file", str(file))
+                for file in files]
+
+    def check(self):
+        return [self.script("scripts/self_check.py", "--work-dir", str(self.work))]
+
 
 STEPS = (
     ("拷出部署目录", FreshEnvironment.copy),
@@ -211,6 +257,9 @@ STEPS = (
     ("裁出服务的环境变量", FreshEnvironment.service_env),
     ("登记身份", FreshEnvironment.enroll),
     ("起证书代理", FreshEnvironment.up_with_identity),
+    ("起 9 个服务、RAG 引擎与管理后台", FreshEnvironment.deploy),
+    ("建第一个管理员", FreshEnvironment.administrators),
+    ("自检", FreshEnvironment.check),
 )
 
 
@@ -278,9 +327,20 @@ def check_arguments(args):
     if not args.kubernetes_auth and len(missing) < len(cluster):
         raise ProvisionError("、".join(name for name in cluster if name not in missing) + " 要和 --kubernetes-auth 一起给")
     kubernetes_choice(args.kubernetes_auth, work / "tf" / "openbao")
+    starting = args.images or args.upgrade or (work / "images.env").exists()
+    if starting and args.kubernetes_auth:
+        raise ProvisionError("--images 是在这台机器上起 9 个服务，--kubernetes-auth 是它们装在集群里，只能用一样")
+    if starting and os.geteuid() != 0:
+        raise ProvisionError("起 9 个服务要用 root 跑：它们的凭据归容器里的用户。不用 root 的，不给 --images，只装到中间件与配置")
+    if args.admin:
+        check_username(args.admin)
+        if not starting:
+            raise ProvisionError("--admin 要和 --images 一起给：管理员要等 9 个服务起来以后才建得了")
+    if args.images and args.images != "latest":
+        args.images = str(Path(args.images).resolve())  # 子命令的工作目录是仓库根，相对路径要先换成绝对的
     for name in ("kubernetes_ca_file", "token_reviewer_jwt_file"):
         if getattr(args, name):
-            setattr(args, name, getattr(args, name).resolve())  # 子命令的工作目录是仓库根，相对路径要先换成绝对的
+            setattr(args, name, getattr(args, name).resolve())
     return work
 
 
@@ -289,6 +349,11 @@ def build_parser():
     parser.add_argument("--work-dir", required=True, type=Path, metavar="目录", help="工作目录，在 Git 仓库外")
     parser.add_argument("--set", action="append", default=[], metavar="键=值",
                         help="写进环境参数文件，可重复；真实密钥直接改文件，别放命令行")
+    parser.add_argument("--images", metavar="latest|文件|目录",
+                        help="连 9 个服务、RAG 引擎与管理后台一起起。latest 是镜像仓库里最新的，记进 images.env，以后重跑都照它；"
+                             "也可以给自己的清单，或者 images save 存下来的目录")
+    parser.add_argument("--upgrade", action="store_true", help="把 images.env 里记着的换成镜像仓库里最新的")
+    parser.add_argument("--admin", metavar="登录名", help="建第一个管理员，临时口令写进 admin/<登录名>.txt")
     first = parser.add_argument_group("第一次装时定下，前三个必给；之后都可以省，给了又与记下的不同就拒绝")
     first.add_argument("--env", metavar="环境名", help="也是这台机器的主环境")
     first.add_argument("--host-type", choices=("linux", "nas"))
@@ -339,7 +404,7 @@ def main(arguments=None):
               f"{getattr(error, 'filename', None) or type(error).__name__}", file=sys.stderr)
         return 2
     print(f"{args.env} 已就绪：环境参数文件 {environment.env_file}，服务的环境变量 {work / 'service-env'}", flush=True)
-    print(f"还有哪些要你填，换地址、加分组、升级时要调整什么：{environment.middleware / 'README.adjust.md'}", flush=True)
+    print(f"换地址、加分组、升级时要调整什么：{environment.middleware / 'README.adjust.md'}", flush=True)
     return 0
 
 

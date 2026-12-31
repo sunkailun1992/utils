@@ -4,6 +4,16 @@
 
 服务器上只需要 Docker Engine、`docker compose`（v2 或更新的大版本）和三样东西：这个目录里的 `compose.yaml`、服务的环境变量文件、服务身份目录。后两样用下面的命令在有仓库检出的机器上生成，不在同一台就拷过去。
 
+## 由安装命令起的
+
+和中间件放在同一台机器上的，[安装命令](../../installer/README.md)写了 `--images` 就会连它们一起起好，“第一次部署”和三节“带上……”里的步骤都不用做。以后换端口、加分组、升级，是改工作目录里的参数文件再重跑，见[装好以后要调整什么](../middleware/README.adjust.md)。和自己起的不同的是这几处：
+
+- 目录是 `<工作目录>/services`，用 root 在那里敲 `docker compose`。
+- 那里的 `.env` 有一段由它写，从 `# >>> fleet-installer` 到 `# <<< fleet-installer`，每次重跑都重写。要改其中一项，写在这一段外面，同名的以外面的为准。
+- 镜像记在 `<工作目录>/images.env`。升级一个服务是改那里的一行再重跑，不是改 `.env`。
+- Nacos 的配置或者信任的 CA 变了，重跑时它把 9 个服务各重建一遍。灰度实例它不动，还在用旧配置的会点名，照“换私有值之后要重启谁”点名重建。
+- 没有引擎时就传过文件的，开了 `engine` 以后，“带上 RAG 引擎”里 `sparse_index` 那两步还是要你做。
+
 ## 开始之前
 
 - 中间件已经起来，这个环境已经置备好：库、消息队列的主题与账号、Nacos 的命名空间与账号、Keycloak、OpenBao，两个分组的 Nacos 配置都已发布。全新的机器用 `ops/scripts/fresh_environment.py` 一次做完。
@@ -74,7 +84,7 @@ FLEET_AI_AGENT_IMAGE=ghcr.io/<属主>/ai-agent@sha256:<摘要>
 
 变量名是服务名转大写、连字符换成下划线。给了的服务用它，没给的仍按前缀加标签；9 个都给了，那两项就可以不写。摘要从哪里查、部署前怎么核对来源证明见 [服务镜像](../../image/README.md)。仓库是私有的时先 `docker login`。
 
-服务器连不到镜像仓库时，在能联网的机器上按摘要拉下来（架构与服务器不同要加 `--platform`），`docker tag` 成同一个前缀与标签，`docker save` 成文件带过去 `docker load`，`.env` 里写这个前缀与标签。这时不要按摘要引用：有的镜像存储在导入后不保留仓库摘要。带 RAG 引擎的还要多带四个：`rag-engine` 与 `rag-ocr` 照样 tag 成这个前缀与标签，不用另写变量；入口用的 Envoy 与证书代理用的 OpenBao，引用写在 `compose.engine.yaml` 里，导进去以后用 `FLEET_RAG_ENGINE_ENVOY_IMAGE`、`FLEET_RAG_ENGINE_AGENT_IMAGE` 按标签指过去。带管理后台的多带一个 `admin-web`，同样 tag 成这个前缀与标签。
+服务器连不到镜像仓库的，由安装命令起的见[安装镜像](../../installer/README.md)的“不能上网的服务器”；自己起的，在能联网的机器上按摘要拉下来（架构与服务器不同要加 `--platform`），`docker tag` 成同一个前缀与标签，`docker save` 成文件带过去 `docker load`，`.env` 里写这个前缀与标签。这时不要按摘要引用：有的镜像存储在导入后不保留仓库摘要。带 RAG 引擎的还要多带四个：`rag-engine` 与 `rag-ocr` 照样 tag 成这个前缀与标签，不用另写变量；入口用的 Envoy 与证书代理用的 OpenBao，引用写在 `compose.engine.yaml` 里，导进去以后用 `FLEET_RAG_ENGINE_ENVOY_IMAGE`、`FLEET_RAG_ENGINE_AGENT_IMAGE` 按标签指过去。带管理后台的多带一个 `admin-web`，同样 tag 成这个前缀与标签。
 
 ## 带上监控
 
@@ -183,7 +193,7 @@ FLEET_LOG_DIR=<中间件数据根>/service-logs
    ```
 
 3. `.env` 里用 `FLEET_GATEWAY_PUBLISH` 只绑到代理够得着的地址，例如 `127.0.0.1:7100`。Docker 发布的端口不受 ufw 规则管，绑到全部网卡就等于绕过代理对外开放。
-4. 环境参数文件里的 `GITHUB_GATEWAY_PUBLIC_URL` 与 `GITHUB_ADMIN_WEB_ORIGINS` 写成对外的 https 地址，重跑 `ops/keycloak/apply_env.py` 登记登录回调，再渲染、发布 Nacos 配置，最后 `docker compose restart`。用 `fresh_environment.py` 置备的环境，重跑同一条命令就包含了前三件事。
+4. 环境参数文件里的 `GITHUB_GATEWAY_PUBLIC_URL` 与 `GITHUB_ADMIN_WEB_ORIGINS` 写成对外的 https 地址，重跑 `ops/keycloak/apply_env.py` 登记登录回调，再渲染、发布 Nacos 配置，最后 `docker compose restart`。用 `fresh_environment.py` 置备的环境，重跑同一条命令就包含了前三件事；9 个服务也由它起的，四件都包含了。
 
 `GITHUB_GATEWAY_PUBLIC_URL` 从容器里也要连得上、证书要被信任：对话里带附件时，ai 按附件上的网关对外地址去取文件。域名解析不到内网入口时用 `FLEET_EXTRA_HOST=<域名>:<地址>`，代理在本机时地址写 `host-gateway`；证书由私有 CA 签发时，把那张 CA 也加进 `FLEET_EXTRA_CA_FILE`。
 
@@ -194,7 +204,7 @@ FLEET_LOG_DIR=<中间件数据根>/service-logs
 | 看状态 | `docker compose ps` |
 | 看日志 | `docker compose logs --follow --tail 200 <服务>` |
 | 看健康检查为什么不过 | `docker inspect --format '{{json .State.Health}}' "$(docker compose ps --quiet <服务>)"` |
-| 升级一个服务 | 改 `.env` 里它的镜像，再 `docker compose up --detach --wait --wait-timeout 600 <服务>` |
+| 升级一个服务 | 改 `.env` 里它的镜像，再 `docker compose up --detach --wait --wait-timeout 600 <服务>`；由安装命令起的，改 `images.env` 里的再重跑 |
 | 回滚 | 把镜像改回原来的摘要，同上。表结构由服务启动时的 Flyway 迁移，不会跟着退回去 |
 | 某个服务起不来，先让网关能用 | `docker compose up --detach --no-deps gateway` |
 | 停掉 | `docker compose down`，有灰度实例在跑时用 `docker compose --profile canary down`。身份目录与参数文件都在宿主机上，不受影响 |
@@ -274,6 +284,7 @@ docker compose --profile canary restart <服务>-canary
 | `FLEET_RAG_ENGINE_MEMORY`、`FLEET_RAG_OCR_MEMORY` | `1536m`、`2g` | 引擎与 OCR 的内存上限 |
 | `FLEET_EXTRA_HOST` | 无 | 把一个域名指到指定地址，写成“域名:地址”。容器里解析不了 Keycloak 等组件的域名，或要让它指到内网入口时用；中间件给了公开域名的就写它，见“第一次部署”第 4 步 |
 | `FLEET_TZ` | `Asia/Singapore` | 时区 |
+| `FLEET_CONFIG_REVISION` | 无 | 服务启动时才读的配置与 CA 的指纹，写成容器的标签，变了 Compose 就重建容器。由安装命令写，自己起的不用给 |
 
 别的改动写进旁边的 `compose.override.yaml`，Compose 会自动叠加上去（`.env` 里写了 `COMPOSE_FILE` 的，要自己接在它后面）：多指几个域名、换 JVM 参数、把链路报给别处的采集器（变量见 [服务镜像](../../image/README.md)）。叠加按服务名对应，灰度实例是另一个服务 `<服务>-canary`，要它也用上就照样再写一份。
 
@@ -305,7 +316,7 @@ services:
 - 9 个容器用同一个用户、挂同一个身份目录，其中一个被攻破就能读到其余 8 个的凭据。集群里没有这个问题，每个 Pod 只拿得到自己的身份。
 - 带上监控以后，9 个服务与中间件在同一个 Docker 网络里，也连得到那边没有发布、没有登录的端口，例如 Prometheus 的。
 - 同一个服务的正常实例与灰度实例共用一份身份。两边恰好同时续期时，磁盘上可能留下不成对的证书与私钥：正在跑的进程用的是内存里那份，不受影响；下次启动会发现对不上，用凭据重新取一份。
-- 管理后台在 CI 里走到登录页为止，没有登录进去；用自己的反向代理的那条路没有走过。
+- 管理后台在 CI 里用第一个管理员登录进去过，里面的页面没有逐个打开；用自己的反向代理的那条路没有走过。
 - RAG 引擎在 CI 里只做到第 4 步的核对。传文件、检索、生成图谱要真的模型，没有在那里走过。
 - 宿主机重启后，容器各自拉起，不按依赖顺序；服务会自己重连，全部就绪比第一次启动慢一些。
 - 进程起不来或参数没给齐时，Docker 会一直重试，间隔逐渐拉长。
