@@ -982,7 +982,7 @@ class WorkflowTests(unittest.TestCase):
     CHANGED = "Change a port, open another group, fill in the model keys and run it again"
     USED = "Upload a table and ask about it"
     SWAPPED = "Swap in the groups there was no room for, still without a network"
-    LEAVING = "Find no container that tried to leave"
+    NOTED, LEAVING = "Note what tried to leave while it was being installed", "Find nothing that tried to leave"
 
     def in_order(self, text, *parts):
         """这几段都在，前后次序也对。"""
@@ -1006,7 +1006,7 @@ class WorkflowTests(unittest.TestCase):
         return set(re.search(r"(?:--profiles |MW_PROFILES\)=\.\*/\\1=)([a-z,]+)", run).group(1).split(","))
 
     def test_the_same_command_installs_with_and_without_a_network(self):
-        """断网的那一遍只有先前存好的那个目录：先删光本机的镜像，断掉往外的连接，三条路都证明真的不通了，再用同一条命令装。往后的步骤两遍相同，
+        """断网的那一遍只有先前存好的那个目录：先删光本机的镜像，断掉往外的连接，四条路都证明真的不通了，再用同一条命令装。往后的步骤两遍相同，
         只有开过没导入的分组时要再给一次那个目录。"""
         strategy, names = self.document["jobs"]["one-command"]["strategy"], list(self.steps)
         self.assertEqual({"fail-fast": False, "matrix": {"include": [
@@ -1016,11 +1016,17 @@ class WorkflowTests(unittest.TestCase):
         order = [names.index(name) for name in (self.PINNED, self.SAVED, self.CUT, self.ONE_COMMAND)]
         self.assertEqual(order, sorted(order))
         only = {name for name, step in self.steps.items() if "matrix.network" in str(step.get("if", ""))}
-        self.assertEqual({self.SAVED, self.CUT, self.SWAPPED, self.LEAVING, "Look up the latest images without installing them"}, only)
+        self.assertEqual({self.SAVED, self.CUT, self.NOTED, self.SWAPPED, self.LEAVING, "Look up the latest images without installing them"}, only)
         self.assertIn("images save --out /srv/fleet-offline --images /srv/fleet-offline/own-images.env", self.steps[self.SAVED]["run"])
-        self.in_order(self.steps[self.CUT]["run"], "\nfrom_host\n", "\nfrom_a_container\n", "docker system prune --all", 'test -z "$(docker image ls --all --quiet)"',
-                      "docker load --input /srv/fleet-offline/fleet-installer.tar", "--jump DROP", "--insert OUTPUT --match owner --uid-owner 0", "--insert DOCKER-USER",
-                      "\nif from_host; then exit 1; fi\n", "\nif from_a_container", "\nif timeout 120 docker pull")
+        # 规则只拦 IPv4，所以先证明这台机器没有 IPv6 的出口。
+        self.in_order(self.steps[self.CUT]["run"], "\nfrom_host\n", "\nfrom_a_container\n", "\nfrom_the_installer\n", '\ntest -z "$(ip -6 route show default)"\n',
+                      "docker system prune --all", 'test -z "$(docker image ls --all --quiet)"', "docker load --input /srv/fleet-offline/fleet-installer.tar",
+                      "--jump DROP", "--insert OUTPUT --match owner --uid-owner 0 --jump FLEET-OFFLINE\n", "--insert DOCKER-USER --jump FLEET-OFFLINE\n",
+                      "\nif from_host; then exit 1; fi\n", "\nif from_a_container", "\nif from_the_installer", "\nif timeout 120 docker pull")
+
+    def test_the_work_directory_is_as_closed_as_the_installer_would_leave_it(self):
+        """空的工作目录，安装程序会收成只有 root 进得去；这里先放了东西，它就不动。不照着收一次，哪一步在那种权限下走不通，这里看不出来。"""
+        self.in_order(self.steps[self.ONE_COMMAND]["run"], 'sudo mkdir -p "$WORK_DIR/services"\n', 'sudo chmod 700 "$WORK_DIR"\n', "\n$INSTALLER --work-dir")
 
     def test_every_group_starts_without_a_network(self):
         """第一次放不下的那几组最后换上去，也只用那个目录：哪个组件非连外面不可，只有这里看得出来。换之前照说明先停服务、再停中间件。"""
@@ -1029,16 +1035,60 @@ class WorkflowTests(unittest.TestCase):
         self.in_order(run, "docker compose down", '$INSTALLER middleware --work-dir "$WORK_DIR" down\n', "MW_PROFILES",
                       '$INSTALLER --work-dir "$WORK_DIR" ${{ matrix.again }}\n', "ops/tests/rehearsal_login.py")
 
-    def test_no_container_may_try_to_leave_a_server_without_a_network(self):
-        """装在内网里的，一个组件都不该往外连：用不着，连不上时还会一遍遍地等。两批分组都记下来，名字趁容器还在的时候查，最后有一条就不过。
-        只记容器的：执行器自己的连接多，会把内核日志冲掉。"""
-        cut, swapped, last = (self.steps[name]["run"] for name in (self.CUT, self.SWAPPED, self.LEAVING))
+    def test_nothing_may_try_to_leave_a_server_without_a_network(self):
+        """装在内网里的，安装镜像与每个组件都不该往外连：用不着，连不上时还会一遍遍地等。装完、换分组之前、最后各读一次，有一条就不过。
+        一条都没有，也可能是没在记：刚断网、读完最后一次，都故意往外连一次，记得下来才作数。"""
+        cut, noted, swapped, last = (self.steps[name]["run"] for name in (self.CUT, self.NOTED, self.SWAPPED, self.LEAVING))
         note = 'bash "$RUNNER_TEMP/blocked.sh"\n'
-        self.in_order(cut, '--append FLEET-OFFLINE ! --source "$ADVERTISE_HOST" --jump LOG', "--append FLEET-OFFLINE --jump DROP", "\nif from_a_container",
-                      "\nsudo dmesg --clear")
+        self.in_order(cut, "\nsudo dmesg --clear\n", "\nif from_a_container", "\nif from_the_installer", "\n" + note, "\ngrep ' installer ' \"$RUNNER_TEMP/blocked.txt\"\n",
+                      "\ngrep --invert-match ' installer ' \"$RUNNER_TEMP/blocked.txt\"\n", '\n: > "$RUNNER_TEMP/blocked.txt"\n')
+        self.assertEqual(note.strip(), noted.strip())
         self.assertLess(swapped.index(note), swapped.index("docker compose down"))
-        self.in_order(last, note, 'cat "$RUNNER_TEMP/blocked.txt"\n', 'test ! -s "$RUNNER_TEMP/blocked.txt"\n')
-        self.assertLess(list(self.steps).index(self.SWAPPED), list(self.steps).index(self.LEAVING))
+        self.in_order(last, note, 'cat "$RUNNER_TEMP/blocked.txt"\n', '\ntest ! -s "$RUNNER_TEMP/blocked.txt"\n', "\nif docker run --rm --entrypoint python3 fleet-installer:rehearsal ",
+                      "; then exit 1; fi\n", "\n" + note, '\ntest -s "$RUNNER_TEMP/blocked.txt"\n')
+        order = [list(self.steps).index(name) for name in (self.CUT, self.ONE_COMMAND, self.NOTED, self.SWAPPED, self.LEAVING)]
+        self.assertEqual(order, sorted(order))
+
+    def test_the_installer_is_recorded_as_well_as_the_containers(self):
+        """安装镜像共用宿主机的网络，从地址上看不出是它，靠多给它的一个附加组认：起它的每一处都带着，规则认的是同一个。这台机器自己的连接不记，太多，
+        会把内核日志冲掉。连内网的也不记。"""
+        cut, environment = self.steps[self.CUT]["run"], self.document["jobs"]["one-command"]["env"]
+        self.in_order(cut, "\nfor chain in FLEET-INSTALLER FLEET-OFFLINE; do\n", '--append "$chain" --destination "$inside" --jump RETURN\n',
+                      "--append FLEET-INSTALLER --jump LOG ", '--append FLEET-OFFLINE ! --source "$ADVERTISE_HOST" --jump LOG ', "--append FLEET-OFFLINE --jump DROP\n",
+                      # 后插的排在前面：先记下来，再拦。
+                      "--insert OUTPUT --match owner --uid-owner 0 ", "--insert OUTPUT --match owner --gid-owner ")
+        group = re.search(r"--gid-owner (\d+) --suppl-groups --jump FLEET-INSTALLER\n", cut).group(1)
+        started = re.search(r"(?m)^from_the_installer\(\) \{ (.+); \}$", cut).group(1)
+        for command in (started, environment["INSTALLER"], environment["INSTALLER_WITHOUT_FOLDER"]):
+            self.assertRegex(command, rf"--network host --group-add {group}(?: |$)")
+
+    def test_what_tried_to_leave_is_read_by_name_from_the_kernel_log(self):
+        """把工作流里写的那个脚本真的跑一遍，内核日志与 Docker 是假的。日志的开头照规则里写的来：两边哪一边改了一个字，都读不出来。"""
+        cut = self.steps[self.CUT]["run"]
+        script = re.search(r"<<'EOF'\n(.*?\n)EOF\n", cut, re.S).group(1)
+        installer, container = re.findall(r"--jump LOG --log-prefix '([^']+)'", cut)
+        line = "[   61.5] {}IN= OUT=eth0 SRC={} DST=203.0.113.9 LEN=60 TTL=63 ID=7 DF PROTO=TCP SPT=40000 DPT=443 SYN URGP=0\n".format
+        kernel = (line(container, "172.20.0.5") + "[   61.7] br-1: port 1(veth1) entered blocking state\n" + line(installer, "198.51.100.7")
+                  + line(container, "172.20.0.5") + line(container, "172.20.0.9"))
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            (base / "kernel.log").write_text(kernel, encoding="utf-8")
+            for name, body in {"sudo": 'exec "$@"', "dmesg": f"cat '{base}/kernel.log'",
+                               "docker": "case $1 in ps) echo 1234 ;; inspect) echo '172.20.0.5=/keycloak ' ;; esac"}.items():
+                (base / name).write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+                (base / name).chmod(0o755)
+            environment = {"PATH": f"{base}:{os.environ['PATH']}", "RUNNER_TEMP": folder}
+
+            def read():
+                return subprocess.run(["bash", "-c", script], env=environment, stdin=subprocess.DEVNULL, capture_output=True, timeout=30).returncode
+
+            self.assertEqual(0, read())
+            found = sorted(tuple(row.split()) for row in (base / "blocked.txt").read_text(encoding="utf-8").splitlines())
+            self.assertEqual([("1", "172.20.0.9", "203.0.113.9", "TCP", "443"), ("1", "installer", "203.0.113.9", "TCP", "443"),
+                              ("2", "/keycloak", "203.0.113.9", "TCP", "443")], found)
+            # 内核日志读不到，就不能说一次都没有。
+            (base / "kernel.log").unlink()
+            self.assertNotEqual(0, read())
 
     def test_port_443_is_only_opened_on_the_address_of_the_runner(self):
         """有的执行器自带的程序占着 127.0.0.2:443：在所有地址上开 443 会报端口被占，换一台又好了。起后台的两处都只开在这台机器自己的地址上，
@@ -1060,7 +1110,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(order, sorted(order))
         first, again, changed, used = (self.steps[names[number]]["run"] for number in order[1:5])
         self.assertIn(login, first)
-        self.assertLess(again.index('$INSTALLER --work-dir "$WORK_DIR"\n'), again.index("diff "))
+        # 说明里写着，平时重跑不用再挂存镜像的那个目录：这一步就不挂，别的都一样。
+        self.assertLess(again.index('$INSTALLER_WITHOUT_FOLDER --work-dir "$WORK_DIR"\n'), again.index("diff "))
+        environment = self.document["jobs"]["one-command"]["env"]
+        self.assertEqual(environment["INSTALLER"].replace("${{ matrix.mount }} ", ""), environment["INSTALLER_WITHOUT_FOLDER"])
         self.in_order(changed, "MW_REDIS_PORT", "MW_PROFILES", "MW_(QWEN|DEEPSEEK)_API_KEY", '$INSTALLER --work-dir "$WORK_DIR" ${{ matrix.again }}\n', login)
         # 装得完、登录得进去，还不等于能用：对话、传文件、检索、图谱都真的走一遍。
         self.assertIn("ops/tests/rehearsal_use.py", used)

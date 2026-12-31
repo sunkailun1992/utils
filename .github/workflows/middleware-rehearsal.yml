@@ -585,9 +585,14 @@ jobs:
       PUBLIC_HOST: fleet.example.test
       WORK_DIR: /srv/fleet
       ADMIN: alice
+      # 多给的附加组只为认得出它：它共用宿主机的网络，自己往外连时，从地址上看不出是它。
       INSTALLER: >-
-        docker run --rm --network host -v /var/run/docker.sock:/var/run/docker.sock -v /srv/fleet:/srv/fleet
+        docker run --rm --network host --group-add 4242 -v /var/run/docker.sock:/var/run/docker.sock -v /srv/fleet:/srv/fleet
         ${{ matrix.mount }} fleet-installer:rehearsal
+      # 平时重跑，存镜像的那个目录不用再挂。
+      INSTALLER_WITHOUT_FOLDER: >-
+        docker run --rm --network host --group-add 4242 -v /var/run/docker.sock:/var/run/docker.sock -v /srv/fleet:/srv/fleet
+        fleet-installer:rehearsal
 
     steps:
       - name: Check out the installer
@@ -659,51 +664,77 @@ jobs:
         run: |
           from_host() { sudo curl --silent --output /dev/null --max-time 20 https://ghcr.io/v2/; }
           from_a_container() {
-            docker run --rm --entrypoint python3 fleet-installer:rehearsal \
+            docker run --rm "$@" --entrypoint python3 fleet-installer:rehearsal \
               -c 'import socket; socket.create_connection(("ghcr.io", 443), 20).close()'
           }
-          # 断之前先证明这两条路本来是通的；拉镜像那一条，存的时候刚走过。
+          from_the_installer() { from_a_container --network host --group-add 4242; }
+          # 断之前先证明这几条路本来是通的；拉镜像那一条，存的时候刚走过。只拦 IPv4，是因为执行器没有 IPv6 的出口，哪天有了，这里先停下。
           from_host
           from_a_container
+          from_the_installer
+          test -z "$(ip -6 route show default)"
 
           docker system prune --all --force --volumes > /dev/null
           test -z "$(docker image ls --all --quiet)"
           docker load --input /srv/fleet-offline/fleet-installer.tar
           docker tag "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/fleet-installer:$(cat /srv/fleet-offline/VERSION)" fleet-installer:rehearsal
 
-          sudo iptables --new-chain FLEET-OFFLINE
-          for inside in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 127.0.0.0/8 169.254.0.0/16 168.63.129.16/32; do
-            sudo iptables --append FLEET-OFFLINE --destination "$inside" --jump RETURN
+          for chain in FLEET-INSTALLER FLEET-OFFLINE; do
+            sudo iptables --new-chain "$chain"
+            for inside in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 127.0.0.0/8 169.254.0.0/16 168.63.129.16/32; do
+              sudo iptables --append "$chain" --destination "$inside" --jump RETURN
+            done
           done
-          # 只记容器的：这台机器自己的连接多，会把内核日志冲掉。
+          # 只记安装镜像与容器的：这台机器自己的连接多，会把内核日志冲掉。
+          sudo iptables --append FLEET-INSTALLER --jump LOG --log-prefix 'fleet-offline: installer '
           sudo iptables --append FLEET-OFFLINE ! --source "$ADVERTISE_HOST" --jump LOG --log-prefix 'fleet-offline: '
           sudo iptables --append FLEET-OFFLINE --jump DROP
           sudo iptables --insert OUTPUT --match owner --uid-owner 0 --jump FLEET-OFFLINE
+          sudo iptables --insert OUTPUT --match owner --gid-owner 4242 --suppl-groups --jump FLEET-INSTALLER
           sudo iptables --insert DOCKER-USER --jump FLEET-OFFLINE
-          if from_host; then exit 1; fi
-          if from_a_container 2> /dev/null; then exit 1; fi
-          if timeout 120 docker pull --quiet "$(sed -n '1s/^[^=]*=//p' /srv/fleet-offline/own-images.env)"; then exit 1; fi
 
-          # 之后每跑一次，记下上次以来哪个容器往哪里连、几次。名字要趁容器还在的时候查。
+          # 每跑一次，记下上次以来谁往哪里连、几次。名字要趁容器还在的时候查。
           cat > "$RUNNER_TEMP/blocked.sh" <<'EOF'
-          names="$(docker ps --quiet | xargs docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}={{$.Name}} {{end}}' | tr '\n' ' ')"
-          sudo dmesg --read-clear | grep 'fleet-offline: ' | awk -v names="$names" '
+          set -euo pipefail
+          names="$(docker ps --quiet | xargs -r docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}={{$.Name}} {{end}}' | tr '\n' ' ')"
+          sudo dmesg --read-clear | awk -v names="$names" '
             BEGIN { count = split(names, pairs, " "); for (i = 1; i <= count; i++) { cut = index(pairs[i], "="); name[substr(pairs[i], 1, cut - 1)] = substr(pairs[i], cut + 1) } }
+            !/fleet-offline: / { next }
             { split("", at); for (i = 1; i <= NF; i++) { cut = index($i, "="); if (cut) at[substr($i, 1, cut - 1)] = substr($i, cut + 1) }
-              print ((at["SRC"] in name) ? name[at["SRC"]] : at["SRC"]), at["DST"], at["PROTO"], at["DPT"] }' | sort | uniq -c | sort -rn >> "$RUNNER_TEMP/blocked.txt"
+              who = ($0 ~ /fleet-offline: installer /) ? "installer" : ((at["SRC"] in name) ? name[at["SRC"]] : at["SRC"])
+              print who, at["DST"], at["PROTO"], at["DPT"] }' | sort | uniq -c | sort -rn >> "$RUNNER_TEMP/blocked.txt"
           EOF
           sudo dmesg --clear
+
+          if from_host; then exit 1; fi
+          if from_a_container 2> /dev/null; then exit 1; fi
+          if from_the_installer 2> /dev/null; then exit 1; fi
+          if timeout 120 docker pull --quiet "$(sed -n '1s/^[^=]*=//p' /srv/fleet-offline/own-images.env)"; then exit 1; fi
+
+          # 故意连的这两次都要记得下来，后面说一次都没有才作数。
+          bash "$RUNNER_TEMP/blocked.sh"
+          grep ' installer ' "$RUNNER_TEMP/blocked.txt"
+          grep --invert-match ' installer ' "$RUNNER_TEMP/blocked.txt"
+          : > "$RUNNER_TEMP/blocked.txt"
 
       # 上游模型的密钥空着，装得完、登录得进去。
       - name: Install and start everything with one command
         timeout-minutes: 45
         run: |
-          # 443 只开在这台机器自己的地址上，原因见上面那个任务。人先写在 services/.env 里的，安装程序照着用。
+          # 443 只开在这台机器自己的地址上，原因见上面那个任务。人先写在 services/.env 里的，安装程序照着用。空目录它会自己收成只有 root 进得去，
+          # 这里先放了东西，照着收一次。
           sudo mkdir -p "$WORK_DIR/services"
+          sudo chmod 700 "$WORK_DIR"
           echo "FLEET_WEB_PUBLISH=$ADVERTISE_HOST:443" | sudo tee "$WORK_DIR/services/.env" > /dev/null
           $INSTALLER --work-dir "$WORK_DIR" --env "$FLEET_ENVIRONMENT" --host-type linux --advertise-host "$ADVERTISE_HOST" \
             --public-host "$PUBLIC_HOST" --profiles vector,graph,storage,ai,engine,web --images ${{ matrix.images }} --admin "$ADMIN"
           free -m
+
+      # 内核日志放得下的有限，装的这一段最长，装完先读一次。
+      - name: Note what tried to leave while it was being installed
+        if: matrix.network == 'offline'
+        timeout-minutes: 5
+        run: bash "$RUNNER_TEMP/blocked.sh"
 
       # 临时口令只能用一次：要先改掉，才回得到后台。改好的那个留给后面再登录时用。
       - name: Sign in as the first administrator
@@ -718,7 +749,7 @@ jobs:
         run: |
           running() { docker ps --quiet | xargs docker inspect --format '{{.Name}} {{.Id}} {{.State.StartedAt}}' | sort; }
           running > "$RUNNER_TEMP/before.txt"
-          $INSTALLER --work-dir "$WORK_DIR"
+          $INSTALLER_WITHOUT_FOLDER --work-dir "$WORK_DIR"
           running | diff "$RUNNER_TEMP/before.txt" -
 
       # 照 ops/compose/middleware/README.adjust.md 换一个端口、加开一组、填上模型的密钥：改 .env，再跑同一条命令。服务要跟着换过去：登录的会话存在
@@ -771,14 +802,19 @@ jobs:
           docker stats --no-stream --format 'table {{.Name}}\t{{.MemUsage}}\t{{.MemPerc}}'
           free -m
 
-      # 装在内网里的，一个组件都不该往外连：用不着，连不上时还会一遍遍地等。
-      - name: Find no container that tried to leave
+      # 装在内网里的，安装镜像与每个组件都不该往外连：用不着，连不上时还会一遍遍地等。最后故意再连一次，要连不上、也要记得下来：
+      # 从头到尾真的断着、真的在记，才说得出一次都没有。
+      - name: Find nothing that tried to leave
         if: matrix.network == 'offline'
         timeout-minutes: 5
         run: |
           bash "$RUNNER_TEMP/blocked.sh"
           cat "$RUNNER_TEMP/blocked.txt"
           test ! -s "$RUNNER_TEMP/blocked.txt"
+          if docker run --rm --entrypoint python3 fleet-installer:rehearsal \
+            -c 'import socket; socket.create_connection(("ghcr.io", 443), 20)' 2> /dev/null; then exit 1; fi
+          bash "$RUNNER_TEMP/blocked.sh"
+          test -s "$RUNNER_TEMP/blocked.txt"
 
       - name: Collect redacted diagnostics of everything
         if: failure()
