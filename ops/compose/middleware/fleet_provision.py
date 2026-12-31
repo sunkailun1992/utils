@@ -509,13 +509,13 @@ def without_closed_groups(existing, server):
 def check_taken_over(existing, server, derived):
     """分组刚打开时，手填的上游密钥、接口地址、网关地址与运维令牌会换成它给的（在 derived 里）。和服务器参数文件里的不一样就停下：
     直接换掉，手填的就没了。"""
-    # 一键安装替人填的网关地址不算手填的。主机按上次刷新时的认：开分组和换主机可以是同一次。
+    # 一键安装替人填的网关地址不算手填的，1.4.0 及以前填的照着主机名的大小写。主机按上次刷新时的认：开分组和换主机可以是同一次。
     filled_in = gateway_address(existing.get("GITHUB_POSTGRESQL_HOST", ""))
     for group in chosen_groups(server.get("MW_PROFILES", "")):
         if _was_open(group, existing):  # 文件里的已经是它给的
             continue
         typed = [key for key, _ in SUPPLIED.get(group, ())
-                 if key in TAKEN_OVER and existing.get(key) not in (None, "", FIRST[key], filled_in)]
+                 if key in TAKEN_OVER and (existing.get(key) or "").lower() not in ("", FIRST[key].lower(), filled_in)]
         replaced = [key for key in typed if not TAKEN_OVER[key] and existing[key] != derived[key]]
         if replaced:
             raise ProvisionError("分组 {0} 刚打开，环境参数文件里手填的 {1} 会换成这台机器上的。要接着用手填的，就从 .env 的 MW_PROFILES 里"

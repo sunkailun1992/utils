@@ -17,7 +17,8 @@ import check_support
 import check_web
 from test_check_engine import Server, certificate
 
-NAME, PUBLIC = "demo-a", "fleet.example.test"
+NAME, PUBLIC, ADDRESS = "demo-a", "fleet.example.test", "192.0.2.10"
+CONNECT = socket.create_connection
 CALLBACK = "/login/oauth2/code/keycloak"
 APPS = [{"entry": f"/remotes/{name}/mf-manifest.json"} for name in ("system", "rag")]
 HSTS = {"Strict-Transport-Security": "max-age=31536000; includeSubDomains"}
@@ -32,7 +33,7 @@ class CheckWebTests(unittest.TestCase):
         cls.addClassCleanup(temporary.cleanup)
         cls.root = Path(temporary.name)
         certificate(cls.root / "bootstrap", "bootstrap", ("basicConstraints=critical,CA:TRUE", "keyUsage=critical,keyCertSign"))
-        for name, names in (("right", "DNS:" + PUBLIC), ("wrong", "DNS:other.example.test")):
+        for name, names in (("right", f"DNS:{PUBLIC},IP:{ADDRESS}"), ("wrong", "DNS:other.example.test")):
             certificate(cls.root / name, name, ["subjectAltName=" + names], cls.root / "bootstrap")
         (cls.root / "public").mkdir()
         shutil.copy(cls.root / "bootstrap/cert.pem", cls.root / "public/bootstrap-ca.pem")
@@ -53,7 +54,7 @@ class CheckWebTests(unittest.TestCase):
         if path == "/":
             return 200, plan["page"], plan["page_headers"]
         if path == "/apps.json":
-            return 200, json.dumps(APPS).encode()
+            return 200, plan["apps"]
         if path in [app["entry"] for app in APPS]:
             return plan["manifest"], b"{}"
         if path == "/oauth2/authorization/keycloak":
@@ -72,7 +73,8 @@ class CheckWebTests(unittest.TestCase):
             return 400, b"Invalid parameter: redirect_uri"
         return 200, b'<form id="kc-form-login">', self.plan["login_headers"]
 
-    def check(self, listening=True, identity="right", host="127.0.0.1", exposed=False, web_url=None, **plan):
+    def check(self, listening=True, identity="right", host=ADDRESS, resolves=ADDRESS, name=PUBLIC, exposed=False, web_url=None, **plan):
+        """host 是服务器的对外地址，在这台机器上解析成 resolves；name 是浏览器用的名字。"""
         web, keycloak = Server(self.root / identity, self.web), Server(self.root / "right", self.keycloak)
         self.addCleanup(keycloak.close)
         self.addCleanup(web.close) if listening else web.close()
@@ -81,16 +83,22 @@ class CheckWebTests(unittest.TestCase):
         port = gateway.getsockname()[1]
         if not exposed:
             gateway.close()
-        url = f"https://{PUBLIC}:{web.port}"
-        self.issuer = f"https://{PUBLIC}:{keycloak.port}/realms/{NAME}"
-        self.plan = {"page": b'<div id="root"></div>', "manifest": 200, "api": [401], "trusts": False, "callback": "", "login": "",
+        url = f"https://{name}:{web.port}"
+        self.issuer = f"https://{name}:{keycloak.port}/realms/{NAME}"
+        self.plan = {"page": b'<div id="root"></div>', "apps": json.dumps(APPS).encode(), "manifest": 200, "api": [401], "trusts": False, "callback": "", "login": "",
                      "registered": [url + CALLBACK], "page_headers": {}, "api_headers": {}, "login_headers": {}, **plan}
         path = self.root / "demo-a.env"
         path.write_text(f"GITHUB_NACOS_NAMESPACE={NAME}\nGITHUB_ADMIN_WEB_URL={url if web_url is None else web_url}\n"
                         f"GITHUB_KEYCLOAK_ISSUER_URI={self.issuer}\nGITHUB_POSTGRESQL_HOST={host}\n", encoding="utf-8")
         path.chmod(0o600)
+
+        def connect(address, *more):
+            """对外地址就是这几个替身所在的机器；别的名字照原样去连，哪里都解析不到。"""
+            return CONNECT(("127.0.0.1" if address[0] == host else address[0], address[1]), *more)
+
         output, error = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(error):
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(error), \
+                mock.patch.object(socket, "create_connection", connect), mock.patch.object(socket, "gethostbyname", lambda _: resolves):
             code = check_web.main(["--env", NAME, "--env-file", str(path), "--public", str(self.root / "public"),
                                    "--gateway-port", str(port), "--wait", "120"])
         return code, output.getvalue(), error.getvalue()
@@ -109,6 +117,8 @@ class CheckWebTests(unittest.TestCase):
     def test_each_broken_piece_is_named(self):
         for change, reason in (({"listening": False}, "连不上管理后台"), ({"identity": "wrong"}, "Hostname mismatch"),
                                ({"page": b"Welcome to nginx!"}, "打开的不是管理后台"), ({"manifest": 404}, APPS[0]["entry"]),
+                               ({"apps": b"<!doctype html>"}, "/apps.json"), ({"apps": b"[]"}, "/apps.json"),
+                               ({"apps": b'[{"name": "rag"}]'}, "/apps.json"),
                                ({"api": [502]}, "连不上网关"), ({"api": [200]}, "应该是 401"),
                                ({"api": [401, 502]}, "没登录就传文件"), ({"api": [401, 200]}, "没登录就传文件"),
                                ({"login": "https://login.invalid/realms/demo-a"}, "没有去这个环境的 Keycloak"),
@@ -122,15 +132,22 @@ class CheckWebTests(unittest.TestCase):
                 self.assertEqual(1, code)
                 self.assertIn(reason, error)
 
-    def test_a_login_page_may_only_ask_for_https_when_other_pages_are_elsewhere(self):
-        """浏览器按主机名记这一条，不分端口，连着子域名：Grafana 这类 http 页面在记住的名字上，就再也打不开。名字不同的不受影响。"""
-        connect = socket.create_connection
-        with mock.patch.object(socket, "create_connection", lambda address, *more: connect(("127.0.0.1", address[1]), *more)):
-            for host, code in (("127.0.0.1", 0), (PUBLIC, 1), ("NAS." + PUBLIC.upper(), 1), ("nas" + PUBLIC, 0)):
-                with self.subTest(host=host):
-                    found, _, error = self.check(host=host, login_headers=HSTS)
-                    self.assertEqual(code, found, error)
-                    self.assertEqual(bool(code), "keycloak/apply_env.py" in error)
+    def test_http_pages_that_share_the_name_of_the_login_page_are_mentioned(self):
+        """Keycloak 让浏览器记住它的主机名连同子域名只走 https，不分端口，关不掉：Grafana 这类 http 页面用那个名字就打不开。这不是没装好，
+        说一声就行。浏览器不给 IP 记这一条。"""
+        for name, host, headers, mentioned in (
+                (PUBLIC, ADDRESS, HSTS, False), (PUBLIC, PUBLIC, HSTS, True), (PUBLIC, PUBLIC, {}, False), (PUBLIC, "NAS." + PUBLIC.upper(), HSTS, True),
+                (PUBLIC, "nas" + PUBLIC, HSTS, False), (ADDRESS, ADDRESS, HSTS, False)):
+            with self.subTest(name=name, host=host, headers=bool(headers)):
+                code, output, error = self.check(name=name, host=host, login_headers=headers)
+                self.assertEqual((0, ""), (code, error))
+                self.assertEqual(mentioned, "只走 https" in output)
+
+    def test_an_address_that_leads_back_here_proves_nothing_about_the_port_of_the_gateway(self):
+        """对外地址在这台机器的 hosts 里写成 127.0.0.1 的：只开在本机的端口也连得上，别的机器连不连得上看不出来。"""
+        code, output, error = self.check(exposed=True, resolves="127.0.0.1")
+        self.assertEqual((0, ""), (code, error))
+        self.assertIn("看不出来", output)
 
     def test_an_environment_without_the_console_or_the_authority_is_a_wrong_argument(self):
         code, _, error = self.check(web_url="")

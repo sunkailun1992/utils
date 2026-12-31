@@ -465,6 +465,8 @@ class WebTests(unittest.TestCase):
         for title, existing, server in (
                 ("第一次装", {}, self.OPEN), ("清空了", before, self.OPEN), ("填的就是后台", typed["后台"], self.OPEN),
                 ("替人填的", typed["替人填的"], self.OPEN),
+                ("以前替人填的，照着主机名的大小写", {**before, "GITHUB_POSTGRESQL_HOST": "DiskStation", **dict.fromkeys(self.GIVEN, "http://DiskStation:7100")},
+                 {**self.OPEN, "MW_ADVERTISE_HOST": "DiskStation"}),
                 ("替人填的，还换了主机", typed["替人填的"], {**self.OPEN, "MW_ADVERTISE_HOST": "192.0.2.99"}),
                 ("上次就开着，这次换了端口", self.build(self.OPEN)[0], {**self.OPEN, "MW_WEB_PORT": "443"})):
             with self.subTest(title):

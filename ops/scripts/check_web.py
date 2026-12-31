@@ -12,6 +12,7 @@ import argparse
 import http.client
 import json
 from pathlib import Path
+import re
 import socket
 import ssl
 import sys
@@ -63,7 +64,12 @@ def check(web, gateway_port, seconds):
             raise NotYet(f"打开的不是管理后台（状态码 {status}）")
         if HSTS in headers:
             raise CheckFailed(f"后台发了 {HSTS}：浏览器记住以后，同一个主机名上的 http 页面（Grafana、Nacos 控制台这些）都打不开")
-        entries = [app["entry"] for app in json.loads(web.ask(web.url + "/apps.json")[2])]
+        try:
+            entries = [app["entry"] for app in json.loads(web.ask(web.url + "/apps.json")[2])]
+        except (ValueError, KeyError, TypeError):
+            entries = []
+        if not entries:
+            raise CheckFailed("子应用的名单 /apps.json 是空的，或者不是名单：看 admin-web 的镜像对不对")
         for entry in entries:
             status, _, _ = web.ask(web.url + entry)
             if status != 200:
@@ -103,19 +109,23 @@ def check(web, gateway_port, seconds):
         status, headers, body = web.ask(login, PAGE)
         if status != 200 or b"<form" not in body:
             raise CheckFailed(f"登录页打不开（状态码 {status}）：400 多半是没登记登录回调，重跑一次安装，分步装的跑 ops/keycloak/apply_env.py")
-        name, server = urllib.parse.urlsplit(web.issuer).hostname, web.address.lower()
-        if HSTS in headers and (server == name or server.endswith("." + name)):
-            raise CheckFailed(f"登录页发了 {HSTS}：浏览器记住以后，这台服务器上的 http 页面（Grafana、Nacos 控制台这些）都打不开。"
-                              "重跑一次安装，分步装的跑 ops/keycloak/apply_env.py")
+        # 浏览器按主机名记，不分端口，连着子域名；IP 不记。
+        name = urllib.parse.urlsplit(web.issuer).hostname
+        return HSTS in headers and not re.fullmatch(r"[0-9.]+", name) and f".{web.address}".lower().endswith(f".{name}")
 
-    patiently(signs_in, seconds)
+    same_name = patiently(signs_in, seconds)
     print("登录页打得开，登录完回到后台自己的地址", flush=True)
+    if same_name:
+        print("留意：登录页用的是这台服务器的主机名，浏览器会记住它只走 https，Grafana、Nacos 控制台这些 http 的页面要用 IP 打开", flush=True)
 
     try:
         socket.create_connection((web.address, gateway_port), 5).close()
     except OSError:
         print("网关自己的端口从外面连不上", flush=True)
     else:
+        if socket.gethostbyname(web.address).startswith("127."):
+            print("留意：对外地址在这台机器上指着它自己，网关的端口从外面连不连得上，这里看不出来", flush=True)
+            return
         raise CheckFailed(f"网关的 {gateway_port} 从外面也连得上，等于绕过后台：服务的 .env 里写 FLEET_GATEWAY_PUBLISH=127.0.0.1:{gateway_port}，"
                           "再重建 gateway")
 

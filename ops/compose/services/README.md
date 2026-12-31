@@ -37,7 +37,7 @@
 
    可以重复跑：还能用的凭据不换，只补没有的、已经失效的。要把这个目录拷到别的机器时，用 root 的 `rsync -a` 或 `tar -p`：服务会核对权限，目录必须是 0700、凭据必须是 0600。
 
-3. 放好 JVM 要额外信任的 CA，一般就是 Keycloak 服务器证书的签发者，中间件把它导出在 `<中间件数据根>/public/bootstrap-ca.pem`。权限设成 0644，10001 要读得到。Keycloak 用的是公共 CA 时也要给一个文件，放那家 CA 的根证书即可；空文件会让容器起不来。
+3. 放好 JVM 要额外信任的 CA，一般就是 Keycloak 服务器证书的签发者，中间件把它导出在 `<中间件数据根>/public/bootstrap-ca.pem`。中间件就在这台机器上的，第 4 步直接写那个路径，以后换了证书不用再拷；在别的机器上的，拷一份过来，权限设成 0644，10001 要读得到，那边换了证书就重新拷。Keycloak 用的是公共 CA 时也要给一个文件，放那家 CA 的根证书即可；空文件会让容器起不来。
 
 4. 在 `compose.yaml` 旁边写 `.env`（值里没有口令，也不进仓库）：
 
@@ -46,7 +46,7 @@
    FLEET_IMAGE_TAG=<标签>
    FLEET_SERVICE_ENV_DIR=/srv/fleet/service-env
    FLEET_IDENTITY_ROOT=/srv/fleet/identity
-   FLEET_EXTRA_CA_FILE=/srv/fleet/bootstrap-ca.pem
+   FLEET_EXTRA_CA_FILE=<中间件数据根>/public/bootstrap-ca.pem
    ```
 
    中间件给了公开域名（`MW_PUBLIC_HOST`）的再加一行 `FLEET_EXTRA_HOST=<公开域名>:host-gateway`：服务按这个名字连 Keycloak 与对象存储，这样就走这台机器自己，不等域名解析，也不绕外网。中间件在别的机器上，或者它的 `MW_BIND_ADDRESS` 写了具体地址的，把 `host-gateway` 换成那个地址。
@@ -151,10 +151,10 @@ FLEET_LOG_DIR=<中间件数据根>/service-logs
    FLEET_GATEWAY_PUBLISH=127.0.0.1:7100
    ```
 
-   最后一行不能漏：叠上它以后，网关采信转来的来源地址，7100 还对外开着的话，绕过后台就能冒充任何来源。
+   最后一行不能漏：叠上它以后，网关采信转来的来源地址，7100 还对外开着的话，绕过后台就能冒充任何来源。中间件的 `MW_WEB_PORT` 不是 443 的（NAS 缺省是 10443），再加一行 `FLEET_WEB_PUBLISH=<那个端口>`。
 
 2. 再跑一次“第一次部署”第 5 步的 `up`，然后 `docker compose restart` 其余的服务：对外的地址变了，它们启动时才读。
-3. 核对。从对外的口走一遍浏览器会走的路，看页面与每个子应用打不打得开、没登录的接口放不放、点登录会不会到这个环境的登录页、网关自己的端口是不是关上了；不登录，不写数据，域名还没解析过来也能跑：
+3. 核对。从对外的口走一遍浏览器会走的路，看页面与每个子应用打不打得开、没登录的接口放不放、点登录会不会到这个环境的登录页、网关自己的端口是不是关上了；不登录，不写数据，域名还没解析过来也能跑。网关在宿主机上不是 7100 的，后面加 `--gateway-port <端口>`：
 
    ```bash
    sudo python3 ops/scripts/check_web.py --env "<环境名>" --env-file "<环境参数文件>" --public "<中间件数据根>/public"
@@ -164,7 +164,6 @@ FLEET_LOG_DIR=<中间件数据根>/service-logs
 
 4. 打开环境参数文件里的 `GITHUB_ADMIN_WEB_URL`。第一次打开的电脑先导入 `<中间件数据根>/public/bootstrap-ca.pem`，或者[换成正式证书](../middleware/README.adjust.md#换成正式证书)。
 
-- 端口在中间件那边改过的（`MW_WEB_PORT`，NAS 缺省是 10443），`FLEET_WEB_PUBLISH` 写成同一个。
 - 换了证书不用重启它，每次握手现读。
 - 它与网关各有各的版本。升级改 `FLEET_ADMIN_WEB_IMAGE`，再跑“日常操作”里升级一个服务的那条命令，服务名是 `admin-web`。
 - 前面再放一层反向代理也打得开，但没登录的请求会全都算在那一层一个来源上限流：它只认直接连过来的地址。

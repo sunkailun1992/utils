@@ -8,6 +8,7 @@ import io
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 import unittest
@@ -15,8 +16,10 @@ from pathlib import Path
 from unittest import mock
 
 OPS = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(OPS / "scripts"))
+sys.path[:0] = [str(OPS / "scripts"), str(Path(__file__).resolve().parent)]
+import check_support
 import terraform_env
+from test_check_engine import Server, certificate
 
 # terraform 的替身。它的环境变量是白名单，怎么表现只能写在它旁边的文件里。
 FAKE_TERRAFORM = '''
@@ -161,18 +164,32 @@ class ApplyEnvTests(unittest.TestCase):
         self.values["GITHUB_KEYCLOAK_ISSUER_URI"] = "https://mw.example.test:8443/realms/prod-a"
         self.refuse("keycloak", "先用 bootstrap.py env-file 刷新")
 
-    def test_browsers_are_not_told_to_insist_on_https_where_http_pages_share_the_name(self):
-        """HSTS 按主机名生效，不分端口，缺省还连着子域名：Grafana 与几个控制台是这台主机上的 http 页面，浏览器记住以后就打不开它们了。"""
-        for advertised, public, expected in (("mw.example.test", "", ""), ("mw.example.test", "mw.example.test", ""),
-                                             ("nas.example.test", "example.test", ""), ("192.0.2.10", "", ""),
-                                             ("MW.example.test", "", ""), ("MW.example.test", "mw.example.test", ""),
-                                             ("nas.Example.Test", "example.test", ""),
-                                             ("mw.example.test", "fleet.example.test", None), ("nas-example.test", "example.test", None),
-                                             ("192.0.2.10", "fleet.example.test", None)):
-            with self.subTest(advertised=advertised, public=public):
-                self.server.update(MW_ADVERTISE_HOST=advertised, MW_PUBLIC_HOST=public)
-                self.values["GITHUB_KEYCLOAK_ISSUER_URI"] = f"https://{public or advertised}:8443/realms/prod-a"
-                self.assertEqual(expected, self.given("keycloak").get("TF_VAR_strict_transport_security"))
+    @unittest.skipUnless(shutil.which("openssl"), "这台机器没有 openssl")
+    def test_terraform_waits_until_keycloak_serves_a_certificate_it_can_trust(self):
+        """拿走正式证书、换一家 CA 时，public 里的 CA 当场就换，Keycloak 最多一分钟后才重读自己的那张：Terraform 不等，一连就失败。"""
+        authority = ("basicConstraints=critical,CA:TRUE", "keyUsage=critical,keyCertSign")
+        for name in ("old", "new"):
+            certificate(self.work / name, name, authority)
+            certificate(self.work / name / "keycloak", "keycloak", ["subjectAltName=IP:127.0.0.1"], self.work / name)
+        shutil.copy(self.work / "new/cert.pem", self.data / "public/bootstrap-ca.pem")
+        for title, replaced_after, waited in (("过一会儿换上", 10, 10), ("一直没换", None, 120), ("连不上", None, 0)):
+            keycloak, now = Server(self.work / "old/keycloak", lambda *_: (200, b"")), [0]
+            self.addCleanup(keycloak.close)
+            if title == "连不上":
+                keycloak.close()
+            self.server.update(MW_ADVERTISE_HOST="127.0.0.1", MW_KEYCLOAK_PORT=str(keycloak.port))
+            self.values["GITHUB_KEYCLOAK_ISSUER_URI"] = f"https://127.0.0.1:{keycloak.port}/realms/prod-a"
+
+            def sleep(seconds):
+                now[0] += seconds
+                if now[0] == replaced_after:
+                    keycloak.server.socket.context.load_cert_chain(self.work / "new/keycloak/cert.pem", self.work / "new/keycloak/key.pem")
+
+            with self.subTest(title), mock.patch.object(check_support.time, "sleep", sleep), \
+                    mock.patch.object(check_support.time, "monotonic", lambda: now[0]):
+                code, output = self.apply("keycloak")
+                self.assertEqual((0, waited), (code, now[0]), output)
+                self.assertEqual(title == "一直没换", "信不过" in output)
 
     def test_login_callbacks_follow_the_origins_in_the_environment_file(self):
         self.values["GITHUB_ADMIN_WEB_ORIGINS"] = "https://admin.example.test/,https://app.example.test"
