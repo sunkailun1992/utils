@@ -3,6 +3,6 @@ org.springframework.boot.diagnostics.FailureAnalyzer=\
 com.kellen.security.oauth2.FleetSecurityContextProviderFailureAnalyzer,\
 com.kellen.security.txn.UserContextModeFailureAnalyzer
 
-# 启动早期：服务间调用的安全模式不是 off 时关掉 Netty 默认主机名校验（过渡补丁 1），并把 dubbo.ssl.* 指向身份文件。
+# 启动早期：记下服务间调用的安全模式；不是 off 时把 dubbo.ssl.* 指向身份文件。
 org.springframework.boot.EnvironmentPostProcessor=\
 com.kellen.config.dubbo.tls.FleetRpcSecurityEnvironmentPostProcessor

@@ -12,7 +12,7 @@ import java.util.Set;
 /**
  * 把一次 Dubbo 调用失败归到 {@link DubboFailureCategory}。
  *
- * <p>Dubbo 3.3.7 的同步调用会把 Triple 状态异常包成未知错误（{@code AbstractInvoker#waitForResultIfSync}），失败转移又会重新包一层，
+ * <p>Dubbo 3.3.8 的同步调用会把 Triple 状态异常包成未知错误（{@code AbstractInvoker#waitForResultIfSync}），失败转移又会重新包一层，
  * 只留错误码与原因链。所以先看最外层的错误码，再沿原因链找 Triple 状态与 Dubbo 远程异常。只收录能确定是连接或传输层的失败，
  * 判定不了的一律归为其它，不重试。</p>
  *

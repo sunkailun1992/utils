@@ -14,7 +14,7 @@ import static com.kellen.security.rpc.RpcSecurityMode.STRICT;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * 补丁 2 的守护测试（只在 tlsTest 里跑）：Dubbo 3.3.7 的内部结构一变，这里就失败。真实 Triple 加 TLS 时，按提供方地址与
+ * 补丁 2 的守护测试（只在 tlsTest 里跑）：Dubbo 3.3.8 的内部结构一变，这里就失败。真实 Triple 加 TLS 时，按提供方地址与
  * 远端地址能读出消费方的证书链；明文连接与查不到的地址都返回空、不抛异常。
  */
 @Tag("tls")

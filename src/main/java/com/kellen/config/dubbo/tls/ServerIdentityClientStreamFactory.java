@@ -37,21 +37,22 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 
 /**
- * 消费方建流前核对服务端身份（公共 SPI {@code ClientStreamFactory}；Dubbo 3.3.7 没有核对服务端证书身份的扩展点，属过渡做法）。
- * 排在内置建流工厂之前（order {@code -200}）。
+ * 消费方建流前核对服务端身份（公共 SPI {@code ClientStreamFactory}），排在内置建流工厂之前（order {@code -200}）。
+ * 握手时只能核到“对方在本信任域里”（{@link FleetCertProvider}）：连接按地址共用，那时还不知道接下来调哪个接口。“这个接口该由哪个
+ * 服务提供”要在建流前核，Dubbo 3.3.8 没有给它留扩展点，属过渡做法。
  *
  * <p>取 {@link ServerExpectationFilter} 放在调用线程上的期望，等这条连接的 TLS 握手完成（最多等本次调用的剩余时间，封顶 3 秒），
  * 读服务端证书的 SPIFFE ID；连接不是 TLS、TLS 层报错（握手失败）或身份与期望不符，都抛禁止访问，此时还没建流、没发请求帧，两种模式
  * 都拒绝。连接未就绪——取不到连接、连接已断开、握手没在等待时间内完成、握手途中连接断开——不是身份问题：不记身份判定，抛网络错误并
- * 标“未发出”，由统一重试处理。调用线程上没有
- * 期望的，是不经过过滤器链的调用：只有 Dubbo 取提供方元数据时自己建的 MetadataService、MetadataServiceV2 引用是这样，按这次调用
+ * 标“未发出”，由统一重试处理。Dubbo 3.3.8 要握手成功才算连上，握手失败的连接多半到不了这里，调用先在
+ * {@link UnprocessedRequestFilter} 按“未发出”失败。调用线程上没有期望的，是不经过过滤器链的调用：只有 Dubbo 取提供方元数据时自己建的 MetadataService、MetadataServiceV2 引用是这样，按这次调用
  * 自带的接口名（{@link TripleRequestedServicePatch}）认出它们，用与过滤器相同的规则求期望；其余一律按“没有期望”拒绝（见
  * {@link #DUBBO_METADATA_SERVICES}）。
  * 相符就在核对过的这条连接上建流（与内置 {@code Http2ClientStreamFactory} 相同的一行），不返回 {@code null} 交给内置工厂：
  * 内置工厂会再取一次连接，重连恰好在两次取连接之间完成时会拿到没核对过的新连接。未安装或启动模式是 {@code off} 时返回
  * {@code null}，由内置工厂照常建流。</p>
  *
- * <p>删除条件：Dubbo 提供核对服务端证书身份的扩展点。</p>
+ * <p>删除条件：Dubbo 提供按接口核对服务端身份的扩展点。</p>
  */
 @Activate(order = -200)
 public class ServerIdentityClientStreamFactory implements ClientStreamFactory {

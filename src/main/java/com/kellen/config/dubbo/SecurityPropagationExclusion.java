@@ -11,7 +11,7 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
- * 关掉 Dubbo 3.3.7 自带的 Spring Security 认证传递：给每个引用、每个服务的 filter 追加排除项。
+ * 关掉 Dubbo 3.3.8 自带的 Spring Security 认证传递：给每个引用、每个服务的 filter 追加排除项。
  *
  * <p>dubbo.jar 自带这套集成，只要类路径上有 Spring Security 与 Jackson 2 就自动生效，没有开关：</p>
  * <ul>

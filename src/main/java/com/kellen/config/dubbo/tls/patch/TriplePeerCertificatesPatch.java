@@ -22,12 +22,13 @@ import java.util.Optional;
 /**
  * 过渡补丁 2：提供方读对端证书链。
  *
- * <p>上游现状：Dubbo 3.3.7 的 Triple 没有公共接口取当前调用的 TLS 会话。做法照设计“实测记录”：按提供方地址在
+ * <p>上游现状：Dubbo 3.3.8 给 {@code HttpChannel} 加了 {@code sslSession()}，但过滤器拿得到的请求与响应对象都不给出通道，当前调用的
+ * TLS 会话仍没有公共取法。做法照设计“实测记录”：按提供方地址在
  * {@code PortUnificationExchanger.getServers()} 里找服务端，按远端地址取连接，反射调包内类 {@code NettyChannel} 的
  * {@code getNioChannel()}，读通道属性 {@code ssl-session}。任何一步取不到都按“没有身份”处理。Triple 交给过滤器的远端地址是
  * 未解析的（只有主机字符串与端口），按 IP 字面量就地转成已解析的地址再查，不做 DNS 查询。
  *
- * <p>删除条件：上游给 Triple 暴露 TLS 会话的公共接口。守护测试 {@code TriplePeerCertificatesPatchGuardTest} 在 Dubbo
+ * <p>删除条件：过滤器能经公共接口取到当前调用的 TLS 会话。守护测试 {@code TriplePeerCertificatesPatchGuardTest} 在 Dubbo
  * 内部结构变化时失败。
  */
 public final class TriplePeerCertificatesPatch {

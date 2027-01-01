@@ -170,7 +170,7 @@ class SecurityPropagationExclusionTest {
 
     /**
      * @return 本进程（injvm）引用，不检查提供方。用例只看初始化时拼出的引用参数，与协议无关；远程直连的引用在
-     * {@code get()} 时总会尝试建连（Dubbo 3.3.7 的 {@code lazy} 只是容忍失败），这里不开任何连接
+     * {@code get()} 时总会尝试建连（Dubbo 3.3.8 的 {@code lazy} 只是容忍失败），这里不开任何连接
      */
     private ReferenceConfig<RetryProbeService> localReference() {
         ApplicationModel application = module.getApplicationModel();

@@ -3,9 +3,12 @@ package com.kellen.config.dubbo.tls;
 import com.kellen.config.dubbo.RetryProbeService;
 import com.kellen.security.identity.FakeIdentitySource;
 import com.kellen.security.identity.TestPki;
+import com.kellen.security.identity.WorkloadIdentitySource;
 import com.kellen.security.rpc.RpcAccessPolicy;
 import com.kellen.security.rpc.RpcSecurityMode;
 import com.kellen.security.rpc.RpcSecurityProperties;
+import io.netty.handler.ssl.SslContext;
+import io.netty.handler.ssl.SslContextBuilder;
 import org.apache.dubbo.common.utils.NetUtils;
 import org.apache.dubbo.config.ApplicationConfig;
 import org.apache.dubbo.config.MethodConfig;
@@ -13,6 +16,7 @@ import org.apache.dubbo.config.ProtocolConfig;
 import org.apache.dubbo.config.ReferenceConfig;
 import org.apache.dubbo.config.RegistryConfig;
 import org.apache.dubbo.config.ServiceConfig;
+import org.apache.dubbo.remoting.transport.netty4.ssl.FleetClientTls;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.FrameworkModel;
 
@@ -76,12 +80,12 @@ final class TlsDubboHarness implements AutoCloseable {
     }
 
     /** 带身份的应用：按策略的启动模式安装身份来源。 */
-    ApplicationModel withIdentity(String name, FakeIdentitySource identity) {
+    ApplicationModel withIdentity(String name, WorkloadIdentitySource identity) {
         return withIdentity(name, identity, policy);
     }
 
     /** 带身份、用自己那份策略表的应用（两边的表不一致，比如策略推送有先后）。 */
-    ApplicationModel withIdentity(String name, FakeIdentitySource identity, RpcSecurityProperties ownPolicy) {
+    ApplicationModel withIdentity(String name, WorkloadIdentitySource identity, RpcSecurityProperties ownPolicy) {
         ApplicationModel application = application(name);
         DubboIdentityBridge.install(application, new DubboIdentityBridge.Installed(identity,
                 new RpcAccessPolicy(() -> ownPolicy), ownPolicy.getMode()));
@@ -93,10 +97,15 @@ final class TlsDubboHarness implements AutoCloseable {
         return application(name);
     }
 
-    /** 走 TLS、只带信任包、不出示客户端证书。 */
+    /** 走 TLS、信任提供方的根、不出示客户端证书；其余（含不核主机名）同 FleetCertProvider 给的上下文，连接不会因为别的原因失败。 */
     ApplicationModel tlsWithoutClientCertificate(String name) {
         ApplicationModel application = application(name);
-        TrustOnlyCertProvider.register(application, new FakeIdentitySource(pki, name).current().trustBundlePem());
+        try {
+            SslContext trustOnly = SslContextBuilder.forClient().trustManager(pki.root()).endpointIdentificationAlgorithm(null).build();
+            SuppliedCertProvider.register(application, () -> FleetClientTls.cert(trustOnly));
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
         return application;
     }
 
@@ -201,7 +210,7 @@ final class TlsDubboHarness implements AutoCloseable {
         services.forEach(ServiceConfig::unexport);
         frameworks.forEach(FrameworkModel::destroy);
         DubboIdentityBridge.clear();
-        TrustOnlyCertProvider.clear();
+        SuppliedCertProvider.clear();
     }
 
     private ApplicationModel application(String name) {

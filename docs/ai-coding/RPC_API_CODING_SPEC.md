@@ -25,7 +25,7 @@
 
 ## Dubbo 调用不带认证对象（2.1.2 起）
 
-- 调用方的 Spring Security 认证对象（含访问令牌原文）不随 Dubbo 调用传递。dubbo-3.3.7.jar 自带的 Spring Security 集成（包 `org.apache.dubbo.spring.security`）只要类路径上有 Spring Security 与 Jackson 2 就自动生效、没有开关；utils 的 Dubbo `ConfigPostProcessor` 扩展 `SecurityPropagationExclusion` 在每个引用的 `filter` 末尾追加 `-authenticationPrepare,-contextHolderParametersSelectedTransfer`，在每个服务的 `filter` 末尾追加 `-authenticationResolver,-authenticationExceptionTranslator`，引用、服务和 `dubbo.consumer.filter` 里原有的过滤器配置照常保留。
+- 调用方的 Spring Security 认证对象（含访问令牌原文）不随 Dubbo 调用传递。dubbo-3.3.8.jar 自带的 Spring Security 集成（包 `org.apache.dubbo.spring.security`）只要类路径上有 Spring Security 与 Jackson 2 就自动生效、没有开关；utils 的 Dubbo `ConfigPostProcessor` 扩展 `SecurityPropagationExclusion` 在每个引用的 `filter` 末尾追加 `-authenticationPrepare,-contextHolderParametersSelectedTransfer`，在每个服务的 `filter` 末尾追加 `-authenticationResolver,-authenticationExceptionTranslator`，引用、服务和 `dubbo.consumer.filter` 里原有的过滤器配置照常保留。
 - 这样本服务既不产生、也不解析这个附件。另有一条与此无关的透传路：Dubbo 的 `ConsumerContextFilter` 在没有 `PenetrateAttachmentSelector` 时，把入站请求的全部附件带给下一跳；上游仍是 2.1.1、本服务在提供方线程里再调下游时，附件会被原样转出。服务群全部升到 2.1.2 后没有产生方。
 - 依据：RFC 9700 §2.3（访问令牌限定受众与最小权限）与 §4.9.3（不得明文转发访问令牌）；Envoy `jwt_authn` 的 `forward`、Istio `RequestAuthentication` 的 `forwardOriginalToken` 默认都是 false，验过的令牌默认不往后传。
 - 提供方要知道是哪个用户：
@@ -38,9 +38,9 @@
 
 ## 慢调用的附件不进日志（2.2.6 起）
 
-- Dubbo 3.3.7 默认开启简单采样（官方文档叫“请求耗时采样”）：调用用时超过超时的 75% 时，消费端 `InvocationUtil`（日志器 `InvokerInvocationHandler`）与提供方 `ProfilerServerFilter` 把调用的全部附件原样写进 WARN，事务令牌、灰度授权、租户都在里面。utils 的 Dubbo `ScopeModelInitializer` 扩展 `DubboProfilerInitializer` 在 Dubbo 建框架模型时关掉它，先于导出服务和第一次调用；详细采样随之失效。调用、超时与重试照旧。
+- Dubbo 3.3.8 默认开启简单采样（官方文档叫“请求耗时采样”）：调用用时超过超时的 75% 时，消费端 `InvocationUtil`（日志器 `InvokerInvocationHandler`）与提供方 `ProfilerServerFilter` 把调用的全部附件原样写进 WARN，事务令牌、灰度授权、租户都在里面。utils 的 Dubbo `ScopeModelInitializer` 扩展 `DubboProfilerInitializer` 在 Dubbo 建框架模型时关掉它，先于导出服务和第一次调用；详细采样随之失效。调用、超时与重试照旧。
 - 不要在业务代码里调 `ProfilerSwitch.enableSimpleProfiler()`，也不要为它打开 QoS（服务群的 `dubbo.application.qos-enable` 为 false）。慢调用看链路追踪与指标。
-- 依据：设计稿第三期“事务令牌只放在本请求的内存里，不进 Redis，不进日志”（验收第 10 条）；Dubbo 3.3.7 源码里整段打印附件的只有上面两处，都以 `ProfilerSwitch.isEnableSimpleProfiler()` 为前提，`RpcInvocation#toString` 不含附件。服务身份第三期任务 18 在 permissive 下实测到一次：切换后第一次调用连同第一次申请令牌用时超过阈值，令牌进了 message 的日志。
+- 依据：设计稿第三期“事务令牌只放在本请求的内存里，不进 Redis，不进日志”（验收第 10 条）；Dubbo 3.3.8 源码里整段打印附件的只有上面两处，都以 `ProfilerSwitch.isEnableSimpleProfiler()` 为前提，`RpcInvocation#toString` 不含附件。服务身份第三期任务 18 在 permissive 下实测到一次：切换后第一次调用连同第一次申请令牌用时超过阈值，令牌进了 message 的日志。
 
 ## 服务身份与接口登记（2.1.3 起）
 
@@ -103,7 +103,7 @@
 - 业务异常不计入熔断：对方答了就算成功，包括业务异常、鉴权或校验失败。只有没按时答（这次尝试实际等了自己超时的一半以上）、发出后断开、对方说过载才算失败。没发出去的单次尝试、没有可用实例、本进程拒绝、调用方自己的线程被中断都不计；整个调用等满了仍没发出去，由统一重试记一次失败，耗时按整个调用等了多久计。
 - 本进程拒绝不算对方的失败：调用端过滤器在请求发出之前拒绝（接口不在身份策略表、取不到事务令牌、对方身份没核对上），抛出前调 `LocalRejection.mark(invocation)`。新写这类拒绝时照做，否则熔断会把它记成提供方的失败。
 - 只管同步调用：异步调用（返回 `CompletableFuture` 或引用 `async = true`）不经熔断与调用方并发上限，与统一重试一致；提供方并发上限不分同步异步，名额在结果完成时归还。
-- 不用 Dubbo 自带的 `executes`：它回的 `LIMIT_EXCEEDED` 在 Dubbo 3.3.7 里变成 `UNAVAILABLE`，统一重试会当成断线再打一遍。
+- 不用 Dubbo 自带的 `executes`：它回的 `LIMIT_EXCEEDED` 在 Dubbo 3.3.8 里变成 `UNAVAILABLE`，统一重试会当成断线再打一遍。
 - 开关与阈值在 Nacos `traffic-governance.yaml` 的 `fleet.resilience`（off、observe、enforce），改了不用重启；个别接口另设写在 `targets."[接口全名]"` 下。全部服务升到 2.5.0 之前保持 observe：过载状态的异常里有 `TriRpcStatus`，utils 2.5.0 才把它登记进序列化白名单（`security/serialize.allowlist`），旧版本的服务解不出来。有服务要退回 2.4.0 时也一样，先改回 observe 或 off，再退版本。
 - 可观测：Resilience4j 的 `resilience4j_circuitbreaker_calls_seconds` 按接口与泳道给出每次尝试的次数与耗时（熔断名 `<接口全名>@<泳道>`），补上了 Dubbo 调用没有指标的缺口；拒绝次数看 `fleet_resilience_rejections_total`。
 
@@ -111,7 +111,7 @@
 
 - 经过提供方过滤器链抛出的异常过 utils 的出口整形（`ProviderExceptionFilter`，替换 Dubbo 自带的 `ExceptionFilter`），调用方只拿到 `RpcException`（码和消息）、状态异常（码和描述）或一句固定的 `RuntimeException`（`Internal error processing <接口简名>#<方法名>`），都不带原因、被抑制的异常和栈，描述与消息截到 1,024 字；原异常的类、消息、原因和栈只记在提供方日志（ERROR，带服务端 span 的 trace_id）。
 - 要让调用方区分的失败，用返回值里的字段或 `RpcException` 的码表达，不靠异常类型和消息。
-- 整形之前，异常的对象图里只要有一个类不在序列化白名单（STRICT）里，编码就失败，Dubbo 3.3.7 断开整条连接，同一连接上的在途调用一起失败；整形以后只有出错的这一个调用失败。熔断与重试只看异常的类别和码，判法不变。
-- `RpcException` 的消息与状态异常的描述原样发给调用方：拼它们时只写给调用方看的话，不要带上别的异常的消息或栈。`new RpcException(e)` 会把原异常的 `toString()`（类名加消息）当成消息；Dubbo 调用方法本身失败时的 `Failed to invoke remote proxy method …` 也会原样发出，带着提供方的 URL 与原异常的消息。
+- 整形之前，异常的对象图里只要有一个类不在序列化白名单（STRICT）里，编码就失败，Dubbo 断开整条连接（3.3.8 实测仍是），同一连接上的在途调用一起失败；整形以后只有出错的这一个调用失败。熔断与重试只看异常的类别和码，判法不变。
+- `RpcException` 的消息与状态异常的描述原样发给调用方（2.7.1 起，Dubbo 3.3.8 让调用方读到的状态描述前面多一截状态名，如 `RESOURCE_EXHAUSTED : busy`；要区分失败看状态码，不比对描述）：拼它们时只写给调用方看的话，不要带上别的异常的消息或栈。`new RpcException(e)` 会把原异常的 `toString()`（类名加消息）当成消息；Dubbo 调用方法本身失败时的 `Failed to invoke remote proxy method …` 也会原样发出，带着提供方的 URL 与原异常的消息。
 - 不经过提供方过滤器链的不整形：Triple 在链外回的错（请求解码失败、找不到服务或方法）由 Dubbo 直接回状态；流式调用（`StreamObserver`）的 `onError` 也不经过过滤器链。rpc-api 现在没有流式方法，要加时另行评估。本进程内（injvm）的调用经过提供方链，同样整形。
 - 不要在服务的 `filter` 配置里去掉 `kellenProviderException`：`ExceptionFilter` 照样被去掉，两边都不整形。

@@ -24,17 +24,20 @@ import java.util.concurrent.CompletionException;
  * Dubbo 提供方过滤器：出口异常整形，替换 Dubbo 自带的 {@code ExceptionFilter}（设计补充“提供方异常的出口整形”）。
  *
  * <p>Triple 用 Java 接口时，提供方抛出的异常整个用 hessian2 序列化给调用方，连同原因、被抑制的异常和各个字段。对象图里只要有一个类不在
- * Dubbo 的序列化白名单（3.2 起缺省 STRICT）里，编码就失败；Dubbo 3.3.7 再写一次出错响应，同一个流写两遍结尾，Netty 发 GOAWAY 关掉整条
- * 连接，同一连接上的在途调用全部 {@code CANCELLED}。空结果的 {@code Optional.get()} 抛的 {@code NoSuchElementException} 就不在白名单里。
+ * Dubbo 的序列化白名单（3.2 起缺省 STRICT）里，编码就失败；Dubbo 再写一次出错响应，同一个流写两遍结尾，Netty 发 GOAWAY 关掉整条
+ * 连接，同一连接上的在途调用一起失败（3.3.7 查明；3.3.8 实测整条连接仍会断开，在途调用报 {@code UNAVAILABLE}）。空结果的
+ * {@code Optional.get()} 抛的 {@code NoSuchElementException} 就不在白名单里。
  * 所以经过提供方过滤器链出去的异常只留三种一定传得过去的形状：</p>
  * <ul>
- *     <li>Triple 状态异常（{@link StatusRpcException}）：同一个状态码，描述原样；</li>
+ *     <li>Triple 状态异常（{@link StatusRpcException}）：同一个状态码，描述原样。Dubbo 3.3.8 起把它写进 gRPC 状态尾部，调用方读到的描述
+ *     前面多一截状态名（{@code RESOURCE_EXHAUSTED : busy}）；</li>
  *     <li>其他 {@link RpcException}（含子类）：{@code RpcException} 本类，同一个码，消息原样；</li>
  *     <li>其余一切（业务异常、JDK 异常、{@code Error}、受检异常）：{@link RuntimeException}，消息固定为
  *     {@code Internal error processing <接口简名>#<方法名>}。</li>
  * </ul>
  * <p>三种都不带原因、被抑制的异常和栈，描述与消息截到 1,024 字（同 Dubbo 写 Triple 状态消息头，{@link TriRpcStatus#limitSizeTo1KB}）。
- * 三个类都在 Dubbo 的缺省白名单里，状态异常的字段类型 {@code TriRpcStatus} 登记在 utils 的 {@code security/serialize.allowlist}。
+ * 三个类都在 Dubbo 的缺省白名单里；状态异常 3.3.8 起不再序列化，还在用 3.3.7 的提供方仍会，它的字段类型 {@code TriRpcStatus}
+ * 登记在 utils 的 {@code security/serialize.allowlist}。
  * {@code RpcException} 与状态异常是框架或 utils 过滤器有意给出的结果，保留码与消息，相当于 gRPC 显式回的状态；调用方的熔断与重试只看
  * 类别和码，判法不变，“过载”原样穿过一跳。</p>
  *

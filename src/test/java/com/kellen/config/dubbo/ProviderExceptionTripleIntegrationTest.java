@@ -48,8 +48,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * {@link InterruptingTcpProxy}（只转发）连到提供方，所有调用走同一条连接。
  *
  * <p>8 个调用停在提供方方法里时，另一个调用让提供方抛出 12-16 实测里会断连接的 5 种异常，以及 Spring 的异常、{@code Error} 与带原因的
- * 状态异常。整形前，对象图里有类不在 Dubbo 序列化白名单（STRICT）里时编码失败，Dubbo 3.3.7 发 GOAWAY 断开整条连接，8 个调用一起
- * {@code CANCELLED}；Spring 的异常由 Dubbo 的 {@code ExceptionFilter} 把整段栈放进消息发给调用方。整形后调用方只收到约定的形状，
+ * 状态异常。整形前，对象图里有类不在 Dubbo 序列化白名单（STRICT）里时编码失败，Dubbo 断开整条连接（3.3.8 仍是），8 个调用一起
+ * 失败；Spring 的异常由 Dubbo 的 {@code ExceptionFilter} 把整段栈放进消息发给调用方。整形后调用方只收到约定的形状，
  * 8 个调用照常返回，连接只建过一次。停住的调用用 {@code write}（没声明幂等）：发出后断开的失败不重试，断连接时用例一定是红的。</p>
  *
  * <p>提供方发回的 {@code RpcException} 与状态异常，调用方 Dubbo 的 {@code RpcExceptionFilter} 会重新抛出，{@code AsyncRpcResult} 取结果时
@@ -223,7 +223,7 @@ class ProviderExceptionTripleIntegrationTest {
 
         /**
          * 带原因的“过载”状态（原因的类不在白名单里）：提供方发回的整形后同码、同描述、没有原因，在调用方原因链的底部；调用方仍判为
-         * 过载、不重试，整条原因链里没有原异常的内容。
+         * 过载、不重试，整条原因链里没有原异常的内容。描述前面的状态名是 Dubbo 3.3.8 经 gRPC 状态尾部传时加的（取的是异常的消息）。
          */
         STATUS_WITH_CAUSE(
                 () -> TriRpcStatus.fromCode(TriRpcStatus.Code.RESOURCE_EXHAUSTED).withDescription("busy")
@@ -232,7 +232,7 @@ class ProviderExceptionTripleIntegrationTest {
                     assertThat(failure).isInstanceOf(RpcException.class);
                     assertThat(rootCause(failure)).isInstanceOfSatisfying(StatusRpcException.class, status -> {
                         assertThat(status.getStatus().code).isEqualTo(TriRpcStatus.Code.RESOURCE_EXHAUSTED);
-                        assertThat(status.getStatus().description).isEqualTo("busy");
+                        assertThat(status.getStatus().description).isEqualTo("RESOURCE_EXHAUSTED : busy");
                     });
                     assertThat(DubboFailureClassifier.classify((RpcException) failure, false, false))
                             .isEqualTo(DubboFailureCategory.OVERLOADED);

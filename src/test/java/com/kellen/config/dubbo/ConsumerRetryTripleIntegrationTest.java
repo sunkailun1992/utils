@@ -224,7 +224,7 @@ class ConsumerRetryTripleIntegrationTest {
     }
 
     /**
-     * Dubbo 3.3.7 的同步 Triple 调用超时，调用方看到哪种异常取决于两个几乎等长的计时器谁先到期：
+     * Dubbo 3.3.8 的同步 Triple 调用超时，调用方看到哪种异常取决于两个几乎等长的计时器谁先到期：
      * 同步等待（{@code AbstractInvoker#waitForResultIfSync}）先到期，抛 {@link RpcException#isTimeout() 超时}；
      * 截止时间计时器（{@code DeadlineFuture#notifyTimeout}）先到期，带 {@code DEADLINE_EXCEEDED} 的结果正常完成，
      * 代理层取值时（{@code AsyncRpcResult#getAppResponse}）包成错误码 0 的 {@link RpcException}，原因链上是

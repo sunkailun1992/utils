@@ -35,7 +35,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * <p>提供方与调用端都在本进程，但走真实的 Triple 连接：调用端连 {@link InterruptingTcpProxy}，代理再转给提供方。
  * Dubbo 用每个测试新建、结束即销毁的 {@link FrameworkModel}，不碰默认模型，测试之间不共享连接、端口与引用。</p>
  *
- * <p>Dubbo 3.3.7 里，Triple 调用端在连接没连上时直接失败、不等重连（{@code TripleInvoker#doInvoke}），连接断开 1 秒后才重连
+ * <p>Dubbo 3.3.8 里，Triple 调用端在连接没连上时直接失败、不等重连（{@code TripleInvoker#doInvoke}），连接断开 1 秒后才重连
  * （{@code NettyConnectionHandler#reconnect}）；选路发现提供方不可用还会把它移出可用列表，每秒复查一次
  * （{@code AbstractDirectory#addInvalidateInvoker}），复查前的请求得到“没有可用提供方”。11-22 的 C0110 是首轮请求约 86 毫秒
  * 全部失败、约 1 秒后恢复，与此吻合。</p>
@@ -66,7 +66,7 @@ class FleetSecurityContextDroppedConnectionTest {
         ApplicationModel application = framework.defaultApplication();
         // 官方开关 dubbo.protocol.triple.rest.enabled=false，只测 Triple RPC：Triple 协议创建时从本模型默认应用的全局配置读它
         // （TripleProtocol 的静态字段，进程内各模型共用；本类之外的 utils 测试不在 Dubbo 里导出 Triple 服务，不受影响）。
-        // 不经 Spring 启动的 Dubbo 拿不到 Spring 上下文，3.3.7 的 Spring REST 适配器会调用 Spring 7 已移除的
+        // 不经 Spring 启动的 Dubbo 拿不到 Spring 上下文，3.3.8 的 Spring REST 适配器会调用 Spring 7 已移除的
         // PropertyPlaceholderHelper 构造方法而导出失败（同 docs/seata-live-contract.md 的探针）。
         application.modelEnvironment().updateAppConfigMap(Map.of("dubbo.protocol.triple.rest.enabled", "false"));
         ApplicationConfig applicationConfig = new ApplicationConfig("fleet-dropped-connection-test");

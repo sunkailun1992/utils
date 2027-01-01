@@ -86,7 +86,7 @@ class FleetDubboIdentityAutoConfigurationTest {
         assertThat(DubboIdentityBridge.forModel(null)).as("上下文关闭后卸下").isEmpty();
     }
 
-    /** 补审（第一期）：同一 JVM 里后来的上下文换了模式，按本 JVM 的启动模式（补丁 1 的口径）：启动时 off 就不装身份。 */
+    /** 补审（第一期）：同一 JVM 里后来的上下文换了模式，按本 JVM 的启动模式：启动时 off 就不装身份。 */
     @Test
     void aJvmThatStartedOffInstallsNoIdentityEvenIfALaterContextSaysStrict() throws Exception {
         store().store(identity());

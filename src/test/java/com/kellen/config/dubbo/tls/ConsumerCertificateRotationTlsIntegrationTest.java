@@ -2,27 +2,39 @@ package com.kellen.config.dubbo.tls;
 
 import com.kellen.config.dubbo.InterruptingTcpProxy;
 import com.kellen.config.dubbo.RetryProbeService;
-import com.kellen.config.dubbo.tls.patch.ConsumerSslContextRefreshPatch;
 import com.kellen.config.dubbo.tls.patch.TriplePeerCertificatesPatch;
 import com.kellen.security.identity.FakeIdentitySource;
+import com.kellen.security.identity.TestPki;
+import com.kellen.security.identity.WorkloadIdentity;
+import com.kellen.security.mtls.SpiffeTrustManager;
 import io.micrometer.core.instrument.Metrics;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.netty.channel.Channel;
+import io.netty.handler.ssl.SslContext;
+import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.handler.ssl.SslHandler;
+import io.netty.handler.ssl.util.SimpleTrustManagerFactory;
+import org.apache.dubbo.common.ssl.Cert;
 import org.apache.dubbo.config.ServiceConfig;
 import org.apache.dubbo.remoting.api.connection.AbstractConnectionClient;
 import org.apache.dubbo.remoting.api.connection.ConnectionManager;
 import org.apache.dubbo.remoting.api.connection.MultiplexProtocolConnectionManager;
+import org.apache.dubbo.remoting.transport.netty4.ssl.FleetClientTls;
+import org.apache.dubbo.rpc.RpcException;
 import org.apache.dubbo.rpc.model.ApplicationModel;
-import org.apache.dubbo.rpc.model.FrameworkModel;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
+import javax.net.ssl.ManagerFactoryParameters;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.TrustManagerFactory;
 import java.net.InetAddress;
+import java.security.KeyStore;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -40,11 +52,12 @@ import static com.kellen.config.dubbo.tls.TlsDubboHarness.rules;
 import static com.kellen.security.rpc.RpcSecurityMode.STRICT;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * 换证书不重启（只在 tlsTest 里跑），只对新连接生效（与上游 Dubbo 3.3 分支 PR 16640 一致）：消费端换证书后
- * 经补丁 3 重建 SslContext，之后新建的连接出示新证书；已建立的连接不动，进行中的慢请求照常完成，其余调用不受影响；提供方换证书后
- * 新连接拿到新证书；刷新覆盖进程里的每个框架。
+ * 换证书不重启（只在 tlsTest 里跑），只对新连接生效：消费端的 TLS 上下文建一次长期用，每次握手现取证书，所以换完证书什么都不用做，
+ * 之后新建的连接（含断线重连）就出示新证书；已建立的连接不动，进行中的慢请求照常完成，其余调用不受影响；提供方换证书后新连接拿到
+ * 新证书；进程里的每个框架都一样。没换成证书的，过期以后断线就连不回来。
  */
 @Tag("tls")
 class ConsumerCertificateRotationTlsIntegrationTest {
@@ -65,9 +78,7 @@ class ConsumerCertificateRotationTlsIntegrationTest {
         Metrics.globalRegistry.remove(registry);
     }
 
-    /**
-     * 刷新后已建立的连接照旧出示原证书；这条连接断开后，Dubbo 重连出的新连接出示换后的证书（不刷新时仍出示原证书，见守护测试）。
-     */
+    /** 换证书以后，已建立的连接照旧出示原证书；这条连接断开后，Dubbo 重连出的新连接出示换后的证书。 */
     @Test
     void connectionsOpenedAfterConsumerRotationPresentTheNewCertificate() throws Exception {
         IdentityRecordingProvider provider = new IdentityRecordingProvider();
@@ -79,15 +90,10 @@ class ConsumerCertificateRotationTlsIntegrationTest {
         X509Certificate original = consumerCertificateSeenBy(service, provider);
         X509Certificate rotated = ai.rotate("ai").leaf();
 
-        assertThat(ConsumerSslContextRefreshPatch.refreshAll(List.of(consumer.getFrameworkModel()))).isEqualTo(1);
         probe.read("established");
         assertThat(consumerCertificateSeenBy(service, provider)).as("已建立的连接").isEqualTo(original);
 
-        AbstractConnectionClient client = clientOf(consumer);
-        Channel established = client.getChannel(true);
-        established.close().syncUninterruptibly();
-        awaitUntil(() -> client.getChannel(true) instanceof Channel now && now != established && now.isActive(),
-                Duration.ofSeconds(5));
+        reconnect(consumer);
         probe.read("reconnected");
 
         assertThat(rotated).isNotEqualTo(original);
@@ -112,8 +118,8 @@ class ConsumerCertificateRotationTlsIntegrationTest {
     }
 
     /**
-     * 计划 Review Focus 2：4 个线程持续调用（不声明幂等的 write，发出后失败不会被重试掩盖），调用进行中换证书并刷新一次，
-     * 刷新后至少再调 1.5 秒：失败数为 0，调用一直走原来那条连接，提供方看到的仍是原证书。
+     * 计划 Review Focus 2：4 个线程持续调用（不声明幂等的 write，发出后失败不会被重试掩盖），调用进行中换一次证书，换完至少再调
+     * 1.5 秒：失败数为 0，调用一直走原来那条连接，提供方看到的仍是原证书。
      */
     @Test
     void callsDuringConsumerRotationDoNotFailAndStayOnTheEstablishedConnection() throws Exception {
@@ -147,13 +153,12 @@ class ConsumerCertificateRotationTlsIntegrationTest {
                 }
             })).toList();
             awaitUntil(() -> successes.get() >= 100, Duration.ofSeconds(10));
-            ai.rotate("ai");
-            int beforeRefresh = successes.get();
-            long refreshedAt = System.nanoTime();
+            int beforeRotation = successes.get();
+            long rotatedAt = System.nanoTime();
 
-            assertThat(ConsumerSslContextRefreshPatch.refreshAll(List.of(consumer.getFrameworkModel()))).isEqualTo(1);
-            awaitUntil(() -> successes.get() >= beforeRefresh + 400
-                    && System.nanoTime() - refreshedAt >= Duration.ofMillis(1500).toNanos(), Duration.ofSeconds(20));
+            ai.rotate("ai");
+            awaitUntil(() -> successes.get() >= beforeRotation + 400
+                    && System.nanoTime() - rotatedAt >= Duration.ofMillis(1500).toNanos(), Duration.ofSeconds(20));
             stop.set(true);
             for (Future<?> caller : running) {
                 caller.get(10, SECONDS);
@@ -169,7 +174,7 @@ class ConsumerCertificateRotationTlsIntegrationTest {
         }
     }
 
-    /** 刷新不建新连接：刷新后观察 2.5 秒（盖过两个 Dubbo 1 秒的重连周期），经代理计数仍是 1 条，调用照常。 */
+    /** 换证书不建新连接：换完观察 2.5 秒（盖过两个 Dubbo 1 秒的重连周期），经代理计数仍是 1 条，调用照常。 */
     @Test
     void rotationKeepsTheEstablishedConnection() throws Exception {
         ServiceConfig<RetryProbeService> service = harness.export(harness.withIdentity("user", harness.identity("user")),
@@ -182,9 +187,8 @@ class ConsumerCertificateRotationTlsIntegrationTest {
                     "tri://" + TlsDubboHarness.localHost() + ":" + proxy.port() + "/" + TlsDubboHarness.SERVICE).get();
             probe.read("before");
             assertThat(proxy.acceptedConnections()).isEqualTo(1);
-            ai.rotate("ai");
 
-            assertThat(ConsumerSslContextRefreshPatch.refreshAll(List.of(consumer.getFrameworkModel()))).isEqualTo(1);
+            ai.rotate("ai");
             Thread.sleep(2500);
 
             assertThat(probe.read("after")).isEqualTo("read:after");
@@ -211,9 +215,8 @@ class ConsumerCertificateRotationTlsIntegrationTest {
         try {
             Future<String> slow = caller.submit(() -> probe.read("slow"));
             assertThat(slowArrived.await(5, SECONDS)).as("慢请求已到提供方").isTrue();
-            ai.rotate("ai");
 
-            assertThat(ConsumerSslContextRefreshPatch.refreshAll(List.of(consumer.getFrameworkModel()))).isEqualTo(1);
+            ai.rotate("ai");
             Duration slowest = Duration.ZERO;
             for (int i = 0; i < 10; i++) {
                 long start = System.nanoTime();
@@ -233,15 +236,113 @@ class ConsumerCertificateRotationTlsIntegrationTest {
         }
     }
 
-    /** 计划 Review Focus 4：进程里每个框架的连接都刷新（两个消费方各一条连接，提供方的框架没有连接）。 */
+    /** 计划 Review Focus 4：进程里有几个框架都一样。两个框架用同一个身份来源，各换一次证书，断线重连后都出示新证书。 */
     @Test
-    void refreshCoversEveryFrameworkModel() {
-        ServiceConfig<RetryProbeService> service = harness.export(harness.withIdentity("user", harness.identity("user")),
-                new IdentityRecordingProvider());
-        harness.refer(harness.withIdentity("ai", harness.identity("ai")), service).read("a");
-        harness.refer(harness.withIdentity("rag", harness.identity("rag")), service).read("b");
+    void everyFrameworkModelPresentsTheRotatedCertificateOnReconnect() throws Exception {
+        IdentityRecordingProvider provider = new IdentityRecordingProvider();
+        ServiceConfig<RetryProbeService> service = harness.export(harness.withIdentity("user", harness.identity("user")), provider);
+        FakeIdentitySource ai = harness.identity("ai");
+        for (ApplicationModel consumer : List.of(harness.withIdentity("ai", ai), harness.withIdentity("ai", ai))) {
+            RetryProbeService probe = harness.refer(consumer, service);
+            probe.read("before");
+            X509Certificate rotated = ai.rotate("ai").leaf();
 
-        assertThat(ConsumerSslContextRefreshPatch.refreshAll(FrameworkModel.getAllInstances())).isEqualTo(2);
+            reconnect(consumer);
+            probe.read("after");
+
+            assertThat(consumerCertificateSeenBy(service, provider)).isEqualTo(rotated);
+        }
+    }
+
+    /**
+     * 续期停了的消费端：证书过期后，已建立的连接照常可用，一断开就连不回来。Dubbo 3.3.8 缺省长期复用同一份服务端上下文，那样它凭旧的
+     * TLS 会话就能接着连，提供方不会再核对它的证书。
+     */
+    @Test
+    void anExpiredConsumerCannotReconnect() throws Exception {
+        IdentityRecordingProvider provider = new IdentityRecordingProvider();
+        ServiceConfig<RetryProbeService> service = harness.export(harness.withIdentity("user", harness.identity("user")), provider);
+        Instant expiry = Instant.now().plusSeconds(6);
+        TestPki.IssuedIdentity ai = harness.pki.issue("ai", expiry.minusSeconds(3600), expiry);
+        SslContext expiring = SslContextBuilder.forClient()
+                .keyManager(ai.privateKey(), ai.chain().toArray(X509Certificate[]::new))
+                .trustManager(harness.pki.root()).endpointIdentificationAlgorithm(null).build();
+        ApplicationModel consumer = harness.plaintext("ai");
+        SuppliedCertProvider.register(consumer, () -> FleetClientTls.cert(expiring));
+        try (InterruptingTcpProxy proxy = InterruptingTcpProxy.start(InetAddress.getByName(TlsDubboHarness.localHost()),
+                service.getExportedUrls().get(0).getPort())) {
+            RetryProbeService probe = harness.reference(consumer, RetryProbeService.class,
+                    "tri://" + TlsDubboHarness.localHost() + ":" + proxy.port() + "/" + TlsDubboHarness.SERVICE).get();
+            probe.read("valid");
+            awaitUntil(() -> Instant.now().isAfter(expiry.plusSeconds(1)), Duration.ofSeconds(10));
+            probe.read("established");
+
+            proxy.resetAll();
+            awaitUntil(() -> proxy.acceptedConnections() >= 2, Duration.ofSeconds(10));
+            // 重连已经发起，给这次握手留足时间：能恢复会话的话，这时早就连上了
+            Thread.sleep(1000);
+
+            assertThatThrownBy(() -> probe.read("expired")).isInstanceOf(RpcException.class);
+            assertThat(provider.invocations.get()).isEqualTo(2);
+        }
+    }
+
+    /**
+     * 守护：公开接口给得出的都给 Dubbo——当前证书、私钥，加上按身份核对、不核主机名的信任管理器——它照样在建连接客户端那一刻把证书固定
+     * 下来，换证书、断线重连后仍出示原证书，所以消费端要经 {@code FleetClientTls} 把我们自己的上下文交进去。这条变红，说明上游让自定义
+     * 证书提供器给的证书也能更新了：{@link FleetCertProvider} 改回给普通 {@link Cert}，删掉 {@code FleetClientTls}。
+     */
+    @Test
+    void aPlainCertStillPinsTheOriginalCertificate() throws Exception {
+        IdentityRecordingProvider provider = new IdentityRecordingProvider();
+        ServiceConfig<RetryProbeService> service = harness.export(harness.withIdentity("user", harness.identity("user")), provider);
+        FakeIdentitySource ai = harness.identity("ai");
+        ApplicationModel consumer = harness.withIdentity("ai", ai);
+        SuppliedCertProvider.register(consumer, () -> plainCert(ai));
+        RetryProbeService probe = harness.refer(consumer, service);
+        probe.read("before");
+        X509Certificate original = consumerCertificateSeenBy(service, provider);
+        X509Certificate rotated = ai.rotate("ai").leaf();
+
+        reconnect(consumer);
+        probe.read("after");
+
+        assertThat(rotated).isNotEqualTo(original);
+        assertThat(consumerCertificateSeenBy(service, provider)).as("上游已能更新时这里会是新证书：删掉 FleetClientTls")
+                .isEqualTo(original);
+    }
+
+    private static Cert plainCert(FakeIdentitySource source) {
+        WorkloadIdentity current = source.current();
+        TrustManager[] trust = {new SpiffeTrustManager(() -> source.current().trustBundle(), peer -> true)};
+        TrustManagerFactory factory = new SimpleTrustManagerFactory() {
+            @Override
+            protected void engineInit(KeyStore keyStore) {
+            }
+
+            @Override
+            protected void engineInit(ManagerFactoryParameters parameters) {
+            }
+
+            @Override
+            protected TrustManager[] engineGetTrustManagers() {
+                return trust;
+            }
+        };
+        return new Cert(current.chainPem(), current.privateKeyPem(), null) {
+            @Override
+            public TrustManagerFactory getTrustManagerFactory() {
+                return factory;
+            }
+        };
+    }
+
+    /** 关掉当前连接，等 Dubbo 按断线重连连上新的一条（TLS 握手完成才算连上）。 */
+    private static void reconnect(ApplicationModel consumer) throws InterruptedException {
+        AbstractConnectionClient client = clientOf(consumer);
+        Channel established = client.getChannel(true);
+        established.close().syncUninterruptibly();
+        awaitUntil(() -> client.getChannel(true) != established && client.isConnected(), Duration.ofSeconds(5));
     }
 
     private static AbstractConnectionClient clientOf(ApplicationModel consumer) {

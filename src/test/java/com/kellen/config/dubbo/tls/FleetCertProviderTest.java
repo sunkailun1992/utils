@@ -5,9 +5,12 @@ import com.kellen.security.identity.TestPki;
 import com.kellen.security.rpc.RpcAccessPolicy;
 import com.kellen.security.rpc.RpcSecurityMode;
 import com.kellen.security.rpc.RpcSecurityProperties;
+import io.netty.handler.ssl.SslContext;
 import org.apache.dubbo.common.URL;
 import org.apache.dubbo.common.ssl.AuthPolicy;
 import org.apache.dubbo.common.ssl.CertProvider;
+import org.apache.dubbo.common.ssl.ProviderCert;
+import org.apache.dubbo.remoting.transport.netty4.ssl.SslContexts;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.FrameworkModel;
 import org.junit.jupiter.api.AfterEach;
@@ -24,8 +27,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * 证书提供器排在 Dubbo 内置实现之前，按 URL 所属的应用模型取身份；严格模式要客户端证书，宽松模式也收明文；
- * 模式不是 off 时绝不返回空（返回空会落到内置实现，而它读证书失败会接受明文）。
+ * 证书提供器排在 Dubbo 内置实现之前，按 URL 所属的应用模型取身份；提供方每条新连接取当前证书，消费端给一份长期用的 TLS 上下文；
+ * 严格模式要客户端证书，宽松模式也收明文；模式不是 off 时绝不返回空（返回空会落到内置实现，而它读证书失败会接受明文）。
  */
 class FleetCertProviderTest {
 
@@ -82,17 +85,35 @@ class FleetCertProviderTest {
     }
 
     @Test
-    void picksUpTheCurrentIdentityOnEveryCall() {
+    void providersPickUpTheCurrentIdentityOnEveryCall() {
         FakeIdentitySource source = new FakeIdentitySource(pki, "user");
         DubboIdentityBridge.install(first, installed(source, STRICT, STRICT));
         byte[] before = provider.getProviderConnectionConfig(url(first), remote).getKeyCertChain();
 
         source.rotate("user");
 
-        assertThat(provider.getProviderConnectionConfig(url(first), remote).getKeyCertChain()).isNotEqualTo(before);
-        assertThat(provider.getConsumerConnectionConfig(url(first)).getKeyCertChain()).isEqualTo(source.current().chainPem());
-        assertThat(provider.getConsumerConnectionConfig(url(first)).getTrustCert()).isEqualTo(source.current().trustBundlePem());
-        assertThat(provider.getConsumerConnectionConfig(url(first)).getPrivateKey()).isEqualTo(source.current().privateKeyPem());
+        ProviderCert after = provider.getProviderConnectionConfig(url(first), remote);
+        assertThat(after.getKeyCertChain()).isNotEqualTo(before).isEqualTo(source.current().chainPem());
+        assertThat(after.getPrivateKey()).isEqualTo(source.current().privateKeyPem());
+        assertThat(after.getTrustCert()).isEqualTo(source.current().trustBundlePem());
+    }
+
+    /**
+     * 消费端交给 Dubbo 的是现成的 TLS 上下文，同一个身份来源只有一份、换证书以后还是它（每次握手现取证书，真实连接见
+     * ConsumerCertificateRotationTlsIntegrationTest）；别的来源另有一份，不会拿错身份。
+     */
+    @Test
+    void consumersShareOneLongLivedContextPerIdentitySource() {
+        FakeIdentitySource source = new FakeIdentitySource(pki, "ai");
+        DubboIdentityBridge.install(first, installed(source, STRICT, STRICT));
+        DubboIdentityBridge.install(second, installed(new FakeIdentitySource(pki, "rag"), STRICT, STRICT));
+        SslContext before = SslContexts.buildClientSslContext(url(first));
+
+        source.rotate("ai");
+
+        assertThat(before.isClient()).isTrue();
+        assertThat(SslContexts.buildClientSslContext(url(first))).isSameAs(before);
+        assertThat(SslContexts.buildClientSslContext(url(second))).isNotSameAs(before);
     }
 
     @Test
@@ -148,7 +169,7 @@ class FleetCertProviderTest {
     }
 
     private byte[] chainOf(ApplicationModel model) {
-        return provider.getConsumerConnectionConfig(url(model)).getKeyCertChain();
+        return provider.getProviderConnectionConfig(url(model)).getKeyCertChain();
     }
 
     private static URL url(ApplicationModel model) {

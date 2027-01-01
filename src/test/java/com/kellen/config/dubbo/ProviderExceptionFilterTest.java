@@ -298,7 +298,7 @@ class ProviderExceptionFilterTest {
     }
 
     /**
-     * 整形与记日志自己出错，也不能让原异常或 {@code ExecutionException} 传出去（后者不在白名单里，Dubbo 3.3.7 会断开整条连接）。
+     * 整形与记日志自己出错，也不能让原异常或 {@code ExecutionException} 传出去（后者不在白名单里，Dubbo 会断开整条连接）。
      * 用消息一取就抛错的异常：logback 记日志时要取消息。三条路仍回整形后的形状，日志退一步只记原异常的类；取不到消息的
      * {@code RpcException} 回那句固定的话。
      */

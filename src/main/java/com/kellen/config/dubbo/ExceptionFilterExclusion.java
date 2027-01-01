@@ -5,7 +5,7 @@ import org.apache.dubbo.config.ConfigPostProcessor;
 import org.apache.dubbo.config.ServiceConfig;
 
 /**
- * 关掉 Dubbo 3.3.7 自带的 {@code ExceptionFilter}：给每个服务的 filter 追加 {@code -exception}，由 {@link ProviderExceptionFilter} 接手它
+ * 关掉 Dubbo 3.3.8 自带的 {@code ExceptionFilter}：给每个服务的 filter 追加 {@code -exception}，由 {@link ProviderExceptionFilter} 接手它
  * 的两件事（记日志、把异常换成调用方解得开的）。
  *
  * <p>{@code ExceptionFilter} 写在 Dubbo 序列化白名单（3.2 起缺省 STRICT）之前：{@code java.*}、{@code javax.*}、{@code jakarta.*}

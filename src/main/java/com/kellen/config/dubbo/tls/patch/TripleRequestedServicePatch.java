@@ -11,13 +11,13 @@ import java.util.Optional;
 /**
  * 过渡补丁 4：读一次 Triple 调用自带的接口名（{@code TripleClientCall} 的 {@code requestMetadata.service}）。
  *
- * <p>Dubbo 取提供方元数据时自己建的引用不带过滤器链（3.3.7 的 {@code MetadataUtils#referMetadataService} 取协议时不要包装），消费方
+ * <p>Dubbo 取提供方元数据时自己建的引用不带过滤器链（3.3.8 的 {@code MetadataUtils#referMetadataService} 取协议时不要包装），消费方
  * 期望过滤器不执行，调用线程上就没有期望；建流工厂这时按这里读到的接口名认出 Dubbo 内部的元数据接口，按框架接口的规则求期望，其余
- * 调用一律按“没有期望”拒绝。3.3.7 的 {@code TripleClientCall#start} 先给 {@code requestMetadata} 赋值、再调建流工厂，所以建流时能读到。
+ * 调用一律按“没有期望”拒绝。3.3.8 的 {@code TripleClientCall#start} 先给 {@code requestMetadata} 赋值、再调建流工厂，所以建流时能读到。
  * Dubbo 没有公开的取法，属过渡做法：字段不在或读不到就返回空，由调用方按“没有期望”拒绝（失败即关闭）。不经过滤器链的这条路径由
  * {@code FilterlessInvokerTlsIntegrationTest} 照 Dubbo 的做法复现，所依赖的内部结构由 {@code TripleRequestedServicePatchGuardTest} 钉住。</p>
  *
- * <p>删除条件（其一即可）：Dubbo 取提供方元数据的引用改为带过滤器链；或 Dubbo 提供核对服务端证书身份的扩展点（届时建流工厂一并删）。</p>
+ * <p>删除条件（其一即可）：Dubbo 取提供方元数据的引用改为带过滤器链；或 Dubbo 提供按接口核对服务端身份的扩展点（届时建流工厂一并删）。</p>
  */
 public final class TripleRequestedServicePatch {
 

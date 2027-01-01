@@ -27,7 +27,7 @@ import java.util.Base64;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * 慢调用不把附件写进日志（任务 18 第 3 步的发现）：Dubbo 3.3.7 的简单采样默认开启，调用用时超过超时的 75% 时，消费端
+ * 慢调用不把附件写进日志（任务 18 第 3 步的发现）：Dubbo 3.3.8 的简单采样默认开启，调用用时超过超时的 75% 时，消费端
  * {@code InvocationUtil} 与提供方 {@code ProfilerServerFilter} 把调用的全部附件原样写进 WARN，事务令牌与灰度授权也在里面。
  * Dubbo 启动时先建框架模型，从那以后的慢调用都不能把附件写进日志。
  */

@@ -6,7 +6,7 @@
 
 ## 当前定位
 
-- 发布坐标：`com:utils:2.7.0`（服务身份核心另发 `com:fleet-identity:1.3.1`，服务间熔断与并发上限另发 `com:fleet-resilience:1.0.0`，utils 都以 api 引入；容器集成测试支撑另发 `com:fleet-test-support:1.1.2`，只进测试类路径）
+- 发布坐标：`com:utils:2.7.1`（服务身份核心另发 `com:fleet-identity:1.3.1`，服务间熔断与并发上限另发 `com:fleet-resilience:1.0.0`，utils 都以 api 引入；容器集成测试支撑另发 `com:fleet-test-support:1.1.2`，只进测试类路径）
 - Java 版本：`21`
 - Gradle：`9.9.4`（wrapper 校验官方分发 SHA-256）
 - Spring Boot：`4.1.3`
@@ -371,3 +371,16 @@ ai 随这次改动删 MinIO 类型、S3 兼容改用 AWS SDK v2（ai 2.1.5）；
 公共 API 不兼容的地方：`CanaryContext.Snapshot` 只剩标签；`CanaryTargetResolver`、`CanaryTarget`、`InstanceCanaryLane`、`MqInstanceLane` 与 `TrafficGovernanceProperties.Canary` 已删，改问 `CanaryPolicy`；`FleetInternalHttp`、`MqTemplate`、收发钩子、`CanaryGrantBindingFilter`、`ReqInterceptor`、`ReqConfig` 的构造参数换成或多了 `CanaryPolicy`。用自动配置的 bean 不受影响；测试里自己拼最小应用、只扫描 `com.kellen.config.web` 的，要导入 `CanaryAutoConfiguration`。两个 Dubbo 灰度过滤器从子制品搬进 utils，网关不再带 Dubbo 相关类。
 
 升级步骤：9 个服务一起升、一起重启，新旧混着跑时灰度请求会被拒。先发子制品再发 utils（`./gradlew :traffic-canary:publish :publish`）；渲染 Nacos 配置之前，先删掉渲染目录里旧的 `local-canary.yaml` 或换一个空目录，否则脚本报错；发布 `canary.yaml` 与 `traffic-governance.yaml`，还在跑的 2.6.1 不受影响；以前只跑过本机灰度线的环境，正常消费组是第一次启用，先把它的起点设到最新；再合代码、统一重启。`local-canary.yaml` 等全部服务升级以后再从远端删除。回滚：代码退回 2.6.1 并统一重启，Nacos 这两份恢复发布前的快照；远端的 `local-canary.yaml` 已经删掉的，要先从快照发布回去，2.6.1 没有它起不来。
+
+`2.7.1` 把 Dubbo 升到 3.3.8，撤掉两处过渡补丁。公共 API 不变，Nacos 配置不用改。
+- 消费端 TLS：新 `FleetClientTls` 把我们自己的 TLS 上下文直接交给 Dubbo（放在 Dubbo 的包里，因为它用的入口只在包内可见）。上下文建一次、长期用，每次握手现取当前证书与信任包；对方不在本信任域里，握手时就拒绝。换证书后用反射刷新各条连接的过渡补丁 3 与指标 `fleet.rpc.identity.consumer.refreshes` 随之删除。
+- 主机名校验：只有这一个上下文不核主机名（证书里只有服务名，没有 IP），不再改整个进程的 Netty 缺省值；过渡补丁 1 与启动时的自检删除。
+- 提供方照旧给每条新连接新建 TLS 上下文、每次完整握手。3.3.8 缺省会长期复用同一份，断线的一方凭旧会话就能接着连、不再核对证书，证书过期了也一样；`FleetCertProvider` 避开了它。
+- 握手失败：3.3.8 要握手成功才算连上，这样的调用先按“未发出”失败，身份指标的 `handshake_failed` 基本不会再出现，排查看日志（见认证规范的“排查”）。
+- 没有用 3.3.8 自带的证书更新（`dubbo.ssl.refresh-interval-ms`）：它只管自己读的证书文件，又按实例地址核证书，我们的证书里没有 IP。
+- 状态异常：3.3.8 把提供方抛出的 Triple 状态写进 gRPC 状态尾部，不再整个序列化。状态码不变，调用方读到的描述前面多一截状态名（如 `RESOURCE_EXHAUSTED : busy`）；熔断与重试按状态码归类，不受影响。
+- 连接断开时在途的调用改报 `UNAVAILABLE`（以前是 `CANCELLED`），统一重试对两种一样处理。
+- 测试：3.3.8 已把流控额度放回事件循环里回收，测试任务不再关 Netty 哈希表的断言。
+- 子制品都没变，不重发。
+
+自己写了 Dubbo 版本的消费方要一起改成 3.3.8（现在只有 ai-agent）：`FleetClientTls` 用到 3.3.8 才有的类，留在 3.3.7 时第一次建 TLS 连接就报类找不到。新旧版本能混着跑，服务可以逐个重启。发布：`./gradlew :publish`。回滚：退回 2.7.0，ai-agent 的 Dubbo 一起退回 3.3.7。

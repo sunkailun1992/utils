@@ -14,7 +14,7 @@ plugins {
 group = 'com'
 
 // 设置 Maven version，必须保持与消费者项目依赖版本一致。
-version = '2.7.0'
+version = '2.7.1'
 
 // 设置项目描述，便于发布后的元数据识别。
 description = 'utils'
@@ -40,7 +40,7 @@ ext {
     // Nacos Client 版本，显式对齐当前 Nacos 3.3.0 服务端。
     nacosClientVersion = '3.3.0'
     // Dubbo 版本，当前 3.3.x 稳定线提供 Triple 协议、Nacos 注册和 Spring Boot starter。
-    dubboVersion = '3.3.7'
+    dubboVersion = '3.3.8'
     // MyBatis-Plus 版本，用于 ORM、分页、租户、乐观锁插件。
     mybatisPlusVersion = '3.5.18.1'
     // Springdoc OpenAPI 版本，用于保留标准 /v3/api-docs 能力。
@@ -291,7 +291,7 @@ dependencies {
     testImplementation 'org.springframework.boot:spring-boot-starter-test'
     testImplementation 'org.springframework.boot:spring-boot-starter-webmvc-test'
     testImplementation 'org.springframework.security:spring-security-test'
-    // reactor-netty HTTP 客户端：守护测试确认关掉 Netty 默认主机名校验后，它仍校验主机名，版本由 Spring Boot BOM 管理。
+    // reactor-netty HTTP 客户端：内部 HTTP 的 WebClient 用例要真的经它连接，版本由 Spring Boot BOM 管理。
     testImplementation 'io.projectreactor.netty:reactor-netty-http'
     // Reactor 测试工具（StepVerifier、虚拟时间）：SSE 心跳按虚拟时间验证间隔与背压，版本由 Spring Boot BOM 管理。
     testImplementation 'io.projectreactor:reactor-test'
@@ -320,14 +320,13 @@ tasks.named('test') {
             .withPropertyName('opsFiles').withPathSensitivity(PathSensitivity.RELATIVE)
 }
 
-// TLS 集成测试单独一个 JVM：关掉 Netty 默认主机名校验的系统属性对整个 JVM 生效，混进普通测试会让结果依赖执行顺序。
+// TLS 集成测试单独一个 JVM、串行跑：每条都起真实的 Triple 服务端，身份桥又是整个 JVM 一份，不和普通测试混在一起。
 def tlsTest = tasks.register('tlsTest', Test) {
     description = '运行打了 tls 标签的服务身份与 Dubbo mTLS 集成测试。'
     group = 'verification'
     testClassesDirs = sourceSets.test.output.classesDirs
     classpath = sourceSets.test.runtimeClasspath
     useJUnitPlatform { includeTags 'tls' }
-    systemProperty 'io.netty.handler.ssl.defaultEndpointVerificationAlgorithm', 'NONE'
     maxParallelForks = 1
 }
 
@@ -372,14 +371,6 @@ testing {
 configurations {
     integrationTestImplementation.extendsFrom testImplementation
     integrationTestRuntimeOnly.extendsFrom testRuntimeOnly
-}
-
-// 测试 JVM 只对 Netty 的 IntObjectHashMap 关断言，其余照常开：Dubbo 3.3.7 回收 HTTP/2 流控额度时在业务线程上查流表
-// （IntObjectHashMap，非线程安全），开着断言时并发删表项会抛 AssertionError，Triple 调用卡到超时；生产不开断言，多半是偶尔跳过回收，
-// 也可能记错流，极少数情况下一元调用以成功返回 null（详见 docs/ai-coding/TESTING_SPEC.md）。
-// 上游 3.3 分支提交 d1d1bde70 已改为在事件循环里查表，升到含该提交的 Dubbo 后去掉这里（DubboFlowControlOffEventLoopGuardTest 会失败提醒）。
-tasks.withType(Test).configureEach {
-    jvmArgs '-da:io.netty.util.collection.IntObjectHashMap'
 }
 
 // 测试任务一个一个跑（含 fleet-identity、fleet-observability）：各测试都在本机起真实服务器（Tomcat、Netty、Dubbo Triple），

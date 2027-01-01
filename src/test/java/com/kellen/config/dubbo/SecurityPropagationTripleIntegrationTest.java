@@ -32,7 +32,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * 真实 Triple 连接下，调用端线程的安全上下文不随 Dubbo 调用传给提供方。
  *
- * <p>Dubbo 3.3.7 自带一套 Spring Security 集成：调用端的 {@code authenticationPrepare} 会把
+ * <p>Dubbo 3.3.8 自带一套 Spring Security 集成：调用端的 {@code authenticationPrepare} 会把
  * {@code SecurityContextHolder} 里的认证对象序列化后放进附件 {@code security_authentication_context}，
  * 资源服务器认证后发起的每次 Dubbo 调用都会带上访问令牌原文。utils 2.1.2 起由
  * {@link SecurityPropagationExclusion} 把这套过滤器排除。</p>

@@ -1,6 +1,5 @@
 package com.kellen.config.dubbo.tls;
 
-import com.kellen.config.dubbo.tls.patch.NettyEndpointVerificationPatch;
 import com.kellen.security.identity.FleetWorkloadIdentityAutoConfiguration;
 import com.kellen.security.identity.IdentityFileStore;
 import com.kellen.security.identity.SecurityMode;
@@ -20,14 +19,13 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Properties;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
-import java.util.function.Supplier;
 
 /**
- * 启动早期（Nacos 等配置导入之后）：服务间调用的安全模式不是 {@code off} 时，先打过渡补丁 1 并自检，再以最低优先级把
- * {@code dubbo.ssl.*} 指向身份文件，让以后去掉我们的证书提供器时 Dubbo 内置实现能直接接管。{@code off} 时什么都不做：
+ * 启动早期（Nacos 等配置导入之后）：记下本 JVM 的启动模式；服务间调用的安全模式不是 {@code off} 时，再以最低优先级把
+ * {@code dubbo.ssl.*} 指向身份文件，让 Dubbo 内置的证书提供器手里也是这一套证书。平时用不到它，我们的 {@link FleetCertProvider}
+ * 排在前面；以后要改由它接管，消费端还得先解决它按实例地址核主机名的问题（我们的证书里只有服务名）。{@code off} 时什么都不写：
  * 若配了 {@code dubbo.ssl.*}，Dubbo 内置实现会接管并打开 TLS。
  */
 public class FleetRpcSecurityEnvironmentPostProcessor implements EnvironmentPostProcessor, Ordered {
@@ -38,33 +36,23 @@ public class FleetRpcSecurityEnvironmentPostProcessor implements EnvironmentPost
     public static final String PROPERTY_SOURCE = "fleetDubboSsl";
 
     /**
-     * 本 JVM 第一次运行时记下的状态。Spring Cloud 每次刷新配置都会实例化并重跑全部环境后处理器，那时读到的是刷新后的配置；
-     * 补丁 1 改的是整个 JVM 的系统属性，只能按启动模式做一次（设计：启动时 off 就一直是 off）。锁定的模式同时记进身份核心共用的
-     * {@link SecurityStartupModes}（链路 {@code rpc}），身份来源按 RPC 或 HTTP 任一链路不是 off 建立。
+     * 本 JVM 第一次运行时记下的状态。Spring Cloud 每次刷新配置都会实例化并重跑全部环境后处理器，那时读到的是刷新后的配置，
+     * 而启动模式定了就不再变（设计：启动时 off 就一直是 off）。锁定的模式同时记进身份核心共用的 {@link SecurityStartupModes}
+     * （链路 {@code rpc}），身份来源按 RPC 或 HTTP 任一链路不是 off 建立。
      */
     private static final JvmState JVM = new JvmState(
             mode -> SecurityStartupModes.record("rpc", SecurityMode.valueOf(mode.name())));
 
-    private final Properties system;
-
-    private final Supplier<String> probe;
-
     private final JvmState jvm;
 
     /**
-     * 生产用：作用于本 JVM 的系统属性，状态记在本 JVM 一份。
+     * 生产用：状态记在本 JVM 一份。
      */
     public FleetRpcSecurityEnvironmentPostProcessor() {
-        this(System.getProperties(), NettyEndpointVerificationPatch::probeNetty, JVM);
+        this(JVM);
     }
 
-    FleetRpcSecurityEnvironmentPostProcessor(Properties system, Supplier<String> probe) {
-        this(system, probe, new JvmState());
-    }
-
-    FleetRpcSecurityEnvironmentPostProcessor(Properties system, Supplier<String> probe, JvmState jvm) {
-        this.system = system;
-        this.probe = probe;
+    FleetRpcSecurityEnvironmentPostProcessor(JvmState jvm) {
         this.jvm = jvm;
     }
 
@@ -102,20 +90,13 @@ public class FleetRpcSecurityEnvironmentPostProcessor implements EnvironmentPost
     @Override
     public void postProcessEnvironment(ConfigurableEnvironment environment, SpringApplication application) {
         RpcSecurityMode mode = jvm.mode.get();
-        boolean first = false;
         if (mode == null) {
-            RpcSecurityMode configured = startupMode(environment);
-            RpcSecurityMode recorded = jvm.mode.compareAndExchange(null, configured);
-            first = recorded == null;
-            mode = first ? configured : recorded;
+            jvm.mode.compareAndSet(null, startupMode(environment));
+            mode = jvm.mode.get();
         }
         jvm.onLocked.accept(mode);
         if (mode == RpcSecurityMode.OFF) {
             return;
-        }
-        if (first) {
-            NettyEndpointVerificationPatch.apply(system);
-            NettyEndpointVerificationPatch.selfCheck(probe);
         }
         Map<String, Object> ssl = jvm.dubboSsl.get();
         if (ssl == null) {
@@ -165,8 +146,8 @@ public class FleetRpcSecurityEnvironmentPostProcessor implements EnvironmentPost
     }
 
     /**
-     * 本 JVM 的启动模式：已记下就用记下的，还没运行过（不经 Spring Boot 启动的进程）才按这个环境的配置。自动配置条件、身份桥与
-     * 补丁 1 都用这一个口径，同一 JVM 里后来的上下文换了模式也不会各说各的（例如装上严格模式的身份桥，主机名校验却没关）。
+     * 本 JVM 的启动模式：已记下就用记下的，还没运行过（不经 Spring Boot 启动的进程）才按这个环境的配置。自动配置条件与身份桥
+     * 都用这一个口径，同一 JVM 里后来的上下文换了模式也不会各说各的。
      *
      * @param environment 环境
      * @return 启动模式

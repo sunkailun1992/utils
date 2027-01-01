@@ -13,7 +13,7 @@ import org.apache.dubbo.rpc.support.RpcUtils;
 /**
  * Dubbo 调用端协议层过滤器：同步调用发请求前，先问所选提供方的连接是否可用；不可用就不发，标记“未发出”。
  *
- * <p>Dubbo 3.3.7 的 Triple 调用端在连接没连上时直接失败、不等重连（{@code TripleInvoker#doInvoke}）。在这里先判一次，
+ * <p>Dubbo 3.3.8 的 Triple 调用端在连接没连上时直接失败、不等重连（{@code TripleInvoker#doInvoke}）。在这里先判一次，
  * 集群层的 {@link ConsumerRetryClusterFilter} 就能确定这次请求没到服务端，任何方法都可以安全重试（gRFC A6 的透明重试）。
  * 同时记下本次所选提供方对该方法的幂等声明：提供方在 {@code @DubboService} 的方法参数里声明，经注册中心元数据传来，
  * 调用端的同名参数优先。</p>

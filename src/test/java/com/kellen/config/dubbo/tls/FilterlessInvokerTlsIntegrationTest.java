@@ -38,7 +38,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * 真实 Triple 加 TLS（只在 tlsTest 里跑）：Dubbo 自己建的引用不带过滤器链——3.3.7 的 MetadataUtils#referProxy 取协议时
+ * 真实 Triple 加 TLS（只在 tlsTest 里跑）：Dubbo 自己建的引用不带过滤器链——3.3.8 的 MetadataUtils#referProxy 取协议时
  * 不要包装（{@code getExtension(协议, false)}），开了 auth 也只挂 {@code -default,consumersign}——消费方期望过滤器不执行，
  * 调用线程上没有期望。建流时要按这次调用自带的接口名求期望，规则与期望过滤器相同：表里的接口核对提供方，框架接口接受信任域内
  * 任意身份，表里没有的接口严格模式拒绝、宽松模式只记“本该拒绝”。
@@ -166,7 +166,7 @@ class FilterlessInvokerTlsIntegrationTest {
     }
 
     /**
-     * 照 Dubbo 3.3.7 的 MetadataUtils#referProxy 建引用：在内部模块登记服务描述与消费者（元数据服务的描述 Dubbo 已登记，业务接口要先登记），取不带包装（因而没有过滤器链）的协议建
+     * 照 Dubbo 3.3.8 的 MetadataUtils#referProxy 建引用：在内部模块登记服务描述与消费者（元数据服务的描述 Dubbo 已登记，业务接口要先登记），取不带包装（因而没有过滤器链）的协议建
      * invoker，再用代理工厂拿代理。
      */
     private <T> T filterless(ApplicationModel application, Class<T> type, String address) {

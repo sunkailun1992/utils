@@ -1,6 +1,5 @@
 package com.kellen.config.dubbo.tls;
 
-import com.kellen.config.dubbo.tls.patch.NettyEndpointVerificationPatch;
 import com.kellen.security.identity.SecurityMode;
 import com.kellen.security.identity.SecurityStartupModes;
 import com.kellen.security.rpc.RpcSecurityMode;
@@ -38,25 +37,18 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * 启动早期（Nacos 导入之后）：模式不是 off 时关掉 Netty 的默认主机名校验（补丁 1）并自检，再以最低优先级把
- * {@code dubbo.ssl.*} 指向身份文件；off 时什么都不做（计划全局约束 6）。系统属性用注入的 Properties，不改本 JVM。
+ * 启动早期（Nacos 导入之后）：记下本 JVM 的启动模式；模式不是 off 时以最低优先级把 {@code dubbo.ssl.*} 指向身份文件，off 时什么都不写
+ * （计划全局约束 6）。
  */
 class FleetRpcSecurityEnvironmentPostProcessorTest {
 
-    private static final String KEY = "io.netty.handler.ssl.defaultEndpointVerificationAlgorithm";
-
     @TempDir
     Path root;
-
-    private final Properties system = new Properties();
 
     @Test
     void offModeTouchesNothing() {
@@ -64,7 +56,6 @@ class FleetRpcSecurityEnvironmentPostProcessorTest {
         processor().postProcessEnvironment(environment, new SpringApplication());
 
         assertThat(environment.getPropertySources().contains("fleetDubboSsl")).isFalse();
-        assertThat(system).doesNotContainKey(KEY);
     }
 
     @Test
@@ -73,15 +64,13 @@ class FleetRpcSecurityEnvironmentPostProcessorTest {
         processor().postProcessEnvironment(environment, new SpringApplication());
 
         assertThat(environment.getPropertySources().contains("fleetDubboSsl")).isFalse();
-        assertThat(system).doesNotContainKey(KEY);
     }
 
     @Test
-    void nonOffModeAppliesThePatchAndPointsDubboSslAtTheIdentityFiles() {
+    void nonOffModePointsDubboSslAtTheIdentityFiles() {
         StandardEnvironment environment = environment(identity("permissive"));
         processor().postProcessEnvironment(environment, new SpringApplication());
 
-        assertThat(system).containsEntry(KEY, "NONE");
         assertThat(environment.getProperty("dubbo.ssl.server-key-cert-chain-path")).isEqualTo(root.resolve("github-dev/user/cert.pem").toString());
         assertThat(environment.getProperty("dubbo.ssl.server-private-key-path")).isEqualTo(root.resolve("github-dev/user/key.pem").toString());
         assertThat(environment.getProperty("dubbo.ssl.server-trust-cert-collection-path")).isEqualTo(root.resolve("github-dev/bundle.pem").toString());
@@ -90,6 +79,21 @@ class FleetRpcSecurityEnvironmentPostProcessorTest {
         assertThat(environment.getProperty("dubbo.ssl.client-trust-cert-collection-path")).isEqualTo(root.resolve("github-dev/bundle.pem").toString());
         List<PropertySource<?>> sources = environment.getPropertySources().stream().toList();
         assertThat(sources.get(sources.size() - 1).getName()).isEqualTo("fleetDubboSsl");
+    }
+
+    /** 生产用的那个构造器也不动整个进程的 Netty 缺省：别的 Netty 客户端（对象存储、WebClient）照常核对主机名。 */
+    @Test
+    void nonOffModeLeavesTheJvmWideNettyDefaultAlone() {
+        JvmStartupModes.reset();
+        StandardEnvironment environment = environment(identity("strict"));
+        try {
+            new FleetRpcSecurityEnvironmentPostProcessor().postProcessEnvironment(environment, new SpringApplication());
+
+            assertThat(System.getProperty("io.netty.handler.ssl.defaultEndpointVerificationAlgorithm")).isNull();
+            assertThat(environment.getPropertySources().contains("fleetDubboSsl")).isTrue();
+        } finally {
+            JvmStartupModes.reset();
+        }
     }
 
     /** 信任包挂在私有目录之外时（Kubernetes 里的 fleet.security.identity.bundle.file），Dubbo 的信任集合指向它，证书与私钥仍在私有目录。 */
@@ -114,24 +118,6 @@ class FleetRpcSecurityEnvironmentPostProcessorTest {
         processor().postProcessEnvironment(environment, new SpringApplication());
 
         assertThat(environment.getProperty("dubbo.ssl.server-key-cert-chain-path")).isEqualTo("/explicit/cert.pem");
-    }
-
-    @Test
-    void conflictingNettyPropertyFailsStartup() {
-        system.setProperty(KEY, "HTTPS");
-        StandardEnvironment environment = environment(identity("strict"));
-
-        assertThatThrownBy(() -> processor().postProcessEnvironment(environment, new SpringApplication()))
-                .isInstanceOf(IllegalStateException.class).hasMessageContaining(KEY);
-    }
-
-    @Test
-    void selfCheckFailsWhenNettyWasLoadedFirst() {
-        assertThatThrownBy(() -> NettyEndpointVerificationPatch.selfCheck(() -> "HTTPS"))
-                .isInstanceOf(IllegalStateException.class).hasMessageContaining("Netty");
-        StandardEnvironment environment = environment(identity("strict"));
-        assertThatThrownBy(() -> new FleetRpcSecurityEnvironmentPostProcessor(system, () -> "HTTPS")
-                .postProcessEnvironment(environment, new SpringApplication())).isInstanceOf(IllegalStateException.class);
     }
 
     @Test
@@ -160,38 +146,29 @@ class FleetRpcSecurityEnvironmentPostProcessorTest {
         assertThat(registered).isTrue();
     }
 
-    /** Spring Cloud 每次刷新配置都会重跑环境后处理器：启动时 off，刷新时模式改成 permissive，也不能关主机名校验、不并入 dubbo.ssl。 */
+    /** Spring Cloud 每次刷新配置都会重跑环境后处理器：启动时 off，刷新时模式改成 permissive，也不并入 dubbo.ssl。 */
     @Test
     void refreshNeverTurnsOnSecurityInAJvmThatStartedOff() {
         FleetRpcSecurityEnvironmentPostProcessor.JvmState jvm = new FleetRpcSecurityEnvironmentPostProcessor.JvmState();
-        new FleetRpcSecurityEnvironmentPostProcessor(system, () -> null, jvm)
+        new FleetRpcSecurityEnvironmentPostProcessor(jvm)
                 .postProcessEnvironment(environment(Map.of("fleet.security.rpc.mode", "off")), new SpringApplication());
         StandardEnvironment refreshed = environment(identity("permissive"));
 
-        new FleetRpcSecurityEnvironmentPostProcessor(system, () -> null, jvm).postProcessEnvironment(refreshed, new SpringApplication());
+        new FleetRpcSecurityEnvironmentPostProcessor(jvm).postProcessEnvironment(refreshed, new SpringApplication());
 
-        assertThat(system).doesNotContainKey(KEY);
         assertThat(refreshed.getPropertySources().contains("fleetDubboSsl")).isFalse();
     }
 
-    /** 启动时不是 off：刷新时补丁不再动系统属性、不再自检，dubbo.ssl 照旧并入（与启动时一致）。 */
+    /** 启动时不是 off：刷新时模式改成 off，dubbo.ssl 照旧并入（与启动时一致）。 */
     @Test
-    void refreshInAJvmThatStartedOnKeepsDubboSslWithoutReapplyingThePatch() {
+    void refreshInAJvmThatStartedOnKeepsDubboSsl() {
         FleetRpcSecurityEnvironmentPostProcessor.JvmState jvm = new FleetRpcSecurityEnvironmentPostProcessor.JvmState();
-        AtomicInteger probes = new AtomicInteger();
-        Supplier<String> probe = () -> {
-            probes.incrementAndGet();
-            return null;
-        };
-        new FleetRpcSecurityEnvironmentPostProcessor(system, probe, jvm)
+        new FleetRpcSecurityEnvironmentPostProcessor(jvm)
                 .postProcessEnvironment(environment(identity("permissive")), new SpringApplication());
-        system.remove(KEY);
         StandardEnvironment refreshed = environment(identity("off"));
 
-        new FleetRpcSecurityEnvironmentPostProcessor(system, probe, jvm).postProcessEnvironment(refreshed, new SpringApplication());
+        new FleetRpcSecurityEnvironmentPostProcessor(jvm).postProcessEnvironment(refreshed, new SpringApplication());
 
-        assertThat(probes).hasValue(1);
-        assertThat(system).doesNotContainKey(KEY);
         assertThat(refreshed.getPropertySources().contains("fleetDubboSsl")).isTrue();
     }
 
@@ -201,9 +178,9 @@ class FleetRpcSecurityEnvironmentPostProcessorTest {
         List<RpcSecurityMode> recorded = new ArrayList<>();
         FleetRpcSecurityEnvironmentPostProcessor.JvmState jvm = new FleetRpcSecurityEnvironmentPostProcessor.JvmState(recorded::add);
 
-        new FleetRpcSecurityEnvironmentPostProcessor(system, () -> null, jvm)
+        new FleetRpcSecurityEnvironmentPostProcessor(jvm)
                 .postProcessEnvironment(environment(identity("permissive")), new SpringApplication());
-        new FleetRpcSecurityEnvironmentPostProcessor(system, () -> null, jvm)
+        new FleetRpcSecurityEnvironmentPostProcessor(jvm)
                 .postProcessEnvironment(environment(identity("strict")), new SpringApplication());
 
         assertThat(recorded).as("刷新时仍报锁定的启动模式，不报刷新后的配置").containsOnly(RpcSecurityMode.PERMISSIVE);
@@ -214,7 +191,6 @@ class FleetRpcSecurityEnvironmentPostProcessorTest {
     void contextRefreshReRunsThePostProcessorButAJvmStartedOffStaysOff() {
         FleetRpcSecurityEnvironmentPostProcessor.resetJvmStartupModeForTests();
         SecurityStartupModes.resetForTests();
-        String before = System.getProperty(KEY);
         SpringApplication application = new SpringApplication(EmptyConfiguration.class);
         application.setWebApplicationType(WebApplicationType.NONE);
         application.setDefaultProperties(Map.of("spring.application.name", "user", "fleet.security.rpc.mode", "off",
@@ -227,17 +203,11 @@ class FleetRpcSecurityEnvironmentPostProcessorTest {
             refresher.onApplicationEvent(new ContextRefreshedWithApplicationEvent(application, new String[0], context));
             refresher.refreshEnvironment();
 
-            assertThat(System.getProperty(KEY)).isEqualTo(before);
             assertThat(context.getEnvironment().getPropertySources().contains("fleetDubboSsl")).isFalse();
             assertThat(SecurityStartupModes.of("rpc")).as("生产的环境后处理器记进共用的启动模式").contains(SecurityMode.OFF);
         } finally {
             SecurityStartupModes.resetForTests();
             System.clearProperty("fleet.security.rpc.mode");
-            if (before == null) {
-                System.clearProperty(KEY);
-            } else {
-                System.setProperty(KEY, before);
-            }
             FleetRpcSecurityEnvironmentPostProcessor.resetJvmStartupModeForTests();
         }
     }
@@ -341,7 +311,7 @@ class FleetRpcSecurityEnvironmentPostProcessorTest {
     }
 
     private FleetRpcSecurityEnvironmentPostProcessor processor() {
-        return new FleetRpcSecurityEnvironmentPostProcessor(system, () -> null);
+        return new FleetRpcSecurityEnvironmentPostProcessor(new FleetRpcSecurityEnvironmentPostProcessor.JvmState());
     }
 
     private Map<String, Object> identity(String mode) {

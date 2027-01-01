@@ -115,7 +115,7 @@ class UnprocessedRequestFilterTest {
     }
 
     /**
-     * 锁定 Dubbo 3.3.7 的行为：经注册中心元数据传来的提供方方法参数，调用端写了同名参数时以调用端为准。
+     * 锁定 Dubbo 3.3.8 的行为：经注册中心元数据传来的提供方方法参数，调用端写了同名参数时以调用端为准。
      */
     @Test
     void consumerParameterOverridesProviderDeclaration() {
