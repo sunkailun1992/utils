@@ -331,7 +331,7 @@ jobs:
       - name: Run one service with the monitoring overlay and find what it reports
         timeout-minutes: 20
         env:
-          USER_IMAGE: user@sha256:7eb00075aa1bb91f8bc9ef1c56631ffc13a71a5b10869893dc94aead6666f1e4
+          USER_IMAGE: user@sha256:ab6da9fd7a3885b24c4268e35bddb4fba87fa312933696bb5b86626462f8a48d
         run: |
           sudo tee "$WORK_DIR/services/.env" > /dev/null <<EOF
           COMPOSE_FILE=compose.yaml:compose.monitoring.yaml
@@ -454,8 +454,8 @@ jobs:
         if: matrix.architecture == 'amd64'
         timeout-minutes: 25
         env:
-          RAG_IMAGE: rag@sha256:994790ddf1b6883977d55af612d81a6a091621151e4c0683ad2dc54102eaf69e
-          RAG_ENGINE_IMAGE: rag-engine@sha256:83e32692bd3280f6f4deed31621514bd8ceff79b7f5536f7fada21f7a8613b68
+          RAG_IMAGE: rag@sha256:1bfcd2767cf94e497f5f464df0d8ca0b29f87ed03e1b670b25c04ee4c77219f7
+          RAG_ENGINE_IMAGE: rag-engine@sha256:747acf61cfe846f7e039989cd54f28c4e57d87485c3c4fd245f362fbfddfc309
           RAG_OCR_IMAGE: rag-ocr@sha256:cf306d85456fe73e242ca264437a075f64cc376ce7b02b5d88b530f4e9a95e13
         run: |
           registry="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}"
@@ -617,16 +617,16 @@ jobs:
       # 镜像用自己的清单，按摘要钉住：别的仓库发布了新版本，这里的结果不跟着变。
       - name: Choose every image by its digest
         env:
-          USER_IMAGE: user@sha256:7eb00075aa1bb91f8bc9ef1c56631ffc13a71a5b10869893dc94aead6666f1e4
-          MESSAGE_IMAGE: message@sha256:097ddedcaf6953c7a53b12ba764d1bbde376fbed4b465be22006e30c660b3a4d
-          REPORT_IMAGE: report@sha256:4703d8f5ac584f98a60f66d13d4b111197b595f150460dbffb6d18622f4b2714
-          MCP_IMAGE: mcp@sha256:c0056a26d31ba509af06842eb778052ace9dd9e6437250066e44fca65c409456
-          AI_MEMORY_IMAGE: ai-memory@sha256:9f12d4eea11d734b08d933b2b0b6b4b88e39daf8e5000c1c7a069a762520a056
-          RAG_IMAGE: rag@sha256:994790ddf1b6883977d55af612d81a6a091621151e4c0683ad2dc54102eaf69e
-          AI_AGENT_IMAGE: ai-agent@sha256:c91f77edee9d78cf6e1d4af50d26bbe3058fa617674d5918b5b08e8ed3d7cac9
-          AI_IMAGE: ai@sha256:c917a2f4aa874372285f57237aaa759a87c0bc6e20e971ffe48119be5fda22b9
+          USER_IMAGE: user@sha256:ab6da9fd7a3885b24c4268e35bddb4fba87fa312933696bb5b86626462f8a48d
+          MESSAGE_IMAGE: message@sha256:feaeebbbe6983a60fa366e03b1ac79e190b1cc651832e2ddef9312c8cca7f81e
+          REPORT_IMAGE: report@sha256:c2897c835c02e1502d4ba66606535e00f0cfb69485b45cb558b7bd8bce693408
+          MCP_IMAGE: mcp@sha256:91d6a63f4273b6f9cb5f8a603b418503d70d3befa2271e72123c51bf2bbdbeb2
+          AI_MEMORY_IMAGE: ai-memory@sha256:e05282d8f5dacba0cb926e331e6e5743785dd293cdd3dba07e4c6e1d3eb1879c
+          RAG_IMAGE: rag@sha256:1bfcd2767cf94e497f5f464df0d8ca0b29f87ed03e1b670b25c04ee4c77219f7
+          AI_AGENT_IMAGE: ai-agent@sha256:b42c1e4126150659263e8dcbcf9cf2fbc86b7d2ea80abd20a6bbe79fd5c05e13
+          AI_IMAGE: ai@sha256:c076862532aa8a3fae5375eb293325d9cb26414f30cb32dd608bf67a0d1206fc
           GATEWAY_IMAGE: gateway@sha256:bdfa4e38187c0de135eaef5f659c9ffcec66569624a6c17adba4fc1654d31ec7
-          RAG_ENGINE_IMAGE: rag-engine@sha256:83e32692bd3280f6f4deed31621514bd8ceff79b7f5536f7fada21f7a8613b68
+          RAG_ENGINE_IMAGE: rag-engine@sha256:747acf61cfe846f7e039989cd54f28c4e57d87485c3c4fd245f362fbfddfc309
           RAG_OCR_IMAGE: rag-ocr@sha256:cf306d85456fe73e242ca264437a075f64cc376ce7b02b5d88b530f4e9a95e13
           ADMIN_WEB_IMAGE: admin-web@sha256:aba986ea13b461f08cff830cce0272db43de16f47728315fe5882e4ec6e7345e
         run: |
