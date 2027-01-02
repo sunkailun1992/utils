@@ -743,14 +743,14 @@ class ObserveTests(WorkDirectoryTests):
 
 
 class OutageTests(WorkDirectoryTests):
-    """停掉日志库一会儿：停着的时候服务写的，它回来以后要一条不少。容器、日志库与时钟都是假的。"""
+    """停掉日志库与 Jaeger 一会儿：停着的时候服务写的、报的，它们回来以后要一条不少。容器、两个存储与时钟都是假的。"""
 
     def setUp(self):
         super().setUp()
         self.stores = FakeStores()
         self.addCleanup(self.stores.close)
         host, _, port = self.stores.address.partition(":")
-        self.write(self.layout.parameters, f"MW_PROJECT=fleet-mw\nMW_ADVERTISE_HOST={host}\n"
+        self.write(self.layout.parameters, f"MW_PROJECT=fleet-mw\nMW_ADVERTISE_HOST={host}\nMW_JAEGER_PORT={port}\n"
                    f"MW_ELASTICSEARCH_PORT={port}\nMW_ELASTICSEARCH_READER_PASSWORD=reader-password-123456\n")
         self.begin()
         for target, name, value in ((checks.time, "monotonic", lambda: self.now), (checks.time, "time", lambda: self.now),
@@ -759,10 +759,12 @@ class OutageTests(WorkDirectoryTests):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def begin(self, written=2, arriving=2, back=True, healthy=True, rolled=False):
-        """定下这一次：服务停机时写几行，事后库里最多有几条，日志库回不回得来，服务重启以后健不健康，中途换没换日志文件。"""
+    def begin(self, written=2, arriving=2, back=("elasticsearch", "jaeger"), healthy=True, rolled=False, kept=True, status="200"):
+        """定下这一次：它们停着时服务写几行，事后库里最多有几条，哪几个回得来，服务重启以后健不健康，中途换没换日志文件，那条链路
+        留没留住，服务答应得对不对。"""
         self.now, self.events, self.ready, self.stores.logs, self.stores.queries = 1_798_700_000.5, [], {}, 0, []
-        self.plan = {"written": written, "arriving": arriving, "back": back, "healthy": healthy, "rolled": rolled}
+        self.plan = {"written": written, "arriving": arriving, "back": back, "healthy": healthy, "rolled": rolled, "kept": kept, "status": status}
+        self.stores.traces.clear()
         self.log = self.layout.work / "data/service-logs/user.json"
         for path in self.log.parent.glob("*") if self.log.parent.is_dir() else ():
             path.unlink()
@@ -784,9 +786,12 @@ class OutageTests(WorkDirectoryTests):
         return service in self.ready and self.now >= self.ready[service]
 
     def docker(self, *arguments, merge=False):
-        if arguments[0] in ("stop", "start", "restart"):
-            self.events.append((*arguments, self.now))
+        if arguments[0] in ("stop", "start", "restart", "exec"):
+            self.events.append((arguments[:2] if arguments[0] == "exec" else arguments, self.now))
             self.now += 5
+        if arguments[:2] == ("exec", "user-id"):
+            self.trace, = re.findall(r"\b00-([0-9a-f]{32})-[0-9a-f]{16}-01$", "\n".join(arguments), re.M)
+            return self.plan["status"]
         if arguments == ("restart", "user-id"):
             self.report(self.plan["written"])
             if self.plan["rolled"]:
@@ -794,18 +799,21 @@ class OutageTests(WorkDirectoryTests):
                     old.write(self.log.read_bytes())
                 self.write(self.log, "")
             self.ready["user"] = self.now + (20 if self.plan["healthy"] else 10_000)
-        if arguments == ("start", "elasticsearch-id"):
+        if arguments == ("start", "elasticsearch-id", "jaeger-id"):
             self.report(5)  # 起回来以后写的，不在要核对的那一段里
             with self.log.open("a", encoding="utf-8") as stream:
                 stream.write('{"@timestamp": "2026-12')
-            self.ready["elasticsearch"] = self.now + (20 if self.plan["back"] else 10_000)
+            self.ready.update({name: self.now + (20 if name in self.plan["back"] else 10_000) for name in ("elasticsearch", "jaeger")})
+            if self.plan["kept"]:
+                self.stores.traces[self.trace] = [reported({"service.name": "user", "deployment.environment.name": ENVIRONMENT})]
         if arguments[0] in ("stop", "start", "restart"):
             return ""
-        containers = {"fleet-mw": inspected("elasticsearch"), "fleet-services": inspected("user")}
-        for service, item in zip(("elasticsearch", "user"), containers.values()):
-            item["State"]["Health"] = {"Status": "healthy" if self.healthy(service) else "starting"}
-        return FakeDocker([item for project, item in containers.items() if arguments[0] == "inspect"
-                           or "label=com.docker.compose.project=" + project in arguments])(*arguments)
+        containers = []
+        for service, project in {"elasticsearch": "fleet-mw", "jaeger": "fleet-mw", "user": "fleet-services"}.items():
+            if arguments[0] == "inspect" or "label=com.docker.compose.project=" + project in arguments:
+                containers.append(inspected(service))
+                containers[-1]["State"]["Health"] = {"Status": "healthy" if self.healthy(service) else "starting"}
+        return FakeDocker(containers)(*arguments)
 
     def outage(self):
         output, error = io.StringIO(), io.StringIO()
@@ -814,29 +822,34 @@ class OutageTests(WorkDirectoryTests):
         self.assertNotIn("reader-password", output.getvalue() + error.getvalue())
         return code, output.getvalue() + error.getvalue()
 
-    def test_everything_written_while_the_store_was_away_is_looked_for(self):
+    def test_everything_written_while_the_stores_were_away_is_looked_for(self):
         for rolled in (False, True):  # 停着的时候正好换了日志文件，旧的那份是压缩过的
             self.begin(rolled=rolled)
             code, output = self.outage()
             with self.subTest(rolled=rolled):
                 self.assertEqual(0, code, output)
                 self.assertIn(" 2 条", output)
-                stopped, restarted, started = self.events
-                self.assertEqual([("stop", "elasticsearch-id"), ("restart", "user-id"), ("start", "elasticsearch-id")],
-                                 [event[:2] for event in self.events])
+                self.assertEqual([("stop", "elasticsearch-id", "jaeger-id"), ("exec", "user-id"), ("restart", "user-id"),
+                                  ("start", "elasticsearch-id", "jaeger-id")], [event for event, _ in self.events])
+                stopped, asked, restarted, started = (moment for _, moment in self.events)
                 first, last = re.fullmatch(r'Resource\.service\.name:"user" AND @timestamp:\[(\S+) TO (\S+)\}', self.stores.queries[-1]).groups()
-                self.assertTrue(stopped[2] <= checks.bootstrap._timestamp(first) <= restarted[2] + 5)
-                self.assertTrue(restarted[2] + 5 < checks.bootstrap._timestamp(last) <= started[2])
+                self.assertTrue(stopped <= checks.bootstrap._timestamp(first) <= restarted + 5)
+                self.assertTrue(restarted + 5 < checks.bootstrap._timestamp(last) <= started)
+                # 服务每隔几秒才报一批：重启它之前要等它报出去，之后还要停得够久，只再试十几秒的话这时早丢了。
+                self.assertGreater(restarted - asked, 10)
+                self.assertGreater(started - restarted, 30)
 
-    def test_what_cannot_be_shown_is_a_failure_and_the_store_is_running_again(self):
-        for change, reason in (({"arriving": 1}, "没有补齐"), ({"written": 0}, "一行日志都没有写"), ({"back": False}, "起回来以后没有健康"),
-                               ({"healthy": False}, "user 重启以后")):
+    def test_what_cannot_be_shown_is_a_failure_and_the_stores_are_running_again(self):
+        for change, reason in (({"arriving": 1}, "没有补齐"), ({"written": 0}, "一行日志都没有写"),
+                               ({"back": ("jaeger",)}, "elasticsearch 起回来以后没有健康"),
+                               ({"back": ("elasticsearch",)}, "jaeger 起回来以后没有健康"),
+                               ({"healthy": False}, "user 重启以后"), ({"kept": False}, "那条链路"), ({"status": "503"}, "就绪端点")):
             self.begin(**change)
             code, output = self.outage()
             with self.subTest(change=change):
                 self.assertEqual(1, code, output)
                 self.assertIn(reason, output)
-                self.assertEqual(("start", "elasticsearch-id"), self.events[-1][:2])
+                self.assertEqual(("start", "elasticsearch-id", "jaeger-id"), self.events[-1][0])
 
 
 class WorkflowTests(unittest.TestCase):
@@ -968,8 +981,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertRegex(self.steps[again]["run"], r"fleet-installer:rehearsal \\\n\s*/opt/fleet/ops/scripts/check_engine\.py")
         self.assertTrue(names.index(self.ENGINE) < names.index(self.RESTART) < names.index(again))
 
-    def test_the_log_store_goes_away_while_a_service_is_running(self):
-        away = "Stop the log store for a while and find what was logged meanwhile"
+    def test_the_stores_go_away_while_a_service_is_running(self):
+        away = "Stop the log store and Jaeger for a while and find what was reported meanwhile"
         self.assertIn(away, self.steps)
         self.assertIn("rehearsal_checks.py outage", self.steps[away]["run"])
         order = [list(self.steps).index(name) for name in ("Run one service with the monitoring overlay and find what it reports", away,

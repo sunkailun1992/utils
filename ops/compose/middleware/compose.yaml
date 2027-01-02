@@ -820,7 +820,7 @@ services:
       # 这两项它不读，理由同 FLEET_CONFIG_REVISION：换了令牌、多开一个分组，配置文件跟着变。
       MW_PROFILES: ${MW_PROFILES:-}
       FLEET_OTLP_TOKEN: ${MW_OTLP_TOKEN:-}
-      FLEET_CONFIG_REVISION: "85ae3f566bef11bc"
+      FLEET_CONFIG_REVISION: "771c6aff13d9433b"
     ports:
       - "${MW_BIND_ADDRESS:-0.0.0.0}:${MW_OTLP_PORT:-4318}:4318"
     volumes:

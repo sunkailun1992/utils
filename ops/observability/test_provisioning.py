@@ -214,7 +214,7 @@ class CollectorRetryBudgetTest(unittest.TestCase):
             self.assertTrue(value.endswith('s'), 'retry budget uses explicit seconds')
             return float(value[:-1])
 
-        for filename in ['collector-agent.yaml', 'collector.yaml']:
+        for filename, budget in {'collector-agent.yaml': 15, 'collector.yaml': 300}.items():
             exporters = yaml_json((ROOT / filename).read_text())['exporters']
             for name, exporter in exporters.items():
                 retry = exporter.get('retry_on_failure')
@@ -227,7 +227,7 @@ class CollectorRetryBudgetTest(unittest.TestCase):
                     elapsed = seconds(retry['max_elapsed_time'])
                     self.assertLessEqual(initial, maximum)
                     self.assertLessEqual(maximum, elapsed)
-                    self.assertEqual(elapsed, 15)
+                    self.assertEqual(elapsed, budget)
 
 
 class ElasticsearchMappingTest(unittest.TestCase):

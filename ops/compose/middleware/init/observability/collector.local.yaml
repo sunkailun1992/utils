@@ -21,13 +21,5 @@ exporters:
     # 只写账号查不了版本，也用不着查。
     version_detection:
       enabled: false
-    # 日志库自己停五分钟以内（升级、重启它）不丢日志：写不进去就隔几秒再试，最短也要试满五分钟，队列装得下这段时间攒下的。401 也要再试：
-    # 它刚起来、账号的索引还没就绪时，对的口令也会得到 401。它最多等主分片一分钟再回 503，时限要比这个长：等超时的那一批不会再试。
-    timeout: 90s
-    sending_queue:
-      queue_size: 1024
-    retry:
-      max_retries: 130
-      retry_on_status: [401, 429, 502, 503, 504]
 service:
   extensions: [health_check, bearertokenauth/inbound]

@@ -223,6 +223,8 @@ processors:
     send_batch_size: 128
     send_batch_max_size: 256
 exporters:
+  # 日志库与 Jaeger 自己停五分钟以内不丢数据：升级、重启它们时连不上，就隔几秒再试，最短也要试满五分钟，队列装得下这段时间攒下的。停得更久，
+  # 最早的那几批会丢，CollectorDroppedSpans 会响。连得上却一直不回应的（硬盘忙），Jaeger 等 2 秒就算一次、接着再试；日志库一次最多等 90 秒。
   elasticsearch/runtime:
     endpoints: ["${env:GITHUB_ES_URL}"]
     api_key: ${env:GITHUB_ES_API_KEY}
@@ -230,16 +232,19 @@ exporters:
     # 0.164 已忽略 mapping.mode；只允许 raw 才能固定默认映射和普通索引合同。
     mapping:
       allowed_modes: [raw]
-    timeout: 2s
+    # 管的是每一次请求。连上以后等超时的那一批不会再试，它又最多等主分片一分钟才回 503，所以要比一分钟长。
+    timeout: 90s
     sending_queue:
       enabled: true
-      queue_size: 256
+      queue_size: 1024
       block_on_overflow: false
     retry:
       enabled: true
-      max_retries: 2
+      max_retries: 130
       initial_interval: 1s
       max_interval: 5s
+      # 401 也要再试：它刚起来、账号的索引还没就绪时，对的凭据也会得到 401。
+      retry_on_status: [401, 429, 502, 503, 504]
   otlp_http/jaeger:
     endpoint: http://jaeger:4318
     timeout: 2s
@@ -251,7 +256,7 @@ exporters:
       enabled: true
       initial_interval: 1s
       max_interval: 5s
-      max_elapsed_time: 15s
+      max_elapsed_time: 300s
   # Prometheus 的 certificates 任务抓这里；连不上时最后一个读数最多再留 5 分钟，之后由 MiddlewareCertificateUnmeasured 接住。
   prometheus/certificates:
     endpoint: 0.0.0.0:8889

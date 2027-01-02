@@ -358,19 +358,33 @@ class MonitoringComposeTests(unittest.TestCase):
         """Collector 的时长写法（30s、5m）换成秒。"""
         return int(text[:-1]) * {"s": 1, "m": 60}[text[-1]]
 
+    def central_collectors(self):
+        """中央采集器的两份配置。现网只有共用的那一份，所以撑得过多久要写在那里，不能只写在新装的才有的 collector.local.yaml。"""
+        return {"现网": yaml_json(self.template("collector.yaml")), "新装": self.collectors()["collector"]}
+
     def test_logs_outlive_a_short_absence_of_the_log_store(self):
         """日志库自己停五分钟以内（升级、重启它）不丢日志。按每次都等得最短来算：等待时间一半是定的，一半是随机的。"""
-        config = self.collectors()["collector"]
-        exporter, batch = config["exporters"]["elasticsearch/runtime"], config["processors"]["batch"]
-        retry, longest = exporter["retry"], self.seconds(exporter["retry"]["max_interval"])
-        self.assertIs(True, retry["enabled"])
-        self.assertGreaterEqual(sum(min(self.seconds(retry["initial_interval"]) * 2 ** turn, longest) / 2
-                                    for turn in range(retry["max_retries"])), 300)
-        self.assertGreaterEqual(exporter["sending_queue"]["queue_size"] * self.seconds(batch["timeout"]), 300)
-        # 刚起来、账号的索引还没就绪时，对的口令也会得到 401。
-        self.assertEqual({401, 429, 502, 503, 504}, set(retry.get("retry_on_status", ())))
-        # 它最多等主分片一分钟，再回 503。连上以后才超时的那一批不会重试，所以这边要等得比它久。
-        self.assertGreater(self.seconds(exporter["timeout"]), 60)
+        for name, config in self.central_collectors().items():
+            exporter, batch = config["exporters"]["elasticsearch/runtime"], config["processors"]["batch"]
+            retry, longest = exporter["retry"], self.seconds(exporter["retry"]["max_interval"])
+            with self.subTest(name=name):
+                self.assertIs(True, retry["enabled"])
+                self.assertGreaterEqual(sum(min(self.seconds(retry["initial_interval"]) * 2 ** turn, longest) / 2
+                                            for turn in range(retry["max_retries"])), 300)
+                self.assertGreaterEqual(exporter["sending_queue"]["queue_size"] * self.seconds(batch["timeout"]), 300)
+                # 刚起来、账号的索引还没就绪时，对的凭据也会得到 401。
+                self.assertEqual({401, 429, 502, 503, 504}, set(retry.get("retry_on_status", ())))
+                # 它最多等主分片一分钟，再回 503。连上以后才超时的那一批不会重试，所以这边要等得比它久。
+                self.assertGreater(self.seconds(exporter["timeout"]), 60)
+
+    def test_traces_outlive_a_short_absence_of_jaeger(self):
+        """Jaeger 自己停五分钟以内不丢链路：连不上、不回应都一直再试到那时候，队列装得下这段时间攒下的。"""
+        for name, config in self.central_collectors().items():
+            exporter, batch = config["exporters"]["otlp_http/jaeger"], config["processors"]["batch"]
+            with self.subTest(name=name):
+                self.assertIs(True, exporter["retry_on_failure"]["enabled"])
+                self.assertGreaterEqual(self.seconds(exporter["retry_on_failure"]["max_elapsed_time"]), 300)
+                self.assertGreaterEqual(exporter["sending_queue"]["queue_size"] * self.seconds(batch["timeout"]), 300)
 
     def test_the_log_agent_waits_instead_of_dropping(self):
         """采集器停着、不肯收的时候一直重试；队列满了就先不往下读，没读的都还在文件里。"""

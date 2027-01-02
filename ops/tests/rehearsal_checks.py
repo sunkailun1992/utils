@@ -10,7 +10,7 @@
   renewal   把 OpenBao 的证书代理临时换成签几分钟证书的，看对外的证书自己换两次、OpenBao 没有重启，再换回来
   break-agent  把证书代理的凭据弄坏，看它反复重启、bootstrap.py status 报得出来；修复由调用方接着做
   observe   带着一个定好的链路号请求一次真起来的服务，再到 Jaeger、日志库与 Prometheus 里各找一遍
-  outage    停掉日志库一会儿，这时重启一次服务，再起回来，看停着的时候写的日志有没有一条不少地补进去
+  outage    停掉日志库与 Jaeger 一会儿，这时重启一次服务，再起回来，看停着的时候的日志与链路有没有一条不少地补进去
   collect   失败时收集状态与各容器日志的末尾，先遮掉全部私有值再落盘
 
 输出只有名字、状态与路径，不输出任何配置值。退出码：0 全部通过，1 有一项不过，2 命令行写错。
@@ -474,13 +474,19 @@ REQUESTS = {
 }
 
 
-def observe(layout, docker, project, parameters, service, seconds=180):
-    """服务叠了 compose.monitoring.yaml 起来以后，带着定好的链路号请求它一次，再到三个地方各找一遍。"""
+def traced_request(docker, service):
+    """带着一个定好的链路号请求服务一次，返回链路号。"""
     trace = secrets.token_hex(16)
     status = docker("exec", one_container(docker, SERVICES_PROJECT, service)["id"],
                     *REQUESTS[service](f"00-{trace}-{secrets.token_hex(8)}-01")).strip()
     if status != "200":
         raise CheckFailed(f"{service} 的就绪端点没有回 200（HTTP {status}）")
+    return trace
+
+
+def observe(layout, docker, project, parameters, service, seconds=180):
+    """服务叠了 compose.monitoring.yaml 起来以后，带着定好的链路号请求它一次，再到三个地方各找一遍。"""
+    trace = traced_request(docker, service)
     wanted = " AND ".join((f'Resource.service.name:"{service}"', f'Resource.deployment.environment.name:"{layout.environment}"',
                            "_exists_:Resource.service.version", 'NOT Resource.service.version:"unknown"'))
     prometheus = one_container(docker, project, "prometheus")["id"]  # 它不发布端口，在它自己的容器里问
@@ -517,22 +523,28 @@ def logged_between(directory, service, first, last):
 
 
 def outage(layout, docker, project, parameters, service="user", away=30, seconds=300):
-    """日志库停一会儿，服务照常写：这时写的，它回来以后要一条不少。中间把服务重启一次，好让它一定有日志可写。返回写了几条。"""
-    store = one_container(docker, project, "elasticsearch")["id"]
+    """日志库与 Jaeger 停一会儿，服务照常写日志、报链路：这时写的、报的，它们回来以后要一条不少。中间把服务重启一次，好让它一定有日志可写。
+    返回写了几条日志。
+
+    Jaeger 也要真的停掉，不能用 docker pause：定住时送过去的请求留在连接的缓冲里，放开以后它照样收得进去，采集器早就放弃了也看不出来。"""
+    stores = {name: one_container(docker, project, name)["id"] for name in ("elasticsearch", "jaeger")}
 
     def healthy(owner, name):
         return lambda: one_container(docker, owner, name)["health"] == "healthy"
 
-    docker("stop", store)
     try:
+        docker("stop", *stores.values())
+        trace = traced_request(docker, service)
+        time.sleep(2 * POLL_SECONDS)  # 服务每隔几秒才报一批，等它报出去再重启
         first = int(time.time()) + 1
         docker("restart", one_container(docker, SERVICES_PROJECT, service)["id"])
         wait_for(healthy(SERVICES_PROJECT, service), seconds, f"{service} 重启以后没有健康")
         time.sleep(away)
         last = int(time.time())
     finally:
-        docker("start", store)
-    wait_for(healthy(project, "elasticsearch"), seconds, "日志库起回来以后没有健康")
+        docker("start", *stores.values())
+    for name in stores:
+        wait_for(healthy(project, name), seconds, f"{name} 起回来以后没有健康")
     written = logged_between(layout.work / "data" / "service-logs", service, first, last)
     if not written:
         raise CheckFailed(f"日志库停着的时候，{service} 一行日志都没有写，看不出会不会补")
@@ -540,6 +552,8 @@ def outage(layout, docker, project, parameters, service="user", away=30, seconds
     query = f'Resource.service.name:"{service}" AND @timestamp:[{begin} TO {end}}}'
     wait_for(lambda: count_logs(layout, parameters, query) >= written, seconds,
              f"日志库停着的时候 {service} 写了 {written} 条日志，它回来以后没有补齐")
+    wait_for(lambda: service in traced_services(layout, parameters, trace), seconds,
+             f"Jaeger 停着的时候 {service} 报的那条链路，它回来以后查不到")
     return written
 
 
@@ -731,7 +745,7 @@ def main(argv=None):
                        ("verify", "逐份读回并核对分组权限"), ("renewal", "看 OpenBao 的监听证书自己续签"),
                        ("break-agent", "弄坏证书代理的凭据，看报不报得出来"),
                        ("observe", "找回一个真起来的服务报的链路、日志与指标"),
-                       ("outage", "停掉日志库一会儿，看这时的日志有没有补进去"),
+                       ("outage", "停掉日志库与 Jaeger 一会儿，看这时的日志与链路有没有补进去"),
                        ("collect", "失败时收集遮过值的日志")):
         command = commands.add_parser(name, help=note)
         command.add_argument("--env", dest="environment", required=True, metavar="环境名")
@@ -782,7 +796,8 @@ def main(argv=None):
             observe(layout, docker, project, parameters, args.service)
             print(f"{args.service} 的一次请求在 Jaeger 里按链路号查得到，它的日志写明了环境与版本，Prometheus 抓得到它的指标")
         elif args.command == "outage":
-            print(f"日志库停着的时候 user 写了 {outage(layout, docker, project, parameters)} 条日志，它回来以后都补进去了")
+            written = outage(layout, docker, project, parameters)
+            print(f"日志库与 Jaeger 停着的时候，user 写了 {written} 条日志、报了一条链路，它们回来以后都补进去了")
         else:
             for name in collect(layout, args.output, docker, project, args.tail, also=args.also):
                 print("已收集 " + name)

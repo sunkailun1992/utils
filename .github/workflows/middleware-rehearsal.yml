@@ -353,8 +353,9 @@ jobs:
           docker stats --no-stream --format 'table {{.Name}}\t{{.MemUsage}}\t{{.MemPerc}}'
           free -m
 
-      # 日志库升级、重启的那一会儿，服务照样在写日志。停掉它，这时重启一次服务，再把它起回来：停着的时候写的要一条不少地补进去。
-      - name: Stop the log store for a while and find what was logged meanwhile
+      # 日志库与 Jaeger 升级、重启的那一会儿，服务照样在写日志、报链路。停掉它们，这时重启一次服务，再起回来：停着的时候写的、报的要一条
+      # 不少地补进去。
+      - name: Stop the log store and Jaeger for a while and find what was reported meanwhile
         timeout-minutes: 20
         run: sudo python3 ops/tests/rehearsal_checks.py outage --env "$FLEET_ENVIRONMENT" --work-dir "$WORK_DIR"
 
@@ -624,7 +625,7 @@ jobs:
           AI_MEMORY_IMAGE: ai-memory@sha256:e05282d8f5dacba0cb926e331e6e5743785dd293cdd3dba07e4c6e1d3eb1879c
           RAG_IMAGE: rag@sha256:1bfcd2767cf94e497f5f464df0d8ca0b29f87ed03e1b670b25c04ee4c77219f7
           AI_AGENT_IMAGE: ai-agent@sha256:b42c1e4126150659263e8dcbcf9cf2fbc86b7d2ea80abd20a6bbe79fd5c05e13
-          AI_IMAGE: ai@sha256:c076862532aa8a3fae5375eb293325d9cb26414f30cb32dd608bf67a0d1206fc
+          AI_IMAGE: ai@sha256:67b7395a5cc9d46111caa8f6a2061bc8a4091994ae07901103f44926464420d5
           GATEWAY_IMAGE: gateway@sha256:bdfa4e38187c0de135eaef5f659c9ffcec66569624a6c17adba4fc1654d31ec7
           RAG_ENGINE_IMAGE: rag-engine@sha256:747acf61cfe846f7e039989cd54f28c4e57d87485c3c4fd245f362fbfddfc309
           RAG_OCR_IMAGE: rag-ocr@sha256:cf306d85456fe73e242ca264437a075f64cc376ce7b02b5d88b530f4e9a95e13
