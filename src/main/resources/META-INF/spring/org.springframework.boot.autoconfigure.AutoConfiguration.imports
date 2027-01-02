@@ -13,3 +13,4 @@ com.kellen.security.http.servlet.FleetSecurityHeadersAutoConfiguration
 com.kellen.http.internal.FleetInternalHttpAutoConfiguration
 com.kellen.security.txn.FleetTxnTokenAutoConfiguration
 com.kellen.security.txn.FleetUserContextAutoConfiguration
+com.kellen.utils.exception.CommittedResponseAutoConfiguration

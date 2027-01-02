@@ -6,7 +6,7 @@
 
 ## 当前定位
 
-- 发布坐标：`com:utils:2.7.1`（服务身份核心另发 `com:fleet-identity:1.3.1`，服务间熔断与并发上限另发 `com:fleet-resilience:1.0.0`，utils 都以 api 引入；容器集成测试支撑另发 `com:fleet-test-support:1.1.2`，只进测试类路径）
+- 发布坐标：`com:utils:2.7.2`（服务身份核心另发 `com:fleet-identity:1.3.1`，服务间熔断与并发上限另发 `com:fleet-resilience:1.0.0`，utils 都以 api 引入；容器集成测试支撑另发 `com:fleet-test-support:1.1.2`，只进测试类路径）
 - Java 版本：`21`
 - Gradle：`9.9.4`（wrapper 校验官方分发 SHA-256）
 - Spring Boot：`4.1.3`
@@ -18,7 +18,7 @@
 - Servlet / Validation 包名：统一使用 `jakarta.*`
 - 统一响应：只使用 `com.kellen.utils.response.ApiResponse`
 - 统一错误码：只使用 `com.kellen.utils.enumeration.ReturnCode`
-- 全局异常处理：使用 `com.kellen.utils.exception.ApiExceptionHandler`
+- 全局异常处理：使用 `com.kellen.utils.exception.ApiExceptionHandler`；响应已经开始输出以后才出错的，由自动装上的 `CommittedResponseExceptionResolver` 收尾
 - 认证上下文：使用 `SecurityUser` 与 `UserContextHolder`
 - 租户上下文：使用 `TenantContextHolder`
 - 动态数据源：只保留 `master` 与 `gray`
@@ -384,3 +384,14 @@ ai 随这次改动删 MinIO 类型、S3 兼容改用 AWS SDK v2（ai 2.1.5）；
 - 子制品都没变，不重发。
 
 自己写了 Dubbo 版本的消费方要一起改成 3.3.8（现在只有 ai-agent）：`FleetClientTls` 用到 3.3.8 才有的类，留在 3.3.7 时第一次建 TLS 连接就报类找不到。新旧版本能混着跑，服务可以逐个重启。发布：`./gradlew :publish`。回滚：退回 2.7.0，ai-agent 的 Dubbo 一起退回 3.3.7。
+
+`2.7.2` 修正“响应已经开始输出以后才出错，却当成处理完了”。公共 API 只增不改，Nacos 配置不用改。
+- 新 `CommittedResponseExceptionResolver`，由 `CommittedResponseAutoConfiguration` 自动装到每个用 Tomcat 的 servlet 服务，排在 Spring 自己那一组异常处理器前面，只管已经开始输出的响应：对方自己断开了的只记 DEBUG；别的抛给容器，由它记一条带堆栈的错误（流式的会记两条）、断开连接，调用方会报错，看得出没收全，访问日志也记成失败。
+- 以前这时响应照常收尾，调用方以为收全了：业务异常的，后面又接上一份错误报文；结果转成 JSON 转到一半失败的，Jackson 已经把括号补齐，收到的是一份少了几项、却合法的 JSON，日志里也只有一条没有堆栈的 WARN。对方自己断开时倒多记一条 WARN。
+- 还没开始输出的不变，照旧由 `ApiExceptionHandler` 回统一报文。Tomcat 攒满 8 KB 才开始发，算好再返回的小响应碰不到这种情况。
+- 牵涉 SQL 异常的，包过一层的也算，日志里只留 SQLState、厂商码与出错的位置，不写报错原文。
+- `SseEmitter`、`StreamingResponseBody` 已经发过内容以后才超时的，以前照常结束，现在也断开、记错误。靠超时结束的长连接，要在超时回调里自己正常结束。
+- 服务要换一种收尾办法，自己声明一个 `CommittedResponseExceptionResolver` 类型的 Bean。边算边发的接口该怎么写见[编码规范](docs/ai-coding/PROJECT_CODING_SPEC.md)的“错误码与异常”。
+- 子制品都没变，不重发。
+
+`ai` 2.3.2 自己带的那一份由 2.3.3 删掉，两份并存也不冲突。新旧版本能混着跑，服务可以逐个重启。发布：`./gradlew :publish`。回滚：退回 2.7.1。

@@ -9,6 +9,7 @@
 - `com.kellen.utils.response.ApiResponse`：统一响应对象，字段为 `success`、`code`、`data`、`errorMessage`、`traceId`、`timestamp`；`traceId` 取当前 OTel 链路（与响应头同值），没有时不输出；`timestamp` 固定按 GMT+8 取值；`fail(...)` 为泛型，可直接用于有类型的接口。
 - `com.kellen.utils.enumeration.ReturnCode`：统一错误码枚举。编码按阿里巴巴 Java 开发手册分 A/B/C 三类，成功为 `"0"`；常量为英文大写下划线（如 `SUCCESS`、`USER_PASSWORD_ERROR`），属性为 `getCode()`、`getMessage()`；编码与文案一经发布不再修改，`ReturnCodeTest` 按快照逐项比对。
 - `com.kellen.utils.exception.ApiExceptionHandler`：全局异常处理基类，继承 Spring 的 `ResponseEntityExceptionHandler`，服务用 `@RestControllerAdvice` 子类启用。
+- `com.kellen.utils.exception.CommittedResponseExceptionResolver`（2.7.2 起，自动装上）：响应已经开始输出以后才出错时的收尾，排在 Spring 自己那一组异常处理器前面。对方自己断开了的只记 DEBUG；别的抛给容器，由它记错误、断开连接，调用方看得出没收全。还没开始输出的不归它管。
 - `com.kellen.utils.exception.BusinessException`：业务异常。
 - `com.kellen.utils.exception.RpcException`：RPC 调用异常。
 - `com.kellen.utils.exception.UserException`：携带 `ReturnCode` 的用户异常。
@@ -18,7 +19,7 @@
 - 新接口统一返回 `ApiResponse`。
 - 新业务错误统一选择 `ReturnCode`，不要新增中文或拼音常量。
 - 不恢复旧 `Json` 返回对象。
-- 异常处理统一进入 `ApiExceptionHandler`，避免 Controller 重复拼失败响应。
+- 异常处理统一进入 `ApiExceptionHandler`，避免 Controller 重复拼失败响应；边算边发的接口开始输出以后再出错，按[编码规范](PROJECT_CODING_SPEC.md)的“错误码与异常”处理。
 - HTTP 状态码约定：业务与参数校验异常回 200 加 `success=false`；Spring MVC 标准异常保留 Spring 的状态码（400 回 `A0400`，其他 4xx 回 `A0001`）；未知异常回 500 加 `B0001`；Spring Security 的鉴权异常原样抛出，由 Spring Security 回 401 或 403。
 - 子类不要再为 `Exception`、`HttpMessageNotReadableException` 等基类已处理的异常写处理方法，否则 Spring 启动时报 `Ambiguous @ExceptionHandler`。
 - SQL 与 RPC 异常只返回错误码默认文案，底层报错原文不交给客户端。

@@ -35,6 +35,8 @@ import java.util.Set;
  * 报文换成 {@link ApiResponse}；未知异常回 500；Spring Security 的鉴权异常原样抛出交给 Spring Security 处理；
  * 业务与参数校验异常仍回 HTTP 200。SQL 与 RPC 异常只返回固定文案，不把底层报错原文交给客户端。</p>
  *
+ * <p>响应已经开始输出以后才出错的到不了这里，先由 {@link CommittedResponseExceptionResolver} 收尾。</p>
+ *
  * @author 孙凯伦
  */
 @Slf4j
